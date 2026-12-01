@@ -718,7 +718,8 @@ pub fn place_and_route_nexus_real_from(
     let ddr_primitives =
         crate::device::nexus::ddr::Primitives::load(db_root, variant.prjoxide_family())
             .map_err(PlaceRouteError::BitstreamFailed)?;
-    let ddr_bypassed = crate::device::nexus::ddr::bypass_pad_buffers(netlist, &ddr_primitives);
+    let ddr_bypassed =
+        crate::device::nexus::ddr::bypass_pad_buffers(netlist, &ddr_primitives, &prepare::is_pad);
     let netlist = ddr_bypassed.as_ref().unwrap_or(netlist);
     let ddr_unused = crate::device::nexus::ddr::remove_padless_chains(
         netlist,
