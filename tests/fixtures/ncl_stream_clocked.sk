@@ -1,0 +1,86 @@
+// A clocked design and a self-timed block exchanging values over `stream<T>`
+// channels (clocked endpoints).
+//
+// ClkSource (clocked) sends 1, 2, 3, ... while `run` is high; StDouble (a
+// self-timed block) receives each value and sends back twice it; ClkSink
+// (clocked) receives the results and keeps their count and sum.
+
+entity ClkSource {
+    in clk: clock
+    in run: bit
+    out o: stream<bit[8]>
+    out sent: bit[16]
+}
+
+impl ClkSource {
+    signal next: bit[8] = 1
+    signal n: bit[16] = 0
+    on(clk.rise) {
+        if run == 1 && ready(o) {
+            o.send(next)
+            next = next + 1
+            n = n + 1
+        }
+    }
+    sent = n
+}
+
+async entity StDouble {
+    in i: stream<bit[8]>
+    out r: stream<bit[16]>
+}
+
+impl StDouble {
+    on() {
+        let v: bit[8] = i.recv()
+        r.send({7'b0, v, 1'b0})
+    }
+}
+
+entity ClkSink {
+    in clk: clock
+    in i: stream<bit[16]>
+    out received: bit[16]
+    out sum: bit[16]
+    out waiting: bit
+}
+
+impl ClkSink {
+    signal n: bit[16] = 0
+    signal total: bit[16] = 0
+    on(clk.rise) {
+        if ready(i) {
+            let v: bit[16] = i.recv()
+            total = total + v
+            n = n + 1
+        }
+    }
+    received = n
+    sum = total
+    waiting = ready(i)
+}
+
+entity ClkTop {
+    in clk: clock
+    in run: bit
+    out sent: bit[16]
+    out received: bit[16]
+    out sum: bit[16]
+    out busy: bit
+}
+
+impl ClkTop {
+    signal req: bit = 0
+
+    inst src = ClkSource { clk: clk, run: run }
+    inst dbl = StDouble { i: src.o, ncl_req: req }
+    inst snk = ClkSink { clk: clk, i: dbl.r }
+
+    on(clk.rise) {
+        req = 1
+    }
+    sent = src.sent
+    received = snk.received
+    sum = snk.sum
+    busy = dbl.ncl_ack
+}

@@ -284,18 +284,60 @@ distinct type Celsius = bit[16]        // New nominal type over bit[16]
 Inline (anonymous) `struct { ... }`, `enum { ... }`, and `union { ... }`
 types are accepted in type position.
 
-### 3.7 `stream<T>` Is Not Implemented
+### 3.7 `stream<T>`: Channels Between Self-Timed Blocks
 
-`stream<T>` parses (the keyword is reserved) but is **rejected** with a hard
-error at compile time:
+A `stream<T>` port is one end of a two-phase bundled-data channel. Streams
+join `async entity` blocks (self-timed blocks, each stepping as soon as the
+channels its next step uses are ready) and, through clocked endpoints, clocked
+logic. A parent connects one stream output to one stream input of sibling
+instances (`inst c = Consumer { i: p.o }`); the compiler adds the phase-bit
+wiring both ways (`skalp_frontend::ncl_streams` has the full rules).
 
-```text
-port `d` of entity `S`: `stream<T>` is not implemented — no valid/ready
-handshaking is generated; declare explicit `data`/`valid`/`ready` ports instead
+In an `async entity`, inside its one `on()` block:
+
+- `s.send(v)` sends `v` (the step waits until the receiver took the last value);
+- `let v = s.recv()` receives (the step waits until a value is there);
+- `ready(s)` is 1 while `s` can be used without waiting;
+- `match arbitrate(a, b, ..) { 0 => .., 1 => .., _ if cond => .. }` takes
+  whichever input arrives first (a mutual-exclusion element decides),
+  `match exclusive(a, b, ..)` the one input the design promises holds a value,
+  and `taken(s)` is 1 in the step that took `s`.
+
+**Clocked endpoints.** A clocked (not `async`) entity may also have stream
+ports, which is how clocked logic such as a memory controller exchanges values
+with self-timed blocks. In its clocked block (`on(clk.rise)`, one block per
+entity):
+
+- `ready(s)` is 1 while `s` can be used this clock;
+- `s.send(v)` and `s.recv()` are allowed only under an `if` with `ready(s)` as
+  one of its `&&` terms (a compile error otherwise), once per stream;
+- reading an input `s` gives the waiting value while `ready(s)`.
+
+The other side's phase bit reaches `ready(s)` through a two-register
+synchronizer (its first register is a `#[cdc]` timing exception), so a value
+from a self-timed sender is seen two to three clocks after it was sent, long
+after it settled. A clocked `send` writes the value register and toggles the
+phase bit one clock later, so the value has a whole clock period to reach the
+self-timed receiver before its request. `arbitrate`, `exclusive` and `taken`
+are for self-timed blocks only. The phase and synchronizer registers start at
+0 and, in a block with a reset trigger (`on(clk.rise, rst.active)`), return to
+0 while the reset is active; reset the self-timed blocks at the same time.
+
+```skalp
+entity Source {
+    in clk: clock
+    out o: stream<bit[8]>
+}
+impl Source {
+    signal next: bit[8] = 0
+    on(clk.rise) {
+        if ready(o) {
+            o.send(next)
+            next = next + 1
+        }
+    }
+}
 ```
-
-Write explicit handshake ports instead. `stream` remains reserved for a
-future flow-control feature.
 
 ## 4. Clock Domains
 
@@ -2109,7 +2151,6 @@ a hard error or has no effect. They must not appear in designs.
 
 | Construct | Status |
 |-----------|--------|
-| `stream<T>` ports | Reserved keyword; **hard compile error** (Section 3.7) |
 | `<=` / `:=` assignment operators | Removed; `=` only. `<=` is comparison (Section 6.4) |
 | `let x = Entity { ... }` instantiation | Removed; **hard error** — use `inst` (Section 8.2) |
 | `protocol` definitions (`.master`/`.slave`, direction arrows, `~Protocol` flipping) | Keyword reserved; no protocol semantics. Declare explicit ports |

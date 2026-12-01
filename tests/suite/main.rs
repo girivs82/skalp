@@ -132,6 +132,7 @@ mod test_ncl_convergence_mwe;
 mod test_ncl_datapath_patterns;
 mod test_ncl_expansion_fix;
 mod test_ncl_std_cell_mode;
+mod test_ncl_stream_clocked;
 mod test_ncl_streams;
 mod test_netlist_writer;
 mod test_nexus_real_flow;
