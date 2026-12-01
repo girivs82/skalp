@@ -1340,9 +1340,18 @@ pub fn place_and_route_nexus_real_from(
     );
     timing.meets_timing &= hold.violations == 0;
     timing.hold = Some(hold);
+    // Every routed delay at both corners, for timed simulation and the
+    // silicon-calibrated bundle checks below
+    let slow_delays = crate::timing::sta::annotate_delays(&device, &timing_model, &design, "slow");
+    let fast_delays = crate::timing::sta::annotate_delays(&device, &fast_model, &design, "fast");
+    let calibration = crate::device::nexus::timing::silicon_delays(db_root, variant)?;
     // Matched delays of bundled-data async blocks, with routed delays at
-    // both corners: the chain and the paths it covers scale differently
-    timing.bundles = crate::timing::sta::summarize_bundles(&[
+    // both corners: the chain and the paths it covers scale differently.
+    // Where the device database has a calibration against silicon, also at
+    // the calibrated corner: silicon sits between the corners by a
+    // different fraction for each kind of delay, so a chain that covers its
+    // paths at both corners can still fall short on the chip.
+    let mut corners = vec![
         (
             "slow",
             crate::timing::sta::check_bundles(&device, &timing_model, &design),
@@ -1351,7 +1360,19 @@ pub fn place_and_route_nexus_real_from(
             "fast",
             crate::timing::sta::check_bundles(&device, &fast_model, &design),
         ),
-    ]);
+    ];
+    if let Some(calibration) = &calibration {
+        corners.push((
+            "calibrated",
+            crate::timing::sta::check_bundles_calibrated(
+                &timing_model,
+                netlist,
+                calibration,
+                &[&slow_delays, &fast_delays],
+            )?,
+        ));
+    }
+    timing.bundles = crate::timing::sta::summarize_bundles(&corners);
     for b in &timing.bundles {
         log::info!(
             "nexus pnr: matched delay {} ({}) slack {:.2} ns, data {:.2} ns, delay {:.2} ns",
@@ -1392,19 +1413,16 @@ pub fn place_and_route_nexus_real_from(
         .iter()
         .map(|(&net_id, route)| (net_id, route.delay as f64))
         .collect();
-    // Every routed delay at both corners, for timed simulation
+    // The switches each routed net uses, for timed simulation
     let (placements, routes) =
         crate::timing::sta::routed_switches(&device, &timing_model, netlist, &placement, &routing);
     let routed = RoutedNetlist {
         netlist: netlist.clone(),
-        delays: vec![
-            crate::timing::sta::annotate_delays(&device, &timing_model, &design, "slow"),
-            crate::timing::sta::annotate_delays(&device, &fast_model, &design, "fast"),
-        ],
+        delays: vec![slow_delays, fast_delays],
         loads: crate::timing::sta::net_loads(&timing_model, netlist, &routing, "slow"),
         placements,
         routes,
-        calibration: crate::device::nexus::timing::silicon_delays(db_root, variant)?,
+        calibration,
     };
 
     let result = PnrResult {
