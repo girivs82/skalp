@@ -413,7 +413,7 @@ enum Commands {
         timeout: u64,
     },
 
-    /// Print what a board's UART sends to the host
+    /// Print what a board's UART sends to the host, after sending it a file if asked
     Uart {
         /// Board whose UART to read
         #[arg(short, long, default_value = "certuspro-versa")]
@@ -431,6 +431,14 @@ enum Commands {
         /// Also save every byte that came to this file
         #[arg(long, value_name = "FILE")]
         save: Option<PathBuf>,
+        /// Send this file's bytes to the board first (such as a program for a
+        /// loader in the design); what the board sends meanwhile is kept
+        #[arg(long, value_name = "FILE")]
+        send: Option<PathBuf>,
+        /// With --send: wait this long after opening the UART before sending,
+        /// in milliseconds (for a design that needs a while after it starts)
+        #[arg(long, value_name = "MS", default_value_t = 0, requires = "send")]
+        send_after: u64,
     },
 
     /// Format SKALP source files
@@ -1041,7 +1049,16 @@ fn main() -> Result<()> {
             seconds,
             text,
             save,
-        } => read_board_uart(&board, baud, seconds, text, save.as_deref())?,
+            send,
+            send_after,
+        } => read_board_uart(
+            &board,
+            baud,
+            seconds,
+            text,
+            save.as_deref(),
+            send.as_deref().map(|f| (f, send_after)),
+        )?,
         Commands::Program {
             bitstream,
             board,
@@ -6348,13 +6365,15 @@ fn read_debug_capture(dir: &Path, board: &str, timeout: u64) -> Result<()> {
     Ok(())
 }
 
-/// Print what a board's UART sends, as hex.
+/// Print what a board's UART sends, as hex or text lines; first send it a
+/// file, `after` milliseconds after opening the UART, where `send` gives one.
 fn read_board_uart(
     board: &str,
     baud: u32,
     seconds: u64,
     text: bool,
     save: Option<&Path>,
+    send: Option<(&Path, u64)>,
 ) -> Result<()> {
     use skalp_place_route::programmer::nexus_jtag::NexusBoard;
     use skalp_place_route::programmer::uart::BoardUart;
@@ -6363,9 +6382,24 @@ fn read_board_uart(
     let (vid, pid, channel) = board.uart;
     let mut uart =
         BoardUart::open(vid, pid, channel, baud).map_err(|e| anyhow::anyhow!("{}", e))?;
-    let data = uart
-        .read_for(std::time::Duration::from_secs(seconds))
-        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    let started = std::time::Instant::now();
+    let mut data = Vec::new();
+    if let Some((path, after)) = send {
+        let bytes = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+        data = uart
+            .read_for(std::time::Duration::from_millis(after))
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        uart.write_all(&bytes)
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        println!(
+            "📤 Sent {} ({} bytes) to the {} UART",
+            path.display(),
+            bytes.len(),
+            board.name
+        );
+    }
+    let rest = std::time::Duration::from_secs(seconds).saturating_sub(started.elapsed());
+    data.extend(uart.read_for(rest).map_err(|e| anyhow::anyhow!("{}", e))?);
     println!(
         "📨 {} bytes in {} s from the {} UART",
         data.len(),

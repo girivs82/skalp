@@ -2,7 +2,8 @@
 //!
 //! Development boards with an FTDI FT2232H use its first channel for JTAG and
 //! often wire the second to FPGA pins as a UART. This reads that UART, so a
-//! design can send data back to the host on the same USB cable.
+//! design can send data back to the host on the same USB cable, and writes it,
+//! so the host can send a design data (such as a program to load).
 
 use crate::error::{PlaceRouteError, Result};
 use libftd2xx::{list_devices, BitMode, BitsPerWord, Ftdi, FtdiCommon, Parity, StopBits};
@@ -73,6 +74,25 @@ impl BoardUart {
             received.extend_from_slice(&buffer[..count]);
         }
         Ok(received)
+    }
+
+    /// Send `data` (blocking until the chip has taken all of it).
+    pub fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        let mut sent = 0;
+        while sent < data.len() {
+            let count = self
+                .ftdi
+                .write(&data[sent..])
+                .map_err(|e| err(format!("UART write failed: {e}")))?;
+            if count == 0 {
+                return Err(err(format!(
+                    "UART write stalled after {sent} of {} bytes",
+                    data.len()
+                )));
+            }
+            sent += count;
+        }
+        Ok(())
     }
 
     /// Read until `bytes` have arrived or `timeout` passes.
