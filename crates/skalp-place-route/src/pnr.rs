@@ -30,6 +30,12 @@ pub struct PnrConfig {
     /// How the matched delays of bundled-data async blocks are checked
     /// against routed delays, on families with more than one corner
     pub bundle_timing: BundleTiming,
+    /// Nexus: where to write the placement (each cell's place, by path)
+    /// once placing is done, so a later run can start from it
+    pub save_placement: Option<std::path::PathBuf>,
+    /// Nexus: a placement written by `save_placement` to start from: the
+    /// cells it names keep their places and only the rest are placed
+    pub load_placement: Option<std::path::PathBuf>,
 }
 
 /// How place and route checks (and so sizes) the matched delays of
@@ -57,6 +63,8 @@ impl Default for PnrConfig {
             timing: Some(TimingConfig::default()),
             tech_library: None,
             bundle_timing: BundleTiming::default(),
+            save_placement: None,
+            load_placement: None,
         }
     }
 }
@@ -78,6 +86,8 @@ impl PnrConfig {
             timing: None,
             tech_library: None,
             bundle_timing: BundleTiming::default(),
+            save_placement: None,
+            load_placement: None,
         }
     }
 
@@ -102,6 +112,8 @@ impl PnrConfig {
             }),
             tech_library: None,
             bundle_timing: BundleTiming::default(),
+            save_placement: None,
+            load_placement: None,
         }
     }
 
@@ -678,7 +690,9 @@ pub fn place_and_route_nexus_real(
 #[derive(Clone)]
 pub struct NexusRerun {
     region: crate::device::nexus::sites::DesignRegion,
-    device: crate::device::nexus::NexusDevice,
+    /// Taken by the next run, so that two copies of the device are never
+    /// held at once
+    device: Option<crate::device::nexus::NexusDevice>,
     cells: crate::collections::HashMap<String, crate::placer::PlacementLoc>,
     routes: crate::collections::HashMap<NetEnds, crate::router::Route>,
 }
@@ -719,7 +733,7 @@ pub fn place_and_route_nexus_real_from(
     variant: crate::device::nexus::NexusVariant,
     config: PnrConfig,
     db_root: &std::path::Path,
-    previous: Option<&NexusRerun>,
+    mut previous: Option<NexusRerun>,
 ) -> Result<(PnrResult, NexusRerun)> {
     use crate::bitstream::config::{
         generate_bitstream, ConfigTextWriter, FormatWriter, PlacedDesign,
@@ -925,7 +939,7 @@ pub fn place_and_route_nexus_real_from(
         .iter()
         .filter(|c| c.dsp_ports().is_some())
         .count();
-    let region = match previous {
+    let region = match &previous {
         Some(previous) => previous.region,
         None => sites::design_region(
             &tiles,
@@ -946,8 +960,8 @@ pub fn place_and_route_nexus_real_from(
         ),
     };
     let timing_db = crate::device::nexus::timing::TimingDb::load(db_root, variant)?;
-    let device = match previous {
-        Some(previous) => previous.device.clone(),
+    let device = match previous.as_mut().and_then(|p| p.device.take()) {
+        Some(device) => device,
         None => {
             let mut device = NexusDevice::from_prjoxide_region(
                 variant,
@@ -1017,9 +1031,27 @@ pub fn place_and_route_nexus_real_from(
     let t_place = std::time::Instant::now();
     // Retiming after placement makes registers the earlier run's paths do
     // not name: such a design is placed from scratch
-    let around = previous
+    let loaded: Option<crate::collections::HashMap<String, crate::placer::PlacementLoc>> =
+        match &config.load_placement {
+            Some(path) if previous.is_none() => {
+                let text = std::fs::read_to_string(path).map_err(|e| {
+                    PlaceRouteError::PlacementFailed(format!("Cannot read {}: {e}", path.display()))
+                })?;
+                let cells: Vec<(String, crate::placer::PlacementLoc)> = serde_json::from_str(&text)
+                    .map_err(|e| {
+                        PlaceRouteError::PlacementFailed(format!(
+                            "Cannot read the placement in {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                Some(cells.into_iter().collect())
+            }
+            _ => None,
+        };
+    let start_from = previous.as_ref().map(|p| &p.cells).or(loaded.as_ref());
+    let around = start_from
         .filter(|_| retime_delays.is_none())
-        .and_then(|previous| placer.place_around(&logic, &previous.cells));
+        .and_then(|cells| placer.place_around(&logic, cells));
     let mut placement = match around {
         Some(around) => {
             log::info!(
@@ -1103,6 +1135,19 @@ pub fn place_and_route_nexus_real_from(
     }
     log::info!("placement took {:.1} s", t_place.elapsed().as_secs_f64());
     Placer::<NexusDevice>::log_placement_stats(&placement, netlist);
+    if let Some(path) = &config.save_placement {
+        let mut cells: Vec<(&str, crate::placer::PlacementLoc)> = placement
+            .placements
+            .iter()
+            .filter_map(|(&id, &loc)| Some((netlist.get_cell(id)?.path.as_str(), loc)))
+            .collect();
+        cells.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let text = serde_json::to_string(&cells)
+            .map_err(|e| PlaceRouteError::PlacementFailed(format!("placement: {e}")))?;
+        std::fs::write(path, text).map_err(|e| {
+            PlaceRouteError::PlacementFailed(format!("Cannot write {}: {e}", path.display()))
+        })?;
+    }
 
     // Each clock is timed at the frequency its source runs at: a board
     // clock pin, the on-chip oscillator, or a PLL output. The configured
@@ -1231,6 +1276,7 @@ pub fn place_and_route_nexus_real_from(
     // The earlier run's route of each net whose ends all kept their
     // places (and whose wires the clocks did not take this time)
     let kept_routes: crate::collections::HashMap<GateNetId, crate::router::Route> = previous
+        .as_ref()
         .map(|previous| {
             routable
                 .nets
@@ -1473,7 +1519,7 @@ pub fn place_and_route_nexus_real_from(
     };
     let rerun = NexusRerun {
         region,
-        device,
+        device: Some(device),
         cells: netlist
             .cells
             .iter()

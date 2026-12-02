@@ -377,6 +377,12 @@ enum Commands {
         #[arg(long, value_name = "MODE", default_value = "across-corners",
               value_parser = ["across-corners", "calibrated"])]
         bundle_timing: String,
+
+        /// Nexus: start from the placement an earlier run wrote
+        /// (`placement.json` in its output directory): the cells it names
+        /// keep their places
+        #[arg(long, value_name = "FILE")]
+        from_placement: Option<PathBuf>,
     },
 
     /// Program the FPGA device
@@ -1060,6 +1066,7 @@ fn main() -> Result<()> {
             frequency,
             constraints,
             bundle_timing,
+            from_placement,
         } => {
             run_place_and_route(
                 &netlist,
@@ -1069,6 +1076,7 @@ fn main() -> Result<()> {
                 frequency,
                 constraints.as_deref(),
                 parse_bundle_timing(&bundle_timing),
+                from_placement.as_deref(),
             )?;
         }
 
@@ -5315,6 +5323,7 @@ fn synthesize_design(
             frequency,
             constraints,
             bundle_timing,
+            None,
         )?;
     } else if full_flow {
         println!();
@@ -5327,6 +5336,7 @@ fn synthesize_design(
 }
 
 /// Run place and route on an existing gate-level netlist
+#[allow(clippy::too_many_arguments)]
 fn run_place_and_route(
     netlist_path: &PathBuf,
     device: &str,
@@ -5335,6 +5345,7 @@ fn run_place_and_route(
     frequency: Option<f64>,
     constraints: Option<&std::path::Path>,
     bundle_timing: skalp_place_route::BundleTiming,
+    from_placement: Option<&std::path::Path>,
 ) -> Result<()> {
     println!("🔧 Place & Route");
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -5382,6 +5393,7 @@ fn run_place_and_route(
             frequency,
             constraints,
             bundle_timing,
+            from_placement,
         )?;
     } else {
         run_pnr_on_netlist(
@@ -5482,7 +5494,10 @@ fn parse_bundle_timing(mode: &str) -> skalp_place_route::BundleTiming {
     }
 }
 
-/// Place and route a gate-level netlist on a Lattice Nexus device.
+/// Place and route a gate-level netlist on a Lattice Nexus device. The
+/// placement goes to `placement.json` in `output_dir`; `from_placement`
+/// starts from one written before.
+#[allow(clippy::too_many_arguments)]
 fn run_nexus_pnr_on_netlist(
     gate_netlist: &skalp_lir::gate_netlist::GateNetlist,
     variant: &str,
@@ -5491,6 +5506,7 @@ fn run_nexus_pnr_on_netlist(
     frequency: Option<f64>,
     constraints: Option<&std::path::Path>,
     bundle_timing: skalp_place_route::BundleTiming,
+    from_placement: Option<&std::path::Path>,
 ) -> Result<()> {
     use skalp_place_route::{PnrConfig, TimingConfig};
 
@@ -5515,6 +5531,9 @@ fn run_nexus_pnr_on_netlist(
         config.placer.io_constraints = read_placement_constraints(path)?;
     }
     config.bundle_timing = bundle_timing;
+    fs::create_dir_all(output_dir)?;
+    config.save_placement = Some(output_dir.join("placement.json"));
+    config.load_placement = from_placement.map(std::path::Path::to_path_buf);
 
     println!("Variant: {:?}", nexus);
     println!("Preset: {}", preset);
@@ -5870,7 +5889,7 @@ fn place_and_route_nexus_for_cli(
         variant,
         config,
         &db_root,
-        rerun.as_ref(),
+        rerun.take(),
     )?;
     *rerun = Some(next);
     Ok(result)

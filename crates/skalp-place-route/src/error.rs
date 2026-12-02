@@ -37,6 +37,11 @@ pub enum PlaceRouteError {
     #[error("Routing failed: {0}")]
     RoutingFailed(String),
 
+    /// A route search gave up after expanding as many wires as it was
+    /// allowed ([`crate::router::astar::AStarRouter::find_path_budgeted`])
+    #[error("Route search gave up after expanding {0} wires")]
+    SearchBudgetExhausted(usize),
+
     /// Clock nets whose clock pins take their clock from the dedicated
     /// network only, every entry to it that leads there being held by the
     /// clocks routed before them
