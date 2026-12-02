@@ -54,6 +54,10 @@ const MAX_BUDGET_DOUBLINGS: u32 = 6;
 const STALL_MIN_ITERATIONS: usize = 10;
 const STALL_WINDOW: usize = 5;
 const STALL_GAIN: f64 = 0.03;
+/// Routing time before a stall stops it: while passes are cheap (a rerun
+/// that routes a few nets against kept routes, a small design), going on to
+/// the iteration limit costs little and often clears the last shared wires
+const STALL_MIN_SECONDS: f64 = 60.0;
 
 /// A net whose route has more wires than this starts each sink's search
 /// only from the route wires near the sink ([`TreeIndex::seeds_near`]).
@@ -626,6 +630,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             // before this stopped it at 15 iterations.
             congestion_history.push(congestion.total_overuse() as f64);
             if congestion_history.len() >= STALL_MIN_ITERATIONS
+                && t_start.elapsed().as_secs_f64() >= STALL_MIN_SECONDS
                 && stalled(&congestion_history, STALL_WINDOW, STALL_GAIN)
             {
                 let best = congestion_history

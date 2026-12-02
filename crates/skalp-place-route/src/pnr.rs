@@ -1544,15 +1544,25 @@ pub fn place_and_route_nexus_real_from(
             *e = true;
         }
     }
-    let mut routing = Router::new(router_config, device.without_wires(&clock_routes.claimed))
+    let general_device = device.without_wires(&clock_routes.claimed);
+    let excluded = Some(std::sync::Arc::new(excluded));
+    let mut routing = Router::new(router_config.clone(), general_device.clone())
         .with_initial_routes(kept_routes)
-        .with_graph((graph.clone(), Some(std::sync::Arc::new(excluded))))
+        .with_graph((graph.clone(), excluded.clone()))
         .route(&routable, &placement)?;
     if kept > 0 {
         log::info!(
             "nexus pnr: routed from {kept} kept routes in {:.1} s",
             t_route.elapsed().as_secs_f64()
         );
+        // The nets that moved may not fit around the routes kept where
+        // they were: then every net is routed again
+        if !routing.success {
+            log::info!("nexus pnr: the kept routes left nets unroutable; routing every net again");
+            routing = Router::new(router_config, general_device)
+                .with_graph((graph.clone(), excluded))
+                .route(&routable, &placement)?;
+        }
     }
     stages.mark("routing");
     // What a later run may keep: the general routes, before the clock
