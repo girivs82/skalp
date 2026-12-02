@@ -188,13 +188,14 @@ fn max_assignment_id(statements: &[HirStatement], max: &mut u32) {
     }
 }
 
-/// Whether `hir` has any stream port on an async entity
+/// Whether `hir` has any stream port: on an async entity (a self-timed
+/// block) or on a clocked entity (a clocked endpoint, see
+/// [`lower_clocked_endpoint`])
 pub fn has_async_streams(hir: &Hir) -> bool {
     hir.entities.iter().any(|e| {
-        e.is_async
-            && e.ports
-                .iter()
-                .any(|p| matches!(p.port_type, HirType::Stream(_)))
+        e.ports
+            .iter()
+            .any(|p| matches!(p.port_type, HirType::Stream(_)))
     })
 }
 
@@ -317,6 +318,10 @@ struct Lowering<'a> {
     ids: &'a mut Ids,
     /// Arbiters made by `match arbitrate(..)`
     arbiters: Vec<Arbiter>,
+    /// Clocked endpoint only: the register of each stream output that
+    /// toggles its phase a clock after `send` wrote the value (see
+    /// [`lower_clocked_endpoint`]); `None` for a self-timed block
+    pending: Option<HashMap<PortId, SignalId>>,
 }
 
 /// One `match arbitrate(a, b, ..) { .. }` (or `match exclusive(..)`) of a
@@ -346,6 +351,15 @@ impl Lowering<'_> {
         &self.streams[&port].name
     }
 
+    /// "async entity" or "clocked entity", for messages
+    fn kind(&self) -> &'static str {
+        if self.pending.is_some() {
+            "clocked entity"
+        } else {
+            "async entity"
+        }
+    }
+
     fn toggle(&mut self, port: PortId) -> HirStatement {
         let ph = self.phase[&port];
         HirStatement::Assignment(assign(
@@ -363,8 +377,9 @@ impl Lowering<'_> {
     fn use_site(&mut self, port: PortId, conds: &[HirExpression]) {
         if self.used.contains_key(&port) {
             self.errors.push(format!(
-                "stream `{p}` of async entity `{e}` is used in more than one place; each stream has one `send` or `recv` per block",
+                "stream `{p}` of {k} `{e}` is used in more than one place; each stream has one `send` or `recv` per block",
                 p = self.port_name(port),
+                k = self.kind(),
                 e = self.entity
             ));
             return;
@@ -388,17 +403,20 @@ impl Lowering<'_> {
             let name = self.port_name(port).to_string();
             if is_send {
                 self.errors.push(format!(
-                    "`{name}.send(..)` in async entity `{e}` is a statement, not a value",
+                    "`{name}.send(..)` in {k} `{e}` is a statement, not a value",
+                    k = self.kind(),
                     e = self.entity
                 ));
             } else if self.streams[&port].output {
                 self.errors.push(format!(
-                    "`{name}.recv()` in async entity `{e}`: `{name}` is a stream output",
+                    "`{name}.recv()` in {k} `{e}`: `{name}` is a stream output",
+                    k = self.kind(),
                     e = self.entity
                 ));
             } else if nested {
                 self.errors.push(format!(
-                    "`{name}.recv()` in async entity `{e}` is inside a conditional expression; receive in an `if` or `match` statement instead",
+                    "`{name}.recv()` in {k} `{e}` is inside a conditional expression; receive in an `if` or `match` statement instead",
+                    k = self.kind(),
                     e = self.entity
                 ));
             } else {
@@ -693,7 +711,17 @@ impl Lowering<'_> {
                         value,
                         HirAssignmentType::NonBlocking,
                     )));
-                    out.push(self.toggle(port));
+                    match self.pending.as_ref().map(|p| p[&port]) {
+                        // clocked: the phase follows a clock later, once
+                        // the value is in its register
+                        Some(pend) => out.push(HirStatement::Assignment(assign(
+                            self.ids,
+                            HirLValue::Signal(pend),
+                            HirExpression::Literal(HirLiteral::Integer(1)),
+                            HirAssignmentType::NonBlocking,
+                        ))),
+                        None => out.push(self.toggle(port)),
+                    }
                     continue;
                 }
             }
@@ -706,6 +734,14 @@ impl Lowering<'_> {
                     _ => None,
                 };
                 if let Some(exclusive) = merge {
+                    if self.pending.is_some() {
+                        self.errors.push(format!(
+                            "`match {}(..)` in clocked entity `{e}`: a clocked block decides with `ready(s)`",
+                            if exclusive { "exclusive" } else { "arbitrate" },
+                            e = self.entity
+                        ));
+                        continue;
+                    }
                     if let Some(mut chain) = self.lower_arbitrate(m, conds, exclusive) {
                         self.rewrite_block(&mut chain, conds);
                         out.extend(chain);
@@ -872,6 +908,316 @@ fn lower_ready(
     for block in &mut implementation.event_blocks {
         map_statements_mut(&mut block.statements, &mut replace);
     }
+}
+
+/// Lowers the stream ports of a clocked (not `async`) entity: a clocked
+/// endpoint of channels whose other end is a self-timed block. This is how
+/// a clocked design (a memory controller, a UART) and self-timed blocks
+/// exchange values.
+///
+/// In the entity's clocked block (`on(clk.rise)`, the only one that may use
+/// its streams):
+///
+/// * `ready(s)` is 1 while `s` can be used this clock: an output's last
+///   value has been taken, an input holds a new value;
+/// * `s.send(v)` and `s.recv()` are written as in a self-timed block, once
+///   per stream, and only where `ready(s)` holds: each must be under an
+///   `if` whose condition has `ready(s)` as one of its `&&` terms (an error
+///   otherwise), so a value is never sent into a full channel or read from
+///   an empty one;
+/// * reading `s` (an input) gives the waiting value; it is only meaningful
+///   while `ready(s)`.
+///
+/// The channel is the same two-phase bundled-data channel as between
+/// self-timed blocks, so the self-timed side needs nothing new. On the
+/// clocked side:
+///
+/// * the other side's phase bit passes through a two-register synchronizer
+///   (`__ncl_sy1_<s>`, `__ncl_sy2_<s>`; the first is marked `#[cdc]`, so
+///   static timing does not time into it): `ready(s)` therefore sees a new
+///   value two to three clocks after the self-timed side sent it, by which
+///   time the value, which the sender holds until the receiver's phase bit
+///   tells it the value was taken, has long settled;
+/// * `send` writes the value register (`__ncl_data_<s>`) and the phase bit
+///   follows one clock later (`__ncl_pend_<s>`), so the value has a whole
+///   clock period to reach the self-timed receiver before its request
+///   does: the bundled-data constraint becomes "the value's path is no
+///   slower than a clock period plus the request's path";
+/// * `recv` toggles the phase bit in the clock it reads the value; the
+///   self-timed sender keeps the value until it sees that toggle.
+///
+/// The phase, synchronizer and pending registers start at 0, like a
+/// self-timed block's phase bits. If the block has a reset trigger
+/// (`on(clk.rise, rst.active)`), they also return to 0 while the reset is
+/// active; the self-timed blocks must be reset at the same time.
+fn lower_clocked_endpoint(
+    implementation: &mut crate::hir::HirImplementation,
+    streams: &HashMap<PortId, StreamPort>,
+    entity: &str,
+    port_types: &HashMap<PortId, HirType>,
+    ids: &mut Ids,
+    errors: &mut Vec<String>,
+) {
+    let mut ordered: Vec<&StreamPort> = streams.values().collect();
+    ordered.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut phase = HashMap::new();
+    let mut data = HashMap::new();
+    let mut pending = HashMap::new();
+    // (first, second) synchronizer register of each stream
+    let mut sync = HashMap::new();
+    for s in &ordered {
+        let ph = ids.signal();
+        implementation.signals.push(new_signal(
+            ph,
+            phase_signal(&s.name),
+            HirType::Bit(1),
+            Some(0),
+        ));
+        phase.insert(s.data, ph);
+        let sy1 = ids.signal();
+        let mut first = new_signal(
+            sy1,
+            format!("__ncl_sy1_{}", s.name),
+            HirType::Bit(1),
+            Some(0),
+        );
+        first.cdc_config = Some(crate::hir::CdcConfig::new());
+        implementation.signals.push(first);
+        let sy2 = ids.signal();
+        implementation.signals.push(new_signal(
+            sy2,
+            format!("__ncl_sy2_{}", s.name),
+            HirType::Bit(1),
+            Some(0),
+        ));
+        sync.insert(s.data, (sy1, sy2));
+        if s.output {
+            let id = ids.signal();
+            implementation.signals.push(new_signal(
+                id,
+                format!("__ncl_data_{}", s.name),
+                port_types[&s.data].clone(),
+                Some(0),
+            ));
+            data.insert(s.data, id);
+            implementation.assignments.push(assign(
+                ids,
+                HirLValue::Port(s.data),
+                HirExpression::Signal(id),
+                HirAssignmentType::Combinational,
+            ));
+            let id = ids.signal();
+            implementation.signals.push(new_signal(
+                id,
+                format!("__ncl_pend_{}", s.name),
+                HirType::Bit(1),
+                Some(0),
+            ));
+            pending.insert(s.data, id);
+        }
+        // the phase port follows the phase register
+        implementation.assignments.push(assign(
+            ids,
+            HirLValue::Port(if s.output { s.req } else { s.ack }),
+            HirExpression::Signal(ph),
+            HirAssignmentType::Combinational,
+        ));
+    }
+
+    let mut lowering = Lowering {
+        entity,
+        streams,
+        phase,
+        data,
+        used: HashMap::new(),
+        site_conds: HashMap::new(),
+        errors: Vec::new(),
+        ids,
+        arbiters: Vec::new(),
+        pending: Some(pending),
+    };
+    let mut block_at = None;
+    for (k, block) in implementation.event_blocks.iter_mut().enumerate() {
+        if !block_uses_streams(&block.statements, streams) {
+            continue;
+        }
+        if block.triggers.is_empty() {
+            lowering.errors.push(format!(
+                "stream `send`/`recv` in an `on()` block of clocked entity `{entity}`; a clocked endpoint uses its streams in a clocked block"
+            ));
+            continue;
+        }
+        if block_at.is_some() {
+            lowering.errors.push(format!(
+                "clocked entity `{entity}` uses streams in more than one clocked block; use them in one"
+            ));
+            continue;
+        }
+        block_at = Some(k);
+        lowering.rewrite_block(&mut block.statements, &[]);
+    }
+    if block_uses_streams(&implementation.statements, streams)
+        || implementation
+            .assignments
+            .iter()
+            .any(|a| contains_stream_call(&a.rhs, streams))
+    {
+        lowering.errors.push(format!(
+            "stream `send`/`recv` outside a clocked block in clocked entity `{entity}`"
+        ));
+    }
+    let used = std::mem::take(&mut lowering.used);
+    let phase = std::mem::take(&mut lowering.phase);
+    let pending = lowering.pending.take().unwrap_or_default();
+    errors.append(&mut lowering.errors);
+
+    // Every send/recv only where ready(s) holds
+    fn has_ready_term(e: &HirExpression, port: PortId) -> bool {
+        match e {
+            HirExpression::Binary(b)
+                if matches!(b.op, HirBinaryOp::LogicalAnd | HirBinaryOp::And) =>
+            {
+                has_ready_term(&b.left, port) || has_ready_term(&b.right, port)
+            }
+            HirExpression::Call(c) => {
+                c.function == "ready"
+                    && matches!(c.args.as_slice(), [HirExpression::Port(p)] if *p == port)
+            }
+            _ => false,
+        }
+    }
+    for s in &ordered {
+        match used.get(&s.data) {
+            None => errors.push(format!(
+                "stream `{n}` of clocked entity `{entity}` is never {verb}",
+                n = s.name,
+                verb = if s.output { "sent to" } else { "received from" }
+            )),
+            Some(cond) if !has_ready_term(cond, s.data) => errors.push(format!(
+                "`{n}.{call}` in clocked entity `{entity}` must be under `if ready({n})` (a condition with `ready({n})` as one of its `&&` terms), so it only happens while the channel is ready",
+                n = s.name,
+                call = if s.output { "send(..)" } else { "recv()" }
+            )),
+            Some(_) => {}
+        }
+    }
+
+    // ready(s) on the synchronized phase bit
+    let mut bad = false;
+    let mut replace = |expr: &mut HirExpression| {
+        let HirExpression::Call(c) = expr else {
+            return;
+        };
+        match c.function.as_str() {
+            "ready" => {}
+            "taken" | "arbitrate" | "exclusive" => {
+                bad = true;
+                return;
+            }
+            _ => return,
+        }
+        let ready = match c.args.as_slice() {
+            [HirExpression::Port(p)] if streams.contains_key(p) => {
+                let s = &streams[p];
+                let ph = HirExpression::Signal(phase[&s.data]);
+                let other = HirExpression::Signal(sync[&s.data].1);
+                if s.output {
+                    bin(
+                        bin(ph, HirBinaryOp::Equal, other),
+                        HirBinaryOp::LogicalAnd,
+                        not(HirExpression::Signal(pending[&s.data])),
+                    )
+                } else {
+                    bin(other, HirBinaryOp::NotEqual, ph)
+                }
+            }
+            _ => {
+                bad = true;
+                return;
+            }
+        };
+        *expr = ready;
+    };
+    for a in &mut implementation.assignments {
+        map_expr_mut(&mut a.rhs, &mut replace);
+    }
+    map_statements_mut(&mut implementation.statements, &mut replace);
+    for block in &mut implementation.event_blocks {
+        map_statements_mut(&mut block.statements, &mut replace);
+    }
+    if bad {
+        errors.push(format!(
+            "clocked entity `{entity}`: `ready(..)` takes one stream port of the entity, and `taken(..)`, `arbitrate(..)` and `exclusive(..)` are for self-timed blocks"
+        ));
+    }
+
+    // The synchronizers and the delayed phase toggle, at the top of the
+    // clocked block (so the block's own writes, later, take precedence)
+    let Some(k) = block_at else {
+        return;
+    };
+    let set = |ids: &mut Ids, sig: SignalId, rhs: HirExpression| {
+        HirStatement::Assignment(assign(
+            ids,
+            HirLValue::Signal(sig),
+            rhs,
+            HirAssignmentType::NonBlocking,
+        ))
+    };
+    let zero = || HirExpression::Literal(HirLiteral::Integer(0));
+    let mut run = Vec::new();
+    let mut clear = Vec::new();
+    for s in &ordered {
+        let (sy1, sy2) = sync[&s.data];
+        let other = HirExpression::Port(if s.output { s.ack } else { s.req });
+        run.push(set(ids, sy1, other));
+        run.push(set(ids, sy2, HirExpression::Signal(sy1)));
+        clear.push(set(ids, sy1, zero()));
+        clear.push(set(ids, sy2, zero()));
+        clear.push(set(ids, phase[&s.data], zero()));
+        if let Some(&pend) = pending.get(&s.data) {
+            let ph = phase[&s.data];
+            run.push(HirStatement::If(crate::hir::HirIfStatement {
+                condition: HirExpression::Signal(pend),
+                then_statements: vec![
+                    set(
+                        ids,
+                        ph,
+                        HirExpression::Unary(HirUnaryExpr {
+                            op: HirUnaryOp::BitwiseNot,
+                            operand: Box::new(HirExpression::Signal(ph)),
+                        }),
+                    ),
+                    set(ids, pend, zero()),
+                ],
+                else_statements: None,
+                mux_style: Default::default(),
+            }));
+            clear.push(set(ids, pend, zero()));
+        }
+    }
+    let block = &mut implementation.event_blocks[k];
+    let reset = block.triggers.iter().find_map(|t| {
+        let sig = match &t.signal {
+            crate::hir::HirEventSignal::Port(p) => HirExpression::Port(*p),
+            crate::hir::HirEventSignal::Signal(s) => HirExpression::Signal(*s),
+        };
+        match t.edge {
+            crate::hir::HirEdgeType::Active => Some(sig),
+            crate::hir::HirEdgeType::Inactive => Some(not(sig)),
+            _ => None,
+        }
+    });
+    let head = match reset {
+        Some(active) => vec![HirStatement::If(crate::hir::HirIfStatement {
+            condition: active,
+            then_statements: clear,
+            else_statements: Some(run),
+            mux_style: Default::default(),
+        })],
+        None => run,
+    };
+    block.statements.splice(0..0, head);
 }
 
 /// Whether a step's `ready` needs the grants it depends on to settle first.
@@ -1336,7 +1682,9 @@ pub fn lower_async_streams(hir: &mut Hir, others: &[&Hir]) -> StreamLowering {
     // 1. Ports: `x: stream<T>` -> `x: T`, `x__req`, `x__ack`
     let mut entity_streams: HashMap<crate::hir::EntityId, HashMap<PortId, StreamPort>> =
         HashMap::new();
-    for entity in hir.entities.iter_mut().filter(|e| e.is_async) {
+    // Clocked entities with stream ports: clocked endpoints
+    let mut clocked: HashSet<crate::hir::EntityId> = HashSet::new();
+    for entity in hir.entities.iter_mut() {
         let mut streams = HashMap::new();
         let mut added = Vec::new();
         for port in &mut entity.ports {
@@ -1348,7 +1696,7 @@ pub fn lower_async_streams(hir: &mut Hir, others: &[&Hir]) -> StreamLowering {
                 HirPortDirection::Input => false,
                 _ => {
                     errors.push(format!(
-                        "stream port `{p}` of async entity `{e}` must be `in` or `out`",
+                        "stream port `{p}` of entity `{e}` must be `in` or `out`",
                         p = port.name,
                         e = entity.name
                     ));
@@ -1386,7 +1734,11 @@ pub fn lower_async_streams(hir: &mut Hir, others: &[&Hir]) -> StreamLowering {
                 },
             );
         }
-        if !streams.is_empty() {
+        if !streams.is_empty() && !entity.is_async {
+            clocked.insert(entity.id);
+            entity.ports.extend(added);
+            entity_streams.insert(entity.id, streams);
+        } else if !streams.is_empty() {
             if !entity.ports.iter().any(|p| p.name == NCL_TICK_PORT) {
                 added.push(new_port(
                     ids.port(),
@@ -1420,6 +1772,19 @@ pub fn lower_async_streams(hir: &mut Hir, others: &[&Hir]) -> StreamLowering {
             continue;
         };
         let entity = entity_names[&implementation.entity].clone();
+        if clocked.contains(&implementation.entity) {
+            lower_clocked_endpoint(
+                implementation,
+                streams,
+                &entity,
+                &entity_port_types,
+                &mut ids,
+                &mut errors,
+            );
+            // a clocked endpoint never waits inside a step
+            entity_waits.insert(implementation.entity, HashSet::new());
+            continue;
+        }
         let mut ordered: Vec<&StreamPort> = streams.values().collect();
         ordered.sort_by(|a, b| a.name.cmp(&b.name));
         let mut phase = HashMap::new();
@@ -1462,6 +1827,7 @@ pub fn lower_async_streams(hir: &mut Hir, others: &[&Hir]) -> StreamLowering {
             errors: Vec::new(),
             ids: &mut ids,
             arbiters: Vec::new(),
+            pending: None,
         };
         let mut on_blocks = 0;
         for block in &mut implementation.event_blocks {

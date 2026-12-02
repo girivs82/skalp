@@ -713,9 +713,23 @@ fn is_buffer(cell: &Cell) -> bool {
         && cell.clock.is_none()
 }
 
-/// Leave out the buffers between a primitive's pad-side output and its pad:
-/// they would be logic in the fabric, which the connection never enters.
-pub fn bypass_pad_buffers(netlist: &GateNetlist, prims: &Primitives) -> Option<GateNetlist> {
+/// Leave out the buffers on the connections between I/O primitives: between
+/// a primitive's pad-side output and its pad, and between a pad or a
+/// primitive and another primitive's input. Each would be logic in the
+/// fabric, which a connection inside the I/O (or on an edge clock) never
+/// enters. Per-module synthesis puts such a buffer where a signal crosses a
+/// module boundary (a pad's input forwarded to the instance that holds the
+/// strobe buffer, or an edge clock forwarded to the I/O logic it clocks).
+/// A buffer on any other output of a primitive goes too (an edge-divided clock
+/// copied for the fabric's flip-flops): such an output reaches its loads on
+/// dedicated wires and may have no path into a LUT. The netlist is then as if
+/// synthesized flat; a pad that also feeds the fabric is still reported by
+/// [`analyze`].
+pub fn bypass_pad_buffers(
+    netlist: &GateNetlist,
+    prims: &Primitives,
+    is_pad: &dyn Fn(&Cell) -> bool,
+) -> Option<GateNetlist> {
     let mut out = netlist.clone();
     let mut changed = false;
     loop {
@@ -744,11 +758,88 @@ pub fn bypass_pad_buffers(netlist: &GateNetlist, prims: &Primitives) -> Option<G
                 }
             }
         }
-        let Some((index, output, buffer)) = moved else {
-            break;
+        if let Some((index, output, buffer)) = moved {
+            out.cells[index].outputs[output] = out.cells[buffer].outputs[0];
+            out.cells.remove(buffer);
+            out.rebuild_net_connectivity();
+            changed = true;
+            continue;
+        }
+        // A primitive input read through a buffer from a pad or from another
+        // primitive (a pad's input, or an edge clock synchronizer's clock)
+        // reads the buffer's input instead, and so does everything else
+        // that read the buffer; the buffer goes
+        let driver_of: HashMap<GateNetId, (usize, usize)> = out
+            .cells
+            .iter()
+            .enumerate()
+            .flat_map(|(i, c)| c.outputs.iter().enumerate().map(move |(o, &n)| (n, (i, o))))
+            .collect();
+        // A buffer on an output of a primitive (an edge-divided clock that
+        // also clocks the fabric, say) goes whoever reads it: the output
+        // reaches its loads on dedicated wires, and may have no path into a
+        // logic tile's LUT inputs at all
+        let from_primitive = out.cells.iter().position(|c| {
+            is_buffer(c)
+                && !out.outputs.contains(&c.outputs[0])
+                && driver_of
+                    .get(&c.inputs[0])
+                    .is_some_and(|&(d, _)| prims.of(&out.cells[d]).is_some())
+        });
+        let mut rewired: Option<(usize, usize, usize)> = None;
+        'inputs: for (index, cell) in out.cells.iter().enumerate() {
+            if from_primitive.is_some() {
+                break;
+            }
+            for (input, &net) in cell.inputs.iter().enumerate() {
+                if prims.of(cell).is_none() {
+                    continue;
+                }
+                let Some(&(buffer, _)) = driver_of.get(&net) else {
+                    continue;
+                };
+                if !is_buffer(&out.cells[buffer]) {
+                    continue;
+                }
+                let source = out.cells[buffer].inputs[0];
+                let from_io = driver_of.get(&source).is_some_and(|&(d, _)| {
+                    is_pad(&out.cells[d]) || prims.of(&out.cells[d]).is_some()
+                });
+                if from_io {
+                    rewired = Some((index, input, buffer));
+                    break 'inputs;
+                }
+            }
+        }
+        let (buffer, moved_input) = match (from_primitive, rewired) {
+            (Some(buffer), _) => (buffer, None),
+            (None, Some((index, input, buffer))) => (buffer, Some((index, input))),
+            (None, None) => break,
         };
-        out.cells[index].outputs[output] = out.cells[buffer].outputs[0];
-        out.cells.remove(buffer);
+        let (source, through) = (out.cells[buffer].inputs[0], out.cells[buffer].outputs[0]);
+        if let (Some((index, input)), true) = (moved_input, out.outputs.contains(&through)) {
+            // The buffered net leaves the design: only this input moves
+            out.cells[index].inputs[input] = source;
+        } else {
+            // Everything that read the buffer reads its source, as in a
+            // design synthesized flat (an edge-divided clock that also
+            // clocks the fabric must not enter a LUT on the way)
+            for cell in &mut out.cells {
+                for net in cell.inputs.iter_mut().filter(|n| **n == through) {
+                    *net = source;
+                }
+                if cell.clock == Some(through) {
+                    cell.clock = Some(source);
+                }
+                if cell.reset == Some(through) {
+                    cell.reset = Some(source);
+                }
+            }
+            out.cells.remove(buffer);
+            if let Some(net) = out.nets.get_mut(through.0 as usize) {
+                net.alias_of = Some(source);
+            }
+        }
         out.rebuild_net_connectivity();
         changed = true;
     }
@@ -1562,6 +1653,154 @@ mod tests {
 
         assert!(remove_padless_chains(&build(true, false), &prims, &is_pad).is_none());
         assert!(remove_padless_chains(&build(false, true), &prims, &is_pad).is_none());
+    }
+
+    /// A pad read by a strobe buffer through a buffer cell (one that
+    /// per-module synthesis put where the pad's input crossed into the
+    /// instance holding the strobe buffer) reads the pad directly once the
+    /// buffer is left out. A buffer that also feeds the fabric stays.
+    #[test]
+    fn a_buffer_between_a_pad_and_a_strobe_buffer_is_left_out() {
+        let prims = Primitives::from_json(DATA).unwrap();
+        let is_pad = |c: &Cell| c.cell_type == "PAD";
+        let build = |fabric_reader: bool| {
+            let mut netlist = GateNetlist::new("top".to_string(), "test".to_string());
+            let pad_out = netlist.add_net(skalp_lir::gate_netlist::GateNet::new(
+                GateNetId(0),
+                "pad_o".to_string(),
+            ));
+            let buffered = netlist.add_net(skalp_lir::gate_netlist::GateNet::new(
+                GateNetId(0),
+                "dqs_in".to_string(),
+            ));
+            let rst = netlist.add_net(skalp_lir::gate_netlist::GateNet::new(
+                GateNetId(0),
+                "rst".to_string(),
+            ));
+            let comb = |kind: &str, path: &str| {
+                Cell::new_comb(
+                    CellId(0),
+                    kind.to_string(),
+                    "test".to_string(),
+                    0.0,
+                    path.to_string(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            };
+            let mut pad = comb("PAD", "top.pad");
+            pad.outputs = vec![pad_out];
+            netlist.add_cell(pad);
+            let mut buffer = comb("BUF", "top.aig.phys_buf_dqs_in");
+            buffer.function = Some(CellFunction::Buf);
+            buffer.inputs = vec![pad_out];
+            buffer.outputs = vec![buffered];
+            netlist.add_cell(buffer);
+            let mut dqsbuf = blackbox("DQSBUF", &["DQSI", "RST"], &[], &[]);
+            dqsbuf.inputs = vec![buffered, rst];
+            netlist.add_cell(dqsbuf);
+            if fabric_reader {
+                let mut user = comb("LUT1", "top.user");
+                user.inputs = vec![buffered];
+                netlist.add_cell(user);
+            }
+            netlist
+        };
+
+        let netlist = build(false);
+        assert!(analyze(&netlist, &prims, &is_pad)
+            .unwrap_err()
+            .contains("not from 'top.aig.phys_buf_dqs_in' in the fabric"));
+        let out = bypass_pad_buffers(&netlist, &prims, &is_pad).expect("the buffer goes");
+        assert!(out.cells.iter().all(|c| c.cell_type != "BUF"));
+        let blocks = analyze(&out, &prims, &is_pad).unwrap();
+        assert_eq!(blocks.pad_of.len(), 1);
+
+        // Also read by the fabric: the fabric reads the pad too, as it would
+        // flat, and the pad feeding both the strobe buffer and the fabric is
+        // reported
+        let out = bypass_pad_buffers(&build(true), &prims, &is_pad).expect("rewired");
+        assert!(out.cells.iter().all(|c| c.cell_type != "BUF"));
+        assert!(analyze(&out, &prims, &is_pad)
+            .unwrap_err()
+            .contains("cannot also go to"));
+    }
+
+    /// An edge clock forwarded through a buffer (across a module boundary)
+    /// to the I/O logic it clocks reaches it directly once the buffer is
+    /// left out, so the synchronizer's bank can be found from what it clocks.
+    #[test]
+    fn a_buffer_on_an_edge_clock_is_left_out() {
+        let prims = Primitives::from_json(DATA).unwrap();
+        let is_pad = |c: &Cell| c.cell_type == "PAD";
+        let mut netlist = GateNetlist::new("top".to_string(), "test".to_string());
+        let mut net = |name: &str| {
+            netlist.add_net(skalp_lir::gate_netlist::GateNet::new(
+                GateNetId(0),
+                name.to_string(),
+            ))
+        };
+        let (eclkin, eclk, buffered, sclk, d, q) = (
+            net("eclkin"),
+            net("eclk"),
+            net("eclk_b"),
+            net("sclk"),
+            net("d"),
+            net("q"),
+        );
+        let mut sync = blackbox("ECLKSYNC", &["ECLKIN"], &["ECLKOUT"], &[]);
+        sync.inputs = vec![eclkin];
+        sync.outputs = vec![eclk];
+        netlist.add_cell(sync);
+        let mut buffer = Cell::new_comb(
+            CellId(0),
+            "BUF".to_string(),
+            "test".to_string(),
+            0.0,
+            "top.aig.phys_buf_eclk".to_string(),
+            vec![eclk],
+            vec![buffered],
+        );
+        buffer.function = Some(CellFunction::Buf);
+        netlist.add_cell(buffer);
+        let mut oddr = blackbox("ODDRX4", &["D0", "ECLK", "SCLK"], &["Q"], &[]);
+        oddr.inputs = vec![d, buffered, sclk];
+        oddr.outputs = vec![q];
+        netlist.add_cell(oddr);
+        // A second buffered copy clocks only the fabric
+        let fabric_clock = netlist.add_net(skalp_lir::gate_netlist::GateNet::new(
+            GateNetId(0),
+            "fabric_clk".to_string(),
+        ));
+        let mut copy = Cell::new_comb(
+            CellId(0),
+            "BUF".to_string(),
+            "test".to_string(),
+            0.0,
+            "top.aig.phys_buf_fabric_clk".to_string(),
+            vec![eclk],
+            vec![fabric_clock],
+        );
+        copy.function = Some(CellFunction::Buf);
+        netlist.add_cell(copy);
+        let mut ff = Cell::new_comb(
+            CellId(0),
+            "FF".to_string(),
+            "test".to_string(),
+            0.0,
+            "top.ff".to_string(),
+            vec![d],
+            Vec::new(),
+        );
+        ff.clock = Some(fabric_clock);
+        netlist.add_cell(ff);
+
+        let out = bypass_pad_buffers(&netlist, &prims, &is_pad).expect("the buffers go");
+        assert!(out.cells.iter().all(|c| c.cell_type != "BUF"));
+        let oddr = out.cells.iter().find(|c| c.path == "top.ODDRX4").unwrap();
+        assert_eq!(oddr.inputs[1], eclk);
+        let ff = out.cells.iter().find(|c| c.path == "top.ff").unwrap();
+        assert_eq!(ff.clock, Some(eclk));
     }
 
     #[test]

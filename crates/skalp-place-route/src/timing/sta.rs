@@ -846,16 +846,22 @@ impl<D: Device + ?Sized> RoutedBundleDelays<'_, '_, D> {
     /// Metastability figures of a latch in one LUT with its own feedback,
     /// from the device data where it has them
     fn lut_latch_timing(&self) -> skalp_lir::ncl_bundle::ArbiterTiming {
-        let default = skalp_lir::ncl_bundle::ArbiterTiming::default();
-        match self.model.metastability(STEP_LATCH_ELEMENT) {
-            Some(m) => skalp_lir::ncl_bundle::ArbiterTiming {
-                tau_ps: m.tau_ps,
-                t0_ps: m.t0_ps,
-                measured: true,
-                ..default
-            },
-            None => default,
-        }
+        lut_latch_timing(self.model)
+    }
+}
+
+/// Metastability figures of a latch in one LUT with its own feedback, from
+/// `model`'s device data where it has them
+fn lut_latch_timing(model: &dyn TimingModel) -> skalp_lir::ncl_bundle::ArbiterTiming {
+    let default = skalp_lir::ncl_bundle::ArbiterTiming::default();
+    match model.metastability(STEP_LATCH_ELEMENT) {
+        Some(m) => skalp_lir::ncl_bundle::ArbiterTiming {
+            tau_ps: m.tau_ps,
+            t0_ps: m.t0_ps,
+            measured: true,
+            ..default
+        },
+        None => default,
     }
 }
 
@@ -977,6 +983,84 @@ pub fn check_bundles<D: Device + ?Sized>(
         model,
     };
     skalp_lir::ncl_bundle::check_matched_delays(design.netlist, &delays)
+}
+
+/// Check the matched delays of bundled-data async blocks at a device's
+/// calibrated corner: `calibration` (see [`skalp_lir::delay_calibration`])
+/// applied to the routed delays of its corner and its `from` corner, found
+/// by name in `corners`. Metastability figures of the step latches and
+/// arbiters come from `model`, as the other corners' checks take them.
+pub fn check_bundles_calibrated(
+    model: &dyn TimingModel,
+    netlist: &skalp_lir::gate_netlist::GateNetlist,
+    calibration: &skalp_lir::delay_calibration::DelayCalibration,
+    corners: &[&skalp_lir::timed_sim::DelayAnnotation],
+) -> Result<Vec<skalp_lir::ncl_bundle::BundleCheck>, crate::error::PlaceRouteError> {
+    let named = |name: &str| corners.iter().copied().find(|d| d.corner == name);
+    let base = named(&calibration.corner).ok_or_else(|| {
+        crate::error::PlaceRouteError::TimingFailed(format!(
+            "the delay calibration scales the '{}' corner, which place and route did not time",
+            calibration.corner
+        ))
+    })?;
+    let (delays, _) = skalp_lir::timed_sim::DelayAnnotation::calibrated(
+        base,
+        named(&calibration.from),
+        calibration,
+        netlist,
+    )
+    .map_err(|e| crate::error::PlaceRouteError::TimingFailed(format!("delay calibration: {e}")))?;
+    let delays = CalibratedBundleDelays {
+        delays: &delays,
+        latch: lut_latch_timing(model),
+    };
+    Ok(skalp_lir::ncl_bundle::check_matched_delays(
+        netlist, &delays,
+    ))
+}
+
+/// Calibrated routed delays, with the device's latch metastability
+struct CalibratedBundleDelays<'a> {
+    delays: &'a skalp_lir::timed_sim::DelayAnnotation,
+    latch: skalp_lir::ncl_bundle::ArbiterTiming,
+}
+
+impl skalp_lir::ncl_bundle::BundleDelays for CalibratedBundleDelays<'_> {
+    fn wire_ps(
+        &self,
+        netlist: &skalp_lir::gate_netlist::GateNetlist,
+        net: GateNetId,
+        cell: &Cell,
+        input: usize,
+    ) -> i64 {
+        self.delays.wire_ps(netlist, net, cell, input)
+    }
+    fn clock_wire_ps(
+        &self,
+        netlist: &skalp_lir::gate_netlist::GateNetlist,
+        net: GateNetId,
+        cell: &Cell,
+    ) -> i64 {
+        self.delays.clock_wire_ps(netlist, net, cell)
+    }
+    fn arc_ps(&self, cell: &Cell, input: usize, output: usize) -> Option<i64> {
+        self.delays.arc_ps(cell, input, output)
+    }
+    fn clock_to_out_ps(&self, cell: &Cell) -> i64 {
+        self.delays.clock_to_out_ps(cell)
+    }
+    fn launches(&self, cell: &Cell, output: usize) -> bool {
+        self.delays.launches(cell, output)
+    }
+    fn setup_ps(&self, cell: &Cell, input: usize) -> i64 {
+        self.delays.setup_ps(cell, input)
+    }
+    fn hold_ps(&self, cell: &Cell, input: usize) -> i64 {
+        self.delays.hold_ps(cell, input)
+    }
+    fn arbiter_timing(&self) -> skalp_lir::ncl_bundle::ArbiterTiming {
+        self.latch
+    }
 }
 
 /// Every delay of a routed design that a timed simulation needs, from
@@ -1224,6 +1308,145 @@ mod tests {
                 clock: None,
             }]
         }
+    }
+
+    /// Cells' own delays at one corner: 100 ps through a LUT, `carry_ps`
+    /// through a carry cell, 100 ps from a register's clock; no wire delay
+    struct CornerDelays {
+        carry_ps: i64,
+    }
+
+    impl skalp_lir::ncl_bundle::BundleDelays for CornerDelays {
+        fn wire_ps(&self, _: &GateNetlist, _: GateNetId, _: &Cell, _: usize) -> i64 {
+            0
+        }
+        fn clock_wire_ps(&self, _: &GateNetlist, _: GateNetId, _: &Cell) -> i64 {
+            0
+        }
+        fn arc_ps(&self, cell: &Cell, _: usize, _: usize) -> Option<i64> {
+            Some(if cell.cell_type == "CCU2" {
+                self.carry_ps
+            } else {
+                100
+            })
+        }
+        fn clock_to_out_ps(&self, _: &Cell) -> i64 {
+            100
+        }
+        fn setup_ps(&self, _: &Cell, _: usize) -> i64 {
+            0
+        }
+    }
+
+    /// A self-timed block (`go` and `done` matched delays of one LUT and an
+    /// AND each) whose register feeds itself through two carry cells
+    fn block_with_carry_feedback() -> GateNetlist {
+        let mut netlist = GateNetlist::new("top".into(), "test".into());
+        let req = netlist.add_input("req".into());
+        let ack = netlist.add_output("ack".into());
+        let net = |netlist: &mut GateNetlist, name: &str| {
+            netlist.add_net(GateNet::new(GateNetId(0), name.to_string()))
+        };
+        let go = net(&mut netlist, "top.u.__ncl_go");
+        for (name, from, out) in [("go", req, go), ("done", go, ack)] {
+            let chained = net(&mut netlist, &format!("top.u.{name}_d0"));
+            for (path, inputs, output) in [
+                (format!("top.u.ncl_bundle.{name}_0"), vec![from], chained),
+                (
+                    format!("top.u.ncl_bundle.{name}_and"),
+                    vec![from, chained],
+                    out,
+                ),
+            ] {
+                let mut cell = Cell::new_comb(
+                    CellId(0),
+                    "LUT4".into(),
+                    "test".into(),
+                    0.0,
+                    path,
+                    inputs,
+                    vec![output],
+                );
+                cell.source_op = Some(skalp_lir::gate_netlist::MATCHED_DELAY_OP.to_string());
+                netlist.add_cell(cell);
+            }
+        }
+        let q = net(&mut netlist, "top.u.q");
+        let mut d = q;
+        for k in 0..2 {
+            let next = net(&mut netlist, &format!("top.u.n{k}"));
+            netlist.add_cell(Cell::new_comb(
+                CellId(0),
+                "CCU2".into(),
+                "test".into(),
+                0.0,
+                format!("top.u.inc{k}"),
+                vec![d],
+                vec![next],
+            ));
+            d = next;
+        }
+        netlist.add_cell(Cell::new_seq(
+            CellId(0),
+            "FD1P3IX".into(),
+            "test".into(),
+            0.0,
+            "top.u.state".into(),
+            vec![d],
+            vec![q],
+            go,
+            None,
+        ));
+        netlist.rebuild_net_connectivity();
+        netlist
+    }
+
+    /// A block whose next state settles in time at both corners can still
+    /// miss `done` on silicon, where its carry cells sit nearer the slow
+    /// corner than the LUTs of its matched delay: the calibrated corner's
+    /// check finds it
+    #[test]
+    fn matched_delays_are_checked_at_the_calibrated_corner() {
+        use skalp_lir::timed_sim::DelayAnnotation;
+        let netlist = block_with_carry_feedback();
+        let slow = DelayAnnotation::capture(&netlist, &CornerDelays { carry_ps: 40 }, "slow");
+        let fast = DelayAnnotation::capture(&netlist, &CornerDelays { carry_ps: 20 }, "fast");
+        let next_state = |checks: &[skalp_lir::ncl_bundle::BundleCheck]| {
+            checks
+                .iter()
+                .find(|c| c.times == "next state")
+                .expect("a next-state check")
+                .slack_ps()
+        };
+        // go at 200, done at 400; the register launches at 300
+        assert_eq!(
+            next_state(&skalp_lir::ncl_bundle::check_matched_delays(
+                &netlist, &slow
+            )),
+            20
+        );
+        assert_eq!(
+            next_state(&skalp_lir::ncl_bundle::check_matched_delays(
+                &netlist, &fast
+            )),
+            60
+        );
+        // On silicon the carry cells are twice as slow as at the slow
+        // corner, the LUTs as at it
+        let calibration = skalp_lir::delay_calibration::DelayCalibration::from_json(
+            r#"{"corner": "slow", "cells": [
+                {"cell": "CCU2", "factor": 2.0}, {"cell": "*", "factor": 1.0}]}"#,
+        )
+        .unwrap();
+        let checks = check_bundles_calibrated(&Stub, &netlist, &calibration, &[&slow, &fast])
+            .expect("the calibration's corner was timed");
+        assert_eq!(next_state(&checks), -60);
+
+        // A calibration of a corner place and route did not time
+        let typical =
+            skalp_lir::delay_calibration::DelayCalibration::from_json(r#"{"corner": "typical"}"#)
+                .unwrap();
+        assert!(check_bundles_calibrated(&Stub, &netlist, &typical, &[&slow, &fast]).is_err());
     }
 
     /// A constant never changes, so the slow arc from the one that drives

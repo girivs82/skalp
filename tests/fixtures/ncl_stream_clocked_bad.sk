@@ -1,0 +1,61 @@
+// Clocked endpoints that use a stream without checking `ready(s)` first.
+
+entity BadSource {
+    in clk: clock
+    in run: bit
+    out o: stream<bit[8]>
+}
+
+impl BadSource {
+    signal next: bit[8] = 1
+    on(clk.rise) {
+        if run == 1 {
+            o.send(next)
+            next = next + 1
+        }
+    }
+}
+
+async entity BadPass {
+    in i: stream<bit[8]>
+    out r: stream<bit[8]>
+}
+
+impl BadPass {
+    on() {
+        let v: bit[8] = i.recv()
+        r.send(v)
+    }
+}
+
+entity BadSink {
+    in clk: clock
+    in i: stream<bit[8]>
+    out last: bit[8]
+}
+
+impl BadSink {
+    signal held: bit[8] = 0
+    on(clk.rise) {
+        let v: bit[8] = i.recv()
+        held = v
+    }
+    last = held
+}
+
+entity BadTop {
+    in clk: clock
+    in run: bit
+    out last: bit[8]
+}
+
+impl BadTop {
+    signal req: bit = 0
+    inst src = BadSource { clk: clk, run: run }
+    inst pass = BadPass { i: src.o, ncl_req: req }
+    inst snk = BadSink { clk: clk, i: pass.r }
+    on(clk.rise) {
+        req = 1
+    }
+    last = snk.last
+}

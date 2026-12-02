@@ -308,12 +308,12 @@ impl MirCompiler {
             }
         }
 
-        // TRIAGE #12 (reachability-scoped): `stream<T>` has NO lowering — the
-        // type converter strips it to the bare inner type, so a "stream" port
-        // is just wires with no valid/ready handshaking, while the docs claim
-        // the compiler enforces backpressure. Until real protocol lowering
-        // exists, reject it instead of silently building non-backpressured
-        // hardware.
+        // TRIAGE #12 (reachability-scoped): the type converter strips
+        // `stream<T>` to the bare inner type. Stream ports are lowered to
+        // channels (request/acknowledge phase bits and a data register)
+        // before MIR, so any stream type still here (a stream-typed signal,
+        // or a port the channel lowering did not take) would be plain wires
+        // with no handshaking: reject it instead of building that.
         {
             fn contains_stream(ty: &skalp_frontend::hir::HirType) -> bool {
                 use skalp_frontend::hir::HirType;
@@ -331,7 +331,7 @@ impl MirCompiler {
                 for port in &entity.ports {
                     if contains_stream(&port.port_type) {
                         stream_errors.push(format!(
-                            "port `{p}` of entity `{e}`: `stream<T>` is not implemented — no valid/ready handshaking is generated; declare explicit `data`/`valid`/`ready` ports instead",
+                            "port `{p}` of entity `{e}`: `stream<T>` was not lowered to a channel — no handshaking is generated; use it with `send`/`recv` between blocks, or declare explicit `data`/`valid`/`ready` ports",
                             p = port.name,
                             e = entity.name
                         ));
@@ -349,7 +349,7 @@ impl MirCompiler {
                 for signal in &implementation.signals {
                     if contains_stream(&signal.signal_type) {
                         stream_errors.push(format!(
-                            "signal `{s}` in entity `{e}`: `stream<T>` is not implemented — no valid/ready handshaking is generated; declare explicit `data`/`valid`/`ready` signals instead",
+                            "signal `{s}` in entity `{e}`: `stream<T>` signals are not implemented (streams are ports joining blocks) — declare explicit `data`/`valid`/`ready` signals instead",
                             s = signal.name,
                             e = owner.name
                         ));

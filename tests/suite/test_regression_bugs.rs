@@ -1922,7 +1922,9 @@ impl Sel {
 // TRIAGE 2026-08-02 #12: `stream<T>` had NO lowering — the type converter
 // stripped it to the bare inner type, so a "stream" port was plain wires with
 // no valid/ready handshaking while the docs claim enforced backpressure.
-// Until real protocol lowering exists, stream types are a hard build error.
+// Stream ports are now channels between self-timed blocks, with clocked
+// endpoints; a stream port driven as a plain wire (never sent on) and a
+// stream-typed signal are still hard build errors that name the stream.
 // =============================================================================
 
 #[test]
@@ -1967,7 +1969,7 @@ impl Plain {
 
     let err = compile(port_form).expect_err("stream port must fail the build");
     assert!(
-        err.contains("stream") && err.contains("not implemented") && err.contains("`data`"),
+        err.contains("stream") && err.contains("never sent to") && err.contains("`data`"),
         "Triage #12: error must name the stream port: {}",
         err
     );
