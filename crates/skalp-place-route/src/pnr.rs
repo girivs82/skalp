@@ -27,6 +27,25 @@ pub struct PnrConfig {
     /// Technology library for cell delays and buffer sizing.
     /// If None, STA uses hardcoded delay estimates.
     pub tech_library: Option<TechLibrary>,
+    /// How the matched delays of bundled-data async blocks are checked
+    /// against routed delays, on families with more than one corner
+    pub bundle_timing: BundleTiming,
+}
+
+/// How place and route checks (and so sizes) the matched delays of
+/// bundled-data async blocks, on a family with fast and slow corners
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BundleTiming {
+    /// Safe on any part the corners bound: each check with the paths a
+    /// matched delay covers at one corner and the delay itself at the other
+    /// (see [`crate::timing::sta::check_bundles_across_corners`])
+    #[default]
+    AcrossCorners,
+    /// Tightened for parts like the one the device database's delay
+    /// calibration was measured on: each corner, and the calibrated delays
+    /// (see [`crate::timing::sta::check_bundles_calibrated`]). Only as safe
+    /// as the calibration is true of the part the design runs on
+    Calibrated,
 }
 
 impl Default for PnrConfig {
@@ -37,6 +56,7 @@ impl Default for PnrConfig {
             bitstream: BitstreamConfig::default(),
             timing: Some(TimingConfig::default()),
             tech_library: None,
+            bundle_timing: BundleTiming::default(),
         }
     }
 }
@@ -57,6 +77,7 @@ impl PnrConfig {
             bitstream: BitstreamConfig::default(),
             timing: None,
             tech_library: None,
+            bundle_timing: BundleTiming::default(),
         }
     }
 
@@ -80,6 +101,7 @@ impl PnrConfig {
                 ..Default::default()
             }),
             tech_library: None,
+            bundle_timing: BundleTiming::default(),
         }
     }
 
@@ -1341,16 +1363,16 @@ pub fn place_and_route_nexus_real_from(
     timing.meets_timing &= hold.violations == 0;
     timing.hold = Some(hold);
     // Every routed delay at both corners, for timed simulation and the
-    // silicon-calibrated bundle checks below
+    // bundle checks below
     let slow_delays = crate::timing::sta::annotate_delays(&device, &timing_model, &design, "slow");
     let fast_delays = crate::timing::sta::annotate_delays(&device, &fast_model, &design, "fast");
     let calibration = crate::device::nexus::timing::silicon_delays(db_root, variant)?;
-    // Matched delays of bundled-data async blocks, with routed delays at
-    // both corners: the chain and the paths it covers scale differently.
-    // Where the device database has a calibration against silicon, also at
-    // the calibrated corner: silicon sits between the corners by a
-    // different fraction for each kind of delay, so a chain that covers its
-    // paths at both corners can still fall short on the chip.
+    // Matched delays of bundled-data async blocks against routed delays at
+    // both corners: the chain and the paths it covers scale differently,
+    // and on silicon each kind of delay sits at its own point between the
+    // corners, so by default the paths are timed at one corner and the
+    // matched delays at the other. With a calibration against silicon the
+    // checks can instead be tightened to the parts it was measured on.
     let mut corners = vec![
         (
             "slow",
@@ -1361,8 +1383,8 @@ pub fn place_and_route_nexus_real_from(
             crate::timing::sta::check_bundles(&device, &fast_model, &design),
         ),
     ];
-    if let Some(calibration) = &calibration {
-        corners.push((
+    match (config.bundle_timing, &calibration) {
+        (BundleTiming::Calibrated, Some(calibration)) => corners.push((
             "calibrated",
             crate::timing::sta::check_bundles_calibrated(
                 &timing_model,
@@ -1370,7 +1392,22 @@ pub fn place_and_route_nexus_real_from(
                 calibration,
                 &[&slow_delays, &fast_delays],
             )?,
-        ));
+        )),
+        (BundleTiming::Calibrated, None) => {
+            return Err(PlaceRouteError::TimingFailed(format!(
+                "matched delays to be checked at the calibrated corner, but the {} database \
+                 has no delay calibration (timing/silicon_delays.json)",
+                variant.prjoxide_family()
+            )))
+        }
+        (BundleTiming::AcrossCorners, _) => {
+            corners.extend(crate::timing::sta::check_bundles_across_corners(
+                &timing_model,
+                netlist,
+                &slow_delays,
+                &fast_delays,
+            ))
+        }
     }
     timing.bundles = crate::timing::sta::summarize_bundles(&corners);
     for b in &timing.bundles {

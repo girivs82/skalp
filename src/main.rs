@@ -302,6 +302,18 @@ enum Commands {
         #[arg(long, value_name = "TIME")]
         settle_wait: Option<String>,
 
+        /// How place and route checks the matched delays of bundled-data
+        /// async blocks on a family with fast and slow corners:
+        /// `across-corners` (the default) times the paths a matched delay
+        /// covers at one corner and the delay at the other, which holds on
+        /// any part the corners bound; `calibrated` times each corner and
+        /// the device database's delay calibration against silicon, which
+        /// gives shorter delays but holds only on parts like the one it was
+        /// measured on
+        #[arg(long, value_name = "MODE", default_value = "across-corners",
+              value_parser = ["across-corners", "calibrated"])]
+        bundle_timing: String,
+
         /// Placement constraint file: `set_region NAME X_MIN Y_MIN X_MAX
         /// Y_MAX` names a rectangle of tiles, and `set_cell_region PATTERN
         /// NAME` places every cell whose name (or the name of a net it
@@ -352,6 +364,12 @@ enum Commands {
         /// it; `set_io SIGNAL PIN` and `set_frequency NET MHZ` as in a PCF
         #[arg(long, value_name = "FILE")]
         constraints: Option<PathBuf>,
+
+        /// How the matched delays of bundled-data async blocks are checked
+        /// (as `synth --bundle-timing`)
+        #[arg(long, value_name = "MODE", default_value = "across-corners",
+              value_parser = ["across-corners", "calibrated"])]
+        bundle_timing: String,
     },
 
     /// Program the FPGA device
@@ -971,7 +989,9 @@ fn main() -> Result<()> {
             settle_wait,
             constraints,
             async_state,
+            bundle_timing,
         } => {
+            let bundle_timing = parse_bundle_timing(&bundle_timing);
             let fixed = match async_state.as_str() {
                 "latch" => Some(skalp_lir::AsyncState::MasterSlaveLatch),
                 "pulse" => Some(skalp_lir::AsyncState::PulseLatch),
@@ -997,6 +1017,7 @@ fn main() -> Result<()> {
                     debug,
                     settle_wait.as_deref(),
                     constraints.as_deref(),
+                    bundle_timing,
                     &mut plan,
                 );
                 match result {
@@ -1016,6 +1037,7 @@ fn main() -> Result<()> {
             preset,
             frequency,
             constraints,
+            bundle_timing,
         } => {
             run_place_and_route(
                 &netlist,
@@ -1024,6 +1046,7 @@ fn main() -> Result<()> {
                 &preset,
                 frequency,
                 constraints.as_deref(),
+                parse_bundle_timing(&bundle_timing),
             )?;
         }
 
@@ -4955,6 +4978,7 @@ fn synthesize_design(
     debug: bool,
     settle_wait: Option<&str>,
     constraints: Option<&std::path::Path>,
+    bundle_timing: skalp_place_route::BundleTiming,
     plan: &mut AsyncStatePlan,
 ) -> Result<()> {
     use skalp_frontend::parse_and_build_compilation_context_for_device;
@@ -5233,6 +5257,7 @@ fn synthesize_design(
             pnr_preset,
             frequency,
             constraints,
+            bundle_timing,
         )?;
     } else if full_flow {
         println!();
@@ -5252,6 +5277,7 @@ fn run_place_and_route(
     preset: &str,
     frequency: Option<f64>,
     constraints: Option<&std::path::Path>,
+    bundle_timing: skalp_place_route::BundleTiming,
 ) -> Result<()> {
     println!("🔧 Place & Route");
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -5298,6 +5324,7 @@ fn run_place_and_route(
             preset,
             frequency,
             constraints,
+            bundle_timing,
         )?;
     } else {
         run_pnr_on_netlist(
@@ -5390,6 +5417,14 @@ fn read_placement_constraints(path: &std::path::Path) -> Result<skalp_place_rout
     Ok(constraints)
 }
 
+/// The `--bundle-timing` mode (clap has checked it is one of the two)
+fn parse_bundle_timing(mode: &str) -> skalp_place_route::BundleTiming {
+    match mode {
+        "calibrated" => skalp_place_route::BundleTiming::Calibrated,
+        _ => skalp_place_route::BundleTiming::AcrossCorners,
+    }
+}
+
 /// Place and route a gate-level netlist on a Lattice Nexus device.
 fn run_nexus_pnr_on_netlist(
     gate_netlist: &skalp_lir::gate_netlist::GateNetlist,
@@ -5398,6 +5433,7 @@ fn run_nexus_pnr_on_netlist(
     preset: &str,
     frequency: Option<f64>,
     constraints: Option<&std::path::Path>,
+    bundle_timing: skalp_place_route::BundleTiming,
 ) -> Result<()> {
     use skalp_place_route::{PnrConfig, TimingConfig};
 
@@ -5421,6 +5457,7 @@ fn run_nexus_pnr_on_netlist(
     if let Some(path) = constraints {
         config.placer.io_constraints = read_placement_constraints(path)?;
     }
+    config.bundle_timing = bundle_timing;
 
     println!("Variant: {:?}", nexus);
     println!("Preset: {}", preset);

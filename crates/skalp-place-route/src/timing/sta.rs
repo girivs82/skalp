@@ -1019,6 +1019,116 @@ pub fn check_bundles_calibrated(
     ))
 }
 
+/// Check the matched delays of bundled-data async blocks for any part the
+/// vendor's corners bound, without knowing where in that range each kind of
+/// delay sits on the part: the paths a matched delay covers at one corner and
+/// the delay's own cells (its chain, its AND and the step latch) at the other.
+///
+/// Checking each corner on its own assumes every delay of the die sits at
+/// the same point between the corners. It does not: on a measured LFCPNX,
+/// LUTs sat near half the slow corner and medium wires at it, so a chain of
+/// LUTs covering a path of wires fell short on silicon while both corners
+/// passed. Here every check is made twice, once with the covered paths at
+/// `slow` and the matched delays' cells at `fast` (what setup-like checks
+/// need) and once the other way round (holds), and the worse of each is kept
+/// by [`summarize_bundles`]. Setup and hold requirements take the larger of
+/// the two corners'. Metastability figures come from `model`.
+pub fn check_bundles_across_corners(
+    model: &dyn TimingModel,
+    netlist: &skalp_lir::gate_netlist::GateNetlist,
+    slow: &skalp_lir::timed_sim::DelayAnnotation,
+    fast: &skalp_lir::timed_sim::DelayAnnotation,
+) -> Vec<(&'static str, Vec<skalp_lir::ncl_bundle::BundleCheck>)> {
+    let latch = lut_latch_timing(model);
+    [
+        ("slow paths, fast delays", false),
+        ("fast paths, slow delays", true),
+    ]
+    .into_iter()
+    .map(|(name, control_slow)| {
+        let delays = AcrossCornerDelays {
+            slow,
+            fast,
+            control_slow,
+            latch,
+        };
+        (
+            name,
+            skalp_lir::ncl_bundle::check_matched_delays(netlist, &delays),
+        )
+    })
+    .collect()
+}
+
+/// Delays of a routed design with a bundled-data block's own timing cells
+/// at one corner and every other cell at the other (see
+/// [`check_bundles_across_corners`]); a wire takes the corner of the cell it
+/// enters
+struct AcrossCornerDelays<'a> {
+    slow: &'a skalp_lir::timed_sim::DelayAnnotation,
+    fast: &'a skalp_lir::timed_sim::DelayAnnotation,
+    /// The timing cells at the slow corner (and the rest at the fast one)
+    control_slow: bool,
+    latch: skalp_lir::ncl_bundle::ArbiterTiming,
+}
+
+impl AcrossCornerDelays<'_> {
+    fn of(&self, cell: &Cell) -> &skalp_lir::timed_sim::DelayAnnotation {
+        let control = matches!(
+            cell.source_op.as_deref(),
+            Some(skalp_lir::gate_netlist::MATCHED_DELAY_OP)
+                | Some(skalp_lir::gate_netlist::STEP_CONTROL_OP)
+        );
+        if control == self.control_slow {
+            self.slow
+        } else {
+            self.fast
+        }
+    }
+}
+
+impl skalp_lir::ncl_bundle::BundleDelays for AcrossCornerDelays<'_> {
+    fn wire_ps(
+        &self,
+        netlist: &skalp_lir::gate_netlist::GateNetlist,
+        net: GateNetId,
+        cell: &Cell,
+        input: usize,
+    ) -> i64 {
+        self.of(cell).wire_ps(netlist, net, cell, input)
+    }
+    fn clock_wire_ps(
+        &self,
+        netlist: &skalp_lir::gate_netlist::GateNetlist,
+        net: GateNetId,
+        cell: &Cell,
+    ) -> i64 {
+        self.of(cell).clock_wire_ps(netlist, net, cell)
+    }
+    fn arc_ps(&self, cell: &Cell, input: usize, output: usize) -> Option<i64> {
+        self.of(cell).arc_ps(cell, input, output)
+    }
+    fn clock_to_out_ps(&self, cell: &Cell) -> i64 {
+        self.of(cell).clock_to_out_ps(cell)
+    }
+    fn launches(&self, cell: &Cell, output: usize) -> bool {
+        self.of(cell).launches(cell, output)
+    }
+    fn setup_ps(&self, cell: &Cell, input: usize) -> i64 {
+        self.slow
+            .setup_ps(cell, input)
+            .max(self.fast.setup_ps(cell, input))
+    }
+    fn hold_ps(&self, cell: &Cell, input: usize) -> i64 {
+        self.slow
+            .hold_ps(cell, input)
+            .max(self.fast.hold_ps(cell, input))
+    }
+    fn arbiter_timing(&self) -> skalp_lir::ncl_bundle::ArbiterTiming {
+        self.latch
+    }
+}
+
 /// Calibrated routed delays, with the device's latch metastability
 struct CalibratedBundleDelays<'a> {
     delays: &'a skalp_lir::timed_sim::DelayAnnotation,
@@ -1310,9 +1420,10 @@ mod tests {
         }
     }
 
-    /// Cells' own delays at one corner: 100 ps through a LUT, `carry_ps`
-    /// through a carry cell, 100 ps from a register's clock; no wire delay
+    /// Cells' own delays at one corner: `lut_ps` through a LUT and from a
+    /// register's clock, `carry_ps` through a carry cell; no wire delay
     struct CornerDelays {
+        lut_ps: i64,
         carry_ps: i64,
     }
 
@@ -1327,11 +1438,11 @@ mod tests {
             Some(if cell.cell_type == "CCU2" {
                 self.carry_ps
             } else {
-                100
+                self.lut_ps
             })
         }
         fn clock_to_out_ps(&self, _: &Cell) -> i64 {
-            100
+            self.lut_ps
         }
         fn setup_ps(&self, _: &Cell, _: usize) -> i64 {
             0
@@ -1409,8 +1520,22 @@ mod tests {
     fn matched_delays_are_checked_at_the_calibrated_corner() {
         use skalp_lir::timed_sim::DelayAnnotation;
         let netlist = block_with_carry_feedback();
-        let slow = DelayAnnotation::capture(&netlist, &CornerDelays { carry_ps: 40 }, "slow");
-        let fast = DelayAnnotation::capture(&netlist, &CornerDelays { carry_ps: 20 }, "fast");
+        let slow = DelayAnnotation::capture(
+            &netlist,
+            &CornerDelays {
+                lut_ps: 100,
+                carry_ps: 40,
+            },
+            "slow",
+        );
+        let fast = DelayAnnotation::capture(
+            &netlist,
+            &CornerDelays {
+                lut_ps: 100,
+                carry_ps: 20,
+            },
+            "fast",
+        );
         let next_state = |checks: &[skalp_lir::ncl_bundle::BundleCheck]| {
             checks
                 .iter()
@@ -1447,6 +1572,68 @@ mod tests {
             skalp_lir::delay_calibration::DelayCalibration::from_json(r#"{"corner": "typical"}"#)
                 .unwrap();
         assert!(check_bundles_calibrated(&Stub, &netlist, &typical, &[&slow, &fast]).is_err());
+    }
+
+    /// Each corner on its own passes; a part whose LUTs (the matched delay)
+    /// are as fast as the fast corner's while the rest is as slow as the
+    /// slow corner's does not, and the check across the corners finds it.
+    /// Its other half (paths fast, delays slow) is the one holds need.
+    #[test]
+    fn matched_delays_are_checked_across_the_corners() {
+        use skalp_lir::timed_sim::DelayAnnotation;
+        let netlist = block_with_carry_feedback();
+        let slow = DelayAnnotation::capture(
+            &netlist,
+            &CornerDelays {
+                lut_ps: 100,
+                carry_ps: 40,
+            },
+            "slow",
+        );
+        let fast = DelayAnnotation::capture(
+            &netlist,
+            &CornerDelays {
+                lut_ps: 50,
+                carry_ps: 20,
+            },
+            "fast",
+        );
+        let next_state = |checks: &[skalp_lir::ncl_bundle::BundleCheck]| {
+            checks
+                .iter()
+                .find(|c| c.times == "next state")
+                .expect("a next-state check")
+                .slack_ps()
+        };
+        // slow: go at 200, done at 400, the next state at 200 + 100 + 2 x 40;
+        // fast: go at 100, done at 200, the next state at 100 + 50 + 2 x 20
+        assert_eq!(
+            next_state(&skalp_lir::ncl_bundle::check_matched_delays(
+                &netlist, &slow
+            )),
+            20
+        );
+        assert_eq!(
+            next_state(&skalp_lir::ncl_bundle::check_matched_delays(
+                &netlist, &fast
+            )),
+            10
+        );
+        let across = check_bundles_across_corners(&Stub, &netlist, &slow, &fast);
+        assert_eq!(across.len(), 2);
+        // paths slow, delays fast: go and done at 100 and 200, the register
+        // launches 100 after go and the carries take 80
+        assert_eq!(next_state(&across[0].1), -80);
+        // paths fast, delays slow: done at 400, the next state at 200 + 50 + 40
+        assert_eq!(next_state(&across[1].1), 110);
+        // summarized, the worse of every check is kept
+        let report = summarize_bundles(&across);
+        let worst = report
+            .iter()
+            .find(|b| b.times == "next state")
+            .expect("a next-state report");
+        assert_eq!(worst.corner, "slow paths, fast delays");
+        assert!(worst.slack_ns < 0.0);
     }
 
     /// A constant never changes, so the slow arc from the one that drives
