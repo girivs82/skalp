@@ -835,6 +835,37 @@ async fn test_compiled_sim_wide_arith_65_to_128_bits() {
     }
 }
 
+// An array of elements wider than 128 bits is stored as rows of u32 limbs. Reading
+// an element of the array value a write produced (not the register itself) used
+// flat indexing on that 2D storage, which the C++ compiler rejected.
+
+#[tokio::test]
+async fn test_compiled_sim_wide_array_written_in_branches() {
+    let mut tb = Testbench::new(&fixture_path("wide_array_queue.sk"))
+        .await
+        .expect("wide_array_queue.sk should build in the compiled behavioral sim");
+    tb.set("push_a", 0u64).set("push_b", 0u64).set("pop", 0u64);
+    tb.clock(1).await;
+    let a = 0x0123_4567_89AB_CDEFu64;
+    let b = 0xFEDC_BA98_7654_3210u64;
+    tb.set("push_a", 1u64).set("data", a);
+    tb.clock(1).await;
+    tb.set("push_a", 0u64).set("push_b", 1u64).set("data", b);
+    tb.clock(1).await;
+    tb.set("push_b", 0u64);
+    tb.clock(1).await;
+    assert_eq!(tb.get_u64("count").await, 2);
+    assert_eq!(tb.get_u64("head_lo").await, a);
+    assert_eq!(tb.get_u64("head_hi").await, 0x55);
+    tb.set("pop", 1u64);
+    tb.clock(1).await;
+    tb.set("pop", 0u64);
+    tb.clock(1).await;
+    assert_eq!(tb.get_u64("count").await, 1);
+    assert_eq!(tb.get_u64("head_lo").await, b);
+    assert_eq!(tb.get_u64("head_hi").await, 0x2A);
+}
+
 // ============================================================================
 // SystemVerilog with the stdlib preloaded
 // ============================================================================
