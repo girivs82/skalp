@@ -1040,24 +1040,27 @@ pub fn check_bundles_across_corners(
     fast: &skalp_lir::timed_sim::DelayAnnotation,
 ) -> Vec<(&'static str, Vec<skalp_lir::ncl_bundle::BundleCheck>)> {
     let latch = lut_latch_timing(model);
-    [
-        ("slow paths, fast delays", false),
-        ("fast paths, slow delays", true),
-    ]
-    .into_iter()
-    .map(|(name, control_slow)| {
+    let check = |control_slow: bool| {
         let delays = AcrossCornerDelays {
             slow,
             fast,
             control_slow,
             latch,
         };
-        (
-            name,
-            skalp_lir::ncl_bundle::check_matched_delays(netlist, &delays),
-        )
+        skalp_lir::ncl_bundle::check_matched_delays(netlist, &delays)
+    };
+    // The two are independent, and each takes seconds on a large design
+    std::thread::scope(|scope| {
+        let fast_control = scope.spawn(|| check(false));
+        let slow_control = check(true);
+        vec![
+            (
+                "slow paths, fast delays",
+                fast_control.join().expect("matched delay check"),
+            ),
+            ("fast paths, slow delays", slow_control),
+        ]
     })
-    .collect()
 }
 
 /// Delays of a routed design with a bundled-data block's own timing cells

@@ -287,7 +287,18 @@ pub struct PathFinder<'a, D: Device> {
     timing_weight: f64,
     /// Routes to start from (see [`Self::with_initial_routes`])
     initial: HashMap<GateNetId, Route>,
+    /// A routing graph built earlier, and the wires to avoid in it (see
+    /// [`Self::with_graph`])
+    graph: Option<SharedGraph>,
 }
+
+/// A routing graph built once ([`PathFinder::graph_for`]) for routing a
+/// device more than once, and the wires a routing must avoid in it (those
+/// another router has taken since), indexed by wire
+pub type SharedGraph = (
+    std::sync::Arc<super::graph::RoutingGraph>,
+    Option<std::sync::Arc<Vec<bool>>>,
+);
 
 impl<'a, D: Device + Clone> PathFinder<'a, D> {
     /// Create a new PathFinder router
@@ -304,6 +315,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             present_factor,
             timing_weight: 0.0, // Default: no timing-driven routing
             initial: HashMap::new(),
+            graph: None,
         }
     }
 
@@ -322,6 +334,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             present_factor,
             timing_weight,
             initial: HashMap::new(),
+            graph: None,
         }
     }
 
@@ -332,6 +345,32 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
     pub fn with_initial_routes(mut self, routes: HashMap<GateNetId, Route>) -> Self {
         self.initial = routes;
         self
+    }
+
+    /// Search `graph` ([`Self::graph_for`] of a device with the same wires)
+    /// instead of building the graph again; a device that differs from it
+    /// only by wires taken out gives those as the graph's excluded wires.
+    /// Building the graph of a large device takes tens of seconds, which a
+    /// flow that routes the same device again and again pays each time.
+    pub fn with_graph(mut self, graph: SharedGraph) -> Self {
+        self.graph = Some(graph);
+        self
+    }
+
+    /// [`Self::with_graph`] when there is a graph
+    pub(crate) fn with_graph_if(self, graph: Option<SharedGraph>) -> Self {
+        match graph {
+            Some(graph) => self.with_graph(graph),
+            None => self,
+        }
+    }
+
+    /// The routing graph [`Self::route_nets`] searches on `device`
+    pub fn graph_for(device: &D) -> super::graph::RoutingGraph {
+        super::graph::RoutingGraph::build(
+            device,
+            Some(&crate::timing::DelayModel::for_family(device.family())),
+        )
     }
 
     /// Route every net that has a driver and a sink using PathFinder
@@ -357,10 +396,15 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
     ) -> Result<RoutingResult> {
         let mut result = RoutingResult::new();
         let mut congestion = CongestionTracker::new(self.device.wire_count());
-        let astar = AStarRouter::with_delay_model(
-            self.device,
-            crate::timing::DelayModel::for_family(self.device.family()),
-        );
+        let astar = match &self.graph {
+            Some((graph, excluded)) => {
+                AStarRouter::with_graph(self.device, graph.clone(), excluded.clone())
+            }
+            None => AStarRouter::with_delay_model(
+                self.device,
+                crate::timing::DelayModel::for_family(self.device.family()),
+            ),
+        };
 
         // Build matched-delay lookup from NCL constraints (empty for non-NCL designs)
         let matched_delay_lookup: HashMap<GateNetId, &MatchedDelayGroup> = netlist

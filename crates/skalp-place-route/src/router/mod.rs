@@ -20,7 +20,7 @@ pub use graph::RoutingGraph;
 pub use lut_permutation::{
     all_lut4_permutations, permute_lut4_init, LutPermutation, LutPermutationOptimizer,
 };
-pub use pathfinder::PathFinder;
+pub use pathfinder::{PathFinder, SharedGraph};
 
 use crate::collections::{HashMap, HashMapExt};
 use crate::device::{Device, PipId, WireId};
@@ -244,6 +244,8 @@ pub struct Router<D: Device> {
     device: D,
     /// Routes the general router starts from
     initial: HashMap<GateNetId, Route>,
+    /// The general router's graph, built earlier
+    graph: Option<pathfinder::SharedGraph>,
 }
 
 impl<D: Device + Clone> Router<D> {
@@ -253,7 +255,15 @@ impl<D: Device + Clone> Router<D> {
             config,
             device,
             initial: HashMap::new(),
+            graph: None,
         }
+    }
+
+    /// Give the general router a graph built earlier
+    /// ([`PathFinder::with_graph`])
+    pub fn with_graph(mut self, graph: pathfinder::SharedGraph) -> Self {
+        self.graph = Some(graph);
+        self
     }
 
     /// Start the general router from `routes`, an earlier routing of nets
@@ -345,7 +355,8 @@ impl<D: Device + Clone> Router<D> {
                     self.config.history_cost_factor,
                     self.config.present_congestion_factor,
                 )
-                .with_initial_routes(std::mem::take(&mut self.initial));
+                .with_initial_routes(std::mem::take(&mut self.initial))
+                .with_graph_if(self.graph.clone());
                 pathfinder.route_nets(netlist, placement, &regular_net_ids)
             }
             RoutingAlgorithm::MazeRouting => {
@@ -363,7 +374,8 @@ impl<D: Device + Clone> Router<D> {
                     self.config.present_congestion_factor,
                     self.config.timing_weight,
                 )
-                .with_initial_routes(std::mem::take(&mut self.initial));
+                .with_initial_routes(std::mem::take(&mut self.initial))
+                .with_graph_if(self.graph.clone());
                 pathfinder.route_nets(netlist, placement, &regular_net_ids)
             }
         }?;

@@ -351,10 +351,53 @@ pub fn route_clock_nets<D: Device + ?Sized>(
     placement: &PlacementResult,
     is_untimed: &dyn Fn(PipId) -> bool,
 ) -> Result<ClockRouting> {
+    route_clock_nets_keeping(device, netlist, placement, is_untimed, &|_| None)
+}
+
+/// A clock net's routing from an earlier run, for
+/// [`route_clock_nets_keeping`]
+#[derive(Debug, Clone)]
+pub struct KeptClockNet {
+    /// Its route on the clock network; `None` when it was left to general
+    /// routing
+    pub route: Option<Route>,
+    /// The inputs other than clock pins that the route reaches
+    pub dedicated_inputs: Vec<(skalp_lir::gate_netlist::CellId, usize)>,
+}
+
+/// [`route_clock_nets`], keeping the routing `kept` gives for a net (an
+/// earlier run's, for a net whose ends have not moved) and routing only the
+/// others, around the kept routes. Searching the clock network takes
+/// seconds per net on a large device, and a flow that routes a design again
+/// after a small change would pay it again for every clock net.
+///
+/// A net routed here meets every kept route as taken, wherever it comes in
+/// the netlist's order, so it may find a different entry than a routing of
+/// all the nets would.
+pub fn route_clock_nets_keeping<D: Device + ?Sized>(
+    device: &D,
+    netlist: &GateNetlist,
+    placement: &PlacementResult,
+    is_untimed: &dyn Fn(PipId) -> bool,
+    kept: &dyn Fn(GateNetId) -> Option<KeptClockNet>,
+) -> Result<ClockRouting> {
     let mut routing = ClockRouting::default();
     let mut owners: HashMap<WireId, GateNetId> = HashMap::new();
     // Clock nets the fabric cannot get to one of their clock pins at all
     let mut stranded: Vec<String> = Vec::new();
+    // The kept routes hold their wires before anything is routed
+    let mut kept_nets: HashMap<GateNetId, KeptClockNet> = HashMap::new();
+    for net in &netlist.nets {
+        if !net.fanout.iter().any(|(_, pin)| is_clock_pin(*pin)) {
+            continue;
+        }
+        if let Some(k) = kept(net.id) {
+            for &wire in k.route.iter().flat_map(|r| &r.wires) {
+                owners.insert(wire, net.id);
+            }
+            kept_nets.insert(net.id, k);
+        }
+    }
 
     for net in &netlist.nets {
         let mut clock_pins: Vec<_> = net
@@ -367,6 +410,21 @@ pub fn route_clock_nets<D: Device + ?Sized>(
             continue;
         }
         clock_pins.sort_unstable_by_key(|(cell, pin)| (cell.0, *pin));
+        if let Some(k) = kept_nets.remove(&net.id) {
+            match k.route {
+                Some(route) => {
+                    routing
+                        .claimed
+                        .extend(route.wires.iter().copied().filter(|&w| w != route.source));
+                    routing.dedicated_inputs.extend(k.dedicated_inputs);
+                    routing.routes.push(route);
+                }
+                None => {
+                    routing.general.insert(net.id);
+                }
+            }
+            continue;
+        }
 
         // A clock arriving on a bare input with no pad has nowhere to start from.
         let Some(driver) = net.driver else {

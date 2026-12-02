@@ -9,7 +9,7 @@ use crate::error::{PlaceRouteError, Result};
 use crate::timing::DelayModel;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// A* search node
 #[derive(Clone)]
@@ -188,8 +188,11 @@ impl SearchBounds {
 pub struct AStarRouter<'a, D: Device> {
     device: &'a D,
     delay_model: Option<DelayModel>,
-    /// The device's routing graph, built on the first search
-    graph: OnceLock<RoutingGraph>,
+    /// The device's routing graph, built on the first search (or given)
+    graph: OnceLock<Arc<RoutingGraph>>,
+    /// Wires the searches must not use, when the graph was built for a
+    /// device that still had them ([`Self::with_graph`])
+    excluded: Option<Arc<Vec<bool>>>,
     /// Search scratch not in use: a search takes one (or makes one) and
     /// gives it back, so searches can run on several threads at once
     scratch: Mutex<Vec<SearchScratch>>,
@@ -202,6 +205,7 @@ impl<'a, D: Device> AStarRouter<'a, D> {
             device,
             delay_model: None,
             graph: OnceLock::new(),
+            excluded: None,
             scratch: Mutex::default(),
         }
     }
@@ -212,14 +216,39 @@ impl<'a, D: Device> AStarRouter<'a, D> {
             device,
             delay_model: Some(delay_model),
             graph: OnceLock::new(),
+            excluded: None,
             scratch: Mutex::default(),
         }
+    }
+
+    /// Search `graph`, built earlier ([`RoutingGraph::build`]) for a
+    /// device with the same wires as `device`, avoiding the wires marked in
+    /// `excluded` (indexed by wire): the same searches as on a graph built
+    /// for `device` with those wires taken out, without building it again.
+    pub fn with_graph(
+        device: &'a D,
+        graph: Arc<RoutingGraph>,
+        excluded: Option<Arc<Vec<bool>>>,
+    ) -> Self {
+        Self {
+            device,
+            delay_model: None,
+            graph: OnceLock::from(graph),
+            excluded,
+            scratch: Mutex::default(),
+        }
+    }
+
+    /// The routing graph, to hand to a later router ([`Self::with_graph`])
+    pub fn shared_graph(&self) -> Arc<RoutingGraph> {
+        self.graph();
+        Arc::clone(self.graph.get().expect("built above"))
     }
 
     /// The routing graph the searches run on
     pub fn graph(&self) -> &RoutingGraph {
         self.graph
-            .get_or_init(|| RoutingGraph::build(self.device, self.delay_model.as_ref()))
+            .get_or_init(|| Arc::new(RoutingGraph::build(self.device, self.delay_model.as_ref())))
     }
 
     /// Find a path from source to sink wire
@@ -365,6 +394,11 @@ impl<'a, D: Device> AStarRouter<'a, D> {
             )));
         }
         let blocked_set: HashSet<_> = blocked.iter().copied().collect();
+        let excluded = |w: WireId| {
+            self.excluded
+                .as_ref()
+                .is_some_and(|e| e.get(w.0 as usize).copied().unwrap_or(false))
+        };
         let (target_x, target_y) = graph.tile(sink).unwrap_or((0, 0));
         let approach = graph.sink_approach(sink);
 
@@ -374,7 +408,7 @@ impl<'a, D: Device> AStarRouter<'a, D> {
 
         // Initialize with the source (and the rest of the tree)
         for &start in tree {
-            if !in_graph(start) || blocked_set.contains(&start) {
+            if !in_graph(start) || blocked_set.contains(&start) || excluded(start) {
                 continue;
             }
             let g = start_cost(start);
@@ -426,6 +460,9 @@ impl<'a, D: Device> AStarRouter<'a, D> {
                     }
                 }
                 if !blocked_set.is_empty() && blocked_set.contains(&neighbor) {
+                    continue;
+                }
+                if excluded(neighbor) {
                     continue;
                 }
 
