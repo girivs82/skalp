@@ -77,6 +77,18 @@ impl BoardUart {
     }
 
     /// Send `data` (blocking until the chip has taken all of it).
+    /// Hold the line to the board low for `duration` (a break), then
+    /// release it
+    pub fn send_break(&mut self, duration: Duration) -> Result<()> {
+        self.ftdi
+            .set_break_on()
+            .map_err(|e| err(format!("UART break: {e}")))?;
+        std::thread::sleep(duration);
+        self.ftdi
+            .set_break_off()
+            .map_err(|e| err(format!("UART break: {e}")))
+    }
+
     pub fn write_all(&mut self, data: &[u8]) -> Result<()> {
         let mut sent = 0;
         while sent < data.len() {

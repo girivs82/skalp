@@ -46,6 +46,41 @@ pub struct MirCompiler {
     opt_level: OptimizationLevel,
     /// Enable verbose output
     verbose: bool,
+    /// Add the debug scan of async blocks (`skalp_frontend::debug_scan`)
+    debug_scan: Option<DebugScanOptions>,
+    /// The scan vector's layout, once a compile has added the debug scan
+    debug_scan_map: std::sync::Mutex<Option<skalp_frontend::debug_scan::ScanMap>>,
+}
+
+/// What [`MirCompiler::with_debug_scan`] adds
+#[derive(Debug, Clone)]
+pub struct DebugScanOptions {
+    /// The top entity, whose `__scan_vec` signal the scan drives
+    pub top: String,
+    /// Bits of each async block's step counter
+    pub steps_width: u32,
+    /// The top's UART transmit port, which the scan reader shares with the
+    /// design (None: the reader has a port of its own)
+    pub tx_port: Option<String>,
+}
+
+/// The debug scan's layout for `top` (see `skalp_frontend::debug_scan`), on
+/// a design as `MirCompiler` lowers it, without changing the design
+pub fn debug_scan_layout(
+    hir: &Hir,
+    module_hirs: &IndexMap<PathBuf, Hir>,
+    top: &str,
+    steps_width: u32,
+) -> Result<skalp_frontend::debug_scan::ScanMap, String> {
+    let mut lowered = hir.clone();
+    if skalp_frontend::ncl_streams::has_async_streams(hir) {
+        let others: Vec<&Hir> = module_hirs.values().collect();
+        let lowering = skalp_frontend::ncl_streams::lower_async_streams(&mut lowered, &others);
+        if !lowering.errors.is_empty() {
+            return Err(lowering.errors.join("\n"));
+        }
+    }
+    skalp_frontend::debug_scan::scan_layout(&lowered, top, steps_width)
 }
 
 impl MirCompiler {
@@ -54,7 +89,20 @@ impl MirCompiler {
         Self {
             opt_level: OptimizationLevel::Basic,
             verbose: false,
+            debug_scan: None,
+            debug_scan_map: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Add the debug scan of async blocks to the design
+    pub fn with_debug_scan(mut self, options: DebugScanOptions) -> Self {
+        self.debug_scan = Some(options);
+        self
+    }
+
+    /// The scan vector's layout, after a compile with the debug scan
+    pub fn debug_scan_map(&self) -> Option<skalp_frontend::debug_scan::ScanMap> {
+        self.debug_scan_map.lock().ok()?.clone()
     }
 
     /// Set optimization level
@@ -107,6 +155,26 @@ impl MirCompiler {
             }
             streams_lowered = lowered;
             &streams_lowered
+        } else {
+            hir
+        };
+        // The debug scan: step counters and channel phase bits up to the top
+        let scan_added;
+        let hir = if let Some(options) = &self.debug_scan {
+            let mut scanned = hir.clone();
+            let others: Vec<&Hir> = module_hirs.values().collect();
+            let map = skalp_frontend::debug_scan::add_debug_scan(
+                &mut scanned,
+                &others,
+                &options.top,
+                options.steps_width,
+                options.tx_port.as_deref(),
+            )?;
+            if let Ok(mut slot) = self.debug_scan_map.lock() {
+                *slot = Some(map);
+            }
+            scan_added = scanned;
+            &scan_added
         } else {
             hir
         };

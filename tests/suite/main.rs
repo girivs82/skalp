@@ -51,6 +51,7 @@ mod test_counter_sim;
 mod test_coverage_infrastructure;
 mod test_covergroup_parse_termination;
 mod test_cpu_fp_simulation;
+mod test_debug_scan;
 mod test_design_elaboration;
 mod test_discarded_comparison;
 mod test_enhanced_features;

@@ -294,6 +294,13 @@ enum Commands {
         #[arg(long)]
         debug: bool,
 
+        /// Add a debug scan of the async blocks: each one's step count and the
+        /// state of each of its channels, read over the board's UART by
+        /// `skalp scan` (on the design's clock, so also while every block is
+        /// stuck)
+        #[arg(long)]
+        debug_scan: bool,
+
         /// For measuring a device family's settle time on a board only: size
         /// every arbiter and step-decision wait to this length (such as
         /// 1.5ns) instead of from the family's figure, so a test design can
@@ -420,6 +427,19 @@ enum Commands {
     },
 
     /// Read a logic analyzer capture from a board running a `synth --debug` build
+    /// Read the debug scan of a board running a `synth --debug-scan` build:
+    /// which async blocks still step, and what the stopped ones wait on
+    Scan {
+        /// Build directory of the `synth --debug-scan` run
+        dir: PathBuf,
+        /// Board to read from
+        #[arg(short, long, default_value = "certuspro-versa")]
+        board: String,
+        /// Time between the two reads, in milliseconds
+        #[arg(long, default_value_t = 200)]
+        interval_ms: u64,
+    },
+
     Debug {
         /// Build directory of the `synth --debug` run
         dir: PathBuf,
@@ -986,6 +1006,7 @@ fn main() -> Result<()> {
             emit,
             power_stub,
             debug,
+            debug_scan,
             settle_wait,
             constraints,
             async_state,
@@ -1015,6 +1036,7 @@ fn main() -> Result<()> {
                     emit.as_deref(),
                     power_stub,
                     debug,
+                    debug_scan,
                     settle_wait.as_deref(),
                     constraints.as_deref(),
                     bundle_timing,
@@ -1066,6 +1088,11 @@ fn main() -> Result<()> {
             board,
             timeout,
         } => read_debug_capture(&dir, &board, timeout)?,
+        Commands::Scan {
+            dir,
+            board,
+            interval_ms,
+        } => read_debug_scan(&dir, &board, interval_ms)?,
         Commands::Uart {
             board,
             baud,
@@ -4976,6 +5003,7 @@ fn synthesize_design(
     emit: Option<&str>,
     power_stub: bool,
     debug: bool,
+    debug_scan: bool,
     settle_wait: Option<&str>,
     constraints: Option<&std::path::Path>,
     bundle_timing: skalp_place_route::BundleTiming,
@@ -5034,6 +5062,16 @@ fn synthesize_design(
     } else {
         context
     };
+    let (context, scan_options) = if debug_scan {
+        if debug {
+            anyhow::bail!("--debug and --debug-scan both use the board's UART; pick one");
+        }
+        let (context, options) =
+            add_debug_scan_reader(source, context, device, family, variant, output_dir)?;
+        (context, Some(options))
+    } else {
+        (context, None)
+    };
     let hir = context.main_hir;
     let module_hirs = context.module_hirs;
 
@@ -5059,10 +5097,29 @@ fn synthesize_design(
     // Lower to MIR with module resolution (trait impls, entity imports)
     let compiler =
         skalp_mir::MirCompiler::new().with_optimization_level(skalp_mir::OptimizationLevel::None);
+    let compiler = match scan_options {
+        Some(options) => compiler.with_debug_scan(options),
+        None => compiler,
+    };
     let mut hir = hir;
     let mut mir = compiler
         .compile_to_mir_with_modules(&hir, &module_hirs)
         .map_err(|e| anyhow::anyhow!("MIR compilation failed: {}", e))?;
+    if let Some(map) = compiler.debug_scan_map() {
+        fs::create_dir_all(output_dir)?;
+        fs::write(
+            output_dir.join(skalp_mir::debug_scan_reader::SCAN_MAP_FILE),
+            serde_json::to_string_pretty(&map)?,
+        )?;
+        if banner {
+            println!(
+                "🔬 Debug scan: {} async blocks, {} bits, read with `skalp scan {}`",
+                map.blocks.len(),
+                map.width,
+                output_dir.display()
+            );
+        }
+    }
 
     // Parse optimization preset
     let preset = match optimize {
@@ -6314,6 +6371,142 @@ fn add_logic_analyzer(
         Some(device),
     )
     .context("Failed to build the design with the logic analyzer")
+}
+
+/// Rebuild a design with the debug scan's reader added to its top entity
+/// (see `skalp_mir::debug_scan_reader`); returns the options the MIR
+/// compiler adds the scan with.
+fn add_debug_scan_reader(
+    source: &Path,
+    context: skalp_frontend::CompilationContext,
+    device: &str,
+    family: &str,
+    variant: &str,
+    output_dir: &Path,
+) -> Result<(
+    skalp_frontend::CompilationContext,
+    skalp_mir::DebugScanOptions,
+)> {
+    use skalp_frontend::hir::PinLocation;
+    if family != "nexus" {
+        anyhow::bail!(
+            "--debug-scan needs a board with a known UART; only Nexus boards have one so far"
+        );
+    }
+    let board = skalp_place_route::boards::for_nexus_variant(nexus_variant(variant)?)
+        .ok_or_else(|| anyhow::anyhow!("No known board for {}", variant))?;
+    let (tx_pin, tx_io_standard) = board
+        .debug_uart_tx
+        .ok_or_else(|| anyhow::anyhow!("The {} has no UART to the host", board.name))?;
+    let (rx_pin, rx_io_standard) = board
+        .debug_uart_rx
+        .ok_or_else(|| anyhow::anyhow!("The {} has no UART line from the host", board.name))?;
+
+    let mir = skalp_mir::MirCompiler::new()
+        .with_optimization_level(skalp_mir::OptimizationLevel::None)
+        .compile_to_mir_with_modules(&context.main_hir, &context.module_hirs)
+        .map_err(|e| anyhow::anyhow!("MIR compilation failed: {}", e))?;
+    let top = find_top_level_module(&mir)
+        .ok_or_else(|| anyhow::anyhow!("No top-level module in the design"))?;
+    let clock_pin = top
+        .ports
+        .iter()
+        .find(|p| matches!(p.port_type, skalp_mir::mir::DataType::Clock { .. }))
+        .and_then(|p| p.physical_constraints.as_ref()?.pin_location.as_ref())
+        .and_then(|pin| match pin {
+            PinLocation::Single(pin) => Some(pin.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("The design's clock has no pin assignment"))?;
+    let clock_hz =
+        skalp_place_route::boards::clock_frequency(board, &clock_pin).ok_or_else(|| {
+            anyhow::anyhow!(
+                "The frequency of clock pin {} on the {} is unknown",
+                clock_pin,
+                board.name
+            )
+        })?;
+    let steps_width = skalp_mir::debug_scan_reader::STEPS_WIDTH;
+    let layout = skalp_mir::debug_scan_layout(
+        &context.main_hir,
+        &context.module_hirs,
+        &top.name,
+        steps_width,
+    )
+    .map_err(|e| anyhow::anyhow!("{}", e))?;
+
+    let original = fs::read_to_string(source)?;
+    let link = skalp_mir::debug_scan_reader::ScanLink {
+        tx_pin,
+        tx_io_standard,
+        rx_pin,
+        rx_io_standard,
+        clock_hz,
+        baud: skalp_mir::debug_scan_reader::BAUD,
+    };
+    let reader =
+        skalp_mir::debug_scan_reader::add_scan_reader(&original, top, layout.width, &link)?;
+    fs::create_dir_all(output_dir)?;
+    fs::write(output_dir.join("debug_scan_source.sk"), &reader.source)?;
+    let edited = reader.source;
+    println!(
+        "🔬 Debug scan: {} async blocks, {} bits, read on UART pins {} / {}",
+        layout.blocks.len(),
+        layout.width,
+        tx_pin,
+        rx_pin
+    );
+    let options = skalp_mir::DebugScanOptions {
+        top: top.name.clone(),
+        steps_width,
+        tx_port: reader.tx_port,
+    };
+    let context = skalp_frontend::parse_and_build_compilation_context_from_source_for_device(
+        source,
+        edited,
+        Some(device),
+    )
+    .context("Failed to build the design with the debug scan")?;
+    Ok((context, options))
+}
+
+/// Read the debug scan twice from the board and report which blocks stepped
+fn read_debug_scan(dir: &Path, board: &str, interval_ms: u64) -> Result<()> {
+    use skalp_mir::debug_scan_reader::{decode, parse_scan_line, read_scan_map, report, BAUD};
+    use skalp_place_route::programmer::nexus_jtag::NexusBoard;
+    use skalp_place_route::programmer::uart::BoardUart;
+    use std::time::Duration;
+    let map = read_scan_map(dir)?;
+    let board =
+        NexusBoard::by_name(board).ok_or_else(|| anyhow::anyhow!("Unknown board '{}'", board))?;
+    let (vid, pid, channel) = board.uart;
+    let mut uart =
+        BoardUart::open(vid, pid, channel, BAUD).map_err(|e| anyhow::anyhow!("{}", e))?;
+    let mut read_once = || -> Result<Vec<bool>> {
+        uart.send_break(Duration::from_millis(2))
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let received = uart
+            .read_for(Duration::from_millis(300))
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        parse_scan_line(&received, &map).ok_or_else(|| {
+            anyhow::anyhow!(
+                "No scan line from the board ({} bytes received). Is a --debug-scan build loaded?",
+                received.len()
+            )
+        })
+    };
+    let first = read_once()?;
+    std::thread::sleep(Duration::from_millis(interval_ms));
+    let second = read_once()?;
+    print!(
+        "{}",
+        report(
+            &decode(&first, &map),
+            &decode(&second, &map),
+            map.steps_width
+        )
+    );
+    Ok(())
 }
 
 /// Read a logic analyzer capture from the board and save it as a waveform.
