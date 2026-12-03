@@ -47,6 +47,7 @@ pub mod ncl_constraints;
 pub mod ncl_expand;
 pub mod ncl_optimizer;
 pub mod ncl_timing_closure;
+pub mod ncl_wants;
 pub mod netlist;
 pub mod netlist_to_skalp;
 pub mod path_rings;
