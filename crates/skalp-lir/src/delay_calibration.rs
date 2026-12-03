@@ -406,6 +406,49 @@ impl DelayAnnotation {
         ))
     }
 
+    /// Every routing wire of the data multiplied by `factor`: the wires
+    /// into cells other than the bundled-data blocks' own timing cells, and
+    /// the rails of measured nets wherever they go (see
+    /// [`is_measured_wire`]). Cells' own delays, the timing cells' wires and
+    /// clock wires keep theirs. Wires and logic sit at different points
+    /// between the corners on silicon; this stresses that apart from a
+    /// uniform skew.
+    pub fn wire_skewed(&self, netlist: &GateNetlist, factor: f64) -> Result<Self, String> {
+        if self.cells.len() != netlist.cells.len() {
+            return Err(format!(
+                "the delays are for {} cells but the netlist has {}",
+                self.cells.len(),
+                netlist.cells.len()
+            ));
+        }
+        let timing: Vec<bool> = netlist.cells.iter().map(is_bundle_timing_cell).collect();
+        let measured: Vec<Vec<bool>> = netlist
+            .cells
+            .iter()
+            .map(|c| {
+                c.inputs
+                    .iter()
+                    .map(|&n| is_measured_wire(netlist, n))
+                    .collect()
+            })
+            .collect();
+        let mut skewed = self.scaled_per_cell_and_wire(
+            &|_| 1.0,
+            &|i, pin| {
+                if !timing[i] || measured[i].get(pin).copied().unwrap_or(false) {
+                    factor
+                } else {
+                    1.0
+                }
+            },
+            format!("{} with data wires x{factor}", self.corner),
+        );
+        for (c, orig) in skewed.cells.iter_mut().zip(&self.cells) {
+            c.clock_wire_ps = orig.clock_wire_ps;
+        }
+        Ok(skewed)
+    }
+
     /// Every cell's delays (its own and the wires into it) multiplied by a
     /// factor of its own, drawn uniformly from `1 - spread` to `1 + spread`
     /// by `seed`: local variation between cells (and their routes) that no

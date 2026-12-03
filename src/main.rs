@@ -1110,7 +1110,7 @@ fn main() -> Result<()> {
             }
             if timed.any() {
                 anyhow::bail!(
-                    "--corner, --derate, --skew, --jitter, --power-up and --metastability are for timed simulation of a \
+                    "--corner, --derate, --skew, --wire-skew, --jitter, --power-up and --metastability are for timed simulation of a \
                      place-and-route build directory"
                 );
             }
@@ -10184,6 +10184,14 @@ struct TimedOptions {
     /// from the paths they cover; examples/async_sensitivity sweeps it.
     #[arg(long)]
     skew: Option<f64>,
+    /// Slow every routing wire of the data by this factor, leaving the
+    /// cells and the bundled-data blocks' own timing as they are (1.5: data
+    /// wires 50% slower). Wires and logic sit at different points between
+    /// the corners on silicon (on one measured LFCPNX, medium wires near the
+    /// slow corner and LUTs near half of it); this measures how far that
+    /// may go. Applied after --skew.
+    #[arg(long)]
+    wire_skew: Option<f64>,
     /// Scale each cell's delays (and the wires into it) by a factor of its
     /// own, drawn from 1-SPREAD to 1+SPREAD: local variation no corner
     /// captures. SEED picks the draw (one die per seed; default 1), as
@@ -10234,6 +10242,7 @@ impl TimedOptions {
         self.corner.is_some()
             || self.derate.is_some()
             || self.skew.is_some()
+            || self.wire_skew.is_some()
             || self.jitter.is_some()
             || !self.pulses.is_empty()
             || self.power_up.is_some()
@@ -10804,6 +10813,19 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
                 .skewed(&netlist, factor)
                 .map_err(|e| anyhow::anyhow!("--skew: {e}: rebuild"))?;
             &skewed
+        }
+        None => delays,
+    };
+    let wire_skewed;
+    let delays = match args.timed.wire_skew {
+        Some(factor) if !(factor.is_finite() && factor > 0.0) => {
+            anyhow::bail!("--wire-skew {factor}: give a factor above 0, such as 1.5")
+        }
+        Some(factor) => {
+            wire_skewed = delays
+                .wire_skewed(&netlist, factor)
+                .map_err(|e| anyhow::anyhow!("--wire-skew: {e}: rebuild"))?;
+            &wire_skewed
         }
         None => delays,
     };
