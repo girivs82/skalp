@@ -2543,7 +2543,28 @@ pub fn extend_matched_delay(netlist: &mut GateNetlist, md: &MatchedDelay, count:
         .rsplit_once('_')
         .map_or(last_path.as_str(), |(b, _)| b)
         .to_string();
-    let first = md.chain.len();
+    // Numbered on from the highest stage of this delay there is: after a
+    // delay was shortened and lengthened again its stages' numbers have
+    // gaps, and a number from the chain's length could name a second cell
+    // or net like one still there (place and route tells them apart by
+    // name)
+    let stage_number = |path: &str| {
+        path.strip_prefix(base.as_str())
+            .and_then(|rest| rest.strip_prefix('_'))
+            .and_then(|n| n.parse::<usize>().ok())
+    };
+    let net_number = |name: &str| {
+        name.strip_prefix(base.as_str())
+            .and_then(|rest| rest.strip_prefix("_n"))
+            .and_then(|n| n.parse::<usize>().ok())
+    };
+    let first = netlist
+        .cells
+        .iter()
+        .filter_map(|c| stage_number(&c.path))
+        .chain(netlist.nets.iter().filter_map(|n| net_number(&n.name)))
+        .max()
+        .map_or(md.chain.len(), |n| (n + 1).max(md.chain.len()));
     for k in 0..count {
         let out = netlist.add_net(GateNet::new(
             GateNetId(0),
@@ -4003,6 +4024,47 @@ mod tests {
         assert_eq!(shorten_matched_delay(&mut netlist, &go, 10), 10);
         assert_eq!(go_stages(&netlist).len(), 6);
         assert!(covers(&netlist));
+    }
+
+    /// Lengthening a delay twice from one look at it (as sizing does when
+    /// two of its checks ask for more) names every new stage afresh: place
+    /// and route tells cells apart by path
+    #[test]
+    fn lengthened_stages_never_share_a_path() {
+        let mut netlist = block_with_step_latch();
+        guard_step_requests(&mut netlist);
+        let go = find_matched_delays(&netlist)
+            .into_iter()
+            .find(|m| fed_by_step(&netlist, m))
+            .unwrap();
+        extend_matched_delay(&mut netlist, &go, 3);
+        extend_matched_delay(&mut netlist, &go, 3);
+        let go = find_matched_delays(&netlist)
+            .into_iter()
+            .find(|m| fed_by_step(&netlist, m))
+            .unwrap();
+        shorten_matched_delay(&mut netlist, &go, 2);
+        let go = find_matched_delays(&netlist)
+            .into_iter()
+            .find(|m| fed_by_step(&netlist, m))
+            .unwrap();
+        extend_matched_delay(&mut netlist, &go, 4);
+        let mut paths = HashSet::new();
+        for cell in &netlist.cells {
+            assert!(
+                paths.insert(cell.path.as_str()),
+                "two cells named {}",
+                cell.path
+            );
+        }
+        let mut names = HashSet::new();
+        for net in &netlist.nets {
+            assert!(
+                names.insert(net.name.as_str()),
+                "two nets named {}",
+                net.name
+            );
+        }
     }
 
     /// The guard holds the step request low until `go` has cleared, which
