@@ -1736,6 +1736,37 @@ pub fn place_and_route_nexus_real_from(
             ))
         }
     }
+    // A late-arrival detector's canary is sized at one corner, not across
+    // them (see `skalp_lir::ncl_detect`): at the calibrated corner where
+    // the database has it, else at each of the fast and slow ones
+    let canary = skalp_lir::ncl_bundle::CANARY;
+    if corners
+        .iter()
+        .any(|(_, checks)| checks.iter().any(|c| c.times == canary))
+    {
+        if let Some(calibration) = &calibration {
+            if !corners.iter().any(|(name, _)| *name == "calibrated") {
+                let mut checks = crate::timing::sta::check_bundles_calibrated(
+                    &timing_model,
+                    netlist,
+                    calibration,
+                    &[&slow_delays, &fast_delays],
+                )?;
+                checks.retain(|c| c.times == canary);
+                corners.push(("calibrated", checks));
+            }
+        }
+        let at_one: &[&str] = if calibration.is_some() {
+            &["calibrated"]
+        } else {
+            &["slow", "fast"]
+        };
+        for (name, checks) in corners.iter_mut() {
+            if !at_one.contains(name) {
+                checks.retain(|c| c.times != canary);
+            }
+        }
+    }
     stages.mark("matched delay checks");
     timing.bundles = crate::timing::sta::summarize_bundles(&corners);
     for b in &timing.bundles {

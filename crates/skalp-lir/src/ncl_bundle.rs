@@ -91,6 +91,18 @@ const MEASURE_HOLD_MARGIN_PERCENT: i64 = 100;
 /// reported against the clear delay
 pub const MEASURE_HOLD: &str = "measure hold";
 
+/// `times` of the check that a block's canary (see `ncl_detect`) rises no
+/// earlier than everything its `done` waits for, at one corner: the
+/// calibrated one where the database has it, else each of the fast and
+/// slow ones (place and route keeps only those)
+pub const CANARY: &str = "canary";
+/// `times` of the check that a block's compare tree (see `ncl_detect`)
+/// has settled from the canary registers before the fast delay ends
+pub const DETECTOR: &str = "detector";
+/// `times` of the check that a block's error register reaches its governor
+/// before the next `go` (at least the `go` delay after `done`)
+pub const DETECTOR_SETTLE: &str = "detector settle";
+
 /// Path, under a block's prefix, of the cell that holds the step latch's
 /// request low while a stage of the block's `go` delay is still high (see
 /// [`guard_step_requests`]); the OR cells that gather the stages are
@@ -954,13 +966,22 @@ impl<'a> Arrivals<'a> {
             delay_sources: matched.iter().map(|m| m.source).collect(),
             // Rails hold their value through each `go` and change only
             // after it: no check but the measured nets' own times them
+            // (and so do late-arrival detectors' error registers: they
+            // hold the step before's verdict, read on the next `go`)
             cut: netlist
                 .cells
                 .iter()
                 .filter(|c| c.source_op.as_deref() == Some(MEASURE_ENCODE_OP))
                 .flat_map(|c| c.outputs.iter().copied())
+                .chain(crate::ncl_detect::error_outputs(netlist))
                 .collect(),
         }
+    }
+
+    /// Leave `nets` untimed as well (see [`Arrivals::cut`])
+    fn also_cutting(mut self, nets: impl IntoIterator<Item = GateNetId>) -> Self {
+        self.cut.extend(nets);
+        self
     }
 
     /// Leave exactly `nets` untimed (see [`Arrivals::cut`])
@@ -1131,9 +1152,16 @@ impl<'a> Arrivals<'a> {
                         // (`done`, `go`) only end the step, and lead back
                         // round the step loop
                         let step_control = cell.source_op.as_deref() == Some(STEP_CONTROL_OP);
+                        // A late-arrival detector's latch takes its net
+                        // when the canary rises, and its set gate fires
+                        // when `done` does: those controls time them (the
+                        // error latches after them are not timed)
+                        let detector = crate::ncl_detect::is_detector(cell);
                         let mut best: Option<i64> = None;
                         for (i, &input) in cell.inputs.iter().enumerate() {
-                            if ((!timing_cell || step_control) && self.controls.contains(&input))
+                            if ((!timing_cell || step_control)
+                                && !detector
+                                && self.controls.contains(&input))
                                 || (guard && i != 0)
                             {
                                 continue;
@@ -1200,11 +1228,11 @@ pub fn check_matched_delays(netlist: &GateNetlist, delays: &dyn BundleDelays) ->
         // Registers of the block clocked by this control
         let mut reg_data: Option<i64> = None;
         let mut reg_clock: Option<i64> = None;
-        for cell in netlist
-            .cells
-            .iter()
-            .filter(|c| c.clock == Some(md.control) && c.path.starts_with(&md.prefix))
-        {
+        for cell in netlist.cells.iter().filter(|c| {
+            c.clock == Some(md.control)
+                && c.path.starts_with(&md.prefix)
+                && !crate::ncl_detect::is_detector(c)
+        }) {
             let clk = control_at + delays.clock_wire_ps(netlist, md.control, cell);
             reg_clock = Some(reg_clock.map_or(clk, |c: i64| c.min(clk)));
             for (i, &input) in cell.inputs.iter().enumerate() {
@@ -1240,6 +1268,8 @@ pub fn check_matched_delays(netlist: &GateNetlist, delays: &dyn BundleDelays) ->
             PULSE_END_PATH,
             crate::ncl_measure::MEASURE_EN_PATH,
             crate::ncl_measure::MEASURE_CLEAR_PATH,
+            crate::ncl_detect::CANARY_PATH,
+            crate::ncl_detect::FAST_PATH,
         ]
         .iter()
         .any(|p| and_cell.path.contains(p));
@@ -1287,7 +1317,9 @@ pub fn check_matched_delays(netlist: &GateNetlist, delays: &dyn BundleDelays) ->
         let mut worst: Option<(&Cell, GateNetId)> = None;
         let mut endpoints = 0usize;
         for cell in netlist.cells.iter().filter(|c| {
-            c.path.starts_with(&md.prefix) && c.clock.is_some_and(|k| controls.contains(&k))
+            c.path.starts_with(&md.prefix)
+                && c.clock.is_some_and(|k| controls.contains(&k))
+                && !crate::ncl_detect::is_detector(c)
         }) {
             endpoints += 1;
             for (i, &input) in cell.inputs.iter().enumerate() {
@@ -1390,6 +1422,9 @@ pub fn check_matched_delays(netlist: &GateNetlist, delays: &dyn BundleDelays) ->
         if !rails.is_empty() {
             checks.extend(check_measure_tail(netlist, delays, &matched, md, &rails));
         }
+        if self_timed_done {
+            checks.extend(check_detectors(netlist, delays, &matched, md, &mut full));
+        }
     }
     checks.extend(check_measure_encodes(netlist, delays, &matched));
     checks.extend(check_latch_blocks(netlist, delays, &latch_blocks));
@@ -1404,6 +1439,165 @@ pub fn check_matched_delays(netlist: &GateNetlist, delays: &dyn BundleDelays) ->
     checks.extend(check_arbiters(netlist, delays, &matched));
     checks.extend(check_releases(netlist, delays, &matched));
     checks.extend(check_grant_settles(netlist, delays, &matched));
+    checks
+}
+
+/// The checks of a block's late-arrival detectors (see `ncl_detect`), for
+/// its `done` delay `md`: "canary" (the canary rises after the watched nets
+/// have settled, at the corner `delays` gives), "detector" (the compare
+/// tree from the canary latches, and the logic from the watched nets to
+/// what `done` waits for, settle by the fast `done`) and "detector settle"
+/// (the error latches reach the governor within the `go` delay)
+fn check_detectors(
+    netlist: &GateNetlist,
+    delays: &dyn BundleDelays,
+    matched: &[MatchedDelay],
+    md: &MatchedDelay,
+    full: &mut Arrivals,
+) -> Vec<BundleCheck> {
+    use crate::ncl_detect::{
+        canary_nets, endpoints, is_detector, set_gate, CANARY_PATH, DONE_FAST_PIN, FAST_PATH,
+    };
+    /// Input of the set gate that the fast delay drives, and the one the
+    /// compare tree drives
+    const SET_FAST_PIN: usize = 0;
+    const SET_LATE_PIN: usize = 1;
+    let mut checks = Vec::new();
+    let Some(set) = set_gate(netlist, &md.prefix) else {
+        return checks;
+    };
+    let of_block = |path: &str| {
+        matched.iter().find(|m| {
+            m.prefix == md.prefix
+                && netlist.cells[m.and_cell.0 as usize]
+                    .path
+                    .ends_with(&format!("{path}.mdly0_and"))
+        })
+    };
+    let (Some(canary), Some(fast), Some(go)) = (
+        of_block(CANARY_PATH),
+        of_block(FAST_PATH),
+        of_block("ncl_bundle.go"),
+    ) else {
+        return checks;
+    };
+    let check =
+        |m: &MatchedDelay, times: &'static str, data_ps: i64, control_ps: i64| BundleCheck {
+            prefix: md.prefix.clone(),
+            delay_path: netlist.cells[m.and_cell.0 as usize].path.clone(),
+            times,
+            data_ps,
+            control_ps,
+            chain_len: m.chain.len(),
+            sender: None,
+            unmeasured_settle: false,
+        };
+    // The canary rises after every watched net has settled (the rest of
+    // what `done` waits for follows from them: "detector" below)
+    let watched = canary_nets(netlist, &md.prefix);
+    let latest = watched.iter().filter_map(|&w| full.at(w)).max();
+    if let (Some(data_ps), Some(control_ps)) = (latest, full.at(canary.control)) {
+        checks.push(check(canary, CANARY, data_ps, control_ps));
+    }
+    // The compare tree from the canary latches only (the nets it compares
+    // them with have settled by the canary: "canary" above) has settled
+    // when the fast `done` reaches the set gate
+    let done_cell = &netlist.cells[md.and_cell.0 as usize];
+    let late = set.inputs[SET_LATE_PIN];
+    let canary_at = full.at(canary.control);
+    let mut from_canaries = Arrivals::new(netlist, delays, &md.prefix, true)
+        .also_cutting(watched.iter().copied())
+        .with_sources(canary_at.map(|t| (canary.control, t)).into_iter().collect());
+    let fast_at_set = full
+        .at(fast.control)
+        .map(|t| t + delays.wire_ps(netlist, fast.control, set, SET_FAST_PIN));
+    if let (Some(t), Some(control_ps)) = (from_canaries.at(late), fast_at_set) {
+        let data_ps = t + delays.wire_ps(netlist, late, set, SET_LATE_PIN);
+        checks.push(check(fast, DETECTOR, data_ps, control_ps));
+    }
+    // What `done` waits for, from the watched nets as the canary rises
+    // (the logic that mixes them with the block's inputs), by the fast
+    // `done`
+    if let (Some(t0), Some(fast_at)) = (canary_at, full.at(fast.control)) {
+        let control_ps = fast_at
+            + delays.wire_ps(netlist, fast.control, done_cell, DONE_FAST_PIN)
+            + delays
+                .arc_ps(done_cell, DONE_FAST_PIN, 0)
+                .unwrap_or_default();
+        let mut from_watched = Arrivals::new(netlist, delays, &md.prefix, true)
+            .with_sources(watched.iter().map(|&w| (w, t0)).collect());
+        let mut data: Option<i64> = None;
+        let ends = endpoints(netlist, &md.prefix);
+        let ends: HashSet<GateNetId> = ends.into_iter().collect();
+        for cell in netlist
+            .cells
+            .iter()
+            .filter(|c| c.path.starts_with(&md.prefix) && c.clock.is_some() && !is_detector(c))
+        {
+            for (i, &input) in cell.inputs.iter().enumerate() {
+                if !ends.contains(&input) {
+                    continue;
+                }
+                if let Some(t) = from_watched.at(input) {
+                    let t = t + delays.wire_ps(netlist, input, cell, i) + delays.setup_ps(cell, i);
+                    data = data.max(Some(t));
+                }
+            }
+        }
+        for &e in &ends {
+            data = data.max(from_watched.at(e));
+        }
+        if let Some(data_ps) = data {
+            checks.push(check(fast, DETECTOR, data_ps, control_ps));
+        }
+    }
+    // From the fast delay through the set gate and the error latches to the
+    // governor's registers, which take it on the next `go`: the fast delay
+    // rises before `go` falls (or not at all), and the next `go` comes at
+    // least the `go` delay after that
+    fn longest(
+        netlist: &GateNetlist,
+        delays: &dyn BundleDelays,
+        go: GateNetId,
+        net: GateNetId,
+        seen: &mut HashSet<GateNetId>,
+    ) -> Option<i64> {
+        if !seen.insert(net) {
+            return None;
+        }
+        let mut worst = None;
+        for &(c, pin) in &netlist.nets[net.0 as usize].fanout {
+            let cell = &netlist.cells[c.0 as usize];
+            if !is_detector(cell) {
+                continue;
+            }
+            let wire = delays.wire_ps(netlist, net, cell, pin);
+            let t = if cell.clock == Some(go) {
+                Some(wire + delays.setup_ps(cell, pin))
+            } else if cell.clock.is_none() {
+                let arc = delays.arc_ps(cell, pin, 0).unwrap_or_default();
+                cell.outputs
+                    .first()
+                    .and_then(|&o| longest(netlist, delays, go, o, seen))
+                    .map(|rest| wire + arc + rest)
+            } else {
+                None
+            };
+            worst = worst.max(t);
+        }
+        seen.remove(&net);
+        worst
+    }
+    let data = set.outputs.first().and_then(|&o| {
+        longest(netlist, delays, go.control, o, &mut HashSet::new())
+            .map(|rest| rest + delays.arc_ps(set, SET_FAST_PIN, 0).unwrap_or_default())
+    });
+    let go_delay = Arrivals::new(netlist, delays, &md.prefix, true)
+        .with_sources(HashMap::from([(go.source, 0)]))
+        .at(go.control);
+    if let (Some(data_ps), Some(control_ps)) = (data, go_delay) {
+        checks.push(check(go, DETECTOR_SETTLE, data_ps, control_ps));
+    }
     checks
 }
 
@@ -1631,7 +1825,10 @@ pub const PULSE_RETURN: &str = "pulse return";
 /// Checks that a longer matched delay does not fix (holds and races): they
 /// are reported, and [`size_matched_delays`] leaves them alone
 pub fn is_report_only(times: &str) -> bool {
-    times == REGISTER_HOLD || times == LATCH_RACE || times == PULSE_RETURN
+    times == REGISTER_HOLD
+        || times == LATCH_RACE
+        || times == PULSE_RETURN
+        || times == DETECTOR_SETTLE
 }
 
 /// The timing of blocks whose state is held in latches (see
@@ -2645,7 +2842,7 @@ fn fed_by_step(netlist: &GateNetlist, md: &MatchedDelay) -> bool {
 /// `ready` signal, with the input pin and net (see `LirOp::NclStepControl`):
 /// the single-LUT latch `st_latch` (ready on pin 2), or the `st_start` gate
 /// of the gate-built latch (ready on pin 0)
-fn step_control_ready<'a>(
+pub(crate) fn step_control_ready<'a>(
     netlist: &'a GateNetlist,
     prefix: &str,
 ) -> Option<(&'a Cell, usize, GateNetId)> {
@@ -2667,7 +2864,7 @@ fn step_control_ready<'a>(
 
 /// Whether `net` is driven inside the block and read outside it (or is a
 /// design output)
-fn is_block_output(netlist: &GateNetlist, net: &GateNet, prefix: &str) -> bool {
+pub(crate) fn is_block_output(netlist: &GateNetlist, net: &GateNet, prefix: &str) -> bool {
     let Some(driver) = net.driver else {
         return false;
     };
