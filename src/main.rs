@@ -313,7 +313,9 @@ enum Commands {
         /// async blocks on a family with fast and slow corners:
         /// `across-corners` (the default) times the paths a matched delay
         /// covers at one corner and the delay at the other, which holds on
-        /// any part the corners bound; `calibrated` times each corner and
+        /// any part the corners bound, and also times the device database's
+        /// delay calibration against silicon where it has one (a part can
+        /// lie outside the corners); `calibrated` times each corner and
         /// the device database's delay calibration against silicon, which
         /// gives shorter delays but holds only on parts like the one it was
         /// measured on

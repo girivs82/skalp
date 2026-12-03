@@ -44,7 +44,9 @@ pub struct PnrConfig {
 pub enum BundleTiming {
     /// Safe on any part the corners bound: each check with the paths a
     /// matched delay covers at one corner and the delay itself at the other
-    /// (see [`crate::timing::sta::check_bundles_across_corners`])
+    /// (see [`crate::timing::sta::check_bundles_across_corners`]), and also
+    /// at the calibrated corner where the device database has a calibration
+    /// against silicon, which can show a part the corners do not bound
     #[default]
     AcrossCorners,
     /// Tightened for parts like the one the device database's delay
@@ -1689,35 +1691,19 @@ pub fn place_and_route_nexus_real_from(
     // both corners: the chain and the paths it covers scale differently,
     // and on silicon each kind of delay sits at its own point between the
     // corners, so by default the paths are timed at one corner and the
-    // matched delays at the other. With a calibration against silicon the
-    // checks can instead be tightened to the parts it was measured on.
+    // matched delays at the other, and at the calibrated corner where the
+    // database has one (silicon can lie outside the corners). With
+    // `BundleTiming::Calibrated` the checks are instead tightened to the
+    // parts the calibration was measured on.
     let mut corners = vec![("slow", slow_checks), ("fast", fast_checks)];
-    match (config.bundle_timing, &calibration) {
-        (BundleTiming::Calibrated, Some(calibration)) => corners.push((
-            "calibrated",
-            crate::timing::sta::check_bundles_calibrated(
-                &timing_model,
-                netlist,
-                calibration,
-                &[&slow_delays, &fast_delays],
-            )?,
-        )),
-        (BundleTiming::Calibrated, None) => {
-            return Err(PlaceRouteError::TimingFailed(format!(
-                "matched delays to be checked at the calibrated corner, but the {} database \
-                 has no delay calibration (timing/silicon_delays.json)",
-                variant.prjoxide_family()
-            )))
-        }
-        (BundleTiming::AcrossCorners, _) => {
-            corners.extend(crate::timing::sta::check_bundles_across_corners(
-                &timing_model,
-                netlist,
-                &slow_delays,
-                &fast_delays,
-            ))
-        }
-    }
+    corners.extend(crate::timing::sta::check_bundles_beyond_corners(
+        config.bundle_timing,
+        &timing_model,
+        netlist,
+        calibration.as_ref(),
+        &slow_delays,
+        &fast_delays,
+    )?);
     stages.mark("matched delay checks");
     timing.bundles = crate::timing::sta::summarize_bundles(&corners);
     for b in &timing.bundles {
