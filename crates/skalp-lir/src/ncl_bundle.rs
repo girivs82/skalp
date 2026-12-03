@@ -1025,9 +1025,16 @@ impl<'a> Arrivals<'a> {
                             && cell.inputs.iter().all(|i| self.controls.contains(i)));
                         let latest =
                             !self.early || cell.source_op.as_deref() == Some(MATCHED_DELAY_OP);
+                        // A step guard passes its request on; its other
+                        // inputs, the `go` delay's stages, only hold the
+                        // request back until the delay has cleared, before
+                        // the step it times begins (and they lead back
+                        // round the step loop)
+                        let guard = cell.path.ends_with(STEP_GUARD_PATH);
                         let mut best: Option<i64> = None;
                         for (i, &input) in cell.inputs.iter().enumerate() {
-                            if !timing_cell && self.controls.contains(&input) {
+                            if (!timing_cell && self.controls.contains(&input)) || (guard && i != 0)
+                            {
                                 continue;
                             }
                             let Some(arc) = self.delays.arc_ps(cell, i, output) else {
@@ -3947,6 +3954,30 @@ mod tests {
         assert_eq!(shorten_matched_delay(&mut netlist, &go, 10), 10);
         assert_eq!(go_stages(&netlist).len(), 6);
         assert!(covers(&netlist));
+    }
+
+    /// The guard holds the step request low until `go` has cleared, which
+    /// is no part of the wait between the request rising and `go`: the step
+    /// decision is timed as without it
+    #[test]
+    fn the_step_guard_leaves_the_step_decision_wait_as_it_was() {
+        let wait = |netlist: &GateNetlist| {
+            check_matched_delays(netlist, &UnitDelays)
+                .into_iter()
+                .find(|c| c.times == "step decision")
+                .expect("a step decision check")
+                .control_ps
+        };
+        let mut netlist = block_with_step_latch();
+        let go = find_matched_delays(&netlist)
+            .into_iter()
+            .find(|m| fed_by_step(&netlist, m))
+            .unwrap();
+        extend_matched_delay(&mut netlist, &go, 7);
+        let before = wait(&netlist);
+        assert_eq!(before, 900);
+        guard_step_requests(&mut netlist);
+        assert_eq!(wait(&netlist), before);
     }
 
     /// The step control and `go` delay of a self-timed block `prefix`
