@@ -856,7 +856,19 @@ struct Arrivals<'a> {
     /// are not timed — the previous state, stable since the last edge)
     through_registers: bool,
     memo: HashMap<GateNetId, Option<i64>>,
-    visiting: HashSet<GateNetId>,
+    /// The nets being timed, outermost first, each with the frame number
+    /// it was entered with, and each net's place on that stack
+    stack: Vec<(GateNetId, u64)>,
+    visiting: HashMap<GateNetId, usize>,
+    /// Frames entered so far (numbers each one)
+    frames: u64,
+    /// The outermost place on the stack that a loop met while timing the
+    /// current net leads back to (`usize::MAX`: none)
+    low: usize,
+    /// Arrivals found while a loop back to a net still being timed was cut:
+    /// valid only for as long as that net (`.1`, its place and frame) is
+    /// still on the stack, since they leave out the paths through it
+    provisional: HashMap<GateNetId, (Option<i64>, usize, u64)>,
     /// The input net that set each combinational arrival
     from: HashMap<GateNetId, GateNetId>,
     /// Nets where propagation met a combinational loop and stopped
@@ -903,7 +915,11 @@ impl<'a> Arrivals<'a> {
             prefix,
             through_registers,
             memo: HashMap::new(),
-            visiting: HashSet::new(),
+            stack: Vec::new(),
+            visiting: HashMap::new(),
+            frames: 0,
+            low: usize::MAX,
+            provisional: HashMap::new(),
             from: HashMap::new(),
             loop_cuts: 0,
             sources: None,
@@ -950,11 +966,24 @@ impl<'a> Arrivals<'a> {
         if let Some(&a) = self.memo.get(&net) {
             return a;
         }
+        if let Some(&(a, at, frame)) = self.provisional.get(&net) {
+            if self.stack.get(at).is_some_and(|&(_, f)| f == frame) {
+                self.low = self.low.min(at);
+                return a;
+            }
+            self.provisional.remove(&net);
+        }
         if let Some(&t) = self.sources.as_ref().and_then(|s| s.get(&net)) {
             // A timed source, inside the block or not
             return Some(t);
         }
-        if !self.visiting.insert(net) {
+        if let Some(&at) = self.visiting.get(&net) {
+            // Only for this walk: a net timed while this loop is cut leaves
+            // out the paths through `net`, and is timed again once `net`
+            // is (a self-timed block's `ready`, reached from its own `go`
+            // through the step latch, is otherwise remembered without the
+            // registers `go` clocks, which is the path that matters)
+            self.low = self.low.min(at);
             // A loop (state-holding gate): the path through it is not a
             // data path. A self-timed block's own step loop (through its
             // step control and matched delays) is expected: not counted.
@@ -976,6 +1005,11 @@ impl<'a> Arrivals<'a> {
             }
             return None;
         }
+        self.frames += 1;
+        let place = self.stack.len();
+        self.stack.push((net, self.frames));
+        self.visiting.insert(net, place);
+        let outer_low = std::mem::replace(&mut self.low, usize::MAX);
         let netlist = self.netlist;
         let result =
             match netlist.nets.get(net.0 as usize).and_then(|n| n.driver) {
@@ -1031,9 +1065,15 @@ impl<'a> Arrivals<'a> {
                         // the step it times begins (and they lead back
                         // round the step loop)
                         let guard = cell.path.ends_with(STEP_GUARD_PATH);
+                        // A step control rises from its request and
+                        // `ready`; the block's own controls it reads
+                        // (`done`, `go`) only end the step, and lead back
+                        // round the step loop
+                        let step_control = cell.source_op.as_deref() == Some(STEP_CONTROL_OP);
                         let mut best: Option<i64> = None;
                         for (i, &input) in cell.inputs.iter().enumerate() {
-                            if (!timing_cell && self.controls.contains(&input)) || (guard && i != 0)
+                            if ((!timing_cell || step_control) && self.controls.contains(&input))
+                                || (guard && i != 0)
                             {
                                 continue;
                             }
@@ -1058,7 +1098,16 @@ impl<'a> Arrivals<'a> {
                 }
             };
         self.visiting.remove(&net);
-        self.memo.insert(net, result);
+        self.stack.pop();
+        if self.low < place {
+            // Leaves out a path through a net still being timed
+            let at = self.low;
+            self.provisional.insert(net, (result, at, self.stack[at].1));
+            self.low = outer_low.min(at);
+        } else {
+            self.memo.insert(net, result);
+            self.low = outer_low;
+        }
         result
     }
 }
@@ -2494,7 +2543,28 @@ pub fn extend_matched_delay(netlist: &mut GateNetlist, md: &MatchedDelay, count:
         .rsplit_once('_')
         .map_or(last_path.as_str(), |(b, _)| b)
         .to_string();
-    let first = md.chain.len();
+    // Numbered on from the highest stage of this delay there is: after a
+    // delay was shortened and lengthened again its stages' numbers have
+    // gaps, and a number from the chain's length could name a second cell
+    // or net like one still there (place and route tells them apart by
+    // name)
+    let stage_number = |path: &str| {
+        path.strip_prefix(base.as_str())
+            .and_then(|rest| rest.strip_prefix('_'))
+            .and_then(|n| n.parse::<usize>().ok())
+    };
+    let net_number = |name: &str| {
+        name.strip_prefix(base.as_str())
+            .and_then(|rest| rest.strip_prefix("_n"))
+            .and_then(|n| n.parse::<usize>().ok())
+    };
+    let first = netlist
+        .cells
+        .iter()
+        .filter_map(|c| stage_number(&c.path))
+        .chain(netlist.nets.iter().filter_map(|n| net_number(&n.name)))
+        .max()
+        .map_or(md.chain.len(), |n| (n + 1).max(md.chain.len()));
     for k in 0..count {
         let out = netlist.add_net(GateNet::new(
             GateNetId(0),
@@ -3956,6 +4026,47 @@ mod tests {
         assert!(covers(&netlist));
     }
 
+    /// Lengthening a delay twice from one look at it (as sizing does when
+    /// two of its checks ask for more) names every new stage afresh: place
+    /// and route tells cells apart by path
+    #[test]
+    fn lengthened_stages_never_share_a_path() {
+        let mut netlist = block_with_step_latch();
+        guard_step_requests(&mut netlist);
+        let go = find_matched_delays(&netlist)
+            .into_iter()
+            .find(|m| fed_by_step(&netlist, m))
+            .unwrap();
+        extend_matched_delay(&mut netlist, &go, 3);
+        extend_matched_delay(&mut netlist, &go, 3);
+        let go = find_matched_delays(&netlist)
+            .into_iter()
+            .find(|m| fed_by_step(&netlist, m))
+            .unwrap();
+        shorten_matched_delay(&mut netlist, &go, 2);
+        let go = find_matched_delays(&netlist)
+            .into_iter()
+            .find(|m| fed_by_step(&netlist, m))
+            .unwrap();
+        extend_matched_delay(&mut netlist, &go, 4);
+        let mut paths = HashSet::new();
+        for cell in &netlist.cells {
+            assert!(
+                paths.insert(cell.path.as_str()),
+                "two cells named {}",
+                cell.path
+            );
+        }
+        let mut names = HashSet::new();
+        for net in &netlist.nets {
+            assert!(
+                names.insert(net.name.as_str()),
+                "two nets named {}",
+                net.name
+            );
+        }
+    }
+
     /// The guard holds the step request low until `go` has cleared, which
     /// is no part of the wait between the request rising and `go`: the step
     /// decision is timed as without it
@@ -3978,6 +4089,74 @@ mod tests {
         assert_eq!(before, 900);
         guard_step_requests(&mut netlist);
         assert_eq!(wait(&netlist), before);
+    }
+
+    /// `ready` of a self-timed block is computed from the state its `go`
+    /// clocks, and the step latch takes it again as soon as `done` ends the
+    /// step: it is timed through those registers, from `go`. (The walk
+    /// from `done` meets `ready` while `go` is still being timed, through
+    /// the step latch; what it finds there leaves the registers out and
+    /// must not be what the "next state" check is given.)
+    #[test]
+    fn ready_from_the_new_state_is_timed_from_go() {
+        let mut netlist = GateNetlist::new("top".into(), "test".into());
+        let req = netlist.add_input("req".into());
+        let step = netlist.add_net(GateNet::new(GateNetId(0), "top.u.__ncl_step_req".into()));
+        let go = netlist.add_net(GateNet::new(GateNetId(0), "top.u.__ncl_go".into()));
+        let done = netlist.add_net(GateNet::new(GateNetId(0), "top.u.__ncl_done".into()));
+        let ready = netlist.add_net(GateNet::new(GateNetId(0), "top.u.__ncl_ready".into()));
+        let st = netlist.add_net(GateNet::new(GateNetId(0), "top.u.st".into()));
+        let st_d = netlist.add_net(GateNet::new(GateNetId(0), "top.u.st_d".into()));
+        comb(&mut netlist, "top.u.next", vec![st], st_d, false);
+        register(&mut netlist, "top.u.st_reg", st_d, st, go);
+        // ready: three gates from the state
+        let mut at = st;
+        for k in 0..3 {
+            let out = if k == 2 {
+                ready
+            } else {
+                netlist.add_net(GateNet::new(GateNetId(0), format!("top.u.r{k}")))
+            };
+            comb(
+                &mut netlist,
+                &format!("top.u.ready{k}"),
+                vec![at],
+                out,
+                false,
+            );
+            at = out;
+        }
+        let mut latch = Cell::new_comb(
+            CellId(0),
+            "LUT4".into(),
+            "test".into(),
+            0.0,
+            "top.u.ncl_bundle.step.st_latch".into(),
+            vec![req, done, ready, step],
+            vec![step],
+        );
+        latch.source_op = Some(STEP_CONTROL_OP.to_string());
+        latch.lut_init = Some(crate::gate_netlist::STEP_LATCH_INIT);
+        netlist.add_cell(latch);
+        matched_delay(&mut netlist, "go", step, go);
+        matched_delay(&mut netlist, "done", go, done);
+        netlist.rebuild_net_connectivity();
+
+        let go_at = Arrivals::new(&netlist, &UnitDelays, "top.u.", true)
+            .at(go)
+            .expect("`go` is timed");
+        let checks = check_matched_delays(&netlist, &UnitDelays);
+        let next = checks
+            .iter()
+            .find(|c| c.times == "next state")
+            .expect("a next state check");
+        // the register launches 100 ps after `go`, then three gates
+        assert_eq!(go_at, 300);
+        assert!(
+            next.data_ps == go_at + 100 + 3 * 100,
+            "ready timed at {} ps, `go` at {go_at} ps",
+            next.data_ps
+        );
     }
 
     /// The step control and `go` delay of a self-timed block `prefix`

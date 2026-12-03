@@ -806,7 +806,7 @@ impl KeptClocks {
         &self,
         id: GateNetId,
         ends: &PlacedEnds,
-        cells: &crate::collections::HashMap<&str, skalp_lir::gate_netlist::CellId>,
+        cells: &crate::collections::HashMap<&str, Option<skalp_lir::gate_netlist::CellId>>,
     ) -> Option<crate::clock_routing::KeptClockNet> {
         let (route, inputs) = self.nets.get(ends)?;
         let mut route = route.clone();
@@ -815,7 +815,7 @@ impl KeptClocks {
         }
         let dedicated_inputs = inputs
             .iter()
-            .map(|(path, pin)| Some((*cells.get(path.as_str())?, *pin)))
+            .map(|(path, pin)| Some(((*cells.get(path.as_str())?)?, *pin)))
             .collect::<Option<_>>()?;
         Some(crate::clock_routing::KeptClockNet {
             route,
@@ -824,22 +824,34 @@ impl KeptClocks {
     }
 }
 
-/// A net by its ends: the driver's (path, output pin) and each load's
-/// (path, input pin), sorted. A route connects the same BELs again only
-/// when every one of these kept its place.
+/// A net by its ends: the driver's (path, output pin, BEL) and each load's
+/// (path, input pin, BEL), sorted. A route is kept only for a net whose
+/// ends are all where they were: the BELs are part of the key, so two cells
+/// that share a path (which nothing forbids) never take each other's route.
 #[cfg(feature = "nexus-bitstream")]
-type NetEnds = ((String, usize), Vec<(String, usize)>);
+type NetEnds = (
+    (String, usize, crate::placer::PlacementLoc),
+    Vec<(String, usize, crate::placer::PlacementLoc)>,
+);
 
 #[cfg(feature = "nexus-bitstream")]
-fn net_ends(netlist: &GateNetlist, net: &skalp_lir::gate_netlist::GateNet) -> Option<NetEnds> {
-    let driver = netlist.get_cell(net.driver?)?;
-    let mut loads: Vec<(String, usize)> = net
+fn net_ends(
+    netlist: &GateNetlist,
+    placement: &crate::placer::PlacementResult,
+    net: &skalp_lir::gate_netlist::GateNet,
+) -> Option<NetEnds> {
+    let end = |id: skalp_lir::gate_netlist::CellId, pin: usize| {
+        let cell = netlist.get_cell(id)?;
+        Some((cell.path.clone(), pin, *placement.get(id)?))
+    };
+    let driver = end(net.driver?, net.driver_pin.unwrap_or(0))?;
+    let mut loads: Vec<(String, usize, crate::placer::PlacementLoc)> = net
         .fanout
         .iter()
-        .map(|&(c, pin)| netlist.get_cell(c).map(|c| (c.path.clone(), pin)))
+        .map(|&(c, pin)| end(c, pin))
         .collect::<Option<_>>()?;
-    loads.sort_unstable();
-    Some(((driver.path.clone(), net.driver_pin.unwrap_or(0)), loads))
+    loads.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    Some((driver, loads))
 }
 
 /// Wall time of each stage of a run, logged at its end
@@ -1445,12 +1457,18 @@ pub fn place_and_route_nexus_real_from(
     let kept_clocks = previous.as_ref().and_then(|p| p.clocks.as_ref());
     let clock_routes = match kept_clocks {
         Some(kept_clocks) => {
-            let cells: crate::collections::HashMap<&str, skalp_lir::gate_netlist::CellId> =
-                routable
-                    .cells
-                    .iter()
-                    .map(|c| (c.path.as_str(), c.id))
-                    .collect();
+            // By path; a path two cells share names neither (a net reaching
+            // one is routed again)
+            let mut cells: crate::collections::HashMap<
+                &str,
+                Option<skalp_lir::gate_netlist::CellId>,
+            > = Default::default();
+            for c in &routable.cells {
+                cells
+                    .entry(c.path.as_str())
+                    .and_modify(|id| *id = None)
+                    .or_insert(Some(c.id));
+            }
             let kept = |id: GateNetId| kept_clocks.get(id, clock_nets.get(&id)?, &cells);
             let count = clock_nets
                 .iter()
@@ -1511,7 +1529,7 @@ pub fn place_and_route_nexus_real_from(
                 .iter()
                 .filter(|net| net.driver.is_some() && !net.fanout.is_empty())
                 .filter_map(|net| {
-                    let ends = net_ends(&routable, net)?;
+                    let ends = net_ends(&routable, &placement, net)?;
                     let route = previous.routes.get(&ends)?;
                     let clear = route
                         .wires
@@ -1573,7 +1591,7 @@ pub fn place_and_route_nexus_real_from(
         .filter(|(_, route)| route.unrouted_sinks == 0)
         .filter_map(|(id, route)| {
             let net = routable.nets.get(id.0 as usize)?;
-            Some((net_ends(&routable, net)?, route.clone()))
+            Some((net_ends(&routable, &placement, net)?, route.clone()))
         })
         .collect();
     for clock_route in clock_routes.routes {
