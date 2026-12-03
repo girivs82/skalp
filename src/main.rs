@@ -1087,7 +1087,7 @@ fn main() -> Result<()> {
             }
             if timed.any() {
                 anyhow::bail!(
-                    "--corner, --derate, --power-up and --metastability are for timed simulation of a \
+                    "--corner, --derate, --skew, --jitter, --power-up and --metastability are for timed simulation of a \
                      place-and-route build directory"
                 );
             }
@@ -10030,6 +10030,20 @@ struct TimedOptions {
     /// die runs slower under load (1.02: 2% slower, from supply droop)
     #[arg(long)]
     derate: Option<f64>,
+    /// Slow the data and speed up the async timing by this factor: every
+    /// delay multiplied by it except those of the bundled-data blocks'
+    /// matched delays and step control, which are divided by it (1.2: data
+    /// 20% slower, the matched delays 1/1.2 as long). The largest factor a
+    /// design still runs at measures how far its matched delays may drift
+    /// from the paths they cover; examples/async_sensitivity sweeps it.
+    #[arg(long)]
+    skew: Option<f64>,
+    /// Scale each cell's delays (and the wires into it) by a factor of its
+    /// own, drawn from 1-SPREAD to 1+SPREAD: local variation no corner
+    /// captures. SEED picks the draw (one die per seed; default 1), as
+    /// SPREAD[:SEED], such as 0.1:3. Applied after --derate and --skew.
+    #[arg(long, value_name = "SPREAD[:SEED]")]
+    jitter: Option<String>,
     /// What nets hold at power-up, before cells drive them: zero (the
     /// default), one, x (unknown), or random[:SEED] (a different pick per
     /// net). A loop of gates keeps its power-up value until its inputs
@@ -10068,6 +10082,8 @@ impl TimedOptions {
     fn any(&self) -> bool {
         self.corner.is_some()
             || self.derate.is_some()
+            || self.skew.is_some()
+            || self.jitter.is_some()
             || self.power_up.is_some()
             || self.metastability.is_some()
             || self.violations.is_some()
@@ -10623,6 +10639,41 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
         Some(factor) => {
             derated = delays.derated(factor);
             &derated
+        }
+        None => delays,
+    };
+    let skewed;
+    let delays = match args.timed.skew {
+        Some(factor) if !(factor.is_finite() && factor > 0.0) => {
+            anyhow::bail!("--skew {factor}: give a factor above 0, such as 1.2")
+        }
+        Some(factor) => {
+            skewed = delays
+                .skewed(&netlist, factor)
+                .map_err(|e| anyhow::anyhow!("--skew: {e}: rebuild"))?;
+            &skewed
+        }
+        None => delays,
+    };
+    let jittered;
+    let delays = match args.timed.jitter.as_deref() {
+        Some(text) => {
+            let (spread, seed) = match text.split_once(':') {
+                Some((spread, seed)) => (
+                    spread,
+                    seed.parse::<u64>()
+                        .with_context(|| format!("--jitter {text}: '{seed}' is not a seed"))?,
+                ),
+                None => (text, 1),
+            };
+            let spread: f64 = spread
+                .parse()
+                .with_context(|| format!("--jitter {text}: '{spread}' is not a number"))?;
+            if !(0.0..1.0).contains(&spread) {
+                anyhow::bail!("--jitter {text}: give a spread from 0 to below 1, such as 0.1");
+            }
+            jittered = delays.jittered(spread, seed);
+            &jittered
         }
         None => delays,
     };
