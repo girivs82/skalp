@@ -161,6 +161,23 @@ impl Analysis {
         result
     }
 
+    /// Whether `sig`'s cone reaches a state register at all (and is not a
+    /// constant)
+    fn reads_some_state(&self, sig: LirSignalId, seen: &mut HashSet<LirSignalId>) -> bool {
+        if !seen.insert(sig) {
+            return false;
+        }
+        match self.driver.get(sig.0 as usize).copied().flatten() {
+            None => false,
+            Some(node) if self.is_state(node) => true,
+            Some(node) => self.nodes[node]
+                .1
+                .clone()
+                .into_iter()
+                .any(|i| self.reads_some_state(i, seen)),
+        }
+    }
+
     /// Walk `ready`'s cone from `sig`: the largest pieces that read only
     /// state go to `frontier`, the nodes passed on the way to `cone`
     fn walk(
@@ -180,7 +197,10 @@ impl Analysis {
             return;
         }
         if self.reads_only_state(sig) {
-            frontier.push(sig);
+            // a constant piece needs no register
+            if self.reads_some_state(sig, &mut HashSet::new()) {
+                frontier.push(sig);
+            }
             return;
         }
         if !copyable(&self.nodes[node].0) {
@@ -576,6 +596,30 @@ mod tests {
         assert_eq!(added, 1);
         assert_ne!(new_ready, ready);
         assert_eq!(lir.signals[new_ready.0 as usize].initial, Some(0));
+    }
+
+    #[test]
+    fn a_constant_piece_gets_no_register() {
+        let mut lir = Lir::new("b".into());
+        let go = lir.add_input("__ncl_go".into(), 1);
+        let ok = lir.add_input("ok".into(), 1);
+        let one = lir.add_signal("one".into(), 1);
+        lir.add_node(
+            LirOp::Constant { width: 1, value: 1 },
+            vec![],
+            one,
+            "one".into(),
+        );
+        let never = lir.add_signal("never".into(), 1);
+        lir.add_node(LirOp::Not { width: 1 }, vec![one], never, "never".into());
+        let ready = lir.add_signal("__ncl_ready".into(), 1);
+        lir.add_node(
+            LirOp::Or { width: 1 },
+            vec![never, ok],
+            ready,
+            "ready".into(),
+        );
+        assert_eq!(register_wants(&mut lir, ready, go), (ready, 0));
     }
 
     #[test]
