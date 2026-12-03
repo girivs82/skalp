@@ -1366,7 +1366,7 @@ pub fn summarize_bundles(
 
 /// Cells of the bundled-data async blocks of a netlist (found from their
 /// matched delays)
-fn async_block_cells(netlist: &skalp_lir::gate_netlist::GateNetlist) -> HashSet<CellId> {
+pub(crate) fn async_block_cells(netlist: &skalp_lir::gate_netlist::GateNetlist) -> HashSet<CellId> {
     let prefixes: Vec<String> = skalp_lir::ncl_bundle::find_matched_delays(netlist)
         .into_iter()
         .map(|m| m.prefix)

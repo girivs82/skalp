@@ -83,7 +83,35 @@ fn analyse(
     model: &DelayModel,
     wire_delay: &impl Fn(CellId, CellId, usize) -> f64,
 ) -> Analysis {
-    analyse_ending(netlist, model, wire_delay, None, None)
+    analyse_ending(netlist, model, wire_delay, None, None, None)
+}
+
+/// [`analyse`] once per timing domain of `netlist`: its clocked logic, and
+/// its bundled-data async blocks if it has any. An async block's paths run
+/// from latch to latch through its matched delays and are as long as the
+/// block's step, several clock periods: timed together with the clocked
+/// logic, they would set the worst path, and every clocked path, however
+/// short of its clock period, would look barely critical next to them.
+/// Each domain's paths are measured against its own worst path instead.
+fn analyse_domains(
+    netlist: &GateNetlist,
+    model: &DelayModel,
+    wire_delay: &impl Fn(CellId, CellId, usize) -> f64,
+) -> Vec<Analysis> {
+    let async_cells = crate::timing::sta::async_block_cells(netlist);
+    if async_cells.is_empty() {
+        return vec![analyse(netlist, model, wire_delay)];
+    }
+    let clocked = |cell: &Cell| !async_cells.contains(&cell.id);
+    let in_async = |cell: &Cell| async_cells.contains(&cell.id);
+    [
+        &clocked as &dyn Fn(&Cell) -> bool,
+        &in_async as &dyn Fn(&Cell) -> bool,
+    ]
+    .into_iter()
+    .map(|ends| analyse_ending(netlist, model, wire_delay, None, None, Some(ends)))
+    .filter(|a| a.worst > 0.0)
+    .collect()
 }
 
 /// [`analyse`], with each path end (a register or pad input) required by
@@ -97,7 +125,10 @@ fn analyse_ending(
     wire_delay: &impl Fn(CellId, CellId, usize) -> f64,
     end_required: Option<&dyn Fn(&Cell) -> f64>,
     launch_edge: Option<bool>,
+    ends: Option<&dyn Fn(&Cell) -> bool>,
 ) -> Analysis {
+    // Path ends: register and pad inputs, of the cells `ends` takes
+    let path_end = |cell: &Cell| path_end(cell) && ends.is_none_or(|f| f(cell));
     let nets = &netlist.nets;
     let cell_index: HashMap<CellId, usize> =
         HashMap::from_iter(netlist.cells.iter().enumerate().map(|(i, c)| (c.id, i)));
@@ -295,7 +326,14 @@ pub fn estimate_slacks(
                 };
                 1000.0 / mhz(cell) - clocks.uncertainty_ns - half
             };
-            let a = analyse_ending(netlist, model, &wire, Some(&end_required), launch_edge);
+            let a = analyse_ending(
+                netlist,
+                model,
+                &wire,
+                Some(&end_required),
+                launch_edge,
+                None,
+            );
             EdgeTiming {
                 arrival: a.arrival,
                 input_required: a.input_required,
@@ -313,21 +351,16 @@ pub fn net_criticalities(
     model: &DelayModel,
     position: impl Fn(CellId) -> Option<(f64, f64)>,
 ) -> Vec<f64> {
-    let a = analyse(netlist, model, &by_position(model, position));
-    if a.worst <= 0.0 {
-        return vec![0.0; netlist.nets.len()];
-    }
-    a.arrival
-        .iter()
-        .zip(&a.required)
-        .map(|(&arrival, &required)| {
+    let mut critical = vec![0.0; netlist.nets.len()];
+    for a in analyse_domains(netlist, model, &by_position(model, position)) {
+        for (c, (&arrival, &required)) in critical.iter_mut().zip(a.arrival.iter().zip(&a.required))
+        {
             if required.is_finite() {
-                (1.0 - (required - arrival) / a.worst).clamp(0.0, 1.0)
-            } else {
-                0.0
+                *c = f64::max(*c, (1.0 - (required - arrival) / a.worst).clamp(0.0, 1.0));
             }
-        })
-        .collect()
+        }
+    }
+    critical
 }
 
 /// Criticality of each connection of each net in `netlist` (by net index,
@@ -345,7 +378,7 @@ pub fn connection_criticalities(
     model: &DelayModel,
     wire: impl Fn(CellId, CellId, usize) -> f64,
 ) -> Vec<Vec<f64>> {
-    let a = analyse(netlist, model, &wire);
+    let domains = analyse_domains(netlist, model, &wire);
     let cell_index: HashMap<CellId, usize> =
         HashMap::from_iter(netlist.cells.iter().enumerate().map(|(i, c)| (c.id, i)));
     netlist
@@ -359,13 +392,15 @@ pub fn connection_criticalities(
                     let Some(&i) = cell_index.get(&sink) else {
                         return 0.0;
                     };
-                    let required = a.input_required[i];
-                    if a.worst <= 0.0 || !required.is_finite() {
-                        return 0.0;
-                    }
                     let wire = net.driver.map_or(0.0, |d| wire(d, sink, pin));
-                    let slack = required - (a.arrival[n] + wire);
-                    (1.0 - slack / a.worst).clamp(0.0, 1.0)
+                    domains
+                        .iter()
+                        .filter(|a| a.input_required[i].is_finite())
+                        .map(|a| {
+                            let slack = a.input_required[i] - (a.arrival[n] + wire);
+                            (1.0 - slack / a.worst).clamp(0.0, 1.0)
+                        })
+                        .fold(0.0, f64::max)
                 })
                 .collect()
         })
@@ -472,5 +507,82 @@ mod tests {
                 "{net} vs {most}"
             );
         }
+    }
+
+    /// The clocked chain beside a self-timed block whose latch-to-latch
+    /// path (eight LUTs, its matched delay of one buffer and an AND) is far
+    /// longer: the clocked chain's long path is as critical as the block's,
+    /// each against its own domain's worst path, not barely critical next
+    /// to the block's
+    #[test]
+    fn clocked_paths_are_measured_apart_from_async_blocks() {
+        let mut n = chain();
+        let net = |n: &mut GateNetlist, name: &str| {
+            n.add_net(GateNet::new(GateNetId(0), name.to_string()))
+        };
+        let req = net(&mut n, "req");
+        let go = net(&mut n, "top.u.__ncl_go");
+        let chained = net(&mut n, "top.u.go_d0");
+        for (path, inputs, output) in [
+            ("top.u.ncl_bundle.go_0", vec![req], chained),
+            ("top.u.ncl_bundle.go_and", vec![req, chained], go),
+        ] {
+            let mut cell = Cell::new_comb(
+                CellId(0),
+                "OXIDE_COMB".to_string(),
+                "nexus".to_string(),
+                0.0,
+                path.to_string(),
+                inputs,
+                vec![output],
+            );
+            cell.source_op = Some(skalp_lir::gate_netlist::MATCHED_DELAY_OP.to_string());
+            n.add_cell(cell);
+        }
+        // The block's latch feeds itself through eight LUTs
+        let q = net(&mut n, "top.u.q");
+        let mut d = q;
+        for k in 0..8 {
+            let next = net(&mut n, &format!("top.u.n{k}"));
+            n.add_cell(Cell::new_comb(
+                CellId(0),
+                "OXIDE_COMB".to_string(),
+                "nexus".to_string(),
+                0.0,
+                format!("top.u.l{k}"),
+                vec![d],
+                vec![next],
+            ));
+            d = next;
+        }
+        let mut latch = Cell::new_comb(
+            CellId(0),
+            "OXIDE_FF".to_string(),
+            "nexus".to_string(),
+            0.0,
+            "top.u.state".to_string(),
+            vec![d],
+            vec![q],
+        );
+        latch.clock = Some(go);
+        n.add_cell(latch);
+        n.rebuild_net_connectivity();
+        assert!(!crate::timing::sta::async_block_cells(&n).is_empty());
+
+        let positions: HashMap<CellId, (f64, f64)> = HashMap::from_iter(
+            n.cells
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.id, ((i % 4) as f64, 0.0))),
+        );
+        let crit = net_criticalities(&n, &DelayModel::nexus(), |id| positions.get(&id).copied());
+        let by_name = |name: &str| crit[n.nets.iter().position(|x| x.name == name).unwrap()];
+        assert!(by_name("y") > 0.99, "clocked long path {}", by_name("y"));
+        assert!(
+            by_name("top.u.n7") > 0.99,
+            "async long path {}",
+            by_name("top.u.n7")
+        );
+        assert!(by_name("qc") < 0.01, "qc ends nowhere");
     }
 }
