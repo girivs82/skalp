@@ -1077,11 +1077,7 @@ struct AcrossCornerDelays<'a> {
 
 impl AcrossCornerDelays<'_> {
     fn of(&self, cell: &Cell) -> &skalp_lir::timed_sim::DelayAnnotation {
-        let control = matches!(
-            cell.source_op.as_deref(),
-            Some(skalp_lir::gate_netlist::MATCHED_DELAY_OP)
-                | Some(skalp_lir::gate_netlist::STEP_CONTROL_OP)
-        );
+        let control = skalp_lir::delay_calibration::is_bundle_timing_cell(cell);
         if control == self.control_slow {
             self.slow
         } else {
