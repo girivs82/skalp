@@ -11,6 +11,7 @@ pub mod ast;
 pub mod boards;
 pub mod const_eval;
 pub mod constraints;
+pub mod debug_scan;
 pub mod diagnostic_render;
 pub mod formatter;
 pub mod generics;

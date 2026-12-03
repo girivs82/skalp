@@ -1,0 +1,67 @@
+// A chain of self-timed blocks that jams: Src sends 0, 1, 2, ... to Mid,
+// which passes each value on to Sink; Sink takes 5 values and then never
+// receives again. The debug scan (`skalp synth --debug-scan`) must show Src
+// and Mid stuck with their outputs full.
+//
+// The top's UART lines (pins A1 receive, A2 transmit) carry the scan reader;
+// the design drives its transmit line idle itself, so the reader shares it.
+
+async entity ScanSrc {
+    out o: stream<bit[8]>
+}
+
+impl ScanSrc {
+    signal count: bit[8] = 0
+    on() {
+        o.send(count)
+        count = count + 1
+    }
+}
+
+async entity ScanMid {
+    in i: stream<bit[8]>
+    out o: stream<bit[8]>
+}
+
+impl ScanMid {
+    on() {
+        let v: bit[8] = i.recv()
+        o.send(v + 1)
+    }
+}
+
+async entity ScanSink {
+    in i: stream<bit[8]>
+    out received: bit[8]
+}
+
+impl ScanSink {
+    signal n: bit[8] = 0
+    on() {
+        if n != 5 {
+            let v: bit[8] = i.recv()
+            n = n + 1
+        }
+    }
+    received = n
+}
+
+entity ScanPipe {
+    in clk: clock
+    in run: bit
+    in rx: bit @ { pin: "A1", io_standard: "LVCMOS33" }
+    out tx: bit @ { pin: "A2", io_standard: "LVCMOS33" }
+    out received: bit[8]
+}
+
+impl ScanPipe {
+    signal req: bit = 0
+    inst src = ScanSrc { ncl_req: req }
+    inst mid = ScanMid { i: src.o, ncl_req: req }
+    inst snk = ScanSink { i: mid.o, ncl_req: req }
+    on(clk.rise) {
+        req = run
+    }
+    tx = 1
+    received = snk.received
+}

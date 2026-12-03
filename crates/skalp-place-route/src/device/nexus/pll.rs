@@ -802,13 +802,15 @@ mod device_tests {
             .filter(|s| s.kind == ddr::SiteKind::Eclksync && s.bank == Some(4))
             .collect();
         assert_eq!(syncs.len(), 4, "{syncs:?}");
-        let clkop: Vec<(&str, Vec<&str>)> = syncs
+        // (by name: the sites come in the order of their tiles)
+        let mut clkop: Vec<(&str, Vec<&str>)> = syncs
             .iter()
             .map(|sync| {
                 let (x, y, wire) = &sync.pins["ECLKIN"];
                 (sync.name.as_str(), reaching("CLKOP", *x, *y, wire))
             })
             .collect();
+        clkop.sort_unstable();
         assert_eq!(
             clkop,
             [

@@ -294,6 +294,13 @@ enum Commands {
         #[arg(long)]
         debug: bool,
 
+        /// Add a debug scan of the async blocks: each one's step count and the
+        /// state of each of its channels, read over the board's UART by
+        /// `skalp scan` (on the design's clock, so also while every block is
+        /// stuck)
+        #[arg(long)]
+        debug_scan: bool,
+
         /// For measuring a device family's settle time on a board only: size
         /// every arbiter and step-decision wait to this length (such as
         /// 1.5ns) instead of from the family's figure, so a test design can
@@ -301,6 +308,18 @@ enum Commands {
         /// not safe to use
         #[arg(long, value_name = "TIME")]
         settle_wait: Option<String>,
+
+        /// How place and route checks the matched delays of bundled-data
+        /// async blocks on a family with fast and slow corners:
+        /// `across-corners` (the default) times the paths a matched delay
+        /// covers at one corner and the delay at the other, which holds on
+        /// any part the corners bound; `calibrated` times each corner and
+        /// the device database's delay calibration against silicon, which
+        /// gives shorter delays but holds only on parts like the one it was
+        /// measured on
+        #[arg(long, value_name = "MODE", default_value = "across-corners",
+              value_parser = ["across-corners", "calibrated"])]
+        bundle_timing: String,
 
         /// Placement constraint file: `set_region NAME X_MIN Y_MIN X_MAX
         /// Y_MAX` names a rectangle of tiles, and `set_cell_region PATTERN
@@ -352,6 +371,18 @@ enum Commands {
         /// it; `set_io SIGNAL PIN` and `set_frequency NET MHZ` as in a PCF
         #[arg(long, value_name = "FILE")]
         constraints: Option<PathBuf>,
+
+        /// How the matched delays of bundled-data async blocks are checked
+        /// (as `synth --bundle-timing`)
+        #[arg(long, value_name = "MODE", default_value = "across-corners",
+              value_parser = ["across-corners", "calibrated"])]
+        bundle_timing: String,
+
+        /// Nexus: start from the placement an earlier run wrote
+        /// (`placement.json` in its output directory): the cells it names
+        /// keep their places
+        #[arg(long, value_name = "FILE")]
+        from_placement: Option<PathBuf>,
     },
 
     /// Program the FPGA device
@@ -402,6 +433,19 @@ enum Commands {
     },
 
     /// Read a logic analyzer capture from a board running a `synth --debug` build
+    /// Read the debug scan of a board running a `synth --debug-scan` build:
+    /// which async blocks still step, and what the stopped ones wait on
+    Scan {
+        /// Build directory of the `synth --debug-scan` run
+        dir: PathBuf,
+        /// Board to read from
+        #[arg(short, long, default_value = "certuspro-versa")]
+        board: String,
+        /// Time between the two reads, in milliseconds
+        #[arg(long, default_value_t = 200)]
+        interval_ms: u64,
+    },
+
     Debug {
         /// Build directory of the `synth --debug` run
         dir: PathBuf,
@@ -413,7 +457,7 @@ enum Commands {
         timeout: u64,
     },
 
-    /// Print what a board's UART sends to the host
+    /// Print what a board's UART sends to the host, after sending it a file if asked
     Uart {
         /// Board whose UART to read
         #[arg(short, long, default_value = "certuspro-versa")]
@@ -431,6 +475,14 @@ enum Commands {
         /// Also save every byte that came to this file
         #[arg(long, value_name = "FILE")]
         save: Option<PathBuf>,
+        /// Send this file's bytes to the board first (such as a program for a
+        /// loader in the design); what the board sends meanwhile is kept
+        #[arg(long, value_name = "FILE")]
+        send: Option<PathBuf>,
+        /// With --send: wait this long after opening the UART before sending,
+        /// in milliseconds (for a design that needs a while after it starts)
+        #[arg(long, value_name = "MS", default_value_t = 0, requires = "send")]
+        send_after: u64,
     },
 
     /// Format SKALP source files
@@ -960,10 +1012,13 @@ fn main() -> Result<()> {
             emit,
             power_stub,
             debug,
+            debug_scan,
             settle_wait,
             constraints,
             async_state,
+            bundle_timing,
         } => {
+            let bundle_timing = parse_bundle_timing(&bundle_timing);
             let fixed = match async_state.as_str() {
                 "latch" => Some(skalp_lir::AsyncState::MasterSlaveLatch),
                 "pulse" => Some(skalp_lir::AsyncState::PulseLatch),
@@ -987,8 +1042,10 @@ fn main() -> Result<()> {
                     emit.as_deref(),
                     power_stub,
                     debug,
+                    debug_scan,
                     settle_wait.as_deref(),
                     constraints.as_deref(),
+                    bundle_timing,
                     &mut plan,
                 );
                 match result {
@@ -1008,6 +1065,8 @@ fn main() -> Result<()> {
             preset,
             frequency,
             constraints,
+            bundle_timing,
+            from_placement,
         } => {
             run_place_and_route(
                 &netlist,
@@ -1016,6 +1075,8 @@ fn main() -> Result<()> {
                 &preset,
                 frequency,
                 constraints.as_deref(),
+                parse_bundle_timing(&bundle_timing),
+                from_placement.as_deref(),
             )?;
         }
 
@@ -1035,13 +1096,27 @@ fn main() -> Result<()> {
             board,
             timeout,
         } => read_debug_capture(&dir, &board, timeout)?,
+        Commands::Scan {
+            dir,
+            board,
+            interval_ms,
+        } => read_debug_scan(&dir, &board, interval_ms)?,
         Commands::Uart {
             board,
             baud,
             seconds,
             text,
             save,
-        } => read_board_uart(&board, baud, seconds, text, save.as_deref())?,
+            send,
+            send_after,
+        } => read_board_uart(
+            &board,
+            baud,
+            seconds,
+            text,
+            save.as_deref(),
+            send.as_deref().map(|f| (f, send_after)),
+        )?,
         Commands::Program {
             bitstream,
             board,
@@ -4936,8 +5011,10 @@ fn synthesize_design(
     emit: Option<&str>,
     power_stub: bool,
     debug: bool,
+    debug_scan: bool,
     settle_wait: Option<&str>,
     constraints: Option<&std::path::Path>,
+    bundle_timing: skalp_place_route::BundleTiming,
     plan: &mut AsyncStatePlan,
 ) -> Result<()> {
     use skalp_frontend::parse_and_build_compilation_context_for_device;
@@ -4993,6 +5070,16 @@ fn synthesize_design(
     } else {
         context
     };
+    let (context, scan_options) = if debug_scan {
+        if debug {
+            anyhow::bail!("--debug and --debug-scan both use the board's UART; pick one");
+        }
+        let (context, options) =
+            add_debug_scan_reader(source, context, device, family, variant, output_dir)?;
+        (context, Some(options))
+    } else {
+        (context, None)
+    };
     let hir = context.main_hir;
     let module_hirs = context.module_hirs;
 
@@ -5018,10 +5105,29 @@ fn synthesize_design(
     // Lower to MIR with module resolution (trait impls, entity imports)
     let compiler =
         skalp_mir::MirCompiler::new().with_optimization_level(skalp_mir::OptimizationLevel::None);
+    let compiler = match scan_options {
+        Some(options) => compiler.with_debug_scan(options),
+        None => compiler,
+    };
     let mut hir = hir;
     let mut mir = compiler
         .compile_to_mir_with_modules(&hir, &module_hirs)
         .map_err(|e| anyhow::anyhow!("MIR compilation failed: {}", e))?;
+    if let Some(map) = compiler.debug_scan_map() {
+        fs::create_dir_all(output_dir)?;
+        fs::write(
+            output_dir.join(skalp_mir::debug_scan_reader::SCAN_MAP_FILE),
+            serde_json::to_string_pretty(&map)?,
+        )?;
+        if banner {
+            println!(
+                "🔬 Debug scan: {} async blocks, {} bits, read with `skalp scan {}`",
+                map.blocks.len(),
+                map.width,
+                output_dir.display()
+            );
+        }
+    }
 
     // Parse optimization preset
     let preset = match optimize {
@@ -5216,6 +5322,8 @@ fn synthesize_design(
             pnr_preset,
             frequency,
             constraints,
+            bundle_timing,
+            None,
         )?;
     } else if full_flow {
         println!();
@@ -5228,6 +5336,7 @@ fn synthesize_design(
 }
 
 /// Run place and route on an existing gate-level netlist
+#[allow(clippy::too_many_arguments)]
 fn run_place_and_route(
     netlist_path: &PathBuf,
     device: &str,
@@ -5235,6 +5344,8 @@ fn run_place_and_route(
     preset: &str,
     frequency: Option<f64>,
     constraints: Option<&std::path::Path>,
+    bundle_timing: skalp_place_route::BundleTiming,
+    from_placement: Option<&std::path::Path>,
 ) -> Result<()> {
     println!("🔧 Place & Route");
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -5281,6 +5392,8 @@ fn run_place_and_route(
             preset,
             frequency,
             constraints,
+            bundle_timing,
+            from_placement,
         )?;
     } else {
         run_pnr_on_netlist(
@@ -5373,7 +5486,18 @@ fn read_placement_constraints(path: &std::path::Path) -> Result<skalp_place_rout
     Ok(constraints)
 }
 
-/// Place and route a gate-level netlist on a Lattice Nexus device.
+/// The `--bundle-timing` mode (clap has checked it is one of the two)
+fn parse_bundle_timing(mode: &str) -> skalp_place_route::BundleTiming {
+    match mode {
+        "calibrated" => skalp_place_route::BundleTiming::Calibrated,
+        _ => skalp_place_route::BundleTiming::AcrossCorners,
+    }
+}
+
+/// Place and route a gate-level netlist on a Lattice Nexus device. The
+/// placement goes to `placement.json` in `output_dir`; `from_placement`
+/// starts from one written before.
+#[allow(clippy::too_many_arguments)]
 fn run_nexus_pnr_on_netlist(
     gate_netlist: &skalp_lir::gate_netlist::GateNetlist,
     variant: &str,
@@ -5381,6 +5505,8 @@ fn run_nexus_pnr_on_netlist(
     preset: &str,
     frequency: Option<f64>,
     constraints: Option<&std::path::Path>,
+    bundle_timing: skalp_place_route::BundleTiming,
+    from_placement: Option<&std::path::Path>,
 ) -> Result<()> {
     use skalp_place_route::{PnrConfig, TimingConfig};
 
@@ -5404,6 +5530,10 @@ fn run_nexus_pnr_on_netlist(
     if let Some(path) = constraints {
         config.placer.io_constraints = read_placement_constraints(path)?;
     }
+    config.bundle_timing = bundle_timing;
+    fs::create_dir_all(output_dir)?;
+    config.save_placement = Some(output_dir.join("placement.json"));
+    config.load_placement = from_placement.map(std::path::Path::to_path_buf);
 
     println!("Variant: {:?}", nexus);
     println!("Preset: {}", preset);
@@ -5759,7 +5889,7 @@ fn place_and_route_nexus_for_cli(
         variant,
         config,
         &db_root,
-        rerun.as_ref(),
+        rerun.take(),
     )?;
     *rerun = Some(next);
     Ok(result)
@@ -6262,6 +6392,142 @@ fn add_logic_analyzer(
     .context("Failed to build the design with the logic analyzer")
 }
 
+/// Rebuild a design with the debug scan's reader added to its top entity
+/// (see `skalp_mir::debug_scan_reader`); returns the options the MIR
+/// compiler adds the scan with.
+fn add_debug_scan_reader(
+    source: &Path,
+    context: skalp_frontend::CompilationContext,
+    device: &str,
+    family: &str,
+    variant: &str,
+    output_dir: &Path,
+) -> Result<(
+    skalp_frontend::CompilationContext,
+    skalp_mir::DebugScanOptions,
+)> {
+    use skalp_frontend::hir::PinLocation;
+    if family != "nexus" {
+        anyhow::bail!(
+            "--debug-scan needs a board with a known UART; only Nexus boards have one so far"
+        );
+    }
+    let board = skalp_place_route::boards::for_nexus_variant(nexus_variant(variant)?)
+        .ok_or_else(|| anyhow::anyhow!("No known board for {}", variant))?;
+    let (tx_pin, tx_io_standard) = board
+        .debug_uart_tx
+        .ok_or_else(|| anyhow::anyhow!("The {} has no UART to the host", board.name))?;
+    let (rx_pin, rx_io_standard) = board
+        .debug_uart_rx
+        .ok_or_else(|| anyhow::anyhow!("The {} has no UART line from the host", board.name))?;
+
+    let mir = skalp_mir::MirCompiler::new()
+        .with_optimization_level(skalp_mir::OptimizationLevel::None)
+        .compile_to_mir_with_modules(&context.main_hir, &context.module_hirs)
+        .map_err(|e| anyhow::anyhow!("MIR compilation failed: {}", e))?;
+    let top = find_top_level_module(&mir)
+        .ok_or_else(|| anyhow::anyhow!("No top-level module in the design"))?;
+    let clock_pin = top
+        .ports
+        .iter()
+        .find(|p| matches!(p.port_type, skalp_mir::mir::DataType::Clock { .. }))
+        .and_then(|p| p.physical_constraints.as_ref()?.pin_location.as_ref())
+        .and_then(|pin| match pin {
+            PinLocation::Single(pin) => Some(pin.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("The design's clock has no pin assignment"))?;
+    let clock_hz =
+        skalp_place_route::boards::clock_frequency(board, &clock_pin).ok_or_else(|| {
+            anyhow::anyhow!(
+                "The frequency of clock pin {} on the {} is unknown",
+                clock_pin,
+                board.name
+            )
+        })?;
+    let steps_width = skalp_mir::debug_scan_reader::STEPS_WIDTH;
+    let layout = skalp_mir::debug_scan_layout(
+        &context.main_hir,
+        &context.module_hirs,
+        &top.name,
+        steps_width,
+    )
+    .map_err(|e| anyhow::anyhow!("{}", e))?;
+
+    let original = fs::read_to_string(source)?;
+    let link = skalp_mir::debug_scan_reader::ScanLink {
+        tx_pin,
+        tx_io_standard,
+        rx_pin,
+        rx_io_standard,
+        clock_hz,
+        baud: skalp_mir::debug_scan_reader::BAUD,
+    };
+    let reader =
+        skalp_mir::debug_scan_reader::add_scan_reader(&original, top, layout.width, &link)?;
+    fs::create_dir_all(output_dir)?;
+    fs::write(output_dir.join("debug_scan_source.sk"), &reader.source)?;
+    let edited = reader.source;
+    println!(
+        "🔬 Debug scan: {} async blocks, {} bits, read on UART pins {} / {}",
+        layout.blocks.len(),
+        layout.width,
+        tx_pin,
+        rx_pin
+    );
+    let options = skalp_mir::DebugScanOptions {
+        top: top.name.clone(),
+        steps_width,
+        tx_port: reader.tx_port,
+    };
+    let context = skalp_frontend::parse_and_build_compilation_context_from_source_for_device(
+        source,
+        edited,
+        Some(device),
+    )
+    .context("Failed to build the design with the debug scan")?;
+    Ok((context, options))
+}
+
+/// Read the debug scan twice from the board and report which blocks stepped
+fn read_debug_scan(dir: &Path, board: &str, interval_ms: u64) -> Result<()> {
+    use skalp_mir::debug_scan_reader::{decode, parse_scan_line, read_scan_map, report, BAUD};
+    use skalp_place_route::programmer::nexus_jtag::NexusBoard;
+    use skalp_place_route::programmer::uart::BoardUart;
+    use std::time::Duration;
+    let map = read_scan_map(dir)?;
+    let board =
+        NexusBoard::by_name(board).ok_or_else(|| anyhow::anyhow!("Unknown board '{}'", board))?;
+    let (vid, pid, channel) = board.uart;
+    let mut uart =
+        BoardUart::open(vid, pid, channel, BAUD).map_err(|e| anyhow::anyhow!("{}", e))?;
+    let mut read_once = || -> Result<Vec<bool>> {
+        uart.send_break(Duration::from_millis(2))
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let received = uart
+            .read_for(Duration::from_millis(300))
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        parse_scan_line(&received, &map).ok_or_else(|| {
+            anyhow::anyhow!(
+                "No scan line from the board ({} bytes received). Is a --debug-scan build loaded?",
+                received.len()
+            )
+        })
+    };
+    let first = read_once()?;
+    std::thread::sleep(Duration::from_millis(interval_ms));
+    let second = read_once()?;
+    print!(
+        "{}",
+        report(
+            &decode(&first, &map),
+            &decode(&second, &map),
+            map.steps_width
+        )
+    );
+    Ok(())
+}
+
 /// Read a logic analyzer capture from the board and save it as a waveform.
 fn read_debug_capture(dir: &Path, board: &str, timeout: u64) -> Result<()> {
     use skalp_place_route::programmer::nexus_jtag::NexusBoard;
@@ -6348,13 +6614,15 @@ fn read_debug_capture(dir: &Path, board: &str, timeout: u64) -> Result<()> {
     Ok(())
 }
 
-/// Print what a board's UART sends, as hex.
+/// Print what a board's UART sends, as hex or text lines; first send it a
+/// file, `after` milliseconds after opening the UART, where `send` gives one.
 fn read_board_uart(
     board: &str,
     baud: u32,
     seconds: u64,
     text: bool,
     save: Option<&Path>,
+    send: Option<(&Path, u64)>,
 ) -> Result<()> {
     use skalp_place_route::programmer::nexus_jtag::NexusBoard;
     use skalp_place_route::programmer::uart::BoardUart;
@@ -6363,9 +6631,24 @@ fn read_board_uart(
     let (vid, pid, channel) = board.uart;
     let mut uart =
         BoardUart::open(vid, pid, channel, baud).map_err(|e| anyhow::anyhow!("{}", e))?;
-    let data = uart
-        .read_for(std::time::Duration::from_secs(seconds))
-        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    let started = std::time::Instant::now();
+    let mut data = Vec::new();
+    if let Some((path, after)) = send {
+        let bytes = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+        data = uart
+            .read_for(std::time::Duration::from_millis(after))
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        uart.write_all(&bytes)
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        println!(
+            "📤 Sent {} ({} bytes) to the {} UART",
+            path.display(),
+            bytes.len(),
+            board.name
+        );
+    }
+    let rest = std::time::Duration::from_secs(seconds).saturating_sub(started.elapsed());
+    data.extend(uart.read_for(rest).map_err(|e| anyhow::anyhow!("{}", e))?);
     println!(
         "📨 {} bytes in {} s from the {} UART",
         data.len(),

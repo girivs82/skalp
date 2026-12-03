@@ -39,6 +39,26 @@ const PARTIAL_REROUTES: u32 = 2;
 /// Factor by which the present-congestion cost grows each rip-up iteration
 const PRESENT_FACTOR_GROWTH: f64 = 1.3;
 
+/// Most wires one search for a sink may expand when a net is rerouted. A
+/// net whose search runs out keeps its route for that iteration: as the
+/// congestion costs grow, searches in a dense region flooded ever more of
+/// it, and each rip-up iteration took about twice as long as the one before
+const REROUTE_SEARCH_BUDGET: usize = 100_000;
+
+/// Most times a net's budget doubles after its searches run out (to 6.4M
+/// wires)
+const MAX_BUDGET_DOUBLINGS: u32 = 6;
+
+/// Stall check ([`stalled`]): iterations before it applies, the window it
+/// looks at, and the least fall in overuse that counts as progress
+const STALL_MIN_ITERATIONS: usize = 10;
+const STALL_WINDOW: usize = 5;
+const STALL_GAIN: f64 = 0.03;
+/// Routing time before a stall stops it: while passes are cheap (a rerun
+/// that routes a few nets against kept routes, a small design), going on to
+/// the iteration limit costs little and often clears the last shared wires
+const STALL_MIN_SECONDS: f64 = 60.0;
+
 /// A net whose route has more wires than this starts each sink's search
 /// only from the route wires near the sink ([`TreeIndex::seeds_near`]).
 /// Starting from the whole route made a net's routing time grow with the
@@ -271,7 +291,18 @@ pub struct PathFinder<'a, D: Device> {
     timing_weight: f64,
     /// Routes to start from (see [`Self::with_initial_routes`])
     initial: HashMap<GateNetId, Route>,
+    /// A routing graph built earlier, and the wires to avoid in it (see
+    /// [`Self::with_graph`])
+    graph: Option<SharedGraph>,
 }
+
+/// A routing graph built once ([`PathFinder::graph_for`]) for routing a
+/// device more than once, and the wires a routing must avoid in it (those
+/// another router has taken since), indexed by wire
+pub type SharedGraph = (
+    std::sync::Arc<super::graph::RoutingGraph>,
+    Option<std::sync::Arc<Vec<bool>>>,
+);
 
 impl<'a, D: Device + Clone> PathFinder<'a, D> {
     /// Create a new PathFinder router
@@ -288,6 +319,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             present_factor,
             timing_weight: 0.0, // Default: no timing-driven routing
             initial: HashMap::new(),
+            graph: None,
         }
     }
 
@@ -306,6 +338,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             present_factor,
             timing_weight,
             initial: HashMap::new(),
+            graph: None,
         }
     }
 
@@ -316,6 +349,32 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
     pub fn with_initial_routes(mut self, routes: HashMap<GateNetId, Route>) -> Self {
         self.initial = routes;
         self
+    }
+
+    /// Search `graph` ([`Self::graph_for`] of a device with the same wires)
+    /// instead of building the graph again; a device that differs from it
+    /// only by wires taken out gives those as the graph's excluded wires.
+    /// Building the graph of a large device takes tens of seconds, which a
+    /// flow that routes the same device again and again pays each time.
+    pub fn with_graph(mut self, graph: SharedGraph) -> Self {
+        self.graph = Some(graph);
+        self
+    }
+
+    /// [`Self::with_graph`] when there is a graph
+    pub(crate) fn with_graph_if(self, graph: Option<SharedGraph>) -> Self {
+        match graph {
+            Some(graph) => self.with_graph(graph),
+            None => self,
+        }
+    }
+
+    /// The routing graph [`Self::route_nets`] searches on `device`
+    pub fn graph_for(device: &D) -> super::graph::RoutingGraph {
+        super::graph::RoutingGraph::build(
+            device,
+            Some(&crate::timing::DelayModel::for_family(device.family())),
+        )
     }
 
     /// Route every net that has a driver and a sink using PathFinder
@@ -341,10 +400,15 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
     ) -> Result<RoutingResult> {
         let mut result = RoutingResult::new();
         let mut congestion = CongestionTracker::new(self.device.wire_count());
-        let astar = AStarRouter::with_delay_model(
-            self.device,
-            crate::timing::DelayModel::for_family(self.device.family()),
-        );
+        let astar = match &self.graph {
+            Some((graph, excluded)) => {
+                AStarRouter::with_graph(self.device, graph.clone(), excluded.clone())
+            }
+            None => AStarRouter::with_delay_model(
+                self.device,
+                crate::timing::DelayModel::for_family(self.device.family()),
+            ),
+        };
 
         // Build matched-delay lookup from NCL constraints (empty for non-NCL designs)
         let matched_delay_lookup: HashMap<GateNetId, &MatchedDelayGroup> = netlist
@@ -443,6 +507,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
                 net_id,
                 margin: SEARCH_MARGIN,
                 keep: false,
+                budget: None,
             })
             .collect();
         self.route_in_batches(
@@ -463,6 +528,8 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
         let mut congestion_history: Vec<f64> = Vec::new();
         // Times each net has been rerouted
         let mut reroute_counts: HashMap<GateNetId, u32> = HashMap::new();
+        // Times each net's search has run out of budget
+        let mut budget_fails: HashMap<GateNetId, u32> = HashMap::new();
         let base_present_factor = self.present_factor;
         let base_history_factor = self.history_factor;
 
@@ -550,15 +617,33 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
                 break;
             }
 
-            // Stall check, after at least 15 iterations: stop once the best
-            // total overuse of the last 8 iterations is under 2% below the
-            // best before them. The best, not the latest: as the present
-            // factor climbs, overuse wanders up and down while still falling
-            // overall, and comparing two single iterations stopped such runs
-            // at an upswing. (The maximum overuse is no measure of progress:
-            // it sits at 2 while the number of shared wires falls.)
+            // Stall check, after at least STALL_MIN_ITERATIONS: stop once
+            // the best total overuse of the last STALL_WINDOW iterations is
+            // under STALL_GAIN below the best before them. The best, not the
+            // latest: as the present factor climbs, overuse wanders up and
+            // down while still falling overall, and comparing two single
+            // iterations stopped such runs at an upswing. (The maximum
+            // overuse is no measure of progress: it sits at 2 while the
+            // number of shared wires falls.) Each iteration costs more than
+            // the one before, as the congestion costs grow and make every
+            // search wider, so a design too dense to route spent hours here
+            // before this stopped it at 15 iterations.
             congestion_history.push(congestion.total_overuse() as f64);
-            if congestion_history.len() >= 15 && stalled(&congestion_history, 8, 0.02) {
+            if congestion_history.len() >= STALL_MIN_ITERATIONS
+                && t_start.elapsed().as_secs_f64() >= STALL_MIN_SECONDS
+                && stalled(&congestion_history, STALL_WINDOW, STALL_GAIN)
+            {
+                let best = congestion_history
+                    .iter()
+                    .copied()
+                    .fold(f64::INFINITY, f64::min);
+                log::warn!(
+                    "routing stopped after {iteration} iterations ({:.0} s): {} wires still \
+                     shared (best {best}), with no progress in the last {STALL_WINDOW}; the \
+                     placement is too dense to route",
+                    t_start.elapsed().as_secs_f64(),
+                    congestion.total_overuse()
+                );
                 result.iterations = iteration;
                 break;
             }
@@ -609,14 +694,22 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
                     let reroutes = reroute_counts.entry(net_id).or_insert(0);
                     *reroutes += 1;
                     let margin = SEARCH_MARGIN.saturating_mul(1 << (*reroutes).min(16));
+                    // A net whose search ran out of budget gets four times
+                    // the budget the next time (reaching the most within the
+                    // stall check's window), so the last congested nets of a
+                    // design that routes still find their way
+                    let fails = budget_fails.get(&net_id).copied().unwrap_or(0);
                     NetJob {
                         net_id,
                         margin,
                         keep: *reroutes <= PARTIAL_REROUTES,
+                        budget: Some(
+                            REROUTE_SEARCH_BUDGET << (2 * fails).min(MAX_BUDGET_DOUBLINGS),
+                        ),
                     }
                 })
                 .collect();
-            self.route_in_batches(
+            let gave_up = self.route_in_batches(
                 jobs,
                 netlist,
                 placement,
@@ -627,6 +720,9 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
                 (iter_present_factor, iter_history_factor),
                 &mut result,
             )?;
+            for net_id in gave_up {
+                *budget_fails.entry(net_id).or_default() += 1;
+            }
 
             result.iterations = iteration + 1;
         }
@@ -700,8 +796,10 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
         matched_delay_lookup: &HashMap<GateNetId, &MatchedDelayGroup>,
         (present_factor, history_factor): (f64, f64),
         result: &mut RoutingResult,
-    ) -> Result<()> {
+    ) -> Result<Vec<GateNetId>> {
         let total = jobs.len();
+        // Nets whose search ran out of budget: they keep their routes
+        let mut gave_up: Vec<GateNetId> = Vec::new();
         let mut pending: std::collections::VecDeque<NetJob> = jobs.into();
         let mut size = MAX_BATCH;
         let (mut batches, mut deferred) = (0usize, 0usize);
@@ -746,11 +844,13 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
                         matched_delay_lookup.contains_key(&job.net_id),
                         job.margin,
                         result.routes.get(&job.net_id).filter(|_| job.keep),
+                        job.budget,
                     );
                     (route, t_net.elapsed().as_secs_f64())
                 })
                 .collect();
             let mut new = Vec::with_capacity(routes.len());
+            let mut kept = Vec::with_capacity(routes.len());
             for (job, (route, secs)) in batch.iter().zip(routes) {
                 net_time[usize::from(job.keep)] += secs;
                 if secs > 1.0 {
@@ -763,16 +863,38 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
                         job.keep,
                     ));
                 }
-                new.push(route?);
+                match route {
+                    Err(PlaceRouteError::SearchBudgetExhausted(_)) => {
+                        gave_up.push(job.net_id);
+                        kept.push(true);
+                        new.push(Route::new(job.net_id));
+                    }
+                    route => {
+                        kept.push(false);
+                        new.push(route?);
+                    }
+                }
             }
             let shared: Vec<Vec<WireId>> = new.iter().map(Self::shared_wires).collect();
-            let commit = settle_batch(&shared, &old);
+            let mut commit = settle_batch(&shared, &old);
             let mut retry = Vec::new();
-            for ((job, route), ((wires, own), commit)) in batch
+            let mut skip = vec![false; commit.len()];
+            for ((c, s), &k) in commit.iter_mut().zip(skip.iter_mut()).zip(&kept) {
+                if k {
+                    // Keeps its route: neither committed nor retried
+                    *c = false;
+                    *s = true;
+                }
+            }
+            for (((job, route), ((wires, own), commit)), skip) in batch
                 .into_iter()
                 .zip(new)
                 .zip(shared.into_iter().zip(old).zip(commit))
+                .zip(skip)
             {
+                if skip {
+                    continue;
+                }
                 if commit {
                     for &wire in &own {
                         congestion.remove_usage(wire);
@@ -799,9 +921,10 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
         }
         log::debug!(
             "pathfinder: routed {total} nets in {batches} batches in {:.1} s, \
-             {deferred} routes clashed and were redone; searches took {:.1} s whole, \
-             {:.1} s keeping branches",
+             {deferred} routes clashed and were redone, {} searches ran out of \
+             budget; searches took {:.1} s whole, {:.1} s keeping branches",
             t_start.elapsed().as_secs_f64(),
+            gave_up.len(),
             net_time[0],
             net_time[1],
         );
@@ -812,7 +935,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
                 "pathfinder: net {name} ({sinks} sinks, margin {margin}, keep {keep}) took {secs:.1} s"
             );
         }
-        Ok(())
+        Ok(gave_up)
     }
 
     /// The routing wires a route occupies: all but its source and sink wires,
@@ -997,6 +1120,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             false,
             SEARCH_MARGIN,
             None,
+            None,
         )
     }
 
@@ -1019,6 +1143,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
         is_matched: bool,
         margin: u32,
         previous: Option<&Route>,
+        budget: Option<usize>,
     ) -> Result<Route> {
         let net = &netlist.nets[net_id.0 as usize];
         let mut route = Route::new(net_id);
@@ -1169,9 +1294,11 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             // tree wire it branches from (edge timing terms are in 50 ps)
             let start_cost =
                 |w: WireId| timing_weight * arrival.get(&w).copied().unwrap_or(0) as f64 / 50.0;
+            // A search that runs out of budget fails the whole net: it is
+            // not retried without bounds, which would flood the device
             let search = |seeds: &[WireId]| {
-                astar
-                    .find_path_bounded(
+                let budgeted = |bounds| {
+                    astar.find_path_budgeted(
                         seeds,
                         sink_wire,
                         &[],
@@ -1179,25 +1306,34 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
                         timing_weight,
                         start_cost,
                         bounds,
+                        budget,
                     )
-                    .or_else(|e| match bounds {
-                        Some(_) => astar.find_path_bounded(
-                            seeds,
-                            sink_wire,
-                            &[],
-                            wire_cost,
-                            timing_weight,
-                            start_cost,
-                            None,
-                        ),
+                };
+                match budgeted(bounds) {
+                    Err(PlaceRouteError::SearchBudgetExhausted(n)) => {
+                        Err(PlaceRouteError::SearchBudgetExhausted(n))
+                    }
+                    Err(e) => match bounds {
+                        Some(_) => budgeted(None),
                         None => Err(e),
-                    })
+                    },
+                    found => found,
+                }
             };
             let path_result = match &local {
-                Some(seeds) => search(seeds).or_else(|_| search(tree)),
+                Some(seeds) => match search(seeds) {
+                    Err(PlaceRouteError::SearchBudgetExhausted(n)) => {
+                        Err(PlaceRouteError::SearchBudgetExhausted(n))
+                    }
+                    Err(_) => search(tree),
+                    found => found,
+                },
                 None => search(tree),
             }
             .map(|(wires, pips, _)| (wires, pips));
+            if let Err(PlaceRouteError::SearchBudgetExhausted(n)) = path_result {
+                return Err(PlaceRouteError::SearchBudgetExhausted(n));
+            }
 
             // A path searched from part of the tree (or from the source) can
             // run through other wires of the tree; it joins the tree at the
@@ -2023,6 +2159,8 @@ struct NetJob {
     margin: u32,
     /// Keep the uncongested part of the net's current route
     keep: bool,
+    /// Most wires each of its searches may expand (None: no limit)
+    budget: Option<usize>,
 }
 
 /// Which routes of a batch, in order, to record. Each was found against
@@ -2131,14 +2269,26 @@ mod tests {
         let history = [
             400.0, 300.0, 250.0, 182.0, 174.0, 160.0, 157.0, 156.0, 139.0, 150.0, 173.0,
         ];
-        assert!(!stalled(&history, 8, 0.02));
-        // Eight iterations without beating 139 by 2%: stalled
-        let flat = [
-            400.0, 139.0, 150.0, 141.0, 145.0, 139.0, 142.0, 160.0, 140.0, 138.0,
-        ];
-        assert!(stalled(&flat, 8, 0.02));
+        assert!(!stalled(&history, STALL_WINDOW, STALL_GAIN));
+        // Five iterations without beating 139 by 3%: stalled
+        let flat = [400.0, 139.0, 150.0, 141.0, 145.0, 139.0, 138.0];
+        assert!(stalled(&flat, STALL_WINDOW, STALL_GAIN));
         // Too short to judge
-        assert!(!stalled(&[5.0, 5.0], 8, 0.02));
+        assert!(!stalled(&[5.0, 5.0], STALL_WINDOW, STALL_GAIN));
+        // A slow tail still falling 4% an iteration goes on
+        let tail: Vec<f64> = (0..20).map(|i| 400.0 * 0.96f64.powi(i)).collect();
+        assert!(!stalled(&tail, STALL_WINDOW, STALL_GAIN));
+        // A placement too dense to route (a 77k-cell design on a 79.9k-LUT
+        // part): overuse falls for nine iterations, then climbs. Stopped
+        // within five iterations of its best, not hours later
+        let dense = [
+            41445.0, 27927.0, 19063.0, 15832.0, 11233.0, 8217.0, 6568.0, 5554.0, 5211.0, 5233.0,
+            5496.0, 5600.0, 5650.0, 5700.0,
+        ];
+        let stop = (STALL_MIN_ITERATIONS..=dense.len())
+            .find(|&n| stalled(&dense[..n], STALL_WINDOW, STALL_GAIN))
+            .expect("stalls");
+        assert_eq!(stop, 14);
     }
 
     /// A large route's search for a sink starts from the route wires near

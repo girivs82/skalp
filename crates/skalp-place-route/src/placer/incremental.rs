@@ -29,10 +29,11 @@ pub struct PlacedAround {
 impl<D: Device + Clone> Placer<D> {
     /// Place `netlist` keeping the BEL each of its cells had in `previous`
     /// (a placement by cell path), and putting each cell `previous` lacks
-    /// next to the cells it connects to. `None` when that cannot be done:
-    /// a cell is not plain logic (a LUT or flip-flop: hard blocks, carry
-    /// chains and RAM need the full placer), a kept BEL no longer suits its
-    /// cell, or no BEL is free nearby. The caller then places from scratch.
+    /// next to the cells it connects to; a cell whose earlier BEL no longer
+    /// suits it is placed as a new one. `None` when that cannot be done: a
+    /// new cell is not plain logic (a LUT or flip-flop: hard blocks, carry
+    /// chains and RAM need the full placer), or no BEL is free nearby. The
+    /// caller then places from scratch.
     pub fn place_around(
         &self,
         netlist: &GateNetlist,
@@ -57,6 +58,7 @@ impl<D: Device + Clone> Placer<D> {
         let mut placement = PlacementResult::new();
         let mut new_cells = Vec::new();
         let mut seen_paths: HashSet<&str> = HashSet::new();
+        let mut moved = 0usize;
         for cell in &netlist.cells {
             if is_constant_cell(&cell.cell_type) {
                 continue;
@@ -71,11 +73,17 @@ impl<D: Device + Clone> Placer<D> {
                     let set = sets.get(&cell.id).copied();
                     let fits = bel_types_compatible(loc.bel_type, cell_bel_type(cell));
                     if !fits || !sites.retake(loc.tile_x, loc.tile_y, loc.bel_index, set) {
-                        log::info!(
-                            "placer: '{}' cannot keep its BEL; placing from scratch",
+                        // A changed design can give a name to another kind
+                        // of cell (synthesis numbers its gates afresh), or
+                        // to one whose control set no longer suits the
+                        // slice: it is placed as a new cell
+                        log::debug!(
+                            "placer: '{}' cannot keep its BEL; placing it anew",
                             cell.path
                         );
-                        return None;
+                        moved += 1;
+                        new_cells.push(cell.id);
+                        continue;
                     }
                     if loc.bel_type == BelType::Carry {
                         for &lut in carry_luts.get(&loc.bel_index).into_iter().flatten() {
@@ -88,6 +96,9 @@ impl<D: Device + Clone> Placer<D> {
             }
         }
         let kept = placement.placements.len();
+        if moved > 0 {
+            log::info!("placer: {moved} cells could not keep their BELs and are placed anew");
+        }
         // Place the new cells nearest the ones they connect to, those next
         // to placed cells first (a new chain grows out from its placed end)
         let mut pending: Vec<CellId> = new_cells;
@@ -267,15 +278,14 @@ mod tests {
     }
 
     /// A new cell that needs a block the incremental placement does not
-    /// handle (or a kept BEL that no longer suits its cell) sends the caller
-    /// back to the full placer
+    /// handle sends the caller back to the full placer
     #[test]
     fn placing_around_refuses_what_it_cannot_place() {
         let device = Ice40Device::new(Ice40Variant::Hx1k);
         let netlist = chain(4);
         let mut placer = Placer::new(PlacerConfig::default(), device.clone());
         let first = placer.place(&netlist).expect("place");
-        let mut previous = by_path(&netlist, &first);
+        let previous = by_path(&netlist, &first);
 
         let mut with_ram = netlist.clone();
         let out = with_ram.add_net(GateNet::new(GateNetId(0), "r".into()));
@@ -291,11 +301,31 @@ mod tests {
         ));
         with_ram.rebuild_net_connectivity();
         assert!(placer.place_around(&with_ram, &previous).is_none());
+    }
 
-        // Two cells said to have held one BEL
+    /// A cell whose earlier BEL it cannot have again (another cell of the
+    /// earlier placement holds it, as when a changed design numbered its
+    /// gates afresh) is placed as a new cell; the others keep theirs
+    #[test]
+    fn placing_around_places_a_cell_that_lost_its_bel_anew() {
+        let device = Ice40Device::new(Ice40Variant::Hx1k);
+        let netlist = chain(4);
+        let mut placer = Placer::new(PlacerConfig::default(), device.clone());
+        let first = placer.place(&netlist).expect("place");
+        let mut previous = by_path(&netlist, &first);
         let shared = previous["top.c0"];
         previous.insert("top.c1".to_string(), shared);
-        assert!(placer.place_around(&netlist, &previous).is_none());
+
+        let around = placer
+            .place_around(&netlist, &previous)
+            .expect("place around");
+        assert_eq!((around.kept, around.added), (3, 1));
+        let again = by_path(&netlist, &around.placement);
+        assert_eq!(again["top.c0"], shared);
+        assert_ne!(again["top.c1"], shared);
+        for path in ["top.c2", "top.c3"] {
+            assert_eq!(again[path], previous[path], "{path} moved");
+        }
     }
 
     /// A kept carry cell keeps its slot's LUTs: new LUTs go elsewhere

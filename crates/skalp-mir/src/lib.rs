@@ -27,6 +27,7 @@ pub mod undriven;
 pub mod upf;
 
 // Shared utility modules for consistent transformations
+pub mod debug_scan_reader;
 pub mod logic_analyzer;
 pub mod memory_ports;
 pub mod name_registry;
@@ -36,7 +37,7 @@ pub mod type_width;
 
 // Re-export main types
 pub use cdc_analysis::{CdcAnalyzer, CdcSeverity, CdcViolation, CdcViolationType};
-pub use compiler::{MirCompiler, OptimizationLevel};
+pub use compiler::{debug_scan_layout, DebugScanOptions, MirCompiler, OptimizationLevel};
 pub use hir_to_mir::HirToMir;
 pub use mir::{
     Assignment, AssignmentKind, BinaryOp, Block, CaseStatement, ConditionalCase, ContinuousAssign,

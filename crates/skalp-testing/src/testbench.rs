@@ -464,6 +464,37 @@ impl Testbench {
     }
 
     /// Create a behavioral testbench with explicit top module
+    /// A behavioural testbench of `source_path` with the debug scan of its
+    /// async blocks added (the compiler pass of `skalp synth --debug-scan`,
+    /// `skalp_frontend::debug_scan`). The source must already hold the
+    /// signals the pass drives in the top, as `skalp_mir::debug_scan_reader`
+    /// adds them.
+    pub async fn behavioral_with_debug_scan(
+        source_path: &str,
+        options: &skalp_mir::DebugScanOptions,
+    ) -> Result<Self> {
+        let config = UnifiedSimConfig {
+            level: SimLevel::Behavioral,
+            circuit_mode: CircuitMode::Sync,
+            hw_accel: HwAccel::Cpu,
+            max_cycles: 1_000_000,
+            capture_waveforms: false,
+            ..Default::default()
+        };
+        let path = Path::new(source_path);
+        let cache = CompilationCache::new();
+        let sir = Self::compile_to_sir_for_device(
+            path,
+            &cache,
+            None,
+            Some(&options.top),
+            None,
+            None,
+            Some(options),
+        )?;
+        Self::from_sir_behavioral(sir, config).await
+    }
+
     pub async fn behavioral_with_top(source_path: &str, top_module: &str) -> Result<Self> {
         let use_gpu = std::env::var("SKALP_SIM_MODE")
             .map(|v| v.to_lowercase() == "gpu")
@@ -553,6 +584,7 @@ impl Testbench {
             Some(top_module),
             Some(device),
             Some(&substitute),
+            None,
         )?;
         Self::from_sir_behavioral(sir, config).await
     }
@@ -839,7 +871,7 @@ impl Testbench {
         // Compile to SIR (a build for a device is not cached: the key does
         // not cover the device's primitive library)
         let sir = if device.is_some() {
-            Self::compile_to_sir_for_device(path, &cache, None, top_module, device, None)?
+            Self::compile_to_sir_for_device(path, &cache, None, top_module, device, None, None)?
         } else if top_module.is_some() {
             Self::compile_to_sir_with_top(path, &cache, cache_key.as_ref(), top_module)?
         } else if let Some(ref key) = cache_key {
@@ -1128,7 +1160,7 @@ impl Testbench {
         cache_key: Option<&String>,
         explicit_top: Option<&str>,
     ) -> Result<skalp_sir::SirModule> {
-        Self::compile_to_sir_for_device(path, cache, cache_key, explicit_top, None, None)
+        Self::compile_to_sir_for_device(path, cache, cache_key, explicit_top, None, None, None)
     }
 
     fn compile_to_sir_for_device(
@@ -1138,6 +1170,7 @@ impl Testbench {
         explicit_top: Option<&str>,
         device: Option<&str>,
         mir_pass: Option<MirPass<'_>>,
+        debug_scan: Option<&skalp_mir::DebugScanOptions>,
     ) -> Result<skalp_sir::SirModule> {
         let context = match path.extension().and_then(|s| s.to_str()) {
             Some("vhd") | Some("vhdl") => skalp_vhdl::parse_vhdl(path)?,
@@ -1151,7 +1184,10 @@ impl Testbench {
             },
         };
 
-        let compiler = MirCompiler::new();
+        let compiler = match debug_scan {
+            Some(options) => MirCompiler::new().with_debug_scan(options.clone()),
+            None => MirCompiler::new(),
+        };
         let mir = compiler
             .compile_to_mir_with_modules(&context.main_hir, &context.module_hirs)
             .map_err(|e| anyhow::anyhow!("{}", e))?;

@@ -1,0 +1,49 @@
+// A 4-entry queue of 135-bit entries (wider than 128 bits: u32 limb arrays in the compiled
+// behavioural sim), written from either of two branches in one clocked block and read back
+// at its head. The array value after a write in a branch was read with flat indexing although
+// it is stored as rows of limbs.
+entity WideArrayQueue {
+    in clk: clock
+    in push_a: bit
+    in push_b: bit
+    in pop: bit
+    in data: bit[64]
+    out count: bit[3]
+    out head_lo: bit[64]
+    out head_hi: bit[7]
+}
+
+impl WideArrayQueue {
+    signal qd: bit[135][4]
+    signal qh: bit[2] = 0
+    signal qn: bit[3] = 0
+    signal tail: bit[2]
+    tail = qh + qn[1:0]
+    signal head: bit[135]
+    head = qd[qh]
+
+    on(clk.rise) {
+        if pop == 1 && qn != 0 {
+            qh = qh + 1
+            qn = qn - 1
+        }
+        if pop == 0 && push_a == 1 && qn != 4 {
+            qd[tail] = {7'h55, data, data}
+            qn = qn + 1
+        }
+        if pop == 0 && push_a == 0 && push_b == 1 && qn != 4 {
+            // later writes read the element an earlier write produced
+            if data[0] == 0 {
+                qd[tail] = {7'h2A, ~data, data}
+            } else if data[1] == 0 {
+                qd[tail] = {7'h15, data, ~data}
+            } else {
+                qd[tail] = {7'h7F, data, data}
+            }
+            qn = qn + 1
+        }
+    }
+    count = qn
+    head_lo = head[63:0]
+    head_hi = head[134:128]
+}

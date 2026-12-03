@@ -75,15 +75,9 @@ fn blinker_builds_a_bitstream_for_the_real_device() {
     assert!(!hold.paths.is_empty());
 }
 
-/// The registers of an async block are clocked by the block's step signal,
-/// which fabric logic generates rather than a clock pin. Hold between them
-/// is checked on that signal's own routed skew.
-#[test]
-fn async_block_registers_are_hold_checked() {
-    let Some(db) = find_database() else {
-        eprintln!("prjoxide database not found; skipping");
-        return;
-    };
+/// The async block of `nexus_ncl_hold.sk`, synthesized for Nexus with
+/// its matched delays sized from the library
+fn ncl_hold_netlist() -> GateNetlist {
     let path = std::path::PathBuf::from(format!(
         "{}/tests/fixtures/nexus_ncl_hold.sk",
         env!("CARGO_MANIFEST_DIR")
@@ -119,6 +113,19 @@ fn async_block_registers_are_hold_checked() {
         .filter_map(|p| Some((format!("top.{}", p.name), p.physical_constraints.clone()?)))
         .collect();
     skalp_lir::insert_io_buffers(&mut netlist, &library, &constraints);
+    netlist
+}
+
+/// The registers of an async block are clocked by the block's step signal,
+/// which fabric logic generates rather than a clock pin. Hold between them
+/// is checked on that signal's own routed skew.
+#[test]
+fn async_block_registers_are_hold_checked() {
+    let Some(db) = find_database() else {
+        eprintln!("prjoxide database not found; skipping");
+        return;
+    };
+    let netlist = ncl_hold_netlist();
 
     let result = skalp_place_route::pnr::place_and_route_nexus_real(
         &netlist,
@@ -1252,4 +1259,37 @@ fn falling_edge_registers_build_with_the_slice_clock_inverted() {
     );
     let hold = timing.hold.expect("hold is checked");
     assert_eq!(hold.violations, 0, "{:?}", hold.paths.first());
+}
+
+/// Placing and routing a netlist again from the run before keeps every
+/// cell, every clock route and every route, so the bitstream is the same
+/// and the second run skips the searches
+#[test]
+fn a_rerun_of_the_same_netlist_keeps_everything() {
+    let Some(db) = find_database() else {
+        eprintln!("prjoxide database not found; skipping");
+        return;
+    };
+    let netlist = ncl_hold_netlist();
+    let (first, rerun) = skalp_place_route::pnr::place_and_route_nexus_real_from(
+        &netlist,
+        NexusVariant::Lfcpnx100,
+        PnrConfig::default(),
+        &db,
+        None,
+    )
+    .expect("the design should place and route");
+    let (second, _) = skalp_place_route::pnr::place_and_route_nexus_real_from(
+        &netlist,
+        NexusVariant::Lfcpnx100,
+        PnrConfig::default(),
+        &db,
+        Some(rerun),
+    )
+    .expect("the design should place and route again");
+    assert!(second.routing.success);
+    assert_eq!(first.placement.placements, second.placement.placements);
+    assert_eq!(first.bitstream.data, second.bitstream.data);
+    let (a, b) = (first.timing.unwrap(), second.timing.unwrap());
+    assert_eq!(a.design_frequency, b.design_frequency);
 }

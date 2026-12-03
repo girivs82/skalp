@@ -3935,18 +3935,25 @@ impl<'a> SharedCodegen<'a> {
     /// is effectively stored as a 2D array due to element width.
     /// For example, Array(Bits(256), 8) is stored as uint32_t[8][8] in C++.
     fn is_2d_array(&self, signal: &str) -> bool {
-        if let Some(state_elem) = self.module.state_elements.get(signal) {
-            if let Some(SirType::Array(elem_type, _)) = &state_elem.sir_type {
-                // Case 1: Explicit 2D array - Array(Array(...), N)
-                if matches!(elem_type.as_ref(), SirType::Array(_, _)) {
-                    return true;
-                }
-                // Case 2: Array of wide elements - Array(Bits(N), M) where N requires array storage
-                // This is stored as uint32_t[M][K] where K = ceil(N/32)
-                let elem_width = elem_type.width();
-                let (_, elem_array_size) = self.type_mapper.get_type_for_width(elem_width);
-                return elem_array_size.is_some();
+        // A register, or an array value a node produced (such as an ArrayWrite's output,
+        // which later writes in the same block read): both are declared with the same
+        // storage, so both are indexed the same way.
+        let sir_type = self
+            .module
+            .state_elements
+            .get(signal)
+            .and_then(|s| s.sir_type.clone())
+            .or_else(|| self.get_signal_type(signal));
+        if let Some(SirType::Array(elem_type, _)) = sir_type {
+            // Case 1: Explicit 2D array - Array(Array(...), N)
+            if matches!(elem_type.as_ref(), SirType::Array(_, _)) {
+                return true;
             }
+            // Case 2: Array of wide elements - Array(Bits(N), M) where N requires array storage
+            // This is stored as uint32_t[M][K] where K = ceil(N/32)
+            let elem_width = elem_type.width();
+            let (_, elem_array_size) = self.type_mapper.get_type_for_width(elem_width);
+            return elem_array_size.is_some();
         }
         false
     }

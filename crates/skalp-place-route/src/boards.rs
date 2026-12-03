@@ -19,6 +19,9 @@ pub struct BoardPins {
     pub connected: &'static [(&'static str, &'static str)],
     /// Pin and IO standard of the UART line the board routes to the host
     pub debug_uart_tx: Option<(&'static str, &'static str)>,
+    /// Package pin and IO standard of the UART line from the host (the board
+    /// receives on it), for the debug scan's requests
+    pub debug_uart_rx: Option<(&'static str, &'static str)>,
     /// Clock inputs and their frequencies in hertz
     pub clock_pins: &'static [(&'static str, f64)],
 }
@@ -91,6 +94,7 @@ pub const CERTUSPRO_VERSA: BoardPins = BoardPins {
         ),
     ],
     debug_uart_tx: Some(("M9", "LVCMOS33")),
+    debug_uart_rx: Some(("L8", "LVCMOS33")),
     clock_pins: &[("P24", 125_000_000.0)],
 };
 

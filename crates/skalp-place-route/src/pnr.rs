@@ -27,6 +27,31 @@ pub struct PnrConfig {
     /// Technology library for cell delays and buffer sizing.
     /// If None, STA uses hardcoded delay estimates.
     pub tech_library: Option<TechLibrary>,
+    /// How the matched delays of bundled-data async blocks are checked
+    /// against routed delays, on families with more than one corner
+    pub bundle_timing: BundleTiming,
+    /// Nexus: where to write the placement (each cell's place, by path)
+    /// once placing is done, so a later run can start from it
+    pub save_placement: Option<std::path::PathBuf>,
+    /// Nexus: a placement written by `save_placement` to start from: the
+    /// cells it names keep their places and only the rest are placed
+    pub load_placement: Option<std::path::PathBuf>,
+}
+
+/// How place and route checks (and so sizes) the matched delays of
+/// bundled-data async blocks, on a family with fast and slow corners
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BundleTiming {
+    /// Safe on any part the corners bound: each check with the paths a
+    /// matched delay covers at one corner and the delay itself at the other
+    /// (see [`crate::timing::sta::check_bundles_across_corners`])
+    #[default]
+    AcrossCorners,
+    /// Tightened for parts like the one the device database's delay
+    /// calibration was measured on: each corner, and the calibrated delays
+    /// (see [`crate::timing::sta::check_bundles_calibrated`]). Only as safe
+    /// as the calibration is true of the part the design runs on
+    Calibrated,
 }
 
 impl Default for PnrConfig {
@@ -37,6 +62,9 @@ impl Default for PnrConfig {
             bitstream: BitstreamConfig::default(),
             timing: Some(TimingConfig::default()),
             tech_library: None,
+            bundle_timing: BundleTiming::default(),
+            save_placement: None,
+            load_placement: None,
         }
     }
 }
@@ -57,6 +85,9 @@ impl PnrConfig {
             bitstream: BitstreamConfig::default(),
             timing: None,
             tech_library: None,
+            bundle_timing: BundleTiming::default(),
+            save_placement: None,
+            load_placement: None,
         }
     }
 
@@ -80,6 +111,9 @@ impl PnrConfig {
                 ..Default::default()
             }),
             tech_library: None,
+            bundle_timing: BundleTiming::default(),
+            save_placement: None,
+            load_placement: None,
         }
     }
 
@@ -656,27 +690,203 @@ pub fn place_and_route_nexus_real(
 #[derive(Clone)]
 pub struct NexusRerun {
     region: crate::device::nexus::sites::DesignRegion,
-    device: crate::device::nexus::NexusDevice,
+    /// Taken by the next run, so that two copies of the device are never
+    /// held at once
+    device: Option<crate::device::nexus::NexusDevice>,
     cells: crate::collections::HashMap<String, crate::placer::PlacementLoc>,
     routes: crate::collections::HashMap<NetEnds, crate::router::Route>,
+    /// The general router's graph of the device, which takes tens of
+    /// seconds to build on a large one
+    graph: Option<std::sync::Arc<crate::router::RoutingGraph>>,
+    /// The clock routes, kept while no clock net's ends move
+    clocks: Option<KeptClocks>,
 }
 
-/// A net by its ends: the driver's (path, output pin) and each load's
-/// (path, input pin), sorted. A route connects the same BELs again only
-/// when every one of these kept its place.
+/// A net's driver and then each load, by (path, router pin, placement),
+/// the loads sorted
 #[cfg(feature = "nexus-bitstream")]
-type NetEnds = ((String, usize), Vec<(String, usize)>);
+type PlacedEnds = Vec<(String, usize, Option<crate::placer::PlacementLoc>)>;
+
+/// A clock net's route (`None`: left to general routing) and the inputs
+/// other than clock pins it reaches, by path
+#[cfg(feature = "nexus-bitstream")]
+type KeptClockNet = (Option<crate::router::Route>, Vec<(String, usize)>);
+
+/// Each clock net's routing by its placed ends, with the inputs it reaches
+/// by path: a later run routes again only the clock nets whose ends moved
+/// ([`crate::clock_routing::route_clock_nets_keeping`])
+#[cfg(feature = "nexus-bitstream")]
+#[derive(Clone)]
+struct KeptClocks {
+    nets: crate::collections::HashMap<PlacedEnds, KeptClockNet>,
+    /// Clock nets left to general routing
+    general: usize,
+}
 
 #[cfg(feature = "nexus-bitstream")]
-fn net_ends(netlist: &GateNetlist, net: &skalp_lir::gate_netlist::GateNet) -> Option<NetEnds> {
-    let driver = netlist.get_cell(net.driver?)?;
-    let mut loads: Vec<(String, usize)> = net
+impl KeptClocks {
+    /// The nets with a clock pin among their loads, with their placed ends
+    fn clock_nets(
+        netlist: &GateNetlist,
+        placement: &crate::placer::PlacementResult,
+    ) -> crate::collections::HashMap<GateNetId, PlacedEnds> {
+        let end = |cell: skalp_lir::gate_netlist::CellId, pin: usize| {
+            let path = netlist.get_cell(cell).map_or("", |c| c.path.as_str());
+            (path.to_string(), pin, placement.get(cell).copied())
+        };
+        netlist
+            .nets
+            .iter()
+            .filter(|net| {
+                net.fanout
+                    .iter()
+                    .any(|&(_, pin)| crate::device::is_clock_pin(pin))
+            })
+            .map(|net| {
+                let mut loads: PlacedEnds = net.fanout.iter().map(|&(c, p)| end(c, p)).collect();
+                loads.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+                let mut ends: PlacedEnds = net
+                    .driver
+                    .map(|d| end(d, net.driver_pin.unwrap_or(0)))
+                    .into_iter()
+                    .collect();
+                ends.extend(loads);
+                (net.id, ends)
+            })
+            .collect()
+    }
+
+    fn keep(
+        netlist: &GateNetlist,
+        mut nets: crate::collections::HashMap<GateNetId, PlacedEnds>,
+        routing: &crate::clock_routing::ClockRouting,
+    ) -> Self {
+        // The clock net each input on a clock tree reads
+        let net_of: crate::collections::HashMap<
+            (skalp_lir::gate_netlist::CellId, usize),
+            GateNetId,
+        > = nets
+            .keys()
+            .filter_map(|&id| netlist.nets.get(id.0 as usize))
+            .flat_map(|net| net.fanout.iter().map(move |&end| (end, net.id)))
+            .collect();
+        let mut inputs: crate::collections::HashMap<GateNetId, Vec<(String, usize)>> =
+            Default::default();
+        for &(cell, pin) in &routing.dedicated_inputs {
+            let (Some(&net), Some(cell)) = (net_of.get(&(cell, pin)), netlist.get_cell(cell))
+            else {
+                continue;
+            };
+            inputs
+                .entry(net)
+                .or_default()
+                .push((cell.path.clone(), pin));
+        }
+        let mut kept: crate::collections::HashMap<PlacedEnds, KeptClockNet> = Default::default();
+        for route in &routing.routes {
+            if let Some(ends) = nets.remove(&route.net_id) {
+                let inputs = inputs.remove(&route.net_id).unwrap_or_default();
+                kept.insert(ends, (Some(route.clone()), inputs));
+            }
+        }
+        for id in &routing.general {
+            if let Some(ends) = nets.remove(id) {
+                kept.insert(ends, (None, Vec::new()));
+            }
+        }
+        Self {
+            nets: kept,
+            general: routing.general.len(),
+        }
+    }
+
+    /// The kept routing of net `id`, whose placed ends are `ends`, in a
+    /// netlist whose cells by path are `cells`
+    fn get(
+        &self,
+        id: GateNetId,
+        ends: &PlacedEnds,
+        cells: &crate::collections::HashMap<&str, Option<skalp_lir::gate_netlist::CellId>>,
+    ) -> Option<crate::clock_routing::KeptClockNet> {
+        let (route, inputs) = self.nets.get(ends)?;
+        let mut route = route.clone();
+        if let Some(route) = &mut route {
+            route.net_id = id;
+        }
+        let dedicated_inputs = inputs
+            .iter()
+            .map(|(path, pin)| Some(((*cells.get(path.as_str())?)?, *pin)))
+            .collect::<Option<_>>()?;
+        Some(crate::clock_routing::KeptClockNet {
+            route,
+            dedicated_inputs,
+        })
+    }
+}
+
+/// A net by its ends: the driver's (path, output pin, BEL) and each load's
+/// (path, input pin, BEL), sorted. A route is kept only for a net whose
+/// ends are all where they were: the BELs are part of the key, so two cells
+/// that share a path (which nothing forbids) never take each other's route.
+#[cfg(feature = "nexus-bitstream")]
+type NetEnds = (
+    (String, usize, crate::placer::PlacementLoc),
+    Vec<(String, usize, crate::placer::PlacementLoc)>,
+);
+
+#[cfg(feature = "nexus-bitstream")]
+fn net_ends(
+    netlist: &GateNetlist,
+    placement: &crate::placer::PlacementResult,
+    net: &skalp_lir::gate_netlist::GateNet,
+) -> Option<NetEnds> {
+    let end = |id: skalp_lir::gate_netlist::CellId, pin: usize| {
+        let cell = netlist.get_cell(id)?;
+        Some((cell.path.clone(), pin, *placement.get(id)?))
+    };
+    let driver = end(net.driver?, net.driver_pin.unwrap_or(0))?;
+    let mut loads: Vec<(String, usize, crate::placer::PlacementLoc)> = net
         .fanout
         .iter()
-        .map(|&(c, pin)| netlist.get_cell(c).map(|c| (c.path.clone(), pin)))
+        .map(|&(c, pin)| end(c, pin))
         .collect::<Option<_>>()?;
-    loads.sort_unstable();
-    Some(((driver.path.clone(), net.driver_pin.unwrap_or(0)), loads))
+    loads.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    Some((driver, loads))
+}
+
+/// Wall time of each stage of a run, logged at its end
+#[cfg(feature = "nexus-bitstream")]
+struct StageTimes {
+    last: std::time::Instant,
+    stages: Vec<(&'static str, f64)>,
+}
+
+#[cfg(feature = "nexus-bitstream")]
+impl StageTimes {
+    fn new() -> Self {
+        Self {
+            last: std::time::Instant::now(),
+            stages: Vec::new(),
+        }
+    }
+
+    /// Ends the stage `name`, which began where the last one ended
+    fn mark(&mut self, name: &'static str) {
+        let now = std::time::Instant::now();
+        self.stages
+            .push((name, now.duration_since(self.last).as_secs_f64()));
+        self.last = now;
+    }
+
+    fn log(&self, flow: &str) {
+        let total: f64 = self.stages.iter().map(|(_, t)| t).sum();
+        let stages: Vec<String> = self
+            .stages
+            .iter()
+            .map(|(name, t)| format!("{name} {t:.1}"))
+            .collect();
+        log::info!("{flow}: {total:.1} s: {}", stages.join(", "));
+    }
 }
 
 /// [`place_and_route_nexus_real`], starting from an earlier run's result
@@ -697,7 +907,7 @@ pub fn place_and_route_nexus_real_from(
     variant: crate::device::nexus::NexusVariant,
     config: PnrConfig,
     db_root: &std::path::Path,
-    previous: Option<&NexusRerun>,
+    mut previous: Option<NexusRerun>,
 ) -> Result<(PnrResult, NexusRerun)> {
     use crate::bitstream::config::{
         generate_bitstream, ConfigTextWriter, FormatWriter, PlacedDesign,
@@ -711,16 +921,20 @@ pub fn place_and_route_nexus_real_from(
     use crate::device::nexus::NexusDevice;
     use crate::error::PlaceRouteError;
 
+    let mut stages = StageTimes::new();
     let bypassed = prepare::bypass_pll_output_buffers(netlist);
     let netlist = bypassed.as_ref().unwrap_or(netlist);
     // DDR I/O blocks: the primitives at each pad connect to it inside the
     // I/O, so buffers between them are left out
+    stages.mark("pll buffers");
     let ddr_primitives =
         crate::device::nexus::ddr::Primitives::load(db_root, variant.prjoxide_family())
             .map_err(PlaceRouteError::BitstreamFailed)?;
+    stages.mark("ddr primitives");
     let ddr_bypassed =
         crate::device::nexus::ddr::bypass_pad_buffers(netlist, &ddr_primitives, &prepare::is_pad);
     let netlist = ddr_bypassed.as_ref().unwrap_or(netlist);
+    stages.mark("ddr pad buffers");
     let ddr_unused = crate::device::nexus::ddr::remove_padless_chains(
         netlist,
         &ddr_primitives,
@@ -733,8 +947,10 @@ pub fn place_and_route_nexus_real_from(
         );
     }
     let netlist = ddr_unused.as_ref().map_or(netlist, |(n, _)| n);
+    stages.mark("ddr chains");
     let ddr_blocks = crate::device::nexus::ddr::analyze(netlist, &ddr_primitives, &prepare::is_pad)
         .map_err(PlaceRouteError::PlacementFailed)?;
+    stages.mark("I/O analysis");
     let tiles = load_tilegrid(db_root, variant).map_err(PlaceRouteError::BitstreamFailed)?;
     // The source's floorplan, in the die's tiles: the device window loaded
     // below must cover its regions
@@ -744,6 +960,7 @@ pub fn place_and_route_nexus_real_from(
         .placer
         .io_constraints
         .add_floorplan(&netlist.floorplan, width, height);
+    stages.mark("tilegrid");
     let packages =
         sites::package_pins(db_root, variant, &tiles).map_err(PlaceRouteError::BitstreamFailed)?;
     let pad_sites: Vec<(u32, u32)> = netlist
@@ -773,6 +990,7 @@ pub fn place_and_route_nexus_real_from(
             .filter(|t| t.x == x && t.y == y)
             .find_map(|t| crate::device::nexus::sites::bank_of_io_tile(&t.tiletype))
     };
+    stages.mark("packages");
     let level_scale =
         crate::device::nexus::ivref::LevelScale::load(db_root, variant.prjoxide_family())
             .map_err(PlaceRouteError::PlacementFailed)?;
@@ -789,6 +1007,7 @@ pub fn place_and_route_nexus_real_from(
         &pin_bank,
     )
     .map_err(PlaceRouteError::PlacementFailed)?;
+    stages.mark("vref");
     // Each DDR primitive's block: the I/O logic of its pad, the DQS buffer of
     // its strobe's group, the edge clock blocks of the bank it clocks
     let ddr_sites = if ddr_blocks.cells.is_empty() {
@@ -796,6 +1015,7 @@ pub fn place_and_route_nexus_real_from(
     } else {
         crate::device::nexus::ddr::sites(db_root, variant.prjoxide_family(), &tiles)
     };
+    stages.mark("ddr sites");
     let ddr_package = variant
         .default_package()
         .and_then(|name| packages.get(name))
@@ -833,6 +1053,7 @@ pub fn place_and_route_nexus_real_from(
     // Each PLL goes to the corner its LOC names, or the corner nearest the
     // design's pins among those whose outputs reach the clock pins they
     // drive over the dedicated clock network; the region loaded must reach it
+    stages.mark("dqs and ddr choice");
     let pll_clock_sinks = PllClockSinks::find(
         netlist,
         &tiles,
@@ -859,6 +1080,7 @@ pub fn place_and_route_nexus_real_from(
         }
         _ => ddr_chosen,
     };
+    stages.mark("pll sites");
     let adc_site = adc_site(
         netlist,
         &tiles,
@@ -881,6 +1103,7 @@ pub fn place_and_route_nexus_real_from(
     pad_sites.extend(pll_sites.values().copied());
     pad_sites.extend(vref_generator_sites.values().map(|s| (s.x, s.y)));
     pad_sites.extend(adc_site.map(|(_, site)| site));
+    stages.mark("adc and pads");
     let clocks = crate::device::nexus::prjoxide_graph::ClockRegions::load(
         db_root,
         variant.prjoxide_family(),
@@ -903,7 +1126,7 @@ pub fn place_and_route_nexus_real_from(
         .iter()
         .filter(|c| c.dsp_ports().is_some())
         .count();
-    let region = match previous {
+    let region = match &previous {
         Some(previous) => previous.region,
         None => sites::design_region(
             &tiles,
@@ -923,9 +1146,11 @@ pub fn place_and_route_nexus_real_from(
                 .collect::<Vec<_>>(),
         ),
     };
+    stages.mark("sites");
     let timing_db = crate::device::nexus::timing::TimingDb::load(db_root, variant)?;
-    let device = match previous {
-        Some(previous) => previous.device.clone(),
+    stages.mark("timing data");
+    let device = match previous.as_mut().and_then(|p| p.device.take()) {
+        Some(device) => device,
         None => {
             let mut device = NexusDevice::from_prjoxide_region(
                 variant,
@@ -944,6 +1169,7 @@ pub fn place_and_route_nexus_real_from(
         }
     };
 
+    stages.mark("device");
     // Delays for retiming the `#[pipeline]` and `#[retime]` regions: the
     // cells' own from the timing database, and before placement a
     // connection between cells a couple of tiles apart for every connection
@@ -991,13 +1217,33 @@ pub fn place_and_route_nexus_real_from(
     }
     let mut packer = CellPacker::new(&logic);
     let packing = packer.pack();
+    stages.mark("netlist preparation");
     let mut placer = Placer::new(config.placer.clone(), device.clone());
     let t_place = std::time::Instant::now();
+    stages.mark("placer setup");
     // Retiming after placement makes registers the earlier run's paths do
     // not name: such a design is placed from scratch
-    let around = previous
+    let loaded: Option<crate::collections::HashMap<String, crate::placer::PlacementLoc>> =
+        match &config.load_placement {
+            Some(path) if previous.is_none() => {
+                let text = std::fs::read_to_string(path).map_err(|e| {
+                    PlaceRouteError::PlacementFailed(format!("Cannot read {}: {e}", path.display()))
+                })?;
+                let cells: Vec<(String, crate::placer::PlacementLoc)> = serde_json::from_str(&text)
+                    .map_err(|e| {
+                        PlaceRouteError::PlacementFailed(format!(
+                            "Cannot read the placement in {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                Some(cells.into_iter().collect())
+            }
+            _ => None,
+        };
+    let start_from = previous.as_ref().map(|p| &p.cells).or(loaded.as_ref());
+    let around = start_from
         .filter(|_| retime_delays.is_none())
-        .and_then(|previous| placer.place_around(&logic, &previous.cells));
+        .and_then(|cells| placer.place_around(&logic, cells));
     let mut placement = match around {
         Some(around) => {
             log::info!(
@@ -1081,7 +1327,21 @@ pub fn place_and_route_nexus_real_from(
     }
     log::info!("placement took {:.1} s", t_place.elapsed().as_secs_f64());
     Placer::<NexusDevice>::log_placement_stats(&placement, netlist);
+    if let Some(path) = &config.save_placement {
+        let mut cells: Vec<(&str, crate::placer::PlacementLoc)> = placement
+            .placements
+            .iter()
+            .filter_map(|(&id, &loc)| Some((netlist.get_cell(id)?.path.as_str(), loc)))
+            .collect();
+        cells.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let text = serde_json::to_string(&cells)
+            .map_err(|e| PlaceRouteError::PlacementFailed(format!("placement: {e}")))?;
+        std::fs::write(path, text).map_err(|e| {
+            PlaceRouteError::PlacementFailed(format!("Cannot write {}: {e}", path.display()))
+        })?;
+    }
 
+    stages.mark("placement");
     // Each clock is timed at the frequency its source runs at: a board
     // clock pin, the on-chip oscillator, or a PLL output. The configured
     // target covers clocks with no known source.
@@ -1174,6 +1434,7 @@ pub fn place_and_route_nexus_real_from(
         None => (netlist, placement),
     };
 
+    stages.mark("retiming and replication");
     let (mut routable, tied) = prepare::prepare_for_routing(netlist, &device);
     // Connections inside an I/O (a gearbox to its pad) are not routed
     for net in &mut routable.nets {
@@ -1191,8 +1452,59 @@ pub fn place_and_route_nexus_real_from(
         use crate::timing::sta::TimingModel;
         clock_timing.untimed_pip(pip).is_some()
     };
-    let clock_routes =
-        crate::clock_routing::route_clock_nets(&device, &routable, &placement, &is_untimed)?;
+    stages.mark("routing preparation");
+    let clock_nets = KeptClocks::clock_nets(&routable, &placement);
+    let kept_clocks = previous.as_ref().and_then(|p| p.clocks.as_ref());
+    let clock_routes = match kept_clocks {
+        Some(kept_clocks) => {
+            // By path; a path two cells share names neither (a net reaching
+            // one is routed again)
+            let mut cells: crate::collections::HashMap<
+                &str,
+                Option<skalp_lir::gate_netlist::CellId>,
+            > = Default::default();
+            for c in &routable.cells {
+                cells
+                    .entry(c.path.as_str())
+                    .and_modify(|id| *id = None)
+                    .or_insert(Some(c.id));
+            }
+            let kept = |id: GateNetId| kept_clocks.get(id, clock_nets.get(&id)?, &cells);
+            let count = clock_nets
+                .iter()
+                .filter(|(&id, _)| kept(id).is_some())
+                .count();
+            let around = crate::clock_routing::route_clock_nets_keeping(
+                &device,
+                &routable,
+                &placement,
+                &is_untimed,
+                &kept,
+            );
+            // Routing the changed nets around the kept ones can leave one
+            // without the way onto the network that routing them all
+            // together finds: then route them all again
+            match around {
+                Ok(routing) if routing.general.len() <= kept_clocks.general => {
+                    log::info!(
+                        "nexus pnr: kept {count} of {} clock routes",
+                        clock_nets.len()
+                    );
+                    routing
+                }
+                _ => crate::clock_routing::route_clock_nets(
+                    &device,
+                    &routable,
+                    &placement,
+                    &is_untimed,
+                )?,
+            }
+        }
+        None => {
+            crate::clock_routing::route_clock_nets(&device, &routable, &placement, &is_untimed)?
+        }
+    };
+    let clocks = KeptClocks::keep(&routable, clock_nets, &clock_routes);
     for net in &mut routable.nets {
         if !clock_routes.general.contains(&net.id) {
             net.fanout.retain(|&(cell, pin)| {
@@ -1201,6 +1513,7 @@ pub fn place_and_route_nexus_real_from(
             });
         }
     }
+    stages.mark("clock routing");
     let router_config = if config.router.max_iterations == RouterConfig::default().max_iterations {
         RouterConfig::for_design_size(routable.nets.len())
     } else {
@@ -1209,13 +1522,14 @@ pub fn place_and_route_nexus_real_from(
     // The earlier run's route of each net whose ends all kept their
     // places (and whose wires the clocks did not take this time)
     let kept_routes: crate::collections::HashMap<GateNetId, crate::router::Route> = previous
+        .as_ref()
         .map(|previous| {
             routable
                 .nets
                 .iter()
                 .filter(|net| net.driver.is_some() && !net.fanout.is_empty())
                 .filter_map(|net| {
-                    let ends = net_ends(&routable, net)?;
+                    let ends = net_ends(&routable, &placement, net)?;
                     let route = previous.routes.get(&ends)?;
                     let clear = route
                         .wires
@@ -1233,17 +1547,42 @@ pub fn place_and_route_nexus_real_from(
     // The general router starts from the kept routes: it routes the other
     // nets against them, and reroutes a kept one only where it then
     // shares a wire
+    stages.mark("kept routes");
     let t_route = std::time::Instant::now();
     let kept = kept_routes.len();
-    let mut routing = Router::new(router_config, device.without_wires(&clock_routes.claimed))
+    // The graph of the whole device, built once for every run, with the
+    // clocks' wires left out of each search
+    let graph = match previous.as_mut().and_then(|p| p.graph.take()) {
+        Some(graph) => graph,
+        None => std::sync::Arc::new(crate::router::PathFinder::graph_for(&device)),
+    };
+    let mut excluded = vec![false; crate::device::Device::wire_count(&device)];
+    for wire in &clock_routes.claimed {
+        if let Some(e) = excluded.get_mut(wire.0 as usize) {
+            *e = true;
+        }
+    }
+    let general_device = device.without_wires(&clock_routes.claimed);
+    let excluded = Some(std::sync::Arc::new(excluded));
+    let mut routing = Router::new(router_config.clone(), general_device.clone())
         .with_initial_routes(kept_routes)
+        .with_graph((graph.clone(), excluded.clone()))
         .route(&routable, &placement)?;
     if kept > 0 {
         log::info!(
             "nexus pnr: routed from {kept} kept routes in {:.1} s",
             t_route.elapsed().as_secs_f64()
         );
+        // The nets that moved may not fit around the routes kept where
+        // they were: then every net is routed again
+        if !routing.success {
+            log::info!("nexus pnr: the kept routes left nets unroutable; routing every net again");
+            routing = Router::new(router_config, general_device)
+                .with_graph((graph.clone(), excluded))
+                .route(&routable, &placement)?;
+        }
     }
+    stages.mark("routing");
     // What a later run may keep: the general routes, before the clock
     // routes join them
     let rerun_routes: crate::collections::HashMap<NetEnds, crate::router::Route> = routing
@@ -1252,7 +1591,7 @@ pub fn place_and_route_nexus_real_from(
         .filter(|(_, route)| route.unrouted_sinks == 0)
         .filter_map(|(id, route)| {
             let net = routable.nets.get(id.0 as usize)?;
-            Some((net_ends(&routable, net)?, route.clone()))
+            Some((net_ends(&routable, &placement, net)?, route.clone()))
         })
         .collect();
     for clock_route in clock_routes.routes {
@@ -1303,6 +1642,7 @@ pub fn place_and_route_nexus_real_from(
     }
     check_routes_disjoint(netlist, &device, &routing)?;
 
+    stages.mark("route checks");
     let generator = NexusConfig {
         device: &device,
         variant,
@@ -1319,6 +1659,7 @@ pub fn place_and_route_nexus_real_from(
         db: &timing_db,
     };
     let mut timing = crate::timing::sta::analyze(&device, &timing_model, &design, &clock_targets);
+    stages.mark("setup timing");
     // Hold, with the fastest delays: the fast corner's tables
     let fast_db = crate::device::nexus::timing::TimingDb::load_corner(
         db_root,
@@ -1340,29 +1681,37 @@ pub fn place_and_route_nexus_real_from(
     );
     timing.meets_timing &= hold.violations == 0;
     timing.hold = Some(hold);
+    stages.mark("hold and fast timing");
     // Every routed delay at both corners, for timed simulation and the
-    // silicon-calibrated bundle checks below
-    let slow_delays = crate::timing::sta::annotate_delays(&device, &timing_model, &design, "slow");
-    let fast_delays = crate::timing::sta::annotate_delays(&device, &fast_model, &design, "fast");
+    // bundle checks below
+    // (with the corners' matched delay checks: the four take about as long
+    // each, and are independent)
+    let (slow_delays, fast_delays, slow_checks, fast_checks) = std::thread::scope(|scope| {
+        let slow_delays = scope
+            .spawn(|| crate::timing::sta::annotate_delays(&device, &timing_model, &design, "slow"));
+        let fast_delays = scope
+            .spawn(|| crate::timing::sta::annotate_delays(&device, &fast_model, &design, "fast"));
+        let slow_checks =
+            scope.spawn(|| crate::timing::sta::check_bundles(&device, &timing_model, &design));
+        let fast_checks = crate::timing::sta::check_bundles(&device, &fast_model, &design);
+        (
+            slow_delays.join().expect("slow corner delays"),
+            fast_delays.join().expect("fast corner delays"),
+            slow_checks.join().expect("slow corner checks"),
+            fast_checks,
+        )
+    });
+    stages.mark("delay annotation");
     let calibration = crate::device::nexus::timing::silicon_delays(db_root, variant)?;
-    // Matched delays of bundled-data async blocks, with routed delays at
-    // both corners: the chain and the paths it covers scale differently.
-    // Where the device database has a calibration against silicon, also at
-    // the calibrated corner: silicon sits between the corners by a
-    // different fraction for each kind of delay, so a chain that covers its
-    // paths at both corners can still fall short on the chip.
-    let mut corners = vec![
-        (
-            "slow",
-            crate::timing::sta::check_bundles(&device, &timing_model, &design),
-        ),
-        (
-            "fast",
-            crate::timing::sta::check_bundles(&device, &fast_model, &design),
-        ),
-    ];
-    if let Some(calibration) = &calibration {
-        corners.push((
+    // Matched delays of bundled-data async blocks against routed delays at
+    // both corners: the chain and the paths it covers scale differently,
+    // and on silicon each kind of delay sits at its own point between the
+    // corners, so by default the paths are timed at one corner and the
+    // matched delays at the other. With a calibration against silicon the
+    // checks can instead be tightened to the parts it was measured on.
+    let mut corners = vec![("slow", slow_checks), ("fast", fast_checks)];
+    match (config.bundle_timing, &calibration) {
+        (BundleTiming::Calibrated, Some(calibration)) => corners.push((
             "calibrated",
             crate::timing::sta::check_bundles_calibrated(
                 &timing_model,
@@ -1370,8 +1719,24 @@ pub fn place_and_route_nexus_real_from(
                 calibration,
                 &[&slow_delays, &fast_delays],
             )?,
-        ));
+        )),
+        (BundleTiming::Calibrated, None) => {
+            return Err(PlaceRouteError::TimingFailed(format!(
+                "matched delays to be checked at the calibrated corner, but the {} database \
+                 has no delay calibration (timing/silicon_delays.json)",
+                variant.prjoxide_family()
+            )))
+        }
+        (BundleTiming::AcrossCorners, _) => {
+            corners.extend(crate::timing::sta::check_bundles_across_corners(
+                &timing_model,
+                netlist,
+                &slow_delays,
+                &fast_delays,
+            ))
+        }
     }
+    stages.mark("matched delay checks");
     timing.bundles = crate::timing::sta::summarize_bundles(&corners);
     for b in &timing.bundles {
         log::info!(
@@ -1398,6 +1763,7 @@ pub fn place_and_route_nexus_real_from(
         );
     }
 
+    stages.mark("untimed switches");
     let bit_writer = NexusBitWriter {
         db_root,
         idcode: variant.idcode(),
@@ -1408,6 +1774,7 @@ pub fn place_and_route_nexus_real_from(
     };
     let bitstream = generate_bitstream(&generator, writer, &design)?;
 
+    stages.mark("bitstream");
     let wire_delays: IndexMap<GateNetId, f64> = routing
         .routes
         .iter()
@@ -1425,6 +1792,7 @@ pub fn place_and_route_nexus_real_from(
         calibration,
     };
 
+    stages.mark("routed netlist");
     let result = PnrResult {
         placement,
         routing,
@@ -1436,14 +1804,18 @@ pub fn place_and_route_nexus_real_from(
     };
     let rerun = NexusRerun {
         region,
-        device,
+        device: Some(device),
         cells: netlist
             .cells
             .iter()
             .filter_map(|c| Some((c.path.clone(), *result.placement.get(c.id)?)))
             .collect(),
         routes: rerun_routes,
+        graph: Some(graph),
+        clocks: Some(clocks),
     };
+    stages.mark("rerun state");
+    stages.log("nexus pnr: time by stage");
     Ok((result, rerun))
 }
 

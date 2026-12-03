@@ -118,14 +118,14 @@ struct StreamPort {
 }
 
 /// Fresh ids above every id already used in the design
-struct Ids {
+pub(crate) struct Ids {
     port: u32,
     signal: u32,
     assignment: u32,
 }
 
 impl Ids {
-    fn new(hirs: &[&Hir]) -> Self {
+    pub(crate) fn new(hirs: &[&Hir]) -> Self {
         let mut ids = Ids {
             port: 0,
             signal: 0,
@@ -152,15 +152,15 @@ impl Ids {
         }
         ids
     }
-    fn port(&mut self) -> PortId {
+    pub(crate) fn port(&mut self) -> PortId {
         self.port += 1;
         PortId(self.port - 1)
     }
-    fn signal(&mut self) -> SignalId {
+    pub(crate) fn signal(&mut self) -> SignalId {
         self.signal += 1;
         SignalId(self.signal - 1)
     }
-    fn assignment(&mut self) -> AssignmentId {
+    pub(crate) fn assignment(&mut self) -> AssignmentId {
         self.assignment += 1;
         AssignmentId(self.assignment - 1)
     }
@@ -199,7 +199,12 @@ pub fn has_async_streams(hir: &Hir) -> bool {
     })
 }
 
-fn new_port(id: PortId, name: String, direction: HirPortDirection, port_type: HirType) -> HirPort {
+pub(crate) fn new_port(
+    id: PortId,
+    name: String,
+    direction: HirPortDirection,
+    port_type: HirType,
+) -> HirPort {
     HirPort {
         id,
         name,
@@ -215,7 +220,12 @@ fn new_port(id: PortId, name: String, direction: HirPortDirection, port_type: Hi
     }
 }
 
-fn new_signal(id: SignalId, name: String, signal_type: HirType, init: Option<u64>) -> HirSignal {
+pub(crate) fn new_signal(
+    id: SignalId,
+    name: String,
+    signal_type: HirType,
+    init: Option<u64>,
+) -> HirSignal {
     HirSignal {
         id,
         name,
@@ -235,7 +245,7 @@ fn new_signal(id: SignalId, name: String, signal_type: HirType, init: Option<u64
     }
 }
 
-fn bin(left: HirExpression, op: HirBinaryOp, right: HirExpression) -> HirExpression {
+pub(crate) fn bin(left: HirExpression, op: HirBinaryOp, right: HirExpression) -> HirExpression {
     HirExpression::Binary(HirBinaryExpr {
         left: Box::new(left),
         op,
@@ -265,7 +275,7 @@ fn all(conds: &[HirExpression]) -> HirExpression {
     }
 }
 
-fn assign(
+pub(crate) fn assign(
     ids: &mut Ids,
     lhs: HirLValue,
     rhs: HirExpression,

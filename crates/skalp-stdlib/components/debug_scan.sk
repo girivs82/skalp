@@ -1,0 +1,164 @@
+// Debug scan reader (`skalp synth --debug-scan`, see skalp_frontend::debug_scan)
+//
+// Reads the scan vector `scan` (N bits, N a multiple of 4: the async blocks' step counts and
+// their channels' phase bits) on the design's clock, through two flops per bit. When the host
+// holds the UART line `rx` low for longer than two frames (a break) and releases it, the reader
+// takes a snapshot and sends it as one text line at one bit per DIVIDER clocks (8N1):
+//
+//   "\r\nSCAN " then N/4 hex digits, most significant first, then "\r\n"
+//
+// While it sends, it drives `tx`; otherwise `tx` follows `user_tx` (the design's own UART line).
+// Before taking the line over it waits until the design's line has been idle for a frame (or
+// for 2^20 clocks at most), so a byte of the design's is cut only when its line is never idle.
+// It runs on the design's clock, so it answers while every async block is stuck.
+
+entity debug_scan_core<const N: nat = 8, const NIBBLES: nat = 2, const DIVIDER: nat = 18> {
+    in clk: clock
+    in rx: bit
+    in user_tx: bit
+    in scan: bit[N]
+    out tx: bit
+}
+
+impl debug_scan_core {
+    signal s1: bit[N] = 0
+    signal s2: bit[N] = 0
+    signal snap: bit[N] = 0
+
+    // the host's line, its low time (a break), the design's idle time
+    signal rx1: bit = 1
+    signal rx2: bit = 1
+    signal low_time: nat[24] = 0
+    signal brk: bit = 0
+    signal idle_time: nat[24] = 0
+    signal wait_time: nat[24] = 0
+
+    // 0 waiting for a break, 1 waiting for the design's line to be idle, 2 header,
+    // 3 hex digits, 4 trailer, 5 last stop bit
+    signal state: nat[3] = 0
+    signal idx: nat[16] = 0
+
+    // UART transmitter
+    signal divider: nat[16] = 0
+    signal bits_left: nat[4] = 0
+    signal frame: bit[10] = 1023
+
+    signal snap_sh: bit[N]
+    snap_sh = snap >> (idx * 4)
+    signal nib: bit[4]
+    nib = snap_sh[3:0]
+    signal hexc: bit[8]
+    hexc = if nib < 10 { {4'h3, nib} } else { {4'h0, nib} + 8'h37 }
+    signal hdr: bit[8]
+    hdr = match idx {
+        0 => 8'h0D,
+        1 => 8'h0A,
+        2 => 8'h53,
+        3 => 8'h43,
+        4 => 8'h41,
+        5 => 8'h4E,
+        _ => 8'h20
+    }
+    signal trl: bit[8]
+    trl = if idx == 0 { 8'h0D } else { 8'h0A }
+    signal busy: bit
+    busy = if state >= 2 { 1 } else { 0 }
+    tx = if busy == 1 { frame[0] } else { user_tx }
+
+    on(clk.rise) {
+        s1 = scan
+        s2 = s1
+        rx1 = rx
+        rx2 = rx1
+
+        if bits_left != 0 {
+            if divider == DIVIDER - 1 {
+                divider = 0
+                frame = {1'b1, frame[9:1]}
+                bits_left = bits_left - 1
+            } else {
+                divider = divider + 1
+            }
+        }
+
+        if rx2 == 0 {
+            if low_time == 20 * DIVIDER {
+                brk = 1
+            } else {
+                low_time = low_time + 1
+            }
+        } else {
+            low_time = 0
+        }
+        if user_tx == 1 {
+            if idle_time != 12 * DIVIDER {
+                idle_time = idle_time + 1
+            }
+        } else {
+            idle_time = 0
+        }
+
+        match state {
+            0 => {
+                if brk == 1 && rx2 == 1 {
+                    brk = 0
+                    wait_time = 0
+                    state = 1
+                }
+            }
+            1 => {
+                wait_time = wait_time + 1
+                if idle_time == 12 * DIVIDER || wait_time == 1048575 {
+                    snap = s2
+                    idx = 0
+                    state = 2
+                }
+            }
+            2 => {
+                if bits_left == 0 {
+                    frame = {1'b1, hdr, 1'b0}
+                    bits_left = 10
+                    divider = 0
+                    if idx == 6 {
+                        idx = NIBBLES - 1
+                        state = 3
+                    } else {
+                        idx = idx + 1
+                    }
+                }
+            }
+            3 => {
+                if bits_left == 0 {
+                    frame = {1'b1, hexc, 1'b0}
+                    bits_left = 10
+                    divider = 0
+                    if idx == 0 {
+                        state = 4
+                    } else {
+                        idx = idx - 1
+                    }
+                }
+            }
+            4 => {
+                if bits_left == 0 {
+                    frame = {1'b1, trl, 1'b0}
+                    bits_left = 10
+                    divider = 0
+                    if idx == 1 {
+                        state = 5
+                    } else {
+                        idx = 1
+                    }
+                }
+            }
+            5 => {
+                if bits_left == 0 {
+                    state = 0
+                }
+            }
+            _ => {
+                state = 0
+            }
+        }
+    }
+}

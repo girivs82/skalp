@@ -351,12 +351,139 @@ pub fn route_clock_nets<D: Device + ?Sized>(
     placement: &PlacementResult,
     is_untimed: &dyn Fn(PipId) -> bool,
 ) -> Result<ClockRouting> {
+    route_clock_nets_keeping(device, netlist, placement, is_untimed, &|_| None)
+}
+
+/// A clock net's routing from an earlier run, for
+/// [`route_clock_nets_keeping`]
+#[derive(Debug, Clone)]
+pub struct KeptClockNet {
+    /// Its route on the clock network; `None` when it was left to general
+    /// routing
+    pub route: Option<Route>,
+    /// The inputs other than clock pins that the route reaches
+    pub dedicated_inputs: Vec<(skalp_lir::gate_netlist::CellId, usize)>,
+}
+
+/// [`route_clock_nets`], keeping the routing `kept` gives for a net (an
+/// earlier run's, for a net whose ends have not moved) and routing only the
+/// others, around the kept routes. Searching the clock network takes
+/// seconds per net on a large device, and a flow that routes a design again
+/// after a small change would pay it again for every clock net.
+///
+/// A net routed here meets every kept route as taken, wherever it comes in
+/// the netlist's order, so it may find a different entry than a routing of
+/// all the nets would.
+pub fn route_clock_nets_keeping<D: Device + ?Sized>(
+    device: &D,
+    netlist: &GateNetlist,
+    placement: &PlacementResult,
+    is_untimed: &dyn Fn(PipId) -> bool,
+    kept: &dyn Fn(GateNetId) -> Option<KeptClockNet>,
+) -> Result<ClockRouting> {
+    retry_stranded_first(MAX_CLOCK_ORDER_TRIES, |first| {
+        route_clock_nets_ordered(device, netlist, placement, is_untimed, kept, first)
+    })
+}
+
+/// Each net takes the first free entries that reach its pins, so a net
+/// routed early can take the only entries a later net had. `route` routes
+/// with the named nets first; a net it leaves without an entry is routed
+/// first in the next try, ahead of those stranded before it, until every
+/// net routes or `tries` run out.
+fn retry_stranded_first(
+    tries: usize,
+    mut route: impl FnMut(&[String]) -> Result<ClockRouting>,
+) -> Result<ClockRouting> {
+    let mut first: Vec<String> = Vec::new();
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match route(&first) {
+            Err(PlaceRouteError::ClockEntriesExhausted { nets, .. }) if attempt < tries => {
+                log::info!(
+                    "clock routing try {attempt}: {} net(s) found no free entry ({}); routing them first",
+                    nets.len(),
+                    nets.join(", ")
+                );
+                first.retain(|n| !nets.contains(n));
+                first.splice(0..0, nets);
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Clock routing tries, each routing the nets stranded before first
+const MAX_CLOCK_ORDER_TRIES: usize = 8;
+
+/// [`route_clock_nets_keeping`] with the nets named in `first` routed
+/// before all others, in that order
+fn route_clock_nets_ordered<D: Device + ?Sized>(
+    device: &D,
+    netlist: &GateNetlist,
+    placement: &PlacementResult,
+    is_untimed: &dyn Fn(PipId) -> bool,
+    kept: &dyn Fn(GateNetId) -> Option<KeptClockNet>,
+    first: &[String],
+) -> Result<ClockRouting> {
     let mut routing = ClockRouting::default();
     let mut owners: HashMap<WireId, GateNetId> = HashMap::new();
     // Clock nets the fabric cannot get to one of their clock pins at all
     let mut stranded: Vec<String> = Vec::new();
-
+    // The kept routes hold their wires before anything is routed
+    let mut kept_nets: HashMap<GateNetId, KeptClockNet> = HashMap::new();
     for net in &netlist.nets {
+        if !net.fanout.iter().any(|(_, pin)| is_clock_pin(*pin)) {
+            continue;
+        }
+        if let Some(k) = kept(net.id) {
+            for &wire in k.route.iter().flat_map(|r| &r.wires) {
+                owners.insert(wire, net.id);
+            }
+            kept_nets.insert(net.id, k);
+        }
+    }
+
+    // Clocks whose source reaches every clock pin on dedicated wires alone (a
+    // clock pin, a PLL or clock divider output) have no other way to their
+    // pins, while a clock from the fabric can enter the network at many
+    // points: the dedicated ones are routed first, so that fabric clocks
+    // routed before them cannot take the entries they need.
+    let mut order: Vec<((usize, bool), &skalp_lir::gate_netlist::GateNet)> = Vec::new();
+    for net in &netlist.nets {
+        if !net.fanout.iter().any(|(_, pin)| is_clock_pin(*pin)) {
+            continue;
+        }
+        let dedicated = !kept_nets.contains_key(&net.id)
+            && net.driver.is_some_and(|driver| {
+                let Some(source) = clock_pin_wire(
+                    device,
+                    placement,
+                    driver,
+                    CellPin::Output(net.driver_pin.unwrap_or(0)),
+                ) else {
+                    return false;
+                };
+                let reached = reach_from(device, source, &HashMap::new());
+                net.fanout
+                    .iter()
+                    .filter(|(_, pin)| is_clock_pin(*pin))
+                    .all(|&(cell, pin)| {
+                        clock_pin_wire(device, placement, cell, CellPin::Input(pin))
+                            .is_some_and(|sink| reached.contains_key(&sink))
+                    })
+            });
+        let rank = first
+            .iter()
+            .position(|n| *n == net.name)
+            .unwrap_or(first.len());
+        order.push(((rank, !dedicated), net));
+    }
+    // (stable: the rest keep the netlist's order)
+    order.sort_by_key(|&(key, _)| key);
+
+    for (_, net) in order {
         let mut clock_pins: Vec<_> = net
             .fanout
             .iter()
@@ -367,6 +494,21 @@ pub fn route_clock_nets<D: Device + ?Sized>(
             continue;
         }
         clock_pins.sort_unstable_by_key(|(cell, pin)| (cell.0, *pin));
+        if let Some(k) = kept_nets.remove(&net.id) {
+            match k.route {
+                Some(route) => {
+                    routing
+                        .claimed
+                        .extend(route.wires.iter().copied().filter(|&w| w != route.source));
+                    routing.dedicated_inputs.extend(k.dedicated_inputs);
+                    routing.routes.push(route);
+                }
+                None => {
+                    routing.general.insert(net.id);
+                }
+            }
+            continue;
+        }
 
         // A clock arriving on a bare input with no pad has nowhere to start from.
         let Some(driver) = net.driver else {
@@ -575,6 +717,44 @@ mod tests {
     use crate::device::nexus::prjoxide_graph::node_name;
     use crate::device::nexus::{prjoxide_load::find_database, resolve_wire};
     use crate::device::nexus::{NexusDevice, NexusVariant};
+
+    /// A clock left without an entry goes first in the next try, ahead of
+    /// the ones stranded in earlier tries; the tries stop at the limit with
+    /// the last try's error
+    #[test]
+    fn stranded_clocks_are_routed_first_in_the_next_try() {
+        let stranded = |names: &[&str]| PlaceRouteError::ClockEntriesExhausted {
+            nets: names.iter().map(|n| n.to_string()).collect(),
+            routed: 0,
+        };
+        let mut orders: Vec<Vec<String>> = Vec::new();
+        let routed = retry_stranded_first(8, |first| {
+            orders.push(first.to_vec());
+            match orders.len() {
+                1 => Err(stranded(&["a"])),
+                2 => Err(stranded(&["b", "c"])),
+                3 => Err(stranded(&["a"])),
+                _ => Ok(ClockRouting::default()),
+            }
+        });
+        assert!(routed.is_ok());
+        let want: [&[&str]; 4] = [&[], &["a"], &["b", "c", "a"], &["a", "b", "c"]];
+        assert_eq!(orders.len(), want.len());
+        for (got, want) in orders.iter().zip(want) {
+            assert_eq!(got, want);
+        }
+
+        let mut tries = 0;
+        let routed = retry_stranded_first(3, |_| {
+            tries += 1;
+            Err(stranded(&["x"]))
+        });
+        assert_eq!(tries, 3);
+        assert!(matches!(
+            routed,
+            Err(PlaceRouteError::ClockEntriesExhausted { .. })
+        ));
+    }
 
     #[test]
     fn oscillator_reaches_a_clock_pin_on_dedicated_wires() {

@@ -511,9 +511,35 @@ pub fn sites(db_root: &Path, family: &str, tiles: &[PrjoxideTile]) -> Vec<Site> 
     }
     let text_of =
         |tile: &PrjoxideTile| texts.get(tile.tiletype.as_str()).and_then(|t| t.as_deref());
+    // Each tile type's pin wires, (kind, the name as written, pin, suffix),
+    // found once per type: a device has tens of thousands of tiles and a
+    // few hundred types
+    type PinWire<'t> = (SiteKind, &'t str, &'t str, &'t str);
+    let pin_wires: HashMap<&str, Vec<PinWire<'_>>> = texts
+        .iter()
+        .map(|(&tiletype, text)| {
+            let wires = text.as_deref().map_or_else(Vec::new, |text| {
+                quoted(text)
+                    .flat_map(|name| {
+                        SiteKind::ALL.into_iter().filter_map(move |kind| {
+                            pin_wire(kind, name).map(|(pin, suffix)| (kind, name, pin, suffix))
+                        })
+                    })
+                    .collect()
+            });
+            (tiletype, wires)
+        })
+        .collect();
+    let settings_of: std::cell::RefCell<HashMap<(String, String), bool>> = Default::default();
     let has_settings = |tile: &PrjoxideTile, prefix: &str| {
+        let key = (tile.tiletype.clone(), prefix.to_string());
+        if let Some(&known) = settings_of.borrow().get(&key) {
+            return known;
+        }
         let needle = format!("\"{prefix}.");
-        text_of(tile).is_some_and(|t| t.contains(&needle))
+        let found = text_of(tile).is_some_and(|t| t.contains(&needle));
+        settings_of.borrow_mut().insert(key, found);
+        found
     };
     let at = |x: i64, y: u32| -> Vec<&PrjoxideTile> {
         tiles
@@ -529,47 +555,44 @@ pub fn sites(db_root: &Path, family: &str, tiles: &[PrjoxideTile]) -> Vec<Site> 
     let mut group_pins: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut edge: BTreeMap<(SiteKind, u32, u32), SitePins> = BTreeMap::new();
     for tile in tiles {
-        let Some(text) = text_of(tile) else {
+        if text_of(tile).is_none() {
             continue;
-        };
+        }
         let mut iologic: [BTreeMap<String, (u32, u32, String)>; 2] = Default::default();
         let mut dqsbuf: BTreeMap<String, (u32, u32, String)> = BTreeMap::new();
         let mut ddrdll: BTreeMap<String, (u32, u32, String)> = BTreeMap::new();
-        for name in quoted(text) {
-            for kind in SiteKind::ALL {
-                let Some((pin, suffix)) = pin_wire(kind, name) else {
-                    continue;
-                };
-                let wire = (tile.x, tile.y, name.to_string());
-                match kind {
-                    SiteKind::Iologic if !name.contains(':') => {
-                        if let Some(side) = ["A", "B"].iter().position(|s| *s == suffix) {
-                            iologic[side].insert(pin.to_string(), wire);
-                        }
+        for &(kind, name, pin, suffix) in
+            pin_wires.get(tile.tiletype.as_str()).into_iter().flatten()
+        {
+            let wire = (tile.x, tile.y, name.to_string());
+            match kind {
+                SiteKind::Iologic if !name.contains(':') => {
+                    if let Some(side) = ["A", "B"].iter().position(|s| *s == suffix) {
+                        iologic[side].insert(pin.to_string(), wire);
                     }
-                    SiteKind::Dqsbuf if suffix.is_empty() && name.starts_with("DQSG:") => {
-                        group_pins.insert(pin.to_string());
-                    }
-                    SiteKind::Dqsbuf if suffix.is_empty() => {
-                        dqsbuf.entry(pin.to_string()).or_insert(wire);
-                    }
-                    SiteKind::Ddrdll if suffix.is_empty() => {
-                        ddrdll.entry(pin.to_string()).or_insert(wire);
-                    }
-                    SiteKind::Eclksync | SiteKind::Eclkdiv => {
-                        let Some((bank, index)) = suffix
-                            .split_once('_')
-                            .and_then(|(b, i)| Some((b.parse().ok()?, i.parse().ok()?)))
-                        else {
-                            continue;
-                        };
-                        edge.entry((kind, bank, index))
-                            .or_default()
-                            .entry(pin.to_string())
-                            .or_insert(wire);
-                    }
-                    _ => {}
                 }
+                SiteKind::Dqsbuf if suffix.is_empty() && name.starts_with("DQSG:") => {
+                    group_pins.insert(pin.to_string());
+                }
+                SiteKind::Dqsbuf if suffix.is_empty() => {
+                    dqsbuf.entry(pin.to_string()).or_insert(wire);
+                }
+                SiteKind::Ddrdll if suffix.is_empty() => {
+                    ddrdll.entry(pin.to_string()).or_insert(wire);
+                }
+                SiteKind::Eclksync | SiteKind::Eclkdiv => {
+                    let Some((bank, index)) = suffix
+                        .split_once('_')
+                        .and_then(|(b, i)| Some((b.parse().ok()?, i.parse().ok()?)))
+                    else {
+                        continue;
+                    };
+                    edge.entry((kind, bank, index))
+                        .or_default()
+                        .entry(pin.to_string())
+                        .or_insert(wire);
+                }
+                _ => {}
             }
         }
         for (side, pins) in iologic.into_iter().enumerate() {
@@ -732,6 +755,7 @@ pub fn bypass_pad_buffers(
 ) -> Option<GateNetlist> {
     let mut out = netlist.clone();
     let mut changed = false;
+    let (mut n_moved, mut n_prim, mut n_rewired) = (0, 0, 0);
     loop {
         // Inputs reading each net
         let mut readers: HashMap<GateNetId, usize> = HashMap::new();
@@ -741,28 +765,39 @@ pub fn bypass_pad_buffers(
             }
         }
         // A pad-chain output whose only reader is a buffer drives the
-        // buffer's output instead; the buffer goes
-        let mut moved: Option<(usize, usize, usize)> = None;
-        'search: for (index, cell) in out.cells.iter().enumerate() {
+        // buffer's output instead; the buffer goes. Each such buffer is the
+        // only reader of its net, so all of them go at once.
+        let mut buffer_on: HashMap<GateNetId, usize> = HashMap::new();
+        for (index, cell) in out.cells.iter().enumerate() {
+            if is_buffer(cell) {
+                buffer_on.entry(cell.inputs[0]).or_insert(index);
+            }
+        }
+        let mut moved: Vec<(usize, usize, usize)> = Vec::new();
+        for (index, cell) in out.cells.iter().enumerate() {
             for (output, &net) in cell.outputs.iter().enumerate() {
                 if !prims.in_chain(cell, true, output) || readers.get(&net) != Some(&1) {
                     continue;
                 }
-                if let Some(buffer) = out
-                    .cells
-                    .iter()
-                    .position(|c| is_buffer(c) && c.inputs[0] == net)
-                {
-                    moved = Some((index, output, buffer));
-                    break 'search;
+                if let Some(&buffer) = buffer_on.get(&net) {
+                    moved.push((index, output, buffer));
                 }
             }
         }
-        if let Some((index, output, buffer)) = moved {
-            out.cells[index].outputs[output] = out.cells[buffer].outputs[0];
-            out.cells.remove(buffer);
+        if !moved.is_empty() {
+            let mut gone = vec![false; out.cells.len()];
+            for &(index, output, buffer) in &moved {
+                out.cells[index].outputs[output] = out.cells[buffer].outputs[0];
+                gone[buffer] = true;
+            }
+            let mut index = 0;
+            out.cells.retain(|_| {
+                index += 1;
+                !gone[index - 1]
+            });
             out.rebuild_net_connectivity();
             changed = true;
+            n_moved += moved.len();
             continue;
         }
         // A primitive input read through a buffer from a pad or from another
@@ -778,19 +813,54 @@ pub fn bypass_pad_buffers(
         // A buffer on an output of a primitive (an edge-divided clock that
         // also clocks the fabric, say) goes whoever reads it: the output
         // reaches its loads on dedicated wires, and may have no path into a
-        // logic tile's LUT inputs at all
-        let from_primitive = out.cells.iter().position(|c| {
-            is_buffer(c)
-                && !out.outputs.contains(&c.outputs[0])
-                && driver_of
-                    .get(&c.inputs[0])
-                    .is_some_and(|&(d, _)| prims.of(&out.cells[d]).is_some())
-        });
+        // logic tile's LUT inputs at all. Each such buffer reads a
+        // primitive, never another of them, so all of them go at once.
+        let from_primitive: Vec<usize> = out
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                is_buffer(c)
+                    && !out.outputs.contains(&c.outputs[0])
+                    && driver_of
+                        .get(&c.inputs[0])
+                        .is_some_and(|&(d, _)| prims.of(&out.cells[d]).is_some())
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if !from_primitive.is_empty() {
+            let mut gone = vec![false; out.cells.len()];
+            let mut source_of: HashMap<GateNetId, GateNetId> = HashMap::new();
+            for &buffer in &from_primitive {
+                let cell = &out.cells[buffer];
+                source_of.insert(cell.outputs[0], cell.inputs[0]);
+                gone[buffer] = true;
+            }
+            let read = |net: GateNetId| source_of.get(&net).copied().unwrap_or(net);
+            for cell in &mut out.cells {
+                for net in cell.inputs.iter_mut() {
+                    *net = read(*net);
+                }
+                cell.clock = cell.clock.map(read);
+                cell.reset = cell.reset.map(read);
+            }
+            for (&through, &source) in &source_of {
+                if let Some(net) = out.nets.get_mut(through.0 as usize) {
+                    net.alias_of = Some(source);
+                }
+            }
+            let mut index = 0;
+            out.cells.retain(|_| {
+                index += 1;
+                !gone[index - 1]
+            });
+            out.rebuild_net_connectivity();
+            changed = true;
+            n_prim += from_primitive.len();
+            continue;
+        }
         let mut rewired: Option<(usize, usize, usize)> = None;
         'inputs: for (index, cell) in out.cells.iter().enumerate() {
-            if from_primitive.is_some() {
-                break;
-            }
             for (input, &net) in cell.inputs.iter().enumerate() {
                 if prims.of(cell).is_none() {
                     continue;
@@ -811,13 +881,12 @@ pub fn bypass_pad_buffers(
                 }
             }
         }
-        let (buffer, moved_input) = match (from_primitive, rewired) {
-            (Some(buffer), _) => (buffer, None),
-            (None, Some((index, input, buffer))) => (buffer, Some((index, input))),
-            (None, None) => break,
+        let Some((index, input, buffer)) = rewired else {
+            break;
         };
+        n_rewired += 1;
         let (source, through) = (out.cells[buffer].inputs[0], out.cells[buffer].outputs[0]);
-        if let (Some((index, input)), true) = (moved_input, out.outputs.contains(&through)) {
+        if out.outputs.contains(&through) {
             // The buffered net leaves the design: only this input moves
             out.cells[index].inputs[input] = source;
         } else {
@@ -843,6 +912,10 @@ pub fn bypass_pad_buffers(
         out.rebuild_net_connectivity();
         changed = true;
     }
+    log::debug!(
+        "I/O buffers left out: {n_moved} on pad outputs, {n_prim} on other primitive outputs, \
+         {n_rewired} on primitive inputs"
+    );
     changed.then_some(out)
 }
 
