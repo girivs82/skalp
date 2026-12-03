@@ -153,6 +153,18 @@ pub const MATCHED_DELAY_OP: &str = "NclMatchedDelay";
 /// glitch, so no optimization may touch them.
 pub const STEP_CONTROL_OP: &str = "NclStepControl";
 
+/// `source_op` of the encoder of a measured net inside a bundled-data
+/// block (see `ncl_measure`): one rail of the net, set once the block's
+/// encode delay has risen and held until it falls. Each rail holds its
+/// value through its own feedback, so no optimization may touch it.
+pub const MEASURE_ENCODE_OP: &str = "NclMeasureEncode";
+
+/// `source_op` of the completion detection of a block's measured nets (see
+/// `ncl_measure`): an OR of each net's rails and the AND tree over them.
+/// It is part of the block's timing, like a matched delay, so no
+/// optimization may touch it.
+pub const MEASURE_OP: &str = "NclMeasure";
+
 /// Inputs of the single-LUT step latch (`<block>.st_latch`, built where the
 /// library has a 4-input LUT): `[req, done, ready, out]`, input `k` being
 /// bit `k` of the LUT address. `out` is the latch's own output, fed back.
@@ -338,6 +350,8 @@ impl Cell {
                 | Some(TAKE_OP)
                 | Some(EXCLUSIVE_OP)
                 | Some(LATCH_OP)
+                | Some(MEASURE_ENCODE_OP)
+                | Some(MEASURE_OP)
         )
     }
 

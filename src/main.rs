@@ -350,6 +350,15 @@ enum Commands {
         /// (experimental)
         #[arg(long)]
         registered_wants: bool,
+
+        /// Measure long nets inside self-timed blocks instead of covering
+        /// them with the block's matched delay (Nexus, experimental): after
+        /// the first routing, up to MAX nets per block (default 64) whose
+        /// routed wire to a sink is at least MIN_PS at the slow corner, and
+        /// whose sinks feed only the registers of the block's `done`, are
+        /// sent dual-rail and `done` also waits for their completion
+        #[arg(long, value_name = "MIN_PS[:MAX]")]
+        measure_long_nets: Option<String>,
     },
 
     /// Run place and route on an existing gate-level netlist
@@ -386,6 +395,11 @@ enum Commands {
         #[arg(long, value_name = "MODE", default_value = "across-corners",
               value_parser = ["across-corners", "calibrated"])]
         bundle_timing: String,
+
+        /// Measure long nets inside self-timed blocks (as `synth
+        /// --measure-long-nets`)
+        #[arg(long, value_name = "MIN_PS[:MAX]")]
+        measure_long_nets: Option<String>,
 
         /// Nexus: start from the placement an earlier run wrote
         /// (`placement.json` in its output directory): the cells it names
@@ -1027,6 +1041,7 @@ fn main() -> Result<()> {
             async_state,
             bundle_timing,
             registered_wants,
+            measure_long_nets,
         } => {
             let bundle_timing = parse_bundle_timing(&bundle_timing);
             let fixed = match async_state.as_str() {
@@ -1041,6 +1056,7 @@ fn main() -> Result<()> {
                 None => AsyncStatePlan::auto(),
             };
             plan.registered_wants = registered_wants;
+            plan.measure_long_nets = parse_measure_long_nets(measure_long_nets.as_deref())?;
             loop {
                 let result = synthesize_design(
                     &source,
@@ -1077,6 +1093,7 @@ fn main() -> Result<()> {
             frequency,
             constraints,
             bundle_timing,
+            measure_long_nets,
             from_placement,
         } => {
             run_place_and_route(
@@ -1087,6 +1104,7 @@ fn main() -> Result<()> {
                 frequency,
                 constraints.as_deref(),
                 parse_bundle_timing(&bundle_timing),
+                parse_measure_long_nets(measure_long_nets.as_deref())?,
                 from_placement.as_deref(),
             )?;
         }
@@ -4948,6 +4966,8 @@ struct AsyncStatePlan {
     candidates: Option<Vec<skalp_lir::LatchCandidate>>,
     /// Read self-timed blocks' `ready` from registers (`--registered-wants`)
     registered_wants: bool,
+    /// Measure long nets inside self-timed blocks (`--measure-long-nets`)
+    measure_long_nets: Option<MeasureLongNets>,
 }
 
 impl AsyncStatePlan {
@@ -4959,6 +4979,7 @@ impl AsyncStatePlan {
             auto: false,
             candidates: None,
             registered_wants: false,
+            measure_long_nets: None,
         }
     }
 
@@ -4970,6 +4991,7 @@ impl AsyncStatePlan {
             auto: true,
             candidates: None,
             registered_wants: false,
+            measure_long_nets: None,
         }
     }
 
@@ -5341,6 +5363,7 @@ fn synthesize_design(
             frequency,
             constraints,
             bundle_timing,
+            plan.measure_long_nets,
             None,
         )?;
     } else if full_flow {
@@ -5363,6 +5386,7 @@ fn run_place_and_route(
     frequency: Option<f64>,
     constraints: Option<&std::path::Path>,
     bundle_timing: skalp_place_route::BundleTiming,
+    measure_long_nets: Option<MeasureLongNets>,
     from_placement: Option<&std::path::Path>,
 ) -> Result<()> {
     println!("🔧 Place & Route");
@@ -5411,6 +5435,7 @@ fn run_place_and_route(
             frequency,
             constraints,
             bundle_timing,
+            measure_long_nets,
             from_placement,
         )?;
     } else {
@@ -5504,6 +5529,30 @@ fn read_placement_constraints(path: &std::path::Path) -> Result<skalp_place_rout
     Ok(constraints)
 }
 
+/// `--measure-long-nets MIN_PS[:MAX]`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MeasureLongNets {
+    /// Shortest routed wire (slow corner) a measured net has to a sink, ps
+    min_ps: i64,
+    /// Most nets measured in one block
+    max_per_block: usize,
+}
+
+fn parse_measure_long_nets(spec: Option<&str>) -> Result<Option<MeasureLongNets>> {
+    let Some(spec) = spec else {
+        return Ok(None);
+    };
+    let (min, max) = spec.split_once(':').unwrap_or((spec, "64"));
+    Ok(Some(MeasureLongNets {
+        min_ps: min
+            .parse()
+            .with_context(|| format!("--measure-long-nets {spec}: MIN_PS is not a number"))?,
+        max_per_block: max
+            .parse()
+            .with_context(|| format!("--measure-long-nets {spec}: MAX is not a number"))?,
+    }))
+}
+
 /// The `--bundle-timing` mode (clap has checked it is one of the two)
 fn parse_bundle_timing(mode: &str) -> skalp_place_route::BundleTiming {
     match mode {
@@ -5524,6 +5573,7 @@ fn run_nexus_pnr_on_netlist(
     frequency: Option<f64>,
     constraints: Option<&std::path::Path>,
     bundle_timing: skalp_place_route::BundleTiming,
+    measure_long_nets: Option<MeasureLongNets>,
     from_placement: Option<&std::path::Path>,
 ) -> Result<()> {
     use skalp_place_route::{PnrConfig, TimingConfig};
@@ -5560,7 +5610,7 @@ fn run_nexus_pnr_on_netlist(
     let mut netlist = gate_netlist.clone();
     // Each placement after the first starts from the one before
     let mut rerun = first_nexus_run();
-    let result = fit_matched_delays_to_routing(&mut netlist, |n| {
+    let result = fit_matched_delays_to_routing(&mut netlist, measure_long_nets, |n| {
         place_and_route_nexus_for_cli(n, nexus, config.clone(), &mut rerun)
     })?;
     let gate_netlist = &netlist;
@@ -5670,11 +5720,17 @@ fn run_nexus_pnr_on_netlist(
 /// and a self-timed block steps no faster than its matched delays allow.
 fn fit_matched_delays_to_routing(
     netlist: &mut skalp_lir::gate_netlist::GateNetlist,
+    measure_long_nets: Option<MeasureLongNets>,
     mut place_and_route: impl FnMut(
         &skalp_lir::gate_netlist::GateNetlist,
     ) -> Result<skalp_place_route::PnrResult>,
 ) -> Result<skalp_place_route::PnrResult> {
     let mut result = place_and_route(netlist)?;
+    if let Some(measure) = measure_long_nets {
+        if measure_routed_long_nets(netlist, &result, measure) {
+            result = place_and_route(netlist)?;
+        }
+    }
     let mut changed = true;
     // Lengthen what is short; once nothing is, shorten what is long (at
     // most three times), and lengthen again what that left short
@@ -5698,6 +5754,43 @@ fn fit_matched_delays_to_routing(
         println!("NCL: matched delays still changing after 16 placements; reporting the last");
     }
     Ok(result)
+}
+
+/// Measure the long nets routing found in self-timed blocks (see
+/// `skalp_lir::ncl_measure`). Returns whether any were.
+fn measure_routed_long_nets(
+    netlist: &mut skalp_lir::gate_netlist::GateNetlist,
+    result: &skalp_place_route::PnrResult,
+    measure: MeasureLongNets,
+) -> bool {
+    let Some(routed) = &result.routed else {
+        println!("NCL: no routed delays to find long nets in; measuring none");
+        return false;
+    };
+    let Some(slow) = routed.delays.iter().find(|d| d.corner == "slow") else {
+        println!("NCL: no slow-corner routed delays to find long nets in; measuring none");
+        return false;
+    };
+    let candidates = skalp_lir::ncl_measure::long_nets(&routed.netlist, slow, measure.min_ps);
+    let report =
+        skalp_lir::ncl_measure::measure_long_nets(netlist, &candidates, measure.max_per_block);
+    println!(
+        "NCL: {} net(s) with a routed wire of at least {} ps in self-timed blocks; {} feed more than the block's registers, {} are computed from more than them, {} sit before or after another, {} not found",
+        candidates.len(),
+        measure.min_ps,
+        report.not_to_registers,
+        report.not_from_registers,
+        report.nested,
+        report.not_found
+    );
+    for (block, n) in &report.measured {
+        println!(
+            "NCL: measuring {} long net(s) in {} and placing again",
+            n,
+            block.trim_end_matches('.')
+        );
+    }
+    !report.measured.is_empty()
 }
 
 /// Slack a matched delay keeps after [`shorten_long_matched_delays`], as a
@@ -5725,7 +5818,15 @@ fn shorten_long_matched_delays(
             .iter()
             .filter(|b| {
                 b.delay == path
-                    && matches!(b.times.as_str(), "registers" | "acknowledge" | "next state")
+                    && matches!(
+                        b.times.as_str(),
+                        "registers"
+                            | "acknowledge"
+                            | "next state"
+                            | skalp_lir::ncl_bundle::MEASURE_ENCODE
+                            | skalp_lir::ncl_bundle::MEASURE_CLEAR
+                            | skalp_lir::ncl_bundle::MEASURE_HOLD
+                    )
             })
             .map(|b| b.control_ns)
             .reduce(f64::min)
@@ -5816,9 +5917,31 @@ fn lengthen_short_matched_delays(
         else {
             continue;
         };
-        // The control arrives after the chain plus the AND; spread that over
-        // the cells to get the delay one more buffer adds
-        let per_buffer_ns = (b.control_ns / (md.chain.len() + 1) as f64).max(0.1);
+        // The control arrives after its source, the chain and the AND;
+        // spread the part after the source over the cells to get the delay
+        // one more buffer adds (a delay of another delay's control starts
+        // when that one ends)
+        let source_ns = matched
+            .iter()
+            .find(|m| m.control == md.source)
+            .and_then(|m| {
+                let path = &netlist.cells[m.and_cell.0 as usize].path;
+                timing
+                    .bundles
+                    .iter()
+                    .filter(|c| {
+                        &c.delay == path
+                            && matches!(
+                                c.times.as_str(),
+                                "registers" | "acknowledge" | "next state"
+                            )
+                    })
+                    .map(|c| c.control_ns)
+                    .reduce(f64::min)
+            })
+            .filter(|&s| s < b.control_ns)
+            .unwrap_or(0.0);
+        let per_buffer_ns = ((b.control_ns - source_ns) / (md.chain.len() + 1) as f64).max(0.1);
         let shortfall_ns = -b.slack_ns * 1.25;
         let count = (shortfall_ns / per_buffer_ns).ceil() as usize + 1;
         println!(
@@ -5988,7 +6111,7 @@ fn run_pnr_on_netlist(
     println!();
     println!("Running placement and routing...");
     let mut netlist = gate_netlist.clone();
-    let result = fit_matched_delays_to_routing(&mut netlist, |n| {
+    let result = fit_matched_delays_to_routing(&mut netlist, None, |n| {
         Ok(place_and_route(n, ice40_variant, config.clone())?)
     })?;
     let gate_netlist = &netlist;

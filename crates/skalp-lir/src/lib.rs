@@ -45,6 +45,7 @@ pub mod mir_to_lir;
 pub mod ncl_bundle;
 pub mod ncl_constraints;
 pub mod ncl_expand;
+pub mod ncl_measure;
 pub mod ncl_optimizer;
 pub mod ncl_timing_closure;
 pub mod ncl_wants;

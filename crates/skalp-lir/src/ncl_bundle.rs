@@ -67,8 +67,21 @@
 use crate::gate_netlist::{
     Cell, CellId, GateNet, GateNetId, GateNetlist, ARBITER_OP, EXCLUSIVE_OP, LATCH_D_PIN,
     LATCH_EN_PIN, LATCH_LUT_INIT, LATCH_OP, LATCH_Q_PIN, LATCH_RST_LUT_INIT, LATCH_RST_PIN,
-    MATCHED_DELAY_OP, STEP_CONTROL_OP, STEP_LATCH_READY_PIN,
+    MATCHED_DELAY_OP, MEASURE_ENCODE_OP, MEASURE_OP, STEP_CONTROL_OP, STEP_LATCH_READY_PIN,
 };
+
+use crate::ncl_measure::{ENCODER_CLEAR_PIN, ENCODER_NET_PIN, ENCODER_OPEN_PIN};
+
+/// `times` of the check that a measured net has settled at its encoders
+/// before they open (see `ncl_measure`)
+pub const MEASURE_ENCODE: &str = "measure encode";
+/// `times` of the check that a measured net's rails have cleared after
+/// `go` before its encoders open again (see `ncl_measure`)
+pub const MEASURE_CLEAR: &str = "measure clear";
+/// `times` of the check that a measured net's rails clear only after the
+/// registers they feed have loaded them on `go` (see `ncl_measure`),
+/// reported against the clear delay
+pub const MEASURE_HOLD: &str = "measure hold";
 
 /// Path, under a block's prefix, of the cell that holds the step latch's
 /// request low while a stage of the block's `go` delay is still high (see
@@ -898,6 +911,9 @@ struct Arrivals<'a> {
     /// Enables of latches: a gate that makes one purely from controls (a
     /// pulsed-latch block's pulse) is part of the timing too
     latch_enables: HashSet<GateNetId>,
+    /// Nets not timed: the rails of measured nets, unless a check of the
+    /// measurement itself times them (see `ncl_measure`)
+    cut: HashSet<GateNetId>,
 }
 
 impl<'a> Arrivals<'a> {
@@ -928,7 +944,21 @@ impl<'a> Arrivals<'a> {
             latch_enables: bits.iter().map(|b| b.en).collect(),
             latches: bits.into_iter().map(|b| (b.q, b)).collect(),
             delay_sources: matched.iter().map(|m| m.source).collect(),
+            // Rails hold their value through each `go` and change only
+            // after it: no check but the measured nets' own times them
+            cut: netlist
+                .cells
+                .iter()
+                .filter(|c| c.source_op.as_deref() == Some(MEASURE_ENCODE_OP))
+                .flat_map(|c| c.outputs.iter().copied())
+                .collect(),
         }
+    }
+
+    /// Leave exactly `nets` untimed (see [`Arrivals::cut`])
+    fn cutting(mut self, nets: HashSet<GateNetId>) -> Self {
+        self.cut = nets;
+        self
     }
 
     /// Earliest arrivals (see [`Arrivals::early`])
@@ -976,6 +1006,9 @@ impl<'a> Arrivals<'a> {
         if let Some(&t) = self.sources.as_ref().and_then(|s| s.get(&net)) {
             // A timed source, inside the block or not
             return Some(t);
+        }
+        if self.cut.contains(&net) {
+            return None;
         }
         if let Some(&at) = self.visiting.get(&net) {
             // Only for this walk: a net timed while this loop is cut leaves
@@ -1047,11 +1080,24 @@ impl<'a> Arrivals<'a> {
                         } else {
                             None
                         }
+                    } else if cell.source_op.as_deref() == Some(MEASURE_ENCODE_OP) {
+                        // A rail of a measured net takes its value when its
+                        // encoder opens (its net has settled by then: the
+                        // "measure encode" check sees to that)
+                        let en = cell.inputs[ENCODER_OPEN_PIN];
+                        let arc = self.delays.arc_ps(cell, ENCODER_OPEN_PIN, 0);
+                        let at = self.at(en);
+                        if at.is_some() {
+                            self.from.insert(net, en);
+                        }
+                        at.zip(arc).map(|(t, arc)| {
+                            t + self.delays.wire_ps(netlist, en, cell, ENCODER_OPEN_PIN) + arc
+                        })
                     } else {
                         let output = netlist.nets[net.0 as usize].driver_pin.unwrap_or(0);
                         let timing_cell = matches!(
                             cell.source_op.as_deref(),
-                            Some(MATCHED_DELAY_OP) | Some(STEP_CONTROL_OP)
+                            Some(MATCHED_DELAY_OP) | Some(STEP_CONTROL_OP) | Some(MEASURE_OP)
                         ) || ((self.delay_sources.contains(&net)
                             || self.latch_enables.contains(&net)
                             || cell.function == Some(CellFunction::Buf))
@@ -1121,6 +1167,15 @@ pub fn check_matched_delays(netlist: &GateNetlist, delays: &dyn BundleDelays) ->
 
     for md in &matched {
         let and_cell = &netlist.cells[md.and_cell.0 as usize];
+        // A `done` that waits for measured nets as well as its chain: its
+        // chain times the paths that do not go through them (the rails are
+        // not timed here), and the tail after their completion times the
+        // paths that do (checked below)
+        let rails = if and_cell.path.contains("ncl_bundle.done.") {
+            crate::ncl_measure::measured_rails(netlist, &md.prefix)
+        } else {
+            HashSet::new()
+        };
         let mut data_only = Arrivals::new(netlist, delays, &md.prefix, false);
         let mut full = Arrivals::new(netlist, delays, &md.prefix, true);
         let Some(control_at) = full.at(md.control) else {
@@ -1164,9 +1219,15 @@ pub fn check_matched_delays(netlist: &GateNetlist, delays: &dyn BundleDelays) ->
         // it ends the step, and the next one can start right after.
         // (The enables of a block's latches also follow `go` but open or
         // close latches: they end nothing.)
-        let latch_enable = [MASTER_OPEN_PATH, SLAVE_OPEN_PATH, PULSE_END_PATH]
-            .iter()
-            .any(|p| and_cell.path.contains(p));
+        let latch_enable = [
+            MASTER_OPEN_PATH,
+            SLAVE_OPEN_PATH,
+            PULSE_END_PATH,
+            crate::ncl_measure::MEASURE_EN_PATH,
+            crate::ncl_measure::MEASURE_CLEAR_PATH,
+        ]
+        .iter()
+        .any(|p| and_cell.path.contains(p));
         let self_timed_done = controls.contains(&md.source)
             && !latch_enable
             && step_control_ready(netlist, &md.prefix).is_some();
@@ -1311,7 +1372,11 @@ pub fn check_matched_delays(netlist: &GateNetlist, delays: &dyn BundleDelays) ->
                 unmeasured_settle: false,
             });
         }
+        if !rails.is_empty() {
+            checks.extend(check_measure_tail(netlist, delays, &matched, md, &rails));
+        }
     }
+    checks.extend(check_measure_encodes(netlist, delays, &matched));
     checks.extend(check_latch_blocks(netlist, delays, &latch_blocks));
     checks.extend(check_channels(netlist, delays, &matched, &latch_blocks));
     checks.extend(check_channel_holds(
@@ -1324,6 +1389,210 @@ pub fn check_matched_delays(netlist: &GateNetlist, delays: &dyn BundleDelays) ->
     checks.extend(check_arbiters(netlist, delays, &matched));
     checks.extend(check_releases(netlist, delays, &matched));
     checks.extend(check_grant_settles(netlist, delays, &matched));
+    checks
+}
+
+/// The paths through a block's measured nets must settle at the block's
+/// registers before its tail delay (after their completion) reaches `done`:
+/// a "next state" check against the tail delay. The rails are timed from
+/// their encoders (set by the encode delay); nothing else is.
+fn check_measure_tail(
+    netlist: &GateNetlist,
+    delays: &dyn BundleDelays,
+    matched: &[MatchedDelay],
+    done: &MatchedDelay,
+    rails: &HashSet<GateNetId>,
+) -> Option<BundleCheck> {
+    let tail_path = format!(
+        "{}{}.mdly0_and",
+        done.prefix,
+        crate::ncl_measure::MEASURE_TAIL_PATH
+    );
+    let tail = matched
+        .iter()
+        .find(|m| netlist.cells[m.and_cell.0 as usize].path == tail_path)?;
+    let controls: HashSet<GateNetId> = matched.iter().map(|m| m.control).collect();
+    let mut full = Arrivals::new(netlist, delays, &done.prefix, true).cutting(HashSet::new());
+    let at_tail = full.at(tail.control)?;
+    let control_ps = through_pin(netlist, delays, done.and_cell, tail.control, at_tail)?;
+    let launched: HashMap<GateNetId, i64> = rails
+        .iter()
+        .filter_map(|&r| full.at(r).map(|t| (r, t)))
+        .collect();
+    let mut through = Arrivals::new(netlist, delays, &done.prefix, false)
+        .cutting(HashSet::new())
+        .with_sources(launched);
+    let mut data_ps: Option<i64> = None;
+    for cell in netlist.cells.iter().filter(|c| {
+        c.path.starts_with(&done.prefix) && c.clock.is_some_and(|k| controls.contains(&k))
+    }) {
+        for (i, &input) in cell.inputs.iter().enumerate() {
+            if let Some(t) = through.at(input) {
+                let t = t + delays.wire_ps(netlist, input, cell, i) + delays.setup_ps(cell, i);
+                data_ps = Some(data_ps.map_or(t, |d: i64| d.max(t)));
+            }
+        }
+    }
+    Some(BundleCheck {
+        prefix: done.prefix.clone(),
+        delay_path: tail_path,
+        times: "next state",
+        data_ps: data_ps?,
+        control_ps,
+        chain_len: tail.chain.len(),
+        sender: None,
+        unmeasured_settle: false,
+    })
+}
+
+/// The checks of each block's measured nets (see `ncl_measure`), reported
+/// against its encode delay:
+///
+/// * [`MEASURE_ENCODE`]: each net settles at its encoders (from the
+///   registers `go` loaded) before they open;
+/// * [`MEASURE_CLEAR`]: the rails, cleared after `go`, are zero before the
+///   encoders open again, with an encoder's delay to spare so the zero
+///   reaches the completion;
+/// * [`MEASURE_HOLD`], against the clear delay: the rails clear only after
+///   the registers that read them have loaded them, with their hold time,
+///   times counted from `go` at its own net.
+fn check_measure_encodes(
+    netlist: &GateNetlist,
+    delays: &dyn BundleDelays,
+    matched: &[MatchedDelay],
+) -> Vec<BundleCheck> {
+    let mut checks = Vec::new();
+    for en in matched.iter().filter(|m| {
+        netlist.cells[m.and_cell.0 as usize]
+            .path
+            .contains(crate::ncl_measure::MEASURE_EN_PATH)
+    }) {
+        let delay_path = netlist.cells[en.and_cell.0 as usize].path.clone();
+        let check = |times, data_ps, control_ps| BundleCheck {
+            prefix: en.prefix.clone(),
+            delay_path: delay_path.clone(),
+            times,
+            data_ps,
+            control_ps,
+            chain_len: en.chain.len(),
+            sender: None,
+            unmeasured_settle: false,
+        };
+        let go = en.source;
+        let clear = netlist
+            .cells
+            .iter()
+            .find(|c| c.path == format!("{}{}.clear", en.prefix, crate::ncl_measure::MEASURE_PATH));
+        let clear_delay_path = format!(
+            "{}{}.mdly0_and",
+            en.prefix,
+            crate::ncl_measure::MEASURE_CLEAR_PATH
+        );
+        let after_go = matched
+            .iter()
+            .find(|m| netlist.cells[m.and_cell.0 as usize].path == clear_delay_path);
+        let encoders: Vec<&Cell> = netlist
+            .cells
+            .iter()
+            .filter(|c| {
+                c.path.starts_with(&en.prefix) && c.source_op.as_deref() == Some(MEASURE_ENCODE_OP)
+            })
+            .collect();
+        let mut full = Arrivals::new(netlist, delays, &en.prefix, true);
+        let opens_at = |full: &mut Arrivals<'_>, cell: &Cell| {
+            let open = cell.inputs[ENCODER_OPEN_PIN];
+            full.at(open)
+                .map(|t| t + delays.wire_ps(netlist, open, cell, ENCODER_OPEN_PIN))
+        };
+        let mut encode: Option<(i64, i64)> = None;
+        let mut clean: Option<(i64, i64)> = None;
+        for &cell in &encoders {
+            let Some(opens) = opens_at(&mut full, cell) else {
+                continue;
+            };
+            let net = cell.inputs[ENCODER_NET_PIN];
+            if let Some(n) = full.at(net) {
+                let settled = n + delays.wire_ps(netlist, net, cell, ENCODER_NET_PIN);
+                if encode.is_none_or(|(d, c)| opens - settled < c - d) {
+                    encode = Some((settled, opens));
+                }
+            }
+            let (Some(clear), Some(after_go)) = (clear, after_go) else {
+                continue;
+            };
+            let Some(cleared) = full
+                .at(after_go.control)
+                .and_then(|g| through_pin(netlist, delays, clear.id, after_go.control, g))
+                .and_then(|c| {
+                    let out = clear.outputs[0];
+                    let arc = delays.arc_ps(cell, ENCODER_CLEAR_PIN, 0)?;
+                    Some(c + delays.wire_ps(netlist, out, cell, ENCODER_CLEAR_PIN) + 2 * arc)
+                })
+            else {
+                continue;
+            };
+            if clean.is_none_or(|(d, c)| opens - cleared < c - d) {
+                clean = Some((cleared, opens));
+            }
+        }
+        if let Some((d, c)) = encode {
+            checks.push(check(MEASURE_ENCODE, d, c));
+        }
+        if let Some((d, c)) = clean {
+            checks.push(check(MEASURE_CLEAR, d, c));
+        }
+        // Hold: from `go` at its own net, the earliest the rails can fall
+        // against when the registers they feed have loaded
+        let (Some(clear), Some(after_go)) = (clear, after_go) else {
+            continue;
+        };
+        let Some(clear_at) = Arrivals::new(netlist, delays, &en.prefix, false)
+            .earliest()
+            .with_sources(HashMap::from([(go, 0)]))
+            .at(after_go.control)
+            .and_then(|t| through_pin(netlist, delays, clear.id, after_go.control, t))
+        else {
+            continue;
+        };
+        let falls: HashMap<GateNetId, i64> = encoders
+            .iter()
+            .filter_map(|cell| {
+                let out = clear.outputs[0];
+                let arc = delays.arc_ps(cell, ENCODER_CLEAR_PIN, 0)?;
+                Some((
+                    cell.outputs[0],
+                    clear_at + delays.wire_ps(netlist, out, cell, ENCODER_CLEAR_PIN) + arc,
+                ))
+            })
+            .collect();
+        let mut data = Arrivals::new(netlist, delays, &en.prefix, false)
+            .cutting(HashSet::new())
+            .earliest()
+            .with_sources(falls);
+        let mut worst: Option<(i64, i64)> = None;
+        for cell in netlist
+            .cells
+            .iter()
+            .filter(|c| c.path.starts_with(&en.prefix) && c.clock == Some(go))
+        {
+            let held = delays.clock_wire_ps(netlist, go, cell);
+            for (i, &input) in cell.inputs.iter().enumerate() {
+                let Some(t) = data.at(input) else { continue };
+                let changes = t + delays.wire_ps(netlist, input, cell, i);
+                let until = held + delays.hold_ps(cell, i);
+                if worst.is_none_or(|(u, c)| changes - until < c - u) {
+                    worst = Some((until, changes));
+                }
+            }
+        }
+        if let Some((d, c)) = worst {
+            checks.push(BundleCheck {
+                delay_path: clear_delay_path,
+                chain_len: after_go.chain.len(),
+                ..check(MEASURE_HOLD, d, c)
+            });
+        }
+    }
     checks
 }
 
@@ -2536,8 +2805,18 @@ pub fn extend_matched_delay(netlist: &mut GateNetlist, md: &MatchedDelay, count:
         return;
     };
     let and_idx = md.and_cell.0 as usize;
-    let template = netlist.cells[and_idx].clone();
-    let mut net = template.inputs[1];
+    let mut net = netlist.cells[and_idx].inputs[1];
+    // New stages are two-input ANDs of the source and the stage before:
+    // like the chain's own (the AND that ends the delay can have more
+    // inputs, as a `done` that also waits for measured nets does)
+    let template = md
+        .chain
+        .iter()
+        .rev()
+        .map(|&id| &netlist.cells[id.0 as usize])
+        .find(|c| c.inputs.len() == 2)
+        .unwrap_or(&netlist.cells[and_idx])
+        .clone();
     let last_path = &netlist.cells[last.0 as usize].path;
     let base = last_path
         .rsplit_once('_')
@@ -2573,7 +2852,10 @@ pub fn extend_matched_delay(netlist: &mut GateNetlist, md: &MatchedDelay, count:
         let mut stage = template.clone();
         stage.id = CellId(0);
         stage.path = format!("{}_{}", base, first + k);
+        // From a wider AND (all its inputs ANDed), the stage before fills
+        // the rest
         stage.inputs = vec![md.source, net];
+        stage.inputs.resize(template.inputs.len().max(2), net);
         stage.outputs = vec![out];
         netlist.add_cell(stage);
         net = out;

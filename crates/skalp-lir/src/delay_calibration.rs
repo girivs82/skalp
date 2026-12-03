@@ -379,8 +379,26 @@ impl DelayAnnotation {
             ));
         }
         let timing: Vec<bool> = netlist.cells.iter().map(is_bundle_timing_cell).collect();
-        Ok(self.scaled_per_cell(
+        // A measured wire is data, whichever cell it enters
+        let measured: Vec<Vec<bool>> = netlist
+            .cells
+            .iter()
+            .map(|c| {
+                c.inputs
+                    .iter()
+                    .map(|&n| is_measured_wire(netlist, n))
+                    .collect()
+            })
+            .collect();
+        Ok(self.scaled_per_cell_and_wire(
             &|i| if timing[i] { 1.0 / factor } else { factor },
+            &|i, pin| {
+                if measured[i].get(pin).copied().unwrap_or(false) || !timing[i] {
+                    factor
+                } else {
+                    1.0 / factor
+                }
+            },
             format!(
                 "{} skewed by {factor} (data slower, async timing faster)",
                 self.corner
@@ -424,6 +442,17 @@ impl DelayAnnotation {
     /// Every delay of cell `i` (its own and the wires into it) multiplied
     /// by `factor(i)`
     fn scaled_per_cell(&self, factor: &dyn Fn(usize) -> f64, corner: String) -> Self {
+        self.scaled_per_cell_and_wire(factor, &|i, _| factor(i), corner)
+    }
+
+    /// Each cell's own delays multiplied by `factor` of its index, and the
+    /// wire into each of its pins by `wire` of its index and pin
+    fn scaled_per_cell_and_wire(
+        &self,
+        factor: &dyn Fn(usize) -> f64,
+        wire: &dyn Fn(usize, usize) -> f64,
+        corner: String,
+    ) -> Self {
         Self {
             corner,
             cells: self
@@ -433,12 +462,24 @@ impl DelayAnnotation {
                 .map(|(i, c)| {
                     let factor = factor(i);
                     let by = |ps: i64| (ps as f64 * factor).round() as i64;
+                    let by_wire = |pin: usize, ps: i64| (ps as f64 * wire(i, pin)).round() as i64;
                     CellDelays {
-                        wire_ps: c.wire_ps.iter().map(|&ps| by(ps)).collect(),
+                        wire_ps: c
+                            .wire_ps
+                            .iter()
+                            .enumerate()
+                            .map(|(pin, &ps)| by_wire(pin, ps))
+                            .collect(),
                         wire_classes: c
                             .wire_classes
                             .iter()
-                            .map(|split| split.iter().map(|&(class, ps)| (class, by(ps))).collect())
+                            .enumerate()
+                            .map(|(pin, split)| {
+                                split
+                                    .iter()
+                                    .map(|&(class, ps)| (class, by_wire(pin, ps)))
+                                    .collect()
+                            })
                             .collect(),
                         clock_wire_ps: by(c.clock_wire_ps),
                         arcs: c
@@ -459,15 +500,34 @@ impl DelayAnnotation {
 }
 
 /// Whether `cell` is one of a bundled-data async block's own timing cells:
-/// a stage or the AND of a matched delay, or the step control (the step
-/// latch and its guard). These are what a matched delay's timing rests on,
-/// and what the cross-corner bundle checks time at the other corner from
-/// the paths they cover.
+/// a stage or the AND of a matched delay, the step control (the step latch
+/// and its guard), or the completion detection of measured nets. These are
+/// what a matched delay's timing rests on, and what the cross-corner bundle
+/// checks time at the other corner from the paths they cover.
 pub fn is_bundle_timing_cell(cell: &crate::gate_netlist::Cell) -> bool {
     matches!(
         cell.source_op.as_deref(),
-        Some(crate::gate_netlist::MATCHED_DELAY_OP) | Some(crate::gate_netlist::STEP_CONTROL_OP)
+        Some(crate::gate_netlist::MATCHED_DELAY_OP)
+            | Some(crate::gate_netlist::STEP_CONTROL_OP)
+            | Some(crate::gate_netlist::MEASURE_OP)
     )
+}
+
+/// Whether `net` is a rail of a measured net (driven by its encoder, see
+/// `ncl_measure`). The wire of such a net is measured, not covered: the
+/// data it carries and the completion detection that watches it take the
+/// same route, so a check that times the paths at one corner and the
+/// timing cells at the other times this wire at the paths' corner on both
+/// sides.
+pub fn is_measured_wire(netlist: &GateNetlist, net: crate::gate_netlist::GateNetId) -> bool {
+    netlist
+        .nets
+        .get(net.0 as usize)
+        .and_then(|n| n.driver)
+        .is_some_and(|d| {
+            netlist.cells[d.0 as usize].source_op.as_deref()
+                == Some(crate::gate_netlist::MEASURE_ENCODE_OP)
+        })
 }
 
 #[cfg(test)]
