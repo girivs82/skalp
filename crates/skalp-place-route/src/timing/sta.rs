@@ -1063,48 +1063,6 @@ pub fn check_bundles_across_corners(
     })
 }
 
-/// The matched delay checks beyond each corner's own, by `mode` (see
-/// [`crate::BundleTiming`]): across the corners, and the calibrated delays
-/// where the device database has a calibration against silicon, or each
-/// corner and the calibrated delays only.
-///
-/// The check across the corners holds on a part whose every delay lies
-/// between the corners; a calibration can show a part where it does not (on
-/// the measured LFCPNX the LUTs ran faster than the fast corner's figure
-/// against wires near the slow one), so where there is one its corner is
-/// always checked too.
-pub fn check_bundles_beyond_corners(
-    mode: crate::BundleTiming,
-    model: &dyn TimingModel,
-    netlist: &skalp_lir::gate_netlist::GateNetlist,
-    calibration: Option<&skalp_lir::delay_calibration::DelayCalibration>,
-    slow: &skalp_lir::timed_sim::DelayAnnotation,
-    fast: &skalp_lir::timed_sim::DelayAnnotation,
-) -> Result<
-    Vec<(&'static str, Vec<skalp_lir::ncl_bundle::BundleCheck>)>,
-    crate::error::PlaceRouteError,
-> {
-    let mut corners = Vec::new();
-    if mode == crate::BundleTiming::AcrossCorners {
-        corners.extend(check_bundles_across_corners(model, netlist, slow, fast));
-    }
-    match calibration {
-        Some(calibration) => corners.push((
-            "calibrated",
-            check_bundles_calibrated(model, netlist, calibration, &[slow, fast])?,
-        )),
-        None if mode == crate::BundleTiming::Calibrated => {
-            return Err(crate::error::PlaceRouteError::TimingFailed(
-                "matched delays to be checked at the calibrated corner, but the device \
-                 database has no delay calibration (timing/silicon_delays.json)"
-                    .to_string(),
-            ))
-        }
-        None => {}
-    }
-    Ok(corners)
-}
-
 /// Delays of a routed design with a bundled-data block's own timing cells
 /// at one corner and every other cell at the other (see
 /// [`check_bundles_across_corners`]); a wire takes the corner of the cell it
@@ -1679,81 +1637,6 @@ mod tests {
             .expect("a next-state report");
         assert_eq!(worst.corner, "slow paths, fast delays");
         assert!(worst.slack_ns < 0.0);
-    }
-
-    /// A part outside the corners: carry cells twice as slow as the slow
-    /// corner's. Each corner and the check across them pass; with a
-    /// calibration that says so, the default mode checks its corner too and
-    /// finds the miss, and without one it checks only across the corners
-    #[test]
-    fn matched_delays_are_checked_at_the_calibrated_corner_by_default() {
-        use skalp_lir::timed_sim::DelayAnnotation;
-        let netlist = block_with_carry_feedback();
-        let slow = DelayAnnotation::capture(
-            &netlist,
-            &CornerDelays {
-                lut_ps: 100,
-                carry_ps: 40,
-            },
-            "slow",
-        );
-        let fast = DelayAnnotation::capture(
-            &netlist,
-            &CornerDelays {
-                lut_ps: 100,
-                carry_ps: 20,
-            },
-            "fast",
-        );
-        let calibration = skalp_lir::delay_calibration::DelayCalibration::from_json(
-            r#"{"corner": "slow", "cells": [
-                {"cell": "CCU2", "factor": 2.0}, {"cell": "*", "factor": 1.0}]}"#,
-        )
-        .unwrap();
-        let worst = |corners: &[(&'static str, Vec<skalp_lir::ncl_bundle::BundleCheck>)]| {
-            summarize_bundles(corners)
-                .into_iter()
-                .find(|b| b.times == "next state")
-                .expect("a next-state report")
-        };
-        let default = crate::BundleTiming::default();
-        let without =
-            check_bundles_beyond_corners(default, &Stub, &netlist, None, &slow, &fast).unwrap();
-        assert_eq!(without.len(), 2);
-        assert!(worst(&without).slack_ns >= 0.0);
-        let with = check_bundles_beyond_corners(
-            default,
-            &Stub,
-            &netlist,
-            Some(&calibration),
-            &slow,
-            &fast,
-        )
-        .unwrap();
-        assert_eq!(with.len(), 3);
-        let miss = worst(&with);
-        assert_eq!(miss.corner, "calibrated");
-        assert!(miss.slack_ns < 0.0);
-        // `calibrated` alone: the calibrated corner, not the checks across
-        let only = check_bundles_beyond_corners(
-            crate::BundleTiming::Calibrated,
-            &Stub,
-            &netlist,
-            Some(&calibration),
-            &slow,
-            &fast,
-        )
-        .unwrap();
-        assert_eq!(only.len(), 1);
-        assert!(check_bundles_beyond_corners(
-            crate::BundleTiming::Calibrated,
-            &Stub,
-            &netlist,
-            None,
-            &slow,
-            &fast
-        )
-        .is_err());
     }
 
     /// A constant never changes, so the slow arc from the one that drives
