@@ -341,6 +341,15 @@ enum Commands {
         /// latches, a round at a time, until the strobes fit
         #[arg(long, value_name = "KIND", default_value = "auto", value_parser = ["auto", "ff", "latch", "pulse", "pulsed-ms"])]
         async_state: String,
+
+        /// Read each self-timed block's `ready` from registers: the parts of
+        /// it computed from the block's own state (whether the next step
+        /// uses each channel) get registers loaded with the next state's
+        /// value, so `ready` only rises while the block waits and settles
+        /// right after a step instead of glitching through the whole cone
+        /// (experimental)
+        #[arg(long)]
+        registered_wants: bool,
     },
 
     /// Run place and route on an existing gate-level netlist
@@ -1017,6 +1026,7 @@ fn main() -> Result<()> {
             constraints,
             async_state,
             bundle_timing,
+            registered_wants,
         } => {
             let bundle_timing = parse_bundle_timing(&bundle_timing);
             let fixed = match async_state.as_str() {
@@ -1030,6 +1040,7 @@ fn main() -> Result<()> {
                 Some(state) => AsyncStatePlan::fixed(state),
                 None => AsyncStatePlan::auto(),
             };
+            plan.registered_wants = registered_wants;
             loop {
                 let result = synthesize_design(
                     &source,
@@ -1797,6 +1808,7 @@ fn build_design(
                         use_opaque_arithmetic: true,
                         async_state: skalp_lir::AsyncState::FlipFlop,
                         latch_blocks: None,
+                        registered_wants: false,
                     };
                     skalp_lir::apply_boundary_ncl_to_hierarchy(&hier_lir, &ncl_config)
                 } else {
@@ -1859,6 +1871,7 @@ fn build_design(
                         use_opaque_arithmetic: true,
                         async_state: skalp_lir::AsyncState::FlipFlop,
                         latch_blocks: None,
+                        registered_wants: false,
                     };
                     let ncl_result =
                         skalp_lir::expand_to_ncl_boundary(&lir_result.lir, &ncl_config);
@@ -4933,6 +4946,8 @@ struct AsyncStatePlan {
     /// The blocks that could move, fewest latch bits first (filled by the
     /// first attempt)
     candidates: Option<Vec<skalp_lir::LatchCandidate>>,
+    /// Read self-timed blocks' `ready` from registers (`--registered-wants`)
+    registered_wants: bool,
 }
 
 impl AsyncStatePlan {
@@ -4943,6 +4958,7 @@ impl AsyncStatePlan {
             latch_blocks: None,
             auto: false,
             candidates: None,
+            registered_wants: false,
         }
     }
 
@@ -4953,6 +4969,7 @@ impl AsyncStatePlan {
             latch_blocks: Some(Default::default()),
             auto: true,
             candidates: None,
+            registered_wants: false,
         }
     }
 
@@ -5197,6 +5214,7 @@ fn synthesize_design(
             use_opaque_arithmetic: true,
             async_state: plan.state,
             latch_blocks: plan.latch_blocks.clone(),
+            registered_wants: plan.registered_wants,
         };
         if plan.auto && plan.candidates.is_none() {
             plan.candidates = Some(skalp_lir::latch_candidates(&hier_lir, plan.state));
@@ -9695,8 +9713,10 @@ struct Stimulus {
     /// is in ns). Repeatable in timed simulation; the cycle simulators
     /// drive one. Without any, timed simulation runs each clock input at
     /// the frequency place and route timed it for, and the cycle
-    /// simulators the input named like a clock, every 10 ns.
-    #[arg(long = "clock", value_name = "NET=PERIOD")]
+    /// simulators the input named like a clock, every 10 ns. In timed
+    /// simulation NET=PERIOD@START holds the clock low until START (a
+    /// clock that only starts once a PLL has locked, say).
+    #[arg(long = "clock", value_name = "NET=PERIOD[@START]")]
     clocks: Vec<String>,
     /// An input to hold, as NET=VALUE (repeatable; VALUE in decimal or
     /// 0x hex, a whole bus at once); other inputs are held low
@@ -9762,6 +9782,11 @@ struct TimedOptions {
     /// SPREAD[:SEED], such as 0.1:3. Applied after --derate and --skew.
     #[arg(long, value_name = "SPREAD[:SEED]")]
     jitter: Option<String>,
+    /// Drive a net high at TIME for WIDTH, as NET@TIME+WIDTH (such as
+    /// clk@1us+300ps), on top of any clock on it: a runt or stray edge, as a
+    /// clock can give while its source starts up. Repeatable.
+    #[arg(long = "pulse", value_name = "NET@TIME+WIDTH")]
+    pulses: Vec<String>,
     /// What nets hold at power-up, before cells drive them: zero (the
     /// default), one, x (unknown), or random[:SEED] (a different pick per
     /// net). A loop of gates keeps its power-up value until its inputs
@@ -9802,6 +9827,7 @@ impl TimedOptions {
             || self.derate.is_some()
             || self.skew.is_some()
             || self.jitter.is_some()
+            || !self.pulses.is_empty()
             || self.power_up.is_some()
             || self.metastability.is_some()
             || self.violations.is_some()
@@ -10267,13 +10293,47 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
             .rsplit_once('=')
             .with_context(|| format!("'{spec}' is not NET=PERIOD_NS"))?;
         let net = find(&sim, name.trim())?;
+        // NET=PERIOD@START: held low until START
+        let (period, start) = match period.split_once('@') {
+            Some((period, start)) => (period, parse_time_ps(start)?),
+            None => (period, 0),
+        };
         let period_ps = parse_time_ps(period)?;
-        sim.add_clock(net, period_ps);
+        sim.add_clock_from(net, period_ps, start);
         clocked.push(net);
+        if start > 0 {
+            println!(
+                "  clock {} every {:.3} ns, from {:.3} ns",
+                name.trim(),
+                period_ps as f64 / 1e3,
+                start as f64 / 1e3
+            );
+        } else {
+            println!(
+                "  clock {} every {:.3} ns",
+                name.trim(),
+                period_ps as f64 / 1e3
+            );
+        }
+    }
+    // Pulses: NET@TIME+WIDTH drives NET high at TIME and low WIDTH later
+    for spec in &args.timed.pulses {
+        let (name, when) = spec
+            .split_once('@')
+            .with_context(|| format!("--pulse '{spec}' is not NET@TIME+WIDTH"))?;
+        let (at, width) = when
+            .split_once('+')
+            .with_context(|| format!("--pulse '{spec}' is not NET@TIME+WIDTH"))?;
+        let (at, width) = (parse_time_ps(at)?, parse_time_ps(width)?);
+        for net in signal(name.trim())? {
+            sim.set_at(net, at, Logic::One);
+            sim.set_at(net, at + width, Logic::Zero);
+        }
         println!(
-            "  clock {} every {:.3} ns",
+            "  pulse on {} at {:.3} ns for {:.3} ns",
             name.trim(),
-            period_ps as f64 / 1e3
+            at as f64 / 1e3,
+            width as f64 / 1e3
         );
     }
     if args.stimulus.clocks.is_empty() {

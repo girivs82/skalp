@@ -71,6 +71,11 @@ pub struct NclConfig {
     /// says; the others keep flip-flops. `None`: every block does. See
     /// [`latch_candidates`].
     pub latch_blocks: Option<std::collections::BTreeSet<String>>,
+    /// Read a self-timed block's `ready` from registers: the parts of it
+    /// computed from the block's own state get registers loaded with the
+    /// next state's value (see [`crate::ncl_wants`])
+    #[serde(default)]
+    pub registered_wants: bool,
 }
 
 /// Where a bundled-data async block keeps its state. A flip-flop's clock
@@ -105,6 +110,7 @@ impl Default for NclConfig {
             boundary_only: true, // Boundary-only NCL for efficiency (simulation needs hybrid mode)
             async_state: AsyncState::FlipFlop,
             latch_blocks: None,
+            registered_wants: false,
         }
     }
 }
@@ -2934,7 +2940,7 @@ pub fn expand_to_ncl_boundary(lir: &Lir, config: &NclConfig) -> NclExpandResult 
 /// Each `x & delay(x)` is a [`LirOp::NclMatchedDelay`], sized after mapping
 /// to cover the block's data paths.
 pub fn expand_to_ncl_bridged(lir: &Lir) -> NclExpandResult {
-    expand_to_ncl_bridged_with(lir, false, &[], AsyncState::FlipFlop)
+    expand_to_ncl_bridged_with(lir, false, &[], AsyncState::FlipFlop, false)
 }
 
 /// [`expand_to_ncl_bridged`] for a block whose coalesced async children have
@@ -2990,11 +2996,17 @@ pub fn expand_to_ncl_bridged(lir: &Lir) -> NclExpandResult {
 /// (a library adder, say). What a child does with them is not visible here,
 /// so a register whose value reaches one is taken to feed the block's own
 /// state.
+///
+/// With `registered_wants`, the parts of a self-timed block's `ready`
+/// computed from its own state are read from registers loaded with the next
+/// state's value, so `ready` cannot glitch while the block waits (see
+/// [`crate::ncl_wants`]).
 pub fn expand_to_ncl_bridged_with(
     lir: &Lir,
     children_have_regs: bool,
     child_inputs: &[String],
     async_state: AsyncState,
+    registered_wants: bool,
 ) -> NclExpandResult {
     use skalp_frontend::hir::{NCL_ACK_PORT, NCL_REQ_PORT, NCL_RST_PORT};
 
@@ -3228,6 +3240,19 @@ pub fn expand_to_ncl_bridged_with(
             node.clock = Some(go);
         }
     }
+
+    // The parts of `ready` computed from the block's state, read from
+    // registers of their own (before latching, so they become latches too)
+    let ready = match ready {
+        Some(ready) if registered_wants => {
+            let (ready, wants) = crate::ncl_wants::register_wants(&mut new_lir, ready, go);
+            if wants > 0 {
+                has_regs = true;
+            }
+            Some(ready)
+        }
+        other => other,
+    };
 
     // Registers as latches: `done` then times from the strobe that opens
     // them last
@@ -3961,6 +3986,7 @@ pub fn latch_candidates(
         &NclConfig {
             async_state: state,
             latch_blocks: None,
+            registered_wants: false,
             ..NclConfig::default()
         },
     );
@@ -4134,6 +4160,7 @@ pub fn apply_boundary_ncl_to_hierarchy(
                 children_use_go(path),
                 &child_inputs(hier_lir, path),
                 async_state,
+                config.registered_wants,
             );
             new_instances.insert(
                 path.clone(),
