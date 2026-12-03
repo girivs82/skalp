@@ -76,7 +76,7 @@ const CONE_LIMIT: usize = 20_000;
 
 /// Truth table of a 4-input LUT computing `f` of its address (bit `k` of
 /// the address is input `k`)
-fn lut4(f: impl Fn(u32) -> bool) -> u64 {
+pub(crate) fn lut4(f: impl Fn(u32) -> bool) -> u64 {
     (0..16u32)
         .filter(|&a| f(a))
         .fold(0, |init, a| init | 1 << a)
@@ -115,7 +115,7 @@ pub struct LongNet {
 }
 
 /// The `go` and `done` delays of each self-timed block, by prefix
-fn step_delays(netlist: &GateNetlist) -> BTreeMap<String, (MatchedDelay, MatchedDelay)> {
+pub(crate) fn step_delays(netlist: &GateNetlist) -> BTreeMap<String, (MatchedDelay, MatchedDelay)> {
     let matched = find_matched_delays(netlist);
     let mut blocks = BTreeMap::new();
     for go in matched.iter().filter(|m| {
@@ -380,7 +380,7 @@ pub fn measure_long_nets(
 /// A new matched delay of `source` named `<prefix><path>.mdly0_*` with
 /// `stages` stages, built like `template` (whose first stage is a buffer of
 /// its source and whose AND is two-input). Returns its output.
-fn add_matched_delay(
+pub(crate) fn add_matched_delay(
     netlist: &mut GateNetlist,
     template: &MatchedDelay,
     source: GateNetId,
@@ -415,7 +415,7 @@ fn add_matched_delay(
 }
 
 /// A 4-input LUT like `template` named `path`, of `op`
-fn add_lut(
+pub(crate) fn add_lut(
     netlist: &mut GateNetlist,
     template: &Cell,
     path: String,
@@ -576,7 +576,7 @@ pub fn measured_rails(netlist: &GateNetlist, prefix: &str) -> HashSet<GateNetId>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::gate_netlist::STEP_CONTROL_OP;
     use crate::ncl_bundle::{
@@ -643,7 +643,7 @@ mod tests {
     /// `far` through one gate, and `far` reaches register `q1` through the
     /// gate `use` (over a long wire, see [`Delays`]). With `to_output`,
     /// `use` is also a block output.
-    fn block(to_output: bool) -> GateNetlist {
+    pub(crate) fn block(to_output: bool) -> GateNetlist {
         let mut nl = GateNetlist::new("top".into(), "test".into());
         let req = nl.add_input("req".into());
         let p = "top.a.";
@@ -695,7 +695,7 @@ mod tests {
 
     /// 100 ps per cell, a 2 ns wire from `far` to `use`, 300 ps of clock
     /// network to the registers and a 50 ps hold
-    struct Delays;
+    pub(crate) struct Delays;
 
     impl BundleDelays for Delays {
         fn wire_ps(&self, nl: &GateNetlist, net: GateNetId, cell: &Cell, _: usize) -> i64 {

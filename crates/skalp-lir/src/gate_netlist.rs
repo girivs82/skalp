@@ -171,6 +171,12 @@ pub const MEASURE_ENCODE_OP: &str = "NclMeasureEncode";
 /// optimization may touch it.
 pub const MEASURE_OP: &str = "NclMeasure";
 
+/// `source_op` of the late-arrival detectors of a bundled-data block and
+/// their governor (see `ncl_detect`): canary registers, the compare tree,
+/// the error register and the step-time selector. No optimization may
+/// touch them: they read nets only to watch them.
+pub const DETECT_OP: &str = "NclDetect";
+
 /// Inputs of the single-LUT step latch (`<block>.st_latch`, built where the
 /// library has a 4-input LUT): `[req, done, ready, out]`, input `k` being
 /// bit `k` of the LUT address. `out` is the latch's own output, fed back.
@@ -358,6 +364,7 @@ impl Cell {
                 | Some(LATCH_OP)
                 | Some(MEASURE_ENCODE_OP)
                 | Some(MEASURE_OP)
+                | Some(DETECT_OP)
         )
     }
 

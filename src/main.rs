@@ -359,6 +359,16 @@ enum Commands {
         /// sent dual-rail and `done` also waits for their completion
         #[arg(long, value_name = "MIN_PS[:MAX]")]
         measure_long_nets: Option<String>,
+
+        /// Give self-timed blocks late-arrival detectors (Nexus,
+        /// experimental): a canary delay sized at one corner (the
+        /// database's silicon calibration) instead of across corners, with
+        /// a guard band after it; registers that watch what `done` waits
+        /// for between the two; and a governor that ends steps on the
+        /// shorter delay while no step has caught a late arrival in the
+        /// last 8, and on the block's own delay otherwise
+        #[arg(long)]
+        late_detect: bool,
     },
 
     /// Run place and route on an existing gate-level netlist
@@ -400,6 +410,11 @@ enum Commands {
         /// --measure-long-nets`)
         #[arg(long, value_name = "MIN_PS[:MAX]")]
         measure_long_nets: Option<String>,
+
+        /// Give self-timed blocks late-arrival detectors (as `synth
+        /// --late-detect`)
+        #[arg(long)]
+        late_detect: bool,
 
         /// Nexus: start from the placement an earlier run wrote
         /// (`placement.json` in its output directory): the cells it names
@@ -1151,6 +1166,7 @@ fn main() -> Result<()> {
             bundle_timing,
             registered_wants,
             measure_long_nets,
+            late_detect,
         } => {
             let bundle_timing = parse_bundle_timing(&bundle_timing);
             let fixed = match async_state.as_str() {
@@ -1165,7 +1181,10 @@ fn main() -> Result<()> {
                 None => AsyncStatePlan::auto(),
             };
             plan.registered_wants = registered_wants;
-            plan.measure_long_nets = parse_measure_long_nets(measure_long_nets.as_deref())?;
+            plan.in_block = InBlockTiming {
+                measure_long_nets: parse_measure_long_nets(measure_long_nets.as_deref())?,
+                late_detect,
+            };
             loop {
                 let result = synthesize_design(
                     &source,
@@ -1203,6 +1222,7 @@ fn main() -> Result<()> {
             constraints,
             bundle_timing,
             measure_long_nets,
+            late_detect,
             from_placement,
             route_hints,
             delay_taps,
@@ -1225,7 +1245,10 @@ fn main() -> Result<()> {
                 frequency,
                 constraints.as_deref(),
                 parse_bundle_timing(&bundle_timing),
-                parse_measure_long_nets(measure_long_nets.as_deref())?,
+                InBlockTiming {
+                    measure_long_nets: parse_measure_long_nets(measure_long_nets.as_deref())?,
+                    late_detect,
+                },
                 from_placement.as_deref(),
                 route_hints.as_deref(),
                 &DelayTapPlan {
@@ -5160,8 +5183,8 @@ struct AsyncStatePlan {
     candidates: Option<Vec<skalp_lir::LatchCandidate>>,
     /// Read self-timed blocks' `ready` from registers (`--registered-wants`)
     registered_wants: bool,
-    /// Measure long nets inside self-timed blocks (`--measure-long-nets`)
-    measure_long_nets: Option<MeasureLongNets>,
+    /// Measured nets and detectors inside self-timed blocks
+    in_block: InBlockTiming,
 }
 
 impl AsyncStatePlan {
@@ -5173,7 +5196,7 @@ impl AsyncStatePlan {
             auto: false,
             candidates: None,
             registered_wants: false,
-            measure_long_nets: None,
+            in_block: InBlockTiming::default(),
         }
     }
 
@@ -5185,7 +5208,7 @@ impl AsyncStatePlan {
             auto: true,
             candidates: None,
             registered_wants: false,
-            measure_long_nets: None,
+            in_block: InBlockTiming::default(),
         }
     }
 
@@ -5557,7 +5580,7 @@ fn synthesize_design(
             frequency,
             constraints,
             bundle_timing,
-            plan.measure_long_nets,
+            plan.in_block,
             None,
             None,
             &DelayTapPlan::default(),
@@ -5582,7 +5605,7 @@ fn run_place_and_route(
     frequency: Option<f64>,
     constraints: Option<&std::path::Path>,
     bundle_timing: skalp_place_route::BundleTiming,
-    measure_long_nets: Option<MeasureLongNets>,
+    in_block: InBlockTiming,
     from_placement: Option<&std::path::Path>,
     route_hints: Option<&std::path::Path>,
     taps: &DelayTapPlan,
@@ -5633,7 +5656,7 @@ fn run_place_and_route(
             frequency,
             constraints,
             bundle_timing,
-            measure_long_nets,
+            in_block,
             from_placement,
             route_hints,
             taps,
@@ -5729,6 +5752,35 @@ fn read_placement_constraints(path: &std::path::Path) -> Result<skalp_place_rout
     Ok(constraints)
 }
 
+/// What place and route adds inside self-timed blocks
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct InBlockTiming {
+    /// `--measure-long-nets`: measure long nets after the first routing
+    measure_long_nets: Option<MeasureLongNets>,
+    /// `--late-detect`: late-arrival detectors before the first placement
+    late_detect: bool,
+}
+
+/// Give every self-timed block late-arrival detectors (see
+/// `skalp_lir::ncl_detect`)
+fn add_late_detectors(netlist: &mut skalp_lir::gate_netlist::GateNetlist) {
+    let report = skalp_lir::ncl_detect::add_late_detectors(netlist);
+    for (block, n) in &report.watched {
+        println!(
+            "NCL: late-arrival detectors in {} watch {} net(s)",
+            block.trim_end_matches('.'),
+            n
+        );
+    }
+    for (block, why) in &report.skipped {
+        println!(
+            "NCL: no late-arrival detectors in {}: {}",
+            block.trim_end_matches('.'),
+            why
+        );
+    }
+}
+
 /// `--measure-long-nets MIN_PS[:MAX]`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MeasureLongNets {
@@ -5773,7 +5825,7 @@ fn run_nexus_pnr_on_netlist(
     frequency: Option<f64>,
     constraints: Option<&std::path::Path>,
     bundle_timing: skalp_place_route::BundleTiming,
-    measure_long_nets: Option<MeasureLongNets>,
+    in_block: InBlockTiming,
     from_placement: Option<&std::path::Path>,
     route_hints: Option<&std::path::Path>,
     taps: &DelayTapPlan,
@@ -5816,7 +5868,7 @@ fn run_nexus_pnr_on_netlist(
     let mut rerun = first_nexus_run();
     // Only the last placement's bitstream and routed netlist are used
     config.defer_outputs = true;
-    let mut result = fit_matched_delays_to_routing(&mut netlist, taps, measure_long_nets, |n| {
+    let mut result = fit_matched_delays_to_routing(&mut netlist, taps, in_block, |n| {
         place_and_route_nexus_for_cli(n, nexus, config.clone(), &mut rerun)
     })?;
     write_nexus_outputs(&mut rerun, &mut result)?;
@@ -5928,14 +5980,18 @@ fn run_nexus_pnr_on_netlist(
 fn fit_matched_delays_to_routing(
     netlist: &mut skalp_lir::gate_netlist::GateNetlist,
     taps: &DelayTapPlan,
-    measure_long_nets: Option<MeasureLongNets>,
+    in_block: InBlockTiming,
     mut place_and_route: impl FnMut(
         &skalp_lir::gate_netlist::GateNetlist,
     ) -> Result<skalp_place_route::PnrResult>,
 ) -> Result<skalp_place_route::PnrResult> {
+    if in_block.late_detect {
+        add_late_detectors(netlist);
+    }
+    // After the detectors: their canary delay takes taps too
     taps.apply(netlist)?;
     let mut result = place_and_route(netlist)?;
-    if let Some(measure) = measure_long_nets {
+    if let Some(measure) = in_block.measure_long_nets {
         if measure_routed_long_nets(netlist, &result, measure) {
             // The measurement adds matched delays: they take taps too
             taps.apply(netlist)?;
@@ -6070,6 +6126,8 @@ fn shorten_long_matched_delays(
                             | skalp_lir::ncl_bundle::MEASURE_ENCODE
                             | skalp_lir::ncl_bundle::MEASURE_CLEAR
                             | skalp_lir::ncl_bundle::MEASURE_HOLD
+                            | skalp_lir::ncl_bundle::CANARY
+                            | skalp_lir::ncl_bundle::DETECTOR
                     )
             })
             .map(|b| b.control_ns)
@@ -6184,7 +6242,10 @@ fn lengthen_short_matched_delays(
                         &c.delay == path
                             && matches!(
                                 c.times.as_str(),
-                                "registers" | "acknowledge" | "next state"
+                                "registers"
+                                    | "acknowledge"
+                                    | "next state"
+                                    | skalp_lir::ncl_bundle::CANARY
                             )
                     })
                     .map(|c| c.control_ns)
@@ -6391,10 +6452,12 @@ fn run_pnr_on_netlist(
     println!();
     println!("Running placement and routing...");
     let mut netlist = gate_netlist.clone();
-    let result =
-        fit_matched_delays_to_routing(&mut netlist, &DelayTapPlan::default(), None, |n| {
-            Ok(place_and_route(n, ice40_variant, config.clone())?)
-        })?;
+    let result = fit_matched_delays_to_routing(
+        &mut netlist,
+        &DelayTapPlan::default(),
+        InBlockTiming::default(),
+        |n| Ok(place_and_route(n, ice40_variant, config.clone())?),
+    )?;
     let gate_netlist = &netlist;
 
     // Report results
