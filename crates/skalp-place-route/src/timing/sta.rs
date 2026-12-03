@@ -1095,7 +1095,19 @@ impl skalp_lir::ncl_bundle::BundleDelays for AcrossCornerDelays<'_> {
         cell: &Cell,
         input: usize,
     ) -> i64 {
-        self.of(cell).wire_ps(netlist, net, cell, input)
+        // A measured net's rail is timed at the paths' corner on both sides
+        // of a check: the data and the completion that watches it take the
+        // same route
+        let annotation = if skalp_lir::delay_calibration::is_measured_wire(netlist, net) {
+            if self.control_slow {
+                self.fast
+            } else {
+                self.slow
+            }
+        } else {
+            self.of(cell)
+        };
+        annotation.wire_ps(netlist, net, cell, input)
     }
     fn clock_wire_ps(
         &self,
