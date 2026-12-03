@@ -70,7 +70,7 @@ use crate::gate_netlist::{
     MATCHED_DELAY_OP, MEASURE_ENCODE_OP, MEASURE_OP, STEP_CONTROL_OP, STEP_LATCH_READY_PIN,
 };
 
-use crate::ncl_measure::{ENCODER_CLEAR_PIN, ENCODER_NET_PIN, ENCODER_OPEN_PIN};
+use crate::ncl_measure::{ENCODER_NET_PIN, ENCODER_SPACER_PIN};
 
 /// `times` of the check that a measured net has settled at its encoders
 /// before they open (see `ncl_measure`)
@@ -78,6 +78,14 @@ pub const MEASURE_ENCODE: &str = "measure encode";
 /// `times` of the check that a measured net's rails have cleared after
 /// `go` before its encoders open again (see `ncl_measure`)
 pub const MEASURE_CLEAR: &str = "measure clear";
+/// Margin the rails of measured nets keep, in [`MEASURE_HOLD`], over the
+/// registers' clock arrival and hold, as a share of them. Their clear can
+/// come anywhere before the encoders open again ([`MEASURE_CLEAR`] sees to
+/// that), so it takes a wide margin against the clock network and the short
+/// clear path moving apart, which a corner does not capture (a timed
+/// simulation with each cell's delay jittered by 50% broke a 10% margin).
+const MEASURE_HOLD_MARGIN_PERCENT: i64 = 100;
+
 /// `times` of the check that a measured net's rails clear only after the
 /// registers they feed have loaded them on `go` (see `ncl_measure`),
 /// reported against the clear delay
@@ -1013,6 +1021,9 @@ impl<'a> Arrivals<'a> {
     /// Earliest arrivals (see [`Arrivals::early`])
     fn earliest(mut self) -> Self {
         self.early = true;
+        // A rail changes with its net (or the spacer) like any gate's
+        // output: earliest changes go through it
+        self.cut.clear();
         self
     }
 
@@ -1129,18 +1140,22 @@ impl<'a> Arrivals<'a> {
                         } else {
                             None
                         }
-                    } else if cell.source_op.as_deref() == Some(MEASURE_ENCODE_OP) {
-                        // A rail of a measured net takes its value when its
-                        // encoder opens (its net has settled by then: the
-                        // "measure encode" check sees to that)
-                        let en = cell.inputs[ENCODER_OPEN_PIN];
-                        let arc = self.delays.arc_ps(cell, ENCODER_OPEN_PIN, 0);
-                        let at = self.at(en);
+                    } else if cell.source_op.as_deref() == Some(MEASURE_ENCODE_OP) && !self.early {
+                        // A rail of a measured net takes its value when the
+                        // spacer ends (its net has settled by then: the
+                        // "measure encode" check sees to that). Its earliest
+                        // change is any input's, as for any gate.
+                        let spacer = cell.inputs[ENCODER_SPACER_PIN];
+                        let arc = self.delays.arc_ps(cell, ENCODER_SPACER_PIN, 0);
+                        let at = self.at(spacer);
                         if at.is_some() {
-                            self.from.insert(net, en);
+                            self.from.insert(net, spacer);
                         }
                         at.zip(arc).map(|(t, arc)| {
-                            t + self.delays.wire_ps(netlist, en, cell, ENCODER_OPEN_PIN) + arc
+                            t + self
+                                .delays
+                                .wire_ps(netlist, spacer, cell, ENCODER_SPACER_PIN)
+                                + arc
                         })
                     } else {
                         let output = netlist.nets[net.0 as usize].driver_pin.unwrap_or(0);
@@ -1672,153 +1687,149 @@ fn check_measure_tail(
     })
 }
 
-/// The checks of each block's measured nets (see `ncl_measure`), reported
-/// against its encode delay:
+/// The checks of each block's measured nets (see `ncl_measure`):
 ///
-/// * [`MEASURE_ENCODE`]: each net settles at its encoders (from the
-///   registers `go` loaded) before they open;
-/// * [`MEASURE_CLEAR`]: the rails, cleared after `go`, are zero before the
-///   encoders open again, with an encoder's delay to spare so the zero
-///   reaches the completion;
-/// * [`MEASURE_HOLD`], against the clear delay: the rails clear only after
-///   the registers that read them have loaded them, with their hold time,
-///   times counted from `go` at its own net.
+/// * [`MEASURE_ENCODE`], against the encode delay: each net settles at its
+///   encoders (from the registers `go` loaded) before the spacer ends;
+/// * [`MEASURE_CLEAR`], against the encode delay: the spacer has zeroed the
+///   rails and the zero has gone through the completion and cleared the
+///   tail delay before the spacer ends, so the tail only rises again for the
+///   new values;
+/// * [`MEASURE_HOLD`], against the clear delay: the spacer zeroes the rails
+///   only after the registers that read them have loaded them, with a wide
+///   margin ([`MEASURE_HOLD_MARGIN_PERCENT`]), times counted from `go` at
+///   its own net.
 fn check_measure_encodes(
     netlist: &GateNetlist,
     delays: &dyn BundleDelays,
     matched: &[MatchedDelay],
 ) -> Vec<BundleCheck> {
+    use crate::ncl_measure::{
+        MEASURE_CLEAR_PATH, MEASURE_EN_PATH, MEASURE_PATH, MEASURE_TAIL_PATH,
+    };
+    let path_of = |m: &MatchedDelay| netlist.cells[m.and_cell.0 as usize].path.as_str();
     let mut checks = Vec::new();
-    for en in matched.iter().filter(|m| {
-        netlist.cells[m.and_cell.0 as usize]
-            .path
-            .contains(crate::ncl_measure::MEASURE_EN_PATH)
-    }) {
-        let delay_path = netlist.cells[en.and_cell.0 as usize].path.clone();
-        let check = |times, data_ps, control_ps| BundleCheck {
+    for en in matched
+        .iter()
+        .filter(|m| path_of(m).contains(MEASURE_EN_PATH))
+    {
+        let p = en.prefix.as_str();
+        let find = |name: &str| {
+            let path = format!("{p}{name}.mdly0_and");
+            matched.iter().find(|m| path_of(m) == path)
+        };
+        let (Some(after_go), Some(tail)) = (find(MEASURE_CLEAR_PATH), find(MEASURE_TAIL_PATH))
+        else {
+            continue;
+        };
+        let spacer_path = format!("{p}{MEASURE_PATH}.spacer");
+        let Some(spacer) = netlist.cells.iter().find(|c| c.path == spacer_path) else {
+            continue;
+        };
+        let spacer_net = spacer.outputs[0];
+        let encoders: Vec<&Cell> = netlist
+            .cells
+            .iter()
+            .filter(|c| c.path.starts_with(p) && c.source_op.as_deref() == Some(MEASURE_ENCODE_OP))
+            .collect();
+        let check = |times, delay: &MatchedDelay, data_ps, control_ps| BundleCheck {
             prefix: en.prefix.clone(),
-            delay_path: delay_path.clone(),
+            delay_path: path_of(delay).to_string(),
             times,
             data_ps,
             control_ps,
-            chain_len: en.chain.len(),
+            chain_len: delay.chain.len(),
             sender: None,
             unmeasured_settle: false,
             tap_saves_ps: Vec::new(),
         };
-        let go = en.source;
-        let clear = netlist
-            .cells
-            .iter()
-            .find(|c| c.path == format!("{}{}.clear", en.prefix, crate::ncl_measure::MEASURE_PATH));
-        let clear_delay_path = format!(
-            "{}{}.mdly0_and",
-            en.prefix,
-            crate::ncl_measure::MEASURE_CLEAR_PATH
-        );
-        let after_go = matched
-            .iter()
-            .find(|m| netlist.cells[m.and_cell.0 as usize].path == clear_delay_path);
-        let encoders: Vec<&Cell> = netlist
-            .cells
-            .iter()
-            .filter(|c| {
-                c.path.starts_with(&en.prefix) && c.source_op.as_deref() == Some(MEASURE_ENCODE_OP)
-            })
-            .collect();
-        let mut full = Arrivals::new(netlist, delays, &en.prefix, true);
-        let opens_at = |full: &mut Arrivals<'_>, cell: &Cell| {
-            let open = cell.inputs[ENCODER_OPEN_PIN];
-            full.at(open)
-                .map(|t| t + delays.wire_ps(netlist, open, cell, ENCODER_OPEN_PIN))
+        let mut full = Arrivals::new(netlist, delays, p, true);
+        let Some(spacer_ends) = full.at(spacer_net) else {
+            continue;
         };
+        let spacer_wire =
+            |cell: &Cell| delays.wire_ps(netlist, spacer_net, cell, ENCODER_SPACER_PIN);
+        let ends_at = |cell: &Cell| spacer_ends + spacer_wire(cell);
+
+        // Encode: each net settled before the spacer ends at its encoders
         let mut encode: Option<(i64, i64)> = None;
-        let mut clean: Option<(i64, i64)> = None;
         for &cell in &encoders {
-            let Some(opens) = opens_at(&mut full, cell) else {
-                continue;
-            };
             let net = cell.inputs[ENCODER_NET_PIN];
-            if let Some(n) = full.at(net) {
-                let settled = n + delays.wire_ps(netlist, net, cell, ENCODER_NET_PIN);
-                if encode.is_none_or(|(d, c)| opens - settled < c - d) {
-                    encode = Some((settled, opens));
-                }
-            }
-            let (Some(clear), Some(after_go)) = (clear, after_go) else {
-                continue;
-            };
-            let Some(cleared) = full
-                .at(after_go.control)
-                .and_then(|g| through_pin(netlist, delays, clear.id, after_go.control, g))
-                .and_then(|c| {
-                    let out = clear.outputs[0];
-                    let arc = delays.arc_ps(cell, ENCODER_CLEAR_PIN, 0)?;
-                    Some(c + delays.wire_ps(netlist, out, cell, ENCODER_CLEAR_PIN) + 2 * arc)
-                })
-            else {
-                continue;
-            };
-            if clean.is_none_or(|(d, c)| opens - cleared < c - d) {
-                clean = Some((cleared, opens));
+            let Some(n) = full.at(net) else { continue };
+            let settled = n + delays.wire_ps(netlist, net, cell, ENCODER_NET_PIN);
+            let ends = ends_at(cell);
+            if encode.is_none_or(|(d, c)| ends - settled < c - d) {
+                encode = Some((settled, ends));
             }
         }
         if let Some((d, c)) = encode {
-            checks.push(check(MEASURE_ENCODE, d, c));
+            checks.push(check(MEASURE_ENCODE, en, d, c));
         }
-        if let Some((d, c)) = clean {
-            checks.push(check(MEASURE_CLEAR, d, c));
+
+        // Clear: the spacer, from the clear delay, zeroes the rails; the
+        // zero clears the completion and the tail before the spacer ends
+        let spacer_starts = full
+            .at(after_go.control)
+            .and_then(|t| through_pin(netlist, delays, spacer.id, after_go.control, t));
+        if let Some(starts) = spacer_starts {
+            let zeroed: HashMap<GateNetId, i64> = encoders
+                .iter()
+                .filter_map(|cell| {
+                    let arc = delays.arc_ps(cell, ENCODER_SPACER_PIN, 0)?;
+                    Some((cell.outputs[0], starts + spacer_wire(cell) + arc))
+                })
+                .collect();
+            let cleared = Arrivals::new(netlist, delays, p, false)
+                .cutting(HashSet::new())
+                .with_sources(zeroed)
+                .at(tail.source)
+                .and_then(|c| through_pin(netlist, delays, tail.and_cell, tail.source, c));
+            let ends = encoders.iter().map(|c| ends_at(c)).min();
+            if let (Some(d), Some(c)) = (cleared, ends) {
+                checks.push(check(MEASURE_CLEAR, en, d, c));
+            }
         }
-        // Hold: from `go` at its own net, the earliest the rails can fall
-        // against when the registers they feed have loaded
-        let (Some(clear), Some(after_go)) = (clear, after_go) else {
-            continue;
-        };
-        let Some(clear_at) = Arrivals::new(netlist, delays, &en.prefix, false)
+
+        // Hold: from `go` at its own net, the earliest the spacer can zero
+        // the rails against when the registers they feed have loaded
+        let go = en.source;
+        let Some(starts) = Arrivals::new(netlist, delays, p, false)
             .earliest()
             .with_sources(HashMap::from([(go, 0)]))
             .at(after_go.control)
-            .and_then(|t| through_pin(netlist, delays, clear.id, after_go.control, t))
+            .and_then(|t| through_pin(netlist, delays, spacer.id, after_go.control, t))
         else {
             continue;
         };
-        let falls: HashMap<GateNetId, i64> = encoders
+        let zeroed: HashMap<GateNetId, i64> = encoders
             .iter()
             .filter_map(|cell| {
-                let out = clear.outputs[0];
-                let arc = delays.arc_ps(cell, ENCODER_CLEAR_PIN, 0)?;
-                Some((
-                    cell.outputs[0],
-                    clear_at + delays.wire_ps(netlist, out, cell, ENCODER_CLEAR_PIN) + arc,
-                ))
+                let arc = delays.arc_ps(cell, ENCODER_SPACER_PIN, 0)?;
+                Some((cell.outputs[0], starts + spacer_wire(cell) + arc))
             })
             .collect();
-        let mut data = Arrivals::new(netlist, delays, &en.prefix, false)
-            .cutting(HashSet::new())
+        let mut data = Arrivals::new(netlist, delays, p, false)
             .earliest()
-            .with_sources(falls);
+            .with_sources(zeroed);
         let mut worst: Option<(i64, i64)> = None;
         for cell in netlist
             .cells
             .iter()
-            .filter(|c| c.path.starts_with(&en.prefix) && c.clock == Some(go))
+            .filter(|c| c.path.starts_with(p) && c.clock == Some(go))
         {
             let held = delays.clock_wire_ps(netlist, go, cell);
             for (i, &input) in cell.inputs.iter().enumerate() {
                 let Some(t) = data.at(input) else { continue };
                 let changes = t + delays.wire_ps(netlist, input, cell, i);
-                let until = held + delays.hold_ps(cell, i);
+                let until =
+                    (held + delays.hold_ps(cell, i)) * (100 + MEASURE_HOLD_MARGIN_PERCENT) / 100;
                 if worst.is_none_or(|(u, c)| changes - until < c - u) {
                     worst = Some((until, changes));
                 }
             }
         }
         if let Some((d, c)) = worst {
-            checks.push(BundleCheck {
-                delay_path: clear_delay_path,
-                chain_len: after_go.chain.len(),
-                ..check(MEASURE_HOLD, d, c)
-            });
+            checks.push(check(MEASURE_HOLD, after_go, d, c));
         }
     }
     checks

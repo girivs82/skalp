@@ -12,25 +12,25 @@
 //! sent dual-rail over its long wire and the far end detects when it has
 //! arrived, so the wire's delay is observed instead of predicted. A block's
 //! registers load on `go`, and its paths from them must settle before
-//! `done`; the next `go` loads what they computed. So the rails must hold
-//! the net's value from when it settles until the next `go` has loaded it,
-//! and only then return to zero:
+//! `done`; the next `go` loads what they computed. A measured net is
+//! computed from those registers, so it is still from when it settles until
+//! the next `go` reaches them. The rails simply follow it, except for a
+//! **spacer** after each `go`, when they are both zero; their completion
+//! then rises again only once the new value has crossed the wire:
 //!
+//! * a **clear delay** (`ncl_bundle.measure_clr`, a matched delay of `go`)
+//!   starts the spacer once the registers have loaded (over the clock
+//!   network) and held;
 //! * an **encode delay** (`ncl_bundle.measure_en`, a matched delay of `go`)
-//!   rises once the net has settled at its source after the registers
-//!   loaded; it covers only the net's own fan-in cone, which is local;
-//! * `open` ([`MEASURE_OP`]) is the encode delay or the block's reset, and
-//!   `clear` is a short **clear delay** of `go` (`ncl_bundle.measure_clr`)
-//!   until the encode delay rises: once the next `go` has reached the
-//!   registers, over the clock network, and they have loaded. (`seen`, set
-//!   by the encode delay and held while the clear delay is high, stands in
-//!   for the encode delay there, so `clear` cannot glitch when `go` falls);
+//!   ends it once the net has settled at its source; it covers only the
+//!   net's own fan-in cone, which is local;
+//! * `spacer` ([`MEASURE_OP`]) is the clear delay while the encode delay is
+//!   still low. When `go` falls the two fall in either order, so it can
+//!   pulse then too: harmless, since the rails come back to the net's value
+//!   right after, long before the next `go`, and `done` is low;
 //! * two **encoders** (`ncl_bundle.measure.t<i>` and `.f<i>`,
-//!   [`MEASURE_ENCODE_OP`]) are latches with a clear: while `open` they
-//!   follow the net (true rail) or its complement (false rail), otherwise
-//!   they hold, and `clear` zeroes them. The far sinks read the true rail.
-//!   During reset they follow the net, so the first `go` loads the right
-//!   values;
+//!   [`MEASURE_ENCODE_OP`]) give the net (true rail) and its complement
+//!   (false rail) outside the spacer. The far sinks read the true rail;
 //! * **completion detection** ([`MEASURE_OP`]): an OR of each net's rails,
 //!   next to its sinks, and an AND tree over the block's nets;
 //! * a **tail delay** (`ncl_bundle.measure_tail`, a matched delay of the
@@ -82,28 +82,24 @@ fn lut4(f: impl Fn(u32) -> bool) -> u64 {
         .fold(0, |init, a| init | 1 << a)
 }
 
-/// Input of an encoder that `open` drives
-pub const ENCODER_OPEN_PIN: usize = 0;
-/// Input of an encoder that the measured net drives
+/// Input of an encoder that `spacer` drives
+pub const ENCODER_SPACER_PIN: usize = 0;
+/// Input of an encoder that the measured net drives (its other inputs too)
 pub const ENCODER_NET_PIN: usize = 1;
-/// Input of an encoder that `clear` drives
-pub const ENCODER_CLEAR_PIN: usize = 3;
 
-/// One rail's encoder over `[open, n, own, clear]`: while `open`, the net
-/// at its value `want`; otherwise its own output, or zero with `clear`
+/// One rail's encoder over `[spacer, n, n, n]`: the net at its value `want`,
+/// zero during the spacer
 fn encoder_init(want: bool) -> u64 {
     lut4(|a| {
-        let open = a & 1 != 0;
+        let spacer = a & 1 != 0;
         let n = a & 2 != 0;
-        let own = a & 4 != 0;
-        let clear = a & 8 != 0;
-        if open {
-            n == want
-        } else {
-            own && !clear
-        }
+        !spacer && n == want
     })
 }
+
+/// A net chosen for measuring, with the sinks (cell and pin) that read it
+/// over its long wire
+type Pick = (GateNetId, Vec<(CellId, usize)>);
 
 /// A net with a long routed wire inside a self-timed block
 #[derive(Debug, Clone, PartialEq)]
@@ -315,7 +311,7 @@ pub fn measure_long_nets(
         .iter()
         .map(|c| (c.path.as_str(), c.id))
         .collect();
-    let mut chosen: BTreeMap<String, Vec<(GateNetId, Vec<(CellId, usize)>)>> = BTreeMap::new();
+    let mut chosen: BTreeMap<String, Vec<Pick>> = BTreeMap::new();
     let mut cones: HashMap<String, (HashSet<CellId>, HashSet<CellId>)> = HashMap::new();
     for cand in candidates {
         let Some((go, _)) = blocks.get(&cand.block) else {
@@ -449,7 +445,7 @@ fn build(
     prefix: &str,
     go: &MatchedDelay,
     done: &MatchedDelay,
-    picks: &[(GateNetId, Vec<(CellId, usize)>)],
+    picks: &[Pick],
 ) -> Option<()> {
     let lut = netlist
         .cells
@@ -472,35 +468,6 @@ fn build(
         &format!("{prefix}{MEASURE_EN_PATH}"),
         done.chain.len() / 2,
     );
-    // The block's reset, from its registers: the rails follow their nets
-    // during it
-    let reset = {
-        let mut count: HashMap<GateNetId, usize> = HashMap::new();
-        for c in netlist
-            .cells
-            .iter()
-            .filter(|c| c.path.starts_with(prefix) && c.clock == Some(go.control))
-        {
-            if let Some(r) = c.reset {
-                *count.entry(r).or_default() += 1;
-            }
-        }
-        count
-            .into_iter()
-            .max_by_key(|&(r, n)| (n, r.0))
-            .map(|(r, _)| r)
-    };
-    let open = match reset {
-        Some(rst) => add_lut(
-            netlist,
-            &lut,
-            format!("{prefix}{MEASURE_PATH}.open"),
-            MEASURE_OP,
-            vec![en, rst, rst, rst],
-            lut4(|a| a & 3 != 0),
-        ),
-        None => en,
-    };
     let after_go = add_matched_delay(
         netlist,
         done,
@@ -508,33 +475,12 @@ fn build(
         &format!("{prefix}{MEASURE_CLEAR_PATH}"),
         1,
     );
-    // `clear` must pulse only after `go` rises: when `go` falls, the clear
-    // delay and the encode delay both fall, in either order, and a plain
-    // `after_go & !en` would glitch if the encode delay fell first. So it
-    // reads `seen` instead: set by the encode delay and held while the
-    // clear delay is high, it only falls after the clear delay has.
-    let seen = netlist.add_net(GateNet::new(
-        GateNetId(0),
-        format!("{prefix}{MEASURE_PATH}.seen_q"),
-    ));
-    {
-        let mut cell = lut.clone();
-        cell.id = CellId(0);
-        cell.path = format!("{prefix}{MEASURE_PATH}.seen");
-        cell.source_op = Some(MEASURE_OP.to_string());
-        cell.inputs = vec![en, after_go, seen, seen];
-        cell.outputs = vec![seen];
-        cell.lut_init = Some(lut4(|a| a & 1 != 0 || a & 6 == 6));
-        cell.clock = None;
-        cell.reset = None;
-        netlist.add_cell(cell);
-    }
-    let clear = add_lut(
+    let spacer = add_lut(
         netlist,
         &lut,
-        format!("{prefix}{MEASURE_PATH}.clear"),
+        format!("{prefix}{MEASURE_PATH}.spacer"),
         MEASURE_OP,
-        vec![after_go, seen, seen, seen],
+        vec![after_go, en, en, en],
         lut4(|a| a & 3 == 1),
     );
     let mut complete = Vec::new();
@@ -549,10 +495,8 @@ fn build(
             cell.id = CellId(0);
             cell.path = format!("{prefix}{MEASURE_PATH}.{rail}{i}");
             cell.source_op = Some(MEASURE_ENCODE_OP.to_string());
-            let mut inputs = vec![open, *net, own, clear];
-            inputs[ENCODER_OPEN_PIN] = open;
-            inputs[ENCODER_NET_PIN] = *net;
-            inputs[ENCODER_CLEAR_PIN] = clear;
+            let mut inputs = vec![*net; 4];
+            inputs[ENCODER_SPACER_PIN] = spacer;
             cell.inputs = inputs;
             cell.outputs = vec![own];
             cell.lut_init = Some(encoder_init(want));
@@ -846,47 +790,38 @@ mod tests {
     #[test]
     fn long_nets_are_found_from_routed_delays() {
         let nl = block(false);
-        let mut delays = DelayAnnotation::default();
-        delays.cells = nl
-            .cells
-            .iter()
-            .map(|c| crate::timed_sim::CellDelays {
-                wire_ps: c
-                    .inputs
-                    .iter()
-                    .map(|&n| Delays.wire_ps(&nl, n, c, 0))
-                    .collect(),
-                ..Default::default()
-            })
-            .collect();
+        let delays = DelayAnnotation {
+            cells: nl
+                .cells
+                .iter()
+                .map(|c| crate::timed_sim::CellDelays {
+                    wire_ps: c
+                        .inputs
+                        .iter()
+                        .map(|&n| Delays.wire_ps(&nl, n, c, 0))
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
         assert_eq!(long_nets(&nl, &delays, 1000), vec![far()]);
         assert!(long_nets(&nl, &delays, 3000).is_empty());
     }
 
     #[test]
-    fn encoders_follow_while_open_hold_after_and_clear() {
-        let t = encoder_init(true);
-        let f = encoder_init(false);
-        let at = |init: u64, open: bool, n: bool, own: bool, clear: bool| {
-            let a = (open as u32) << ENCODER_OPEN_PIN
-                | (n as u32) << ENCODER_NET_PIN
-                | (own as u32) << 2
-                | (clear as u32) << ENCODER_CLEAR_PIN;
-            init >> a & 1 == 1
-        };
-        for own in [false, true] {
-            // Open: the net's value on its rail, whatever was held
-            assert!(at(t, true, true, own, false));
-            assert!(!at(t, true, false, own, false));
-            assert!(at(f, true, false, own, false));
-            assert!(!at(f, true, true, own, false));
-            for n in [false, true] {
-                // Closed: held, whatever the net does
-                assert_eq!(at(t, false, n, own, false), own);
-                assert_eq!(at(f, false, n, own, false), own);
-                // Cleared
-                assert!(!at(t, false, n, own, true));
-                assert!(!at(f, false, n, own, true));
+    fn encoders_give_the_net_outside_the_spacer() {
+        for want in [false, true] {
+            let init = encoder_init(want);
+            for a in 0..16u32 {
+                let spacer = a >> ENCODER_SPACER_PIN & 1 == 1;
+                let n = a >> ENCODER_NET_PIN & 1 == 1;
+                // The other inputs carry the net too: only addresses where
+                // they agree with it matter
+                if (a >> 2 & 1 == 1) != n || (a >> 3 & 1 == 1) != n {
+                    continue;
+                }
+                assert_eq!(init >> a & 1 == 1, !spacer && n == want, "{want} {a}");
             }
         }
     }
