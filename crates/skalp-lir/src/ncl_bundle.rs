@@ -21,6 +21,22 @@
 //! delay the data paths need. With it, the return to zero is as quick as the
 //! handshake around it.
 //!
+//! The quick return has a condition: every stage must see the input low
+//! before the input rises again. The input reaches the stages over wires of
+//! different lengths; a stage that sees it rise again while the stage
+//! before it has not yet cleared (its own copy of the fall arrived later)
+//! is set again from that stale stage, and the stray value ripples on to
+//! the end of the chain as an early pulse of the control. The step request
+//! of a self-timed block drops for only the few gate delays of the loop
+//! from `done` back to the step latch, and on silicon that was shorter than
+//! the spread of its arrivals at the stages of the `go` delay: `go` pulsed
+//! early, a step came before its registers' inputs had settled, and the
+//! block went wrong. So the step latch only sets again once every stage of
+//! the `go` delay has cleared: its request input passes through a guard
+//! (`ncl_bundle.step_guard`, [`guard_step_requests`]) that holds it low
+//! while any stage is high. The other delays need no guard: the `done`
+//! delay's input, `go`, stays low for the whole `go` delay after each step.
+//!
 //! [`check_matched_delays`] measures both against a delay model: library
 //! estimates before placement ([`LibraryDelays`]), routed delays after (the
 //! place-and-route crate supplies its own [`BundleDelays`]).
@@ -53,6 +69,23 @@ use crate::gate_netlist::{
     LATCH_EN_PIN, LATCH_LUT_INIT, LATCH_OP, LATCH_Q_PIN, LATCH_RST_LUT_INIT, LATCH_RST_PIN,
     MATCHED_DELAY_OP, STEP_CONTROL_OP, STEP_LATCH_READY_PIN,
 };
+
+/// Path, under a block's prefix, of the cell that holds the step latch's
+/// request low while a stage of the block's `go` delay is still high (see
+/// [`guard_step_requests`]); the OR cells that gather the stages are
+/// `<this>_or<n>`
+pub const STEP_GUARD_PATH: &str = "ncl_bundle.step_guard";
+
+/// Input pin of the single-LUT step latch that reads the request (see
+/// `STEP_LATCH_READY_PIN`)
+const STEP_LATCH_REQ_PIN: usize = 0;
+
+/// Truth table of a 4-input LUT that ORs its inputs
+const OR4_INIT: u64 = 0xFFFE;
+
+/// Truth table of the step guard, `req & !(a | b | c)` over the inputs
+/// `[req, a, b, c]`: only the address with `req` alone set
+const STEP_GUARD_INIT: u64 = 0x0002;
 use crate::tech_library::{CellFunction, TechLibrary};
 use std::collections::{HashMap, HashSet};
 
@@ -2470,6 +2503,17 @@ pub fn extend_matched_delay(netlist: &mut GateNetlist, md: &MatchedDelay, count:
     }
     netlist.cells[and_idx].inputs[1] = net;
     netlist.rebuild_net_connectivity();
+    // A `go` delay's new stages join the block's step guard, if it has one
+    if !fed_by_step(netlist, md) {
+        return;
+    }
+    let new_stages: Vec<GateNetId> = netlist.cells[netlist.cells.len() - count..]
+        .iter()
+        .map(|c| c.outputs[0])
+        .collect();
+    if let Some(guard) = step_guard_of(netlist, &md.prefix) {
+        add_to_step_guard(netlist, guard, &md.prefix, new_stages);
+    }
 }
 
 /// Take the last `count` stages off a matched delay's chain, the AND then
@@ -2485,9 +2529,135 @@ pub fn shorten_matched_delay(netlist: &mut GateNetlist, md: &MatchedDelay, count
     let input = netlist.cells[last_kept.0 as usize].outputs[0];
     netlist.cells[md.and_cell.0 as usize].inputs[1] = input;
     let dropped: HashSet<CellId> = md.chain[keep..].iter().copied().collect();
+    // A step guard reading a dropped stage reads the last kept one instead
+    // (it is in the guard already, and an OR does not mind it twice)
+    let gone: HashSet<GateNetId> = md.chain[keep..]
+        .iter()
+        .map(|&id| netlist.cells[id.0 as usize].outputs[0])
+        .collect();
+    let guard_prefix = format!("{}{}", md.prefix, STEP_GUARD_PATH);
+    for cell in netlist
+        .cells
+        .iter_mut()
+        .filter(|c| c.path.starts_with(&guard_prefix))
+    {
+        for i in cell.inputs.iter_mut().filter(|i| gone.contains(i)) {
+            *i = input;
+        }
+    }
     netlist.cells.retain(|c| !dropped.contains(&c.id));
     netlist.rebuild_net_connectivity();
     dropped.len()
+}
+
+/// The step guard of block `prefix`, if it has one
+fn step_guard_of(netlist: &GateNetlist, prefix: &str) -> Option<CellId> {
+    let path = format!("{prefix}{STEP_GUARD_PATH}");
+    netlist
+        .cells
+        .iter()
+        .find(|c| c.path == path && c.source_op.as_deref() == Some(STEP_CONTROL_OP))
+        .map(|c| c.id)
+}
+
+/// Fold `stages` into the step guard `guard`: its last input and the stages
+/// go through ORs of four, whose output takes that input's place. Cells are
+/// only added, so the ids of other cells stay valid.
+fn add_to_step_guard(
+    netlist: &mut GateNetlist,
+    guard: CellId,
+    prefix: &str,
+    stages: Vec<GateNetId>,
+) {
+    if stages.is_empty() {
+        return;
+    }
+    let template = netlist.cells[guard.0 as usize].clone();
+    let mut taps = stages;
+    taps.push(*template.inputs.last().expect("a step guard has inputs"));
+    let base = format!("{prefix}{STEP_GUARD_PATH}_or");
+    let mut n = netlist
+        .cells
+        .iter()
+        .filter(|c| c.path.starts_with(&base))
+        .count();
+    while taps.len() > 1 {
+        let mut next = Vec::new();
+        for group in taps.chunks(4) {
+            if group.len() == 1 {
+                next.push(group[0]);
+                continue;
+            }
+            let out = netlist.add_net(GateNet::new(GateNetId(0), format!("{base}{n}_q")));
+            let mut or = template.clone();
+            or.id = CellId(0);
+            or.path = format!("{base}{n}");
+            // Fewer than four: the last repeats, which an OR does not mind
+            or.inputs = (0..4).map(|k| group[k.min(group.len() - 1)]).collect();
+            or.outputs = vec![out];
+            or.lut_init = Some(OR4_INIT);
+            netlist.add_cell(or);
+            next.push(out);
+            n += 1;
+        }
+        taps = next;
+    }
+    let last = netlist.cells[guard.0 as usize].inputs.len() - 1;
+    netlist.cells[guard.0 as usize].inputs[last] = taps[0];
+    netlist.rebuild_net_connectivity();
+}
+
+/// Give the step latch of every self-timed block a guard that holds its
+/// request low while any stage of the block's `go` delay is still high (see
+/// the module notes): the latch then only sets again once the whole delay
+/// has cleared, however its input's arrivals at the stages spread. The
+/// guard is one 4-input LUT, `req & !(a | b | c)`, the stages reaching it
+/// through ORs of four; [`extend_matched_delay`] and
+/// [`shorten_matched_delay`] keep it covering the chain. Its cells are step
+/// control cells (`STEP_CONTROL_OP`): kept, and timed as control.
+///
+/// Built where the step latch is a single LUT (`st_latch`), cloning that
+/// LUT; a block already guarded is left as it is. Returns how many blocks
+/// it guarded.
+pub fn guard_step_requests(netlist: &mut GateNetlist) -> usize {
+    let mut guarded = 0;
+    // Adding cells keeps the ids found here valid
+    for md in find_matched_delays(netlist) {
+        if !fed_by_step(netlist, &md) || step_guard_of(netlist, &md.prefix).is_some() {
+            continue;
+        }
+        let Some(latch) = netlist.nets[md.source.0 as usize].driver else {
+            continue;
+        };
+        let latch_cell = &netlist.cells[latch.0 as usize];
+        if !latch_cell.path.ends_with(".st_latch") || latch_cell.lut_init.is_none() {
+            continue;
+        }
+        let req = latch_cell.inputs[STEP_LATCH_REQ_PIN];
+        let stages: Vec<GateNetId> = md
+            .chain
+            .iter()
+            .map(|&id| netlist.cells[id.0 as usize].outputs[0])
+            .collect();
+        let out = netlist.add_net(GateNet::new(
+            GateNetId(0),
+            format!("{}{}_q", md.prefix, STEP_GUARD_PATH),
+        ));
+        let mut guard = netlist.cells[latch.0 as usize].clone();
+        guard.id = CellId(0);
+        guard.path = format!("{}{}", md.prefix, STEP_GUARD_PATH);
+        // Every input but `req` starts on the first stage; the rest of the
+        // stages join through the ORs
+        guard.inputs = vec![req, stages[0], stages[0], stages[0]];
+        guard.outputs = vec![out];
+        guard.lut_init = Some(STEP_GUARD_INIT);
+        let guard = netlist.add_cell(guard);
+        netlist.cells[latch.0 as usize].inputs[STEP_LATCH_REQ_PIN] = out;
+        netlist.rebuild_net_connectivity();
+        add_to_step_guard(netlist, guard, &md.prefix, stages[1..].to_vec());
+        guarded += 1;
+    }
+    guarded
 }
 
 /// Result of sizing the matched delays of a netlist
@@ -2507,6 +2677,9 @@ pub fn size_matched_delays(
     margin_percent: i64,
 ) -> SizingReport {
     let mut report = SizingReport::default();
+    // Guarded before sizing, so the checks time the latch through its guard
+    // (lengthening a chain extends the guard with it)
+    guard_step_requests(netlist);
     // Shortfall of each chain in the previous round: a chain whose
     // shortfall does not shrink when it is lengthened times a path that
     // goes through its own control, which no length can meet
@@ -3655,6 +3828,125 @@ mod tests {
             .iter()
             .filter(|c| c.times != "arbiter" && c.times != "step decision")
             .all(|c| !c.unmeasured_settle));
+    }
+
+    /// A block with the single-LUT step latch `[req, done, ready, out]`, its
+    /// `go` delay (from the step request) and `done` delay (from `go`)
+    fn block_with_step_latch() -> GateNetlist {
+        let mut netlist = GateNetlist::new("top".into(), "test".into());
+        let req = netlist.add_input("req".into());
+        let ready = netlist.add_input("ready".into());
+        let step = netlist.add_net(GateNet::new(GateNetId(0), "top.u.__ncl_step_req".into()));
+        let go = netlist.add_net(GateNet::new(GateNetId(0), "top.u.__ncl_go".into()));
+        let done = netlist.add_net(GateNet::new(GateNetId(0), "top.u.__ncl_done".into()));
+        let mut st = Cell::new_comb(
+            CellId(0),
+            "LUT4".into(),
+            "test".into(),
+            0.0,
+            "top.u.ncl_bundle.step.st_latch".into(),
+            vec![req, done, ready, step],
+            vec![step],
+        );
+        st.source_op = Some(STEP_CONTROL_OP.to_string());
+        st.lut_init = Some(crate::gate_netlist::STEP_LATCH_INIT);
+        netlist.add_cell(st);
+        matched_delay(&mut netlist, "go", step, go);
+        matched_delay(&mut netlist, "done", go, done);
+        netlist.rebuild_net_connectivity();
+        netlist
+    }
+
+    /// The nets the step guard of `top.u.` reads, through its ORs
+    fn guarded_nets(netlist: &GateNetlist) -> HashSet<GateNetId> {
+        let guard = step_guard_of(netlist, "top.u.").expect("a step guard");
+        let mut seen = HashSet::new();
+        let mut todo: Vec<GateNetId> = netlist.cells[guard.0 as usize].inputs[1..].to_vec();
+        while let Some(net) = todo.pop() {
+            if !seen.insert(net) {
+                continue;
+            }
+            let driver = netlist.nets[net.0 as usize]
+                .driver
+                .expect("every net the guard reads is driven");
+            let cell = &netlist.cells[driver.0 as usize];
+            if cell.path.starts_with("top.u.ncl_bundle.step_guard_or") {
+                assert_eq!(cell.lut_init, Some(OR4_INIT));
+                todo.extend(cell.inputs.iter().copied());
+            }
+        }
+        seen
+    }
+
+    /// The step latch only sets again once every stage of the `go` delay
+    /// has cleared: its request goes through a guard that reads every
+    /// stage, and lengthening or shortening the delay keeps it so
+    #[test]
+    fn the_step_request_waits_for_every_stage_of_go() {
+        let mut netlist = block_with_step_latch();
+        assert_eq!(guard_step_requests(&mut netlist), 1);
+        // a second call leaves the guarded block as it is
+        assert_eq!(guard_step_requests(&mut netlist), 0);
+        let guard = step_guard_of(&netlist, "top.u.").unwrap();
+        let guard_cell = &netlist.cells[guard.0 as usize];
+        assert!(guard_cell.is_kept());
+        assert_eq!(guard_cell.lut_init, Some(STEP_GUARD_INIT));
+        assert_eq!(guard_cell.inputs[0], netlist.get_net_id("req").unwrap());
+        let latch = netlist
+            .cells
+            .iter()
+            .find(|c| c.path.ends_with(".st_latch"))
+            .unwrap();
+        assert_eq!(latch.inputs[STEP_LATCH_REQ_PIN], guard_cell.outputs[0]);
+        // req & !(a | b | c)
+        for a in 0..16u64 {
+            let want = a & 1 == 1 && a >> 1 == 0;
+            assert_eq!((STEP_GUARD_INIT >> a) & 1 == 1, want, "address {a:04b}");
+        }
+
+        let go_stages = |netlist: &GateNetlist| -> Vec<GateNetId> {
+            let go = find_matched_delays(netlist)
+                .into_iter()
+                .find(|m| fed_by_step(netlist, m))
+                .unwrap();
+            go.chain
+                .iter()
+                .map(|&id| netlist.cells[id.0 as usize].outputs[0])
+                .collect()
+        };
+        let covers = |netlist: &GateNetlist| {
+            let read = guarded_nets(netlist);
+            go_stages(netlist).iter().all(|s| read.contains(s))
+        };
+        assert!(covers(&netlist));
+
+        // Lengthened past one OR's worth, twice
+        for count in [9, 6] {
+            let go = find_matched_delays(&netlist)
+                .into_iter()
+                .find(|m| fed_by_step(&netlist, m))
+                .unwrap();
+            extend_matched_delay(&mut netlist, &go, count);
+            assert!(covers(&netlist));
+        }
+        assert_eq!(go_stages(&netlist).len(), 16);
+        // The `done` delay is no step's: lengthening it adds no guard input
+        let before = guarded_nets(&netlist).len();
+        let done = find_matched_delays(&netlist)
+            .into_iter()
+            .find(|m| !fed_by_step(&netlist, m))
+            .unwrap();
+        extend_matched_delay(&mut netlist, &done, 4);
+        assert_eq!(guarded_nets(&netlist).len(), before);
+
+        // Shortened: the guard reads no removed stage
+        let go = find_matched_delays(&netlist)
+            .into_iter()
+            .find(|m| fed_by_step(&netlist, m))
+            .unwrap();
+        assert_eq!(shorten_matched_delay(&mut netlist, &go, 10), 10);
+        assert_eq!(go_stages(&netlist).len(), 6);
+        assert!(covers(&netlist));
     }
 
     /// The step control and `go` delay of a self-timed block `prefix`
