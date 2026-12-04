@@ -10589,6 +10589,49 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
         }
     }
 
+    // Synchronisers' first flip-flops sampling a change inside their
+    // window: expected (their inputs have no timing relation to their
+    // clocks), so not violations, but worth knowing about, by flip-flop
+    let samples = sim.synchroniser_sample_count();
+    if samples > 0 {
+        let settled = match sim.metastability() {
+            skalp_lir::timed_sim::Metastability::Unknown => "taken as unknown",
+            skalp_lir::timed_sim::Metastability::Resolve(_) => "settled at random",
+        };
+        let mut by_cell: Vec<(skalp_lir::gate_netlist::CellId, usize, i64)> = Vec::new();
+        let mut index: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for v in sim.synchroniser_samples() {
+            match index.get(&v.cell.0) {
+                Some(&g) => by_cell[g].1 += 1,
+                None => {
+                    index.insert(v.cell.0, by_cell.len());
+                    by_cell.push((v.cell, 1, v.time_ps));
+                }
+            }
+        }
+        by_cell.sort_by_key(|g| std::cmp::Reverse(g.1));
+        println!(
+            "Synchronisers: {samples} samples inside the window at {} first-stage flip-flops (#[cdc]; expected, {settled})",
+            by_cell.len()
+        );
+        const DEFAULT_SHOWN: usize = 20;
+        let shown = args.timed.violations.unwrap_or(DEFAULT_SHOWN);
+        for (cell, n, first) in by_cell.iter().take(shown) {
+            let data = netlist.cells[cell.0 as usize]
+                .inputs
+                .first()
+                .map(|&net| format!(" ({})", netlist.nets[net.0 as usize].name))
+                .unwrap_or_default();
+            println!(
+                "    {:>6} x at {}{}, first at {:.3} ns",
+                n,
+                sim.cell_path(*cell),
+                data,
+                *first as f64 / 1e3
+            );
+        }
+    }
+
     // Exclusive merges whose promise broke: two channels full at once
     if sim.exclusive_merge_count() > 0 {
         let clashes = sim.exclusive_clash_count();

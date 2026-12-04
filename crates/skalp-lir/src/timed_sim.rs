@@ -51,7 +51,8 @@
 //!   evaluate each touched node once, then commit the nets that changed.
 
 use crate::gate_netlist::{
-    Cell, CellId, GateNetId, GateNetlist, BLACKBOX_OUTPUTS_PARAM, EXCLUSIVE_OP, FF_INIT_PARAM,
+    ff_timing_exception, Cell, CellId, GateNetId, GateNetlist, TimingException,
+    BLACKBOX_OUTPUTS_PARAM, EXCLUSIVE_OP, FF_INIT_PARAM,
 };
 use crate::lir::PrimitiveType;
 use crate::ncl_bundle::BundleDelays;
@@ -579,6 +580,11 @@ struct Seq {
     undo_words: Vec<Logic>,
     /// The last edge's write while it waits to show (distributed RAM)
     pending_write: Option<u32>,
+    /// The first flip-flop of a synchroniser (`#[cdc]`, static timing does
+    /// not time paths into it): its input changes with no relation to its
+    /// clock, so a change inside its window is a sample the synchroniser
+    /// resolves, not a timing violation
+    synchroniser: bool,
 }
 
 impl Seq {
@@ -1039,6 +1045,10 @@ pub struct TimedSim<'a> {
     events: u64,
     violations: Vec<Violation>,
     violation_count: u64,
+    /// Changes inside a synchroniser's first flip-flop's window
+    /// ([`Seq::synchroniser`]): kept apart from the violations
+    synchroniser_samples: Vec<Violation>,
+    synchroniser_sample_count: u64,
     latch_races: Vec<LatchRace>,
     latch_race_count: u64,
     /// Each net's exclusive merge (index into `exclusive_merges`), or
@@ -1438,6 +1448,7 @@ impl<'a> TimedSim<'a> {
                     undo_addresses: Vec::new(),
                     undo_words: Vec::new(),
                     pending_write: None,
+                    synchroniser: false,
                 });
                 continue;
             }
@@ -1615,6 +1626,8 @@ impl<'a> TimedSim<'a> {
                 undo_addresses: Vec::new(),
                 undo_words: Vec::new(),
                 pending_write: None,
+                synchroniser: matches!(kind, SeqKind::Register(_))
+                    && ff_timing_exception(cell) == Some(TimingException::UntimedTo),
             });
         }
         if !unsupported.is_empty() {
@@ -1721,6 +1734,8 @@ impl<'a> TimedSim<'a> {
             events: 0,
             violations: Vec::new(),
             violation_count: 0,
+            synchroniser_samples: Vec::new(),
+            synchroniser_sample_count: 0,
             latch_races: Vec::new(),
             latch_race_count: 0,
             exclusive_of,
@@ -1996,6 +2011,20 @@ impl<'a> TimedSim<'a> {
         self.violation_count
     }
 
+    /// Changes inside the setup or hold window of a synchroniser's first
+    /// flip-flop (`#[cdc]`): expected, since its input has no timing
+    /// relation to its clock, and settled as [`Metastability`] says. Not
+    /// counted as violations. The first ones, if there were many; see
+    /// [`Self::synchroniser_sample_count`]
+    pub fn synchroniser_samples(&self) -> &[Violation] {
+        &self.synchroniser_samples
+    }
+
+    /// Number of synchroniser samples seen so far
+    pub fn synchroniser_sample_count(&self) -> u64 {
+        self.synchroniser_sample_count
+    }
+
     /// The first races of one-cell latches (up to 10 000; all of them are
     /// counted, see [`Self::latch_race_count`])
     pub fn latch_races(&self) -> &[LatchRace] {
@@ -2230,13 +2259,16 @@ impl<'a> TimedSim<'a> {
             let last_edge = self.seqs[s].last_edge_ps;
             let window_end = last_edge + self.pin_hold_ps[slot];
             if now >= last_edge && now < window_end {
-                self.violation(Violation {
-                    time_ps: now,
-                    kind: ViolationKind::Hold,
-                    cell: CellId(self.seqs[s].cell),
-                    input: Some(pin),
-                    margin_ps: window_end - now,
-                });
+                self.window_change(
+                    s,
+                    Violation {
+                        time_ps: now,
+                        kind: ViolationKind::Hold,
+                        cell: CellId(self.seqs[s].cell),
+                        input: Some(pin),
+                        margin_ps: window_end - now,
+                    },
+                );
                 let taken = self.pin_cap[slot];
                 let resolved = self.resolve(taken, value);
                 if resolved != taken {
@@ -2293,6 +2325,21 @@ impl<'a> TimedSim<'a> {
         x ^= x >> 27;
         self.rng = x;
         (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 63) == 1
+    }
+
+    /// A data pin of clocked cell `s` changed inside its setup or hold
+    /// window: a violation, or a synchroniser's sample
+    fn window_change(&mut self, s: usize, change: Violation) {
+        if self.seqs[s].synchroniser {
+            self.synchroniser_sample_count += 1;
+            if self.synchroniser_samples.len() < MAX_KEPT_VIOLATIONS
+                && change.time_ps >= self.record_from_ps
+            {
+                self.synchroniser_samples.push(change);
+            }
+        } else {
+            self.violation(change);
+        }
     }
 
     fn violation(&mut self, violation: Violation) {
@@ -2387,13 +2434,16 @@ impl<'a> TimedSim<'a> {
             let taken = if unknown_edge {
                 Logic::X
             } else if changed > window_start && changed <= now {
-                self.violation(Violation {
-                    time_ps: now,
-                    kind: ViolationKind::Setup,
-                    cell,
-                    input: Some(slot - start),
-                    margin_ps: changed - window_start,
-                });
+                self.window_change(
+                    s,
+                    Violation {
+                        time_ps: now,
+                        kind: ViolationKind::Setup,
+                        cell,
+                        input: Some(slot - start),
+                        margin_ps: changed - window_start,
+                    },
+                );
                 let before = self.pin_prev[slot];
                 self.resolve(before, current)
             } else {
@@ -3428,6 +3478,44 @@ mod tests {
                     assert_eq!(sim.value(q), expected, "offset {offset}");
                 }
             }
+        }
+    }
+
+    /// A synchroniser's first flip-flop (`#[cdc]`, `UNTIMED_TO`) sampling a
+    /// change inside its window reports a synchroniser sample, not a
+    /// violation, and still takes the change as metastability says
+    #[test]
+    fn synchroniser_window_changes_are_samples_not_violations() {
+        for (offset, kind) in [(-30, ViolationKind::Setup), (20, ViolationKind::Hold)] {
+            let mut nl = GateNetlist::new("t".into(), "test".into());
+            let clk = nl.add_clock("clk".into());
+            let d = nl.add_input("d".into());
+            let q = nl.add_output("q".into());
+            register(&mut nl, "sync1", d, q, clk);
+            let cell = nl.cells.last_mut().unwrap();
+            cell.parameters.insert(
+                crate::gate_netlist::FF_TIMING_PARAM.to_string(),
+                TimingException::UntimedTo.param().to_string(),
+            );
+            let delays = TestDelays {
+                setup_ps: 80,
+                hold_ps: 40,
+                ..Default::default()
+            };
+            let mut sim = TimedSim::new(&nl, &delays).unwrap();
+            sim.set(d, Logic::Zero);
+            sim.set(clk, Logic::Zero);
+            let mut steps = [(1_000, clk), (1_000 + offset, d)];
+            steps.sort_by_key(|(t, _)| *t);
+            for (t, net) in steps {
+                sim.run_until(t).unwrap();
+                sim.set(net, Logic::One);
+            }
+            sim.run_until(3_000).unwrap();
+            assert_eq!(sim.violation_count(), 0, "offset {offset}");
+            assert_eq!(sim.synchroniser_sample_count(), 1, "offset {offset}");
+            assert_eq!(sim.synchroniser_samples()[0].kind, kind, "offset {offset}");
+            assert_eq!(sim.value(q), Logic::X, "offset {offset}");
         }
     }
 

@@ -38,6 +38,22 @@ const RST_ACK_S1_SUFFIX: &str = "__ncl_rst_ack_s1";
 const RST_ACK_S2_SUFFIX: &str = "__ncl_rst_ack_s2";
 const RST_SUFFIX: &str = "__ncl_rst";
 
+/// Mark `id` as the first flip-flop of a two-flop synchroniser (as `#[cdc]`
+/// would): its input, an async instance's acknowledge, changes with no
+/// relation to the parent's clock, so static timing does not time paths into
+/// it and simulators treat a change inside its window as a sample to resolve,
+/// not a timing violation.
+fn mark_synchroniser_first_stage(module: &mut Module, id: SignalId) {
+    if let Some(signal) = module.signals.iter_mut().find(|s| s.id == id) {
+        signal.cdc_config = Some(skalp_frontend::hir::CdcConfig {
+            sync_stages: 2,
+            from_domain: None,
+            to_domain: None,
+            cdc_type: skalp_frontend::hir::CdcType::TwoFF,
+        });
+    }
+}
+
 /// Apply the handshake bridge to every module of `mir`.
 ///
 /// Returns one message per problem found in a module whose name is in
@@ -656,6 +672,7 @@ fn bridge_module(
         let rst_a = new_signal(module, RST_A_SUFFIX);
         let rst_b = new_signal(module, RST_B_SUFFIX);
         let idle_s1 = new_signal(module, RST_ACK_S1_SUFFIX);
+        mark_synchroniser_first_stage(module, idle_s1);
         let idle_s2 = new_signal(module, RST_ACK_S2_SUFFIX);
         let rst = new_signal(module, RST_SUFFIX);
         for id in [rst_a, rst_b, rst] {
@@ -712,6 +729,7 @@ fn bridge_module(
                 continue;
             };
             let s1 = new_signal(module, ACK_SYNC_SUFFIX);
+            mark_synchroniser_first_stage(module, s1);
             statements.push(nonblocking(LValue::Signal(s1), signal_ref(ack_raw)));
             statements.push(nonblocking(read_lv, signal_ref(s1)));
         }
