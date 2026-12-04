@@ -1354,6 +1354,11 @@ pub fn summarize_bundles(
                         chain_len: c.chain_len,
                         corner: corner.to_string(),
                         unmeasured_settle: unmeasured,
+                        tap_saves_ns: c
+                            .tap_saves_ps
+                            .iter()
+                            .map(|&(k, p)| (k, p as f64 / PS_PER_NS))
+                            .collect(),
                     },
                 );
             } else if let Some(r) = by_key.get_mut(&key) {

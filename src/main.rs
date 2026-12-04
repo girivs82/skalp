@@ -389,6 +389,27 @@ enum Commands {
         /// net's route as far as it reaches this net's sinks
         #[arg(long, value_name = "FILE")]
         route_hints: Option<PathBuf>,
+
+        /// Give each matched delay of the bundled-data async blocks this
+        /// many taps: tap `k` shortens the delay (sized as safe with no tap
+        /// set) to about `1 - k * (1 - shortest) / COUNT` of its stages. A
+        /// tap net is `<delay>_tap<k>` (the delay's AND cell's path without
+        /// `_and`), held low unless `--tap-settings` sets it; the timing
+        /// report gives what each tap saves on each check
+        #[arg(long, value_name = "COUNT", default_value_t = 0)]
+        delay_taps: usize,
+
+        /// The share of its stages a delay keeps with its last tap set (see
+        /// `--delay-taps`)
+        #[arg(long, value_name = "SHARE", default_value_t = 0.4)]
+        tap_shortest: f64,
+
+        /// A JSON object from a delay (its AND cell's path) to the tap to set
+        /// on it (1 to `--delay-taps`, 0 for none): the build holds that tap
+        /// net high. Such a build is only as safe as the measurement the
+        /// settings came from
+        #[arg(long, value_name = "FILE")]
+        tap_settings: Option<PathBuf>,
     },
 
     /// Program the FPGA device
@@ -1124,7 +1145,18 @@ fn main() -> Result<()> {
             bundle_timing,
             from_placement,
             route_hints,
+            delay_taps,
+            tap_shortest,
+            tap_settings,
         } => {
+            let settings = match &tap_settings {
+                Some(path) => serde_json::from_str(&fs::read_to_string(path)?)
+                    .with_context(|| format!("reading tap settings {}", path.display()))?,
+                None => std::collections::HashMap::new(),
+            };
+            if !settings.is_empty() && delay_taps == 0 {
+                anyhow::bail!("--tap-settings needs --delay-taps");
+            }
             run_place_and_route(
                 &netlist,
                 &device,
@@ -1135,6 +1167,11 @@ fn main() -> Result<()> {
                 parse_bundle_timing(&bundle_timing),
                 from_placement.as_deref(),
                 route_hints.as_deref(),
+                &DelayTapPlan {
+                    count: delay_taps,
+                    shortest: tap_shortest,
+                    settings,
+                },
             )?;
         }
 
@@ -5409,6 +5446,7 @@ fn synthesize_design(
             bundle_timing,
             None,
             None,
+            &DelayTapPlan::default(),
         )?;
     } else if full_flow {
         println!();
@@ -5432,6 +5470,7 @@ fn run_place_and_route(
     bundle_timing: skalp_place_route::BundleTiming,
     from_placement: Option<&std::path::Path>,
     route_hints: Option<&std::path::Path>,
+    taps: &DelayTapPlan,
 ) -> Result<()> {
     println!("🔧 Place & Route");
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -5481,6 +5520,7 @@ fn run_place_and_route(
             bundle_timing,
             from_placement,
             route_hints,
+            taps,
         )?;
     } else {
         run_pnr_on_netlist(
@@ -5595,6 +5635,7 @@ fn run_nexus_pnr_on_netlist(
     bundle_timing: skalp_place_route::BundleTiming,
     from_placement: Option<&std::path::Path>,
     route_hints: Option<&std::path::Path>,
+    taps: &DelayTapPlan,
 ) -> Result<()> {
     use skalp_place_route::{PnrConfig, TimingConfig};
 
@@ -5631,7 +5672,7 @@ fn run_nexus_pnr_on_netlist(
     let mut netlist = gate_netlist.clone();
     // Each placement after the first starts from the one before
     let mut rerun = first_nexus_run();
-    let result = fit_matched_delays_to_routing(&mut netlist, |n| {
+    let result = fit_matched_delays_to_routing(&mut netlist, taps, |n| {
         place_and_route_nexus_for_cli(n, nexus, config.clone(), &mut rerun)
     })?;
     let gate_netlist = &netlist;
@@ -5741,10 +5782,12 @@ fn run_nexus_pnr_on_netlist(
 /// and a self-timed block steps no faster than its matched delays allow.
 fn fit_matched_delays_to_routing(
     netlist: &mut skalp_lir::gate_netlist::GateNetlist,
+    taps: &DelayTapPlan,
     mut place_and_route: impl FnMut(
         &skalp_lir::gate_netlist::GateNetlist,
     ) -> Result<skalp_place_route::PnrResult>,
 ) -> Result<skalp_place_route::PnrResult> {
+    taps.apply(netlist)?;
     let mut result = place_and_route(netlist)?;
     let mut changed = true;
     // Lengthen what is short; once nothing is, shorten what is long (at
@@ -5763,12 +5806,42 @@ fn fit_matched_delays_to_routing(
         if !changed {
             break;
         }
+        // The chains changed length: their taps move with them
+        taps.apply(netlist)?;
         result = place_and_route(netlist)?;
     }
     if changed {
         println!("NCL: matched delays still changing after 16 placements; reporting the last");
     }
     Ok(result)
+}
+
+/// Taps to give the matched delays (`pnr --delay-taps`), and which to set
+#[derive(Debug, Clone, Default)]
+struct DelayTapPlan {
+    /// Taps per delay (none: the delays are left as they are)
+    count: usize,
+    /// Share of its stages a delay keeps with its last tap set
+    shortest: f64,
+    /// The tap to set on a delay, by its AND cell's path
+    settings: std::collections::HashMap<String, usize>,
+}
+
+impl DelayTapPlan {
+    /// Tap the delays (again, after their chains changed) and set the taps
+    fn apply(&self, netlist: &mut skalp_lir::gate_netlist::GateNetlist) -> Result<()> {
+        if self.count == 0 {
+            return Ok(());
+        }
+        let tapped = skalp_lir::ncl_bundle::tap_matched_delays(netlist, self.count, self.shortest);
+        let set = skalp_lir::ncl_bundle::set_delay_taps(netlist, &self.settings)
+            .map_err(|e| anyhow::anyhow!("tap settings: {e}"))?;
+        println!(
+            "NCL: {} tapped stage(s) on the matched delays, {} tap(s) set",
+            tapped, set
+        );
+        Ok(())
+    }
 }
 
 /// Slack a matched delay keeps after [`shorten_long_matched_delays`], as a
@@ -6059,7 +6132,7 @@ fn run_pnr_on_netlist(
     println!();
     println!("Running placement and routing...");
     let mut netlist = gate_netlist.clone();
-    let result = fit_matched_delays_to_routing(&mut netlist, |n| {
+    let result = fit_matched_delays_to_routing(&mut netlist, &DelayTapPlan::default(), |n| {
         Ok(place_and_route(n, ice40_variant, config.clone())?)
     })?;
     let gate_netlist = &netlist;

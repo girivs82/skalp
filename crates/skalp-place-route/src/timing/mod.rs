@@ -267,6 +267,11 @@ pub struct BundleReport {
     /// the wait is generous but not signed off
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unmeasured_settle: bool,
+    /// For each tap of the delay, its number `k` (`<delay>_tap<k>`) and how
+    /// much earlier the control arrives with that tap set, in ns, at that
+    /// corner
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tap_saves_ns: Vec<(usize, f64)>,
 }
 
 /// Hold check: whether data launched by a clock edge reaches each register

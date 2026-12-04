@@ -103,6 +103,11 @@ pub struct MatchedDelay {
     pub source: GateNetId,
     /// The delayed control net
     pub control: GateNetId,
+    /// Its taps, in chain order: (index in `chain` of the stage the tap
+    /// enters, the tap's net). A stage with a tap is `source & (previous |
+    /// tap)`: with the tap high it passes the source on at once, so the chain
+    /// runs from there (see [`tap_matched_delays`])
+    pub taps: Vec<(usize, GateNetId)>,
 }
 
 /// Delays a bundle check needs, in picoseconds
@@ -257,6 +262,10 @@ pub struct BundleCheck {
     pub control_ps: i64,
     /// Buffers in the chain
     pub chain_len: usize,
+    /// For each tap of the delay (see [`MatchedDelay::taps`]), its number
+    /// (`_tap<k>`) and how much earlier its control arrives with that tap
+    /// set, in picoseconds
+    pub tap_saves_ps: Vec<(usize, i64)>,
     /// For a "channel" or "channel hold" check, the block that sends (its
     /// prefix). A "channel" check times data and phase bit from the
     /// sender's own strobe; a "channel hold" check is reported against the
@@ -298,6 +307,7 @@ pub fn find_matched_delays(netlist: &GateNetlist) -> Vec<MatchedDelay> {
         let source = cell.inputs[0];
         // Walk the chain back from the AND's second input to the source
         let mut chain = Vec::new();
+        let mut taps = Vec::new();
         let mut net = cell.inputs[1];
         let mut ok = false;
         for _ in 0..=netlist.cells.len() {
@@ -319,6 +329,11 @@ pub fn find_matched_delays(netlist: &GateNetlist) -> Vec<MatchedDelay> {
             net = match stage.inputs.as_slice() {
                 [prev] => *prev,
                 [s, prev] if *s == source => *prev,
+                // A tapped stage (see `tap_matched_delays`)
+                [s, prev, tap] if *s == source => {
+                    taps.push((chain.len(), *tap));
+                    *prev
+                }
                 _ => break,
             };
             chain.push(stage.id);
@@ -327,12 +342,19 @@ pub fn find_matched_delays(netlist: &GateNetlist) -> Vec<MatchedDelay> {
             continue;
         }
         chain.reverse();
+        // Walked from the end: index from the source instead
+        let mut taps: Vec<(usize, GateNetId)> = taps
+            .into_iter()
+            .map(|(from_end, net)| (chain.len() - 1 - from_end, net))
+            .collect();
+        taps.sort_by_key(|&(i, _)| i);
         result.push(MatchedDelay {
             prefix,
             and_cell: cell.id,
             chain,
             source,
             control: cell.outputs[0],
+            taps,
         });
     }
     result
@@ -1071,9 +1093,13 @@ impl<'a> Arrivals<'a> {
                         // round the step loop
                         let step_control = cell.source_op.as_deref() == Some(STEP_CONTROL_OP);
                         let mut best: Option<i64> = None;
+                        // A tap of a matched delay (its third input) is held
+                        // while the block runs: no arrival comes through it
+                        let tapped = cell.source_op.as_deref() == Some(MATCHED_DELAY_OP);
                         for (i, &input) in cell.inputs.iter().enumerate() {
                             if ((!timing_cell || step_control) && self.controls.contains(&input))
                                 || (guard && i != 0)
+                                || (tapped && i >= 2)
                             {
                                 continue;
                             }
@@ -1152,6 +1178,7 @@ pub fn check_matched_delays(netlist: &GateNetlist, delays: &dyn BundleDelays) ->
                 data_ps,
                 control_ps,
                 chain_len: md.chain.len(),
+                tap_saves_ps: Vec::new(),
                 sender: None,
                 unmeasured_settle: false,
             });
@@ -1196,6 +1223,7 @@ pub fn check_matched_delays(netlist: &GateNetlist, delays: &dyn BundleDelays) ->
                 data_ps,
                 control_ps,
                 chain_len: md.chain.len(),
+                tap_saves_ps: Vec::new(),
                 sender: None,
                 unmeasured_settle: false,
             });
@@ -1307,6 +1335,7 @@ pub fn check_matched_delays(netlist: &GateNetlist, delays: &dyn BundleDelays) ->
                 data_ps,
                 control_ps,
                 chain_len: md.chain.len(),
+                tap_saves_ps: Vec::new(),
                 sender: None,
                 unmeasured_settle: false,
             });
@@ -1324,6 +1353,22 @@ pub fn check_matched_delays(netlist: &GateNetlist, delays: &dyn BundleDelays) ->
     checks.extend(check_arbiters(netlist, delays, &matched));
     checks.extend(check_releases(netlist, delays, &matched));
     checks.extend(check_grant_settles(netlist, delays, &matched));
+    // What each tap of a delay takes off its control's arrival
+    let saves: HashMap<&str, Vec<(usize, i64)>> = matched
+        .iter()
+        .filter(|md| !md.taps.is_empty())
+        .map(|md| {
+            (
+                netlist.cells[md.and_cell.0 as usize].path.as_str(),
+                tap_savings(netlist, delays, md),
+            )
+        })
+        .collect();
+    for c in &mut checks {
+        if let Some(s) = saves.get(c.delay_path.as_str()) {
+            c.tap_saves_ps = s.clone();
+        }
+    }
     checks
 }
 
@@ -1554,6 +1599,7 @@ fn check_latch_blocks(
                 data_ps,
                 control_ps,
                 chain_len: md.chain.len(),
+                tap_saves_ps: Vec::new(),
                 sender: None,
                 unmeasured_settle: false,
             };
@@ -1939,6 +1985,7 @@ fn check_grant_settles(
             data_ps,
             control_ps,
             chain_len: md.chain.len(),
+            tap_saves_ps: Vec::new(),
             sender: None,
             unmeasured_settle: false,
         });
@@ -2043,6 +2090,7 @@ fn check_releases(
             data_ps,
             control_ps: at_control - direct,
             chain_len: md.chain.len(),
+            tap_saves_ps: Vec::new(),
             sender: None,
             unmeasured_settle: false,
         });
@@ -2114,6 +2162,7 @@ fn check_arbiters(
             data_ps: required,
             control_ps: wait,
             chain_len: md.chain.len(),
+            tap_saves_ps: Vec::new(),
             sender: None,
             unmeasured_settle: !timing.measured,
         });
@@ -2251,6 +2300,7 @@ fn check_channels(
                     data_ps,
                     control_ps,
                     chain_len: md.chain.len(),
+                    tap_saves_ps: Vec::new(),
                     sender: control_prefix.get(&clock).map(|p| p.to_string()),
                     unmeasured_settle: false,
                 });
@@ -2428,6 +2478,7 @@ fn check_channel_holds(
                     data_ps: until,
                     control_ps: changes,
                     chain_len: tx.chain.len(),
+                    tap_saves_ps: Vec::new(),
                     sender: Some(tx.prefix.clone()),
                     unmeasured_settle: false,
                 });
@@ -2497,6 +2548,7 @@ fn check_register_holds(
                 data_ps: until,
                 control_ps: changes,
                 chain_len: md.chain.len(),
+                tap_saves_ps: Vec::new(),
                 sender: None,
                 unmeasured_settle: false,
             });
@@ -2887,6 +2939,246 @@ pub fn guard_step_requests(netlist: &mut GateNetlist) -> usize {
         guarded += 1;
     }
     guarded
+}
+
+/// How much earlier `md`'s control arrives with each of its taps set, in
+/// picoseconds, with the tap's number (`_tap<k>`; in the order of
+/// [`MatchedDelay::taps`]): the chain's delay up to the tapped stage, less
+/// the source's own way into that stage.
+pub fn tap_savings(
+    netlist: &GateNetlist,
+    delays: &dyn BundleDelays,
+    md: &MatchedDelay,
+) -> Vec<(usize, i64)> {
+    let stage = |i: usize| &netlist.cells[md.chain[i].0 as usize];
+    // Arrival at each stage's output through the chain, from the source
+    let mut through = Vec::with_capacity(md.chain.len());
+    for i in 0..md.chain.len() {
+        let cell = stage(i);
+        let (pin, before) = if i == 0 { (0, 0) } else { (1, through[i - 1]) };
+        let input = cell.inputs[pin];
+        through.push(
+            before
+                + delays.wire_ps(netlist, input, cell, pin)
+                + delays.arc_ps(cell, pin, 0).unwrap_or(0),
+        );
+    }
+    md.taps
+        .iter()
+        .map(|&(i, net)| {
+            let cell = stage(i);
+            let direct = delays.wire_ps(netlist, md.source, cell, 0)
+                + delays.arc_ps(cell, 0, 0).unwrap_or(0);
+            let number = netlist.nets[net.0 as usize]
+                .name
+                .rsplit_once(DELAY_TAP_SUFFIX)
+                .and_then(|(_, k)| k.parse().ok())
+                .unwrap_or(0);
+            (number, (through[i] - direct).max(0))
+        })
+        .collect()
+}
+
+/// Suffix of the net of a matched delay's tap `k`, after the delay's name
+/// (`<block>ncl_bundle.go.mdly0_tap3`)
+pub const DELAY_TAP_SUFFIX: &str = "_tap";
+
+/// Set the taps of the matched delays named in `settings` (by their AND
+/// cell's path, to the tap to set, from 1; 0 for none): the tie cell driving
+/// that tap's net (see [`tap_matched_delays`]) holds it high, and every other
+/// tap net of the delays is held low. Returns how many taps were set; an
+/// unknown delay, a tap the delay does not have, or a tap net something
+/// other than a tie cell drives is an error.
+pub fn set_delay_taps(
+    netlist: &mut GateNetlist,
+    settings: &HashMap<String, usize>,
+) -> Result<usize, String> {
+    let tie_high = netlist
+        .cells
+        .iter()
+        .find(|c| c.function == Some(CellFunction::TieHigh))
+        .map(|c| (c.cell_type.clone(), c.library.clone()))
+        .unwrap_or_else(|| ("TIE1_X1".to_string(), netlist.library_name.clone()));
+    let tie_low = netlist
+        .cells
+        .iter()
+        .find(|c| c.function == Some(CellFunction::TieLow))
+        .map(|c| (c.cell_type.clone(), c.library.clone()))
+        .unwrap_or_else(|| ("TIE0_X1".to_string(), netlist.library_name.clone()));
+    // Every delay's tap nets, by number
+    let mut taps: HashMap<String, Vec<(usize, GateNetId)>> = HashMap::new();
+    for md in find_matched_delays(netlist) {
+        taps.insert(
+            netlist.cells[md.and_cell.0 as usize].path.clone(),
+            Vec::new(),
+        );
+    }
+    for (i, net) in netlist.nets.iter().enumerate() {
+        let Some((base, k)) = net.name.rsplit_once(DELAY_TAP_SUFFIX) else {
+            continue;
+        };
+        let Ok(k) = k.parse::<usize>() else {
+            continue;
+        };
+        if let Some(list) = taps.get_mut(&format!("{base}_and")) {
+            list.push((k, GateNetId(i as u32)));
+        }
+    }
+    let mut set = 0;
+    for (delay, &tap) in settings {
+        let nets = taps
+            .get(delay)
+            .ok_or_else(|| format!("no matched delay {delay}"))?;
+        if tap > 0 && !nets.iter().any(|&(k, _)| k == tap) {
+            return Err(format!("{delay} has no tap {tap}"));
+        }
+        for &(k, net) in nets {
+            let driver = netlist.nets[net.0 as usize].driver.ok_or_else(|| {
+                format!(
+                    "tap net {} has no driver",
+                    netlist.nets[net.0 as usize].name
+                )
+            })?;
+            let cell = &mut netlist.cells[driver.0 as usize];
+            if !matches!(
+                cell.function,
+                Some(CellFunction::TieLow) | Some(CellFunction::TieHigh)
+            ) {
+                return Err(format!(
+                    "tap net {} is driven by {}, not a tie cell",
+                    netlist.nets[net.0 as usize].name, cell.path
+                ));
+            }
+            let high = k == tap;
+            let (ty, lib) = if high { &tie_high } else { &tie_low };
+            cell.cell_type = ty.clone();
+            cell.library = lib.clone();
+            cell.function = Some(if high {
+                CellFunction::TieHigh
+            } else {
+                CellFunction::TieLow
+            });
+            set += usize::from(high);
+        }
+    }
+    Ok(set)
+}
+
+/// Truth table of a tapped stage, `source & (previous | tap)` over the
+/// inputs `[source, previous, tap]`
+const TAPPED_STAGE_INIT: u64 = 0xA8A8;
+/// Truth table of an untapped stage, `source & previous`
+const STAGE_INIT: u64 = 0x8888;
+
+/// Give every matched delay of `netlist` `count` taps (see
+/// [`MatchedDelay::taps`]), tap `k` (from 1) leaving about `1 - k * step`
+/// of the chain's stages to run (`step` = `(1 - shortest) / count`): with no
+/// tap set a delay is as long as it was sized, and setting tap `k` (or any
+/// tap at or after it) shortens it. Taps a delay already has are moved to
+/// where its present length puts them, so this is run again after a chain
+/// is lengthened or shortened. A tap net is `<delay>_tap<k>`, driven low
+/// by a tie cell when nothing drives it yet: the netlist that sets the taps
+/// (a calibration controller) drives them by those names instead. A delay
+/// too short for a tap of its own gets fewer: the highest tap nets then
+/// drive nothing. Returns the number of tapped stages.
+pub fn tap_matched_delays(netlist: &mut GateNetlist, count: usize, shortest: f64) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let lut = netlist
+        .cells
+        .iter()
+        .find(|c| c.function == Some(CellFunction::Lut4) && c.lut_init.is_some())
+        .map(|c| (c.cell_type.clone(), c.library.clone()))
+        .unwrap_or_else(|| ("LUT4".to_string(), netlist.library_name.clone()));
+    let and2 = netlist
+        .cells
+        .iter()
+        .find(|c| {
+            c.source_op.as_deref() == Some(MATCHED_DELAY_OP)
+                && c.function == Some(CellFunction::And2)
+        })
+        .map(|c| (c.cell_type.clone(), c.library.clone()));
+    let tie_low = netlist
+        .cells
+        .iter()
+        .find(|c| c.function == Some(CellFunction::TieLow))
+        .map(|c| (c.cell_type.clone(), c.library.clone()))
+        .unwrap_or_else(|| ("TIE0_X1".to_string(), netlist.library_name.clone()));
+    let step = (1.0 - shortest.clamp(0.0, 1.0)) / count as f64;
+    let mut by_name: HashMap<String, GateNetId> = netlist
+        .nets
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.name.clone(), GateNetId(i as u32)))
+        .collect();
+    let mut tapped = 0;
+    for md in find_matched_delays(netlist) {
+        let and_path = netlist.cells[md.and_cell.0 as usize].path.clone();
+        let base = and_path
+            .strip_suffix("_and")
+            .unwrap_or(&and_path)
+            .to_string();
+        // Untap every stage first
+        for &(i, _) in &md.taps {
+            let id = md.chain[i];
+            let cell = &mut netlist.cells[id.0 as usize];
+            cell.inputs.truncate(2);
+            cell.lut_init = Some(STAGE_INIT);
+            if let Some((ty, lib)) = &and2 {
+                cell.cell_type = ty.clone();
+                cell.library = lib.clone();
+                cell.function = Some(CellFunction::And2);
+            }
+        }
+        // The tap nets, by name
+        let mut nets = Vec::with_capacity(count);
+        for k in 1..=count {
+            let name = format!("{base}{DELAY_TAP_SUFFIX}{k}");
+            let net = match by_name.get(&name) {
+                Some(&net) => net,
+                None => {
+                    let net = netlist.add_net(GateNet::new(GateNetId(0), name.clone()));
+                    let mut tie = Cell::new_comb(
+                        CellId(0),
+                        tie_low.0.clone(),
+                        tie_low.1.clone(),
+                        0.0,
+                        format!("{name}_tie"),
+                        Vec::new(),
+                        vec![net],
+                    );
+                    tie.function = Some(CellFunction::TieLow);
+                    netlist.add_cell(tie);
+                    by_name.insert(name, net);
+                    net
+                }
+            };
+            nets.push(net);
+        }
+        // Stage `s` tapped leaves `len - s` stages to run; the first stage
+        // already follows the source
+        let len = md.chain.len();
+        let mut last = 0;
+        for (k, &net) in nets.iter().enumerate() {
+            let keep = 1.0 - (k + 1) as f64 * step;
+            let s = ((len as f64) * (1.0 - keep)).round() as usize;
+            if s <= last || s >= len {
+                continue;
+            }
+            last = s;
+            let cell = &mut netlist.cells[md.chain[s].0 as usize];
+            cell.inputs.truncate(2);
+            cell.inputs.push(net);
+            cell.cell_type = lut.0.clone();
+            cell.library = lut.1.clone();
+            cell.function = Some(CellFunction::Lut4);
+            cell.lut_init = Some(TAPPED_STAGE_INIT);
+            tapped += 1;
+        }
+    }
+    netlist.rebuild_net_connectivity();
+    tapped
 }
 
 /// Result of sizing the matched delays of a netlist
@@ -3807,6 +4099,72 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(control(&before) - control(&after), 200);
+    }
+
+    /// Taps split a chain into the shares asked for, leave the checks of the
+    /// untapped delay as they were, report what each saves, follow the chain
+    /// when it is shortened, and pass the source on at once when set
+    #[test]
+    fn tapped_delays_shorten_by_the_tap_set() {
+        let mut netlist = block_with_feedback();
+        let find_done = |netlist: &GateNetlist| {
+            find_matched_delays(netlist)
+                .into_iter()
+                .find(|md| netlist.cells[md.and_cell.0 as usize].path.contains("done"))
+                .unwrap()
+        };
+        let done = find_done(&netlist);
+        extend_matched_delay(&mut netlist, &done, 9);
+        let control = |checks: &[BundleCheck]| {
+            checks
+                .iter()
+                .find(|c| c.times == "next state")
+                .map(|c| (c.control_ps, c.tap_saves_ps.clone()))
+                .unwrap()
+        };
+        let (before, no_taps) = control(&check_matched_delays(&netlist, &UnitDelays));
+        assert!(no_taps.is_empty());
+        assert!(tap_matched_delays(&mut netlist, 4, 0.2) >= 4);
+        let done = find_done(&netlist);
+        assert_eq!(done.chain.len(), 10);
+        let stages: Vec<usize> = done.taps.iter().map(|&(i, _)| i).collect();
+        assert_eq!(stages, vec![2, 4, 6, 8]);
+        for (k, &(_, net)) in done.taps.iter().enumerate() {
+            assert!(netlist.nets[net.0 as usize]
+                .name
+                .ends_with(&format!("_tap{}", k + 1)));
+        }
+        // Untapped, the delay is what it was; each tap takes its stages off
+        let (after, saves) = control(&check_matched_delays(&netlist, &UnitDelays));
+        assert_eq!(after, before);
+        assert_eq!(saves, vec![(1, 200), (2, 400), (3, 600), (4, 800)]);
+        // A tapped stage: source & (previous | tap)
+        let (i, _) = done.taps[0];
+        let stage = &netlist.cells[done.chain[i].0 as usize];
+        let table = stage.lut_init.unwrap();
+        let at = |src: u64, prev: u64, tap: u64| (table >> (src | prev << 1 | tap << 2)) & 1;
+        assert_eq!(
+            (at(1, 0, 1), at(1, 1, 0), at(1, 0, 0), at(0, 1, 1)),
+            (1, 1, 0, 0)
+        );
+        // Shortened and tapped again: the taps move, the old stages are plain
+        let cells = netlist.cells.len();
+        shorten_matched_delay(&mut netlist, &done, 5);
+        tap_matched_delays(&mut netlist, 4, 0.2);
+        assert_eq!(netlist.cells.len(), cells - 5, "no new tie cells");
+        let done = find_done(&netlist);
+        let stages: Vec<usize> = done.taps.iter().map(|&(i, _)| i).collect();
+        assert_eq!(stages, vec![1, 2, 3, 4]);
+        let tapped = netlist
+            .cells
+            .iter()
+            .filter(|c| c.source_op.as_deref() == Some(MATCHED_DELAY_OP) && c.inputs.len() == 3)
+            .count();
+        let all_taps: usize = find_matched_delays(&netlist)
+            .iter()
+            .map(|m| m.taps.len())
+            .sum();
+        assert_eq!(tapped, all_taps);
     }
 
     /// A self-timed block whose step request comes through an arbiter
