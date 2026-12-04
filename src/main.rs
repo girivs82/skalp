@@ -10055,16 +10055,15 @@ fn routed_delays_at(
     use skalp_lir::timed_sim::DelayAnnotation;
     let delays = match corner {
         Some(corner) if corner.starts_with("between:") => {
-            let mix = parse_corner_mix(&corner["between:".len()..], &netlist)?;
+            let mix = parse_corner_mix(&corner["between:".len()..], netlist)?;
             let named = |name: &str| {
                 corners
                     .iter()
                     .find(|d| d.corner == name)
                     .with_context(|| format!("--corner between:K needs a '{name}' corner"))
             };
-            let mixed = DelayAnnotation::mixed(named("fast")?, named("slow")?, &mix)
-                .map_err(anyhow::Error::msg)?;
-            mixed
+            DelayAnnotation::mixed(named("fast")?, named("slow")?, &mix)
+                .map_err(anyhow::Error::msg)?
         }
         Some(corner) if corner == "calibrated" || corner.starts_with("calibrated:") => {
             let path = match corner.strip_prefix("calibrated:") {
@@ -10105,7 +10104,7 @@ fn routed_delays_at(
                 );
             }
             let (delays, report) =
-                DelayAnnotation::calibrated(base, named(&calibration.from), &calibration, &netlist)
+                DelayAnnotation::calibrated(base, named(&calibration.from), &calibration, netlist)
                     .map_err(|e| anyhow::anyhow!("delay calibration {path}: {e}"))?;
             if !report.unmatched_classes.is_empty() {
                 eprintln!(
@@ -10121,8 +10120,7 @@ fn routed_delays_at(
                     report.unmatched_cells.join(", ")
                 );
             }
-            let mixed = delays;
-            mixed
+            delays
         }
         Some(corner) => corners
             .iter()
@@ -10242,7 +10240,7 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
         serde_json::from_reader(read(&netlist_path)?).context("reading the routed netlist")?;
     let corners: Vec<DelayAnnotation> =
         serde_json::from_reader(read(&delays_path)?).context("reading the routed delays")?;
-    let chosen = routed_delays_at(&args.dir, &corners, args.timed.corner.as_deref(), &netlist)?;
+    let chosen = routed_delays_at(args.dir, &corners, args.timed.corner.as_deref(), &netlist)?;
     let delays = &chosen;
     let derated;
     let delays = match args.timed.derate {
