@@ -432,6 +432,25 @@ enum Commands {
         timed: TimedOptions,
     },
 
+    /// List the slowest data paths of each async block in a routed build
+    ///
+    /// For every matched delay, the slowest paths its "registers" and "next
+    /// state" checks cover, each to its own end register, with every cell
+    /// and pin on the way. These are the paths a path-ring build measures.
+    AsyncPaths {
+        /// Build directory of a place-and-route run
+        dir: PathBuf,
+        /// Corner to time at (as `timed-sim --corner`); the build's first if not given
+        #[arg(long)]
+        corner: Option<String>,
+        /// Paths per check
+        #[arg(long, default_value_t = 1)]
+        per_check: usize,
+        /// Also write the paths as JSON to this file
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+
     /// Read a logic analyzer capture from a board running a `synth --debug` build
     /// Read the debug scan of a board running a `synth --debug-scan` build:
     /// which async blocks still step, and what the stopped ones wait on
@@ -1091,6 +1110,12 @@ fn main() -> Result<()> {
             stimulus: &stimulus,
             timed: &timed,
         })?,
+        Commands::AsyncPaths {
+            dir,
+            corner,
+            per_check,
+            json,
+        } => list_async_paths(&dir, corner.as_deref(), per_check, json.as_deref())?,
         Commands::Debug {
             dir,
             board,
@@ -10019,31 +10044,16 @@ fn parse_corner_mix(
     Ok(mix)
 }
 
-/// Simulate a routed design in time with its routed delays
-fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
-    use skalp_lir::timed_sim::{
-        DelayAnnotation, Logic, Metastability, PowerUp, TimedSim, ViolationKind,
-    };
-
-    let netlist_path = args.dir.join(ROUTED_NETLIST_FILE);
-    let delays_path = args.dir.join(ROUTED_DELAYS_FILE);
-    let read = |path: &std::path::Path| -> Result<std::io::BufReader<fs::File>> {
-        Ok(std::io::BufReader::new(fs::File::open(path).with_context(
-            || {
-                format!(
-                    "{} not found: build with place and route on a real device first",
-                    path.display()
-                )
-            },
-        )?))
-    };
-    let started = std::time::Instant::now();
-    let netlist: skalp_lir::gate_netlist::GateNetlist =
-        serde_json::from_reader(read(&netlist_path)?).context("reading the routed netlist")?;
-    let corners: Vec<DelayAnnotation> =
-        serde_json::from_reader(read(&delays_path)?).context("reading the routed delays")?;
-    let mixed;
-    let delays = match args.timed.corner.as_deref() {
+/// The delays of a routed build at `corner` (as `timed-sim --corner`; the
+/// build's first corner when `None`), for `netlist`
+fn routed_delays_at(
+    dir: &std::path::Path,
+    corners: &[skalp_lir::timed_sim::DelayAnnotation],
+    corner: Option<&str>,
+    netlist: &skalp_lir::gate_netlist::GateNetlist,
+) -> Result<skalp_lir::timed_sim::DelayAnnotation> {
+    use skalp_lir::timed_sim::DelayAnnotation;
+    let delays = match corner {
         Some(corner) if corner.starts_with("between:") => {
             let mix = parse_corner_mix(&corner["between:".len()..], &netlist)?;
             let named = |name: &str| {
@@ -10052,14 +10062,14 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
                     .find(|d| d.corner == name)
                     .with_context(|| format!("--corner between:K needs a '{name}' corner"))
             };
-            mixed = DelayAnnotation::mixed(named("fast")?, named("slow")?, &mix)
+            let mixed = DelayAnnotation::mixed(named("fast")?, named("slow")?, &mix)
                 .map_err(anyhow::Error::msg)?;
-            &mixed
+            mixed
         }
         Some(corner) if corner == "calibrated" || corner.starts_with("calibrated:") => {
             let path = match corner.strip_prefix("calibrated:") {
                 Some(file) => std::path::PathBuf::from(file),
-                None => args.dir.join(ROUTED_CALIBRATION_FILE),
+                None => dir.join(ROUTED_CALIBRATION_FILE),
             };
             let path_text = path.display().to_string();
             let path = path_text.as_str();
@@ -10111,8 +10121,8 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
                     report.unmatched_cells.join(", ")
                 );
             }
-            mixed = delays;
-            &mixed
+            let mixed = delays;
+            mixed
         }
         Some(corner) => corners
             .iter()
@@ -10120,9 +10130,120 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
             .with_context(|| {
                 let names: Vec<&str> = corners.iter().map(|d| d.corner.as_str()).collect();
                 format!("no '{}' corner (have {})", corner, names.join(", "))
-            })?,
-        None => corners.first().context("the build has no delays")?,
+            })?
+            .clone(),
+        None => corners.first().context("the build has no delays")?.clone(),
     };
+    Ok(delays)
+}
+
+/// A data path for `async-paths --json`: cells named by path
+#[derive(serde::Serialize, serde::Deserialize)]
+struct NamedDataPath {
+    block: String,
+    delay: String,
+    times: String,
+    arrival_ps: i64,
+    start_net: String,
+    /// (cell path, cell type, input pin, output pin)
+    hops: Vec<(String, String, usize, usize)>,
+    end_cell: String,
+    end_input: usize,
+}
+
+/// `skalp async-paths`: each async block's slowest data paths in a routed build
+fn list_async_paths(
+    dir: &std::path::Path,
+    corner: Option<&str>,
+    per_check: usize,
+    json: Option<&std::path::Path>,
+) -> Result<()> {
+    let read = |path: std::path::PathBuf| -> Result<std::io::BufReader<fs::File>> {
+        Ok(std::io::BufReader::new(
+            fs::File::open(&path).with_context(|| {
+                format!("{} not found: give a place-and-route build", path.display())
+            })?,
+        ))
+    };
+    let netlist: skalp_lir::gate_netlist::GateNetlist =
+        serde_json::from_reader(read(dir.join(ROUTED_NETLIST_FILE))?)
+            .context("reading the routed netlist")?;
+    let corners: Vec<skalp_lir::timed_sim::DelayAnnotation> =
+        serde_json::from_reader(read(dir.join(ROUTED_DELAYS_FILE))?)
+            .context("reading the routed delays")?;
+    let delays = routed_delays_at(dir, &corners, corner, &netlist)?;
+    let paths = skalp_lir::ncl_bundle::slowest_data_paths(&netlist, &delays, per_check);
+    let named: Vec<NamedDataPath> = paths
+        .iter()
+        .map(|p| NamedDataPath {
+            block: p.prefix.trim_end_matches('.').to_string(),
+            delay: p.delay_path.clone(),
+            times: p.times.clone(),
+            arrival_ps: p.arrival_ps,
+            start_net: netlist.nets[p.start.0 as usize].name.clone(),
+            hops: p
+                .hops
+                .iter()
+                .map(|h| {
+                    let c = &netlist.cells[h.cell.0 as usize];
+                    (c.path.clone(), c.cell_type.clone(), h.input, h.output)
+                })
+                .collect(),
+            end_cell: netlist.cells[p.end_cell.0 as usize].path.clone(),
+            end_input: p.end_input,
+        })
+        .collect();
+    println!(
+        "{} paths at the {} corner",
+        named.len(),
+        corner.unwrap_or(delays.corner.as_str())
+    );
+    for p in &named {
+        let types: Vec<&str> = p.hops.iter().map(|h| h.1.as_str()).collect();
+        println!(
+            "  {} [{}] {:.3} ns: {} -> {} cells ({}) -> {}",
+            p.delay,
+            p.times,
+            p.arrival_ps as f64 / 1e3,
+            p.start_net,
+            p.hops.len(),
+            types.join(" "),
+            p.end_cell
+        );
+    }
+    if let Some(json) = json {
+        fs::write(json, serde_json::to_string_pretty(&named)?)
+            .with_context(|| format!("writing {}", json.display()))?;
+        println!("Wrote {}", json.display());
+    }
+    Ok(())
+}
+
+/// Simulate a routed design in time with its routed delays
+fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
+    use skalp_lir::timed_sim::{
+        DelayAnnotation, Logic, Metastability, PowerUp, TimedSim, ViolationKind,
+    };
+
+    let netlist_path = args.dir.join(ROUTED_NETLIST_FILE);
+    let delays_path = args.dir.join(ROUTED_DELAYS_FILE);
+    let read = |path: &std::path::Path| -> Result<std::io::BufReader<fs::File>> {
+        Ok(std::io::BufReader::new(fs::File::open(path).with_context(
+            || {
+                format!(
+                    "{} not found: build with place and route on a real device first",
+                    path.display()
+                )
+            },
+        )?))
+    };
+    let started = std::time::Instant::now();
+    let netlist: skalp_lir::gate_netlist::GateNetlist =
+        serde_json::from_reader(read(&netlist_path)?).context("reading the routed netlist")?;
+    let corners: Vec<DelayAnnotation> =
+        serde_json::from_reader(read(&delays_path)?).context("reading the routed delays")?;
+    let chosen = routed_delays_at(&args.dir, &corners, args.timed.corner.as_deref(), &netlist)?;
+    let delays = &chosen;
     let derated;
     let delays = match args.timed.derate {
         Some(factor) if !(factor.is_finite() && factor > 0.0) => {

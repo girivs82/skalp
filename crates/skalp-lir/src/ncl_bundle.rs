@@ -1327,6 +1327,158 @@ pub fn check_matched_delays(netlist: &GateNetlist, delays: &dyn BundleDelays) ->
     checks
 }
 
+/// One hop of a data path: a combinational cell, entered at one input and
+/// left at one output
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PathHop {
+    /// The cell
+    pub cell: CellId,
+    /// The input the path enters at
+    pub input: usize,
+    /// The output it leaves at
+    pub output: usize,
+}
+
+/// A data path of an async block that one of its matched delays must cover:
+/// from where it starts (a register or latch of the block, or a block
+/// input) through combinational cells to a register's data input
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DataPath {
+    /// Block prefix (`top.u.`)
+    pub prefix: String,
+    /// Path of the matched delay's AND cell that must cover it
+    pub delay_path: String,
+    /// The check it belongs to: "registers" (from the block's inputs to
+    /// the registers this control clocks) or "next state" (from the
+    /// block's registers round to its registers, before the acknowledge)
+    pub times: String,
+    /// Arrival at the end, with the end register's setup, in picoseconds
+    /// from the check's start (as [`BundleCheck::data_ps`])
+    pub arrival_ps: i64,
+    /// The net the path starts on
+    pub start: GateNetId,
+    /// The combinational cells it passes, in order
+    pub hops: Vec<PathHop>,
+    /// The register it ends at, and its data input
+    pub end_cell: CellId,
+    pub end_input: usize,
+}
+
+/// The `per_check` slowest data paths of each matched delay's "registers"
+/// and "next state" checks, to distinct end registers, slowest first within
+/// each check. Only the delays that time data (a block's `go` and `done`)
+/// are looked at, and a path two of them cover is listed once. Paths that
+/// end at a latch are left out.
+pub fn slowest_data_paths(
+    netlist: &GateNetlist,
+    delays: &dyn BundleDelays,
+    per_check: usize,
+) -> Vec<DataPath> {
+    let matched = find_matched_delays(netlist);
+    let controls: HashSet<GateNetId> = matched.iter().map(|m| m.control).collect();
+    let mut paths: Vec<DataPath> = Vec::new();
+    // Delays that time the block's handshake rather than its data paths
+    let not_data = [
+        GRANT_SETTLE_DELAY_PATH,
+        RELEASE_DELAY_PATH,
+        MASTER_OPEN_PATH,
+        SLAVE_OPEN_PATH,
+        PULSE_END_PATH,
+        PULSE_PATH,
+    ];
+    let mut seen: HashSet<(GateNetId, CellId, usize)> = HashSet::new();
+    for md in &matched {
+        let delay_path = netlist.cells[md.and_cell.0 as usize].path.clone();
+        if not_data.iter().any(|p| delay_path.contains(p)) {
+            continue;
+        }
+        for (times, through_registers) in [("registers", false), ("next state", true)] {
+            let mut arrivals = Arrivals::new(netlist, delays, &md.prefix, through_registers);
+            if through_registers && arrivals.at(md.control).is_none() {
+                continue;
+            }
+            // Every register data input the check covers, with its arrival
+            let mut ends: Vec<(i64, CellId, usize, GateNetId)> = Vec::new();
+            for cell in netlist.cells.iter().filter(|c| {
+                c.path.starts_with(&md.prefix)
+                    && match c.clock {
+                        Some(k) if through_registers => controls.contains(&k),
+                        Some(k) => k == md.control,
+                        None => false,
+                    }
+            }) {
+                let mut best: Option<(i64, usize, GateNetId)> = None;
+                for (i, &input) in cell.inputs.iter().enumerate() {
+                    if let Some(t) = arrivals.at(input) {
+                        let t =
+                            t + delays.wire_ps(netlist, input, cell, i) + delays.setup_ps(cell, i);
+                        if best.is_none_or(|(b, _, _)| t > b) {
+                            best = Some((t, i, input));
+                        }
+                    }
+                }
+                if let Some((t, i, input)) = best {
+                    ends.push((t, cell.id, i, input));
+                }
+            }
+            ends.sort_by_key(|e| std::cmp::Reverse(e.0));
+            let mut taken = 0;
+            for (t, end_cell, end_input, input) in ends {
+                if taken == per_check {
+                    break;
+                }
+                let nets: Vec<GateNetId> =
+                    arrivals.path(input).into_iter().map(|(n, _)| n).collect();
+                // The same path covered by two delays of the block (its
+                // `go` and `done` both see the next state) is listed once
+                let start = *nets.last().expect("a path has its end net");
+                if !seen.insert((start, end_cell, end_input)) {
+                    continue;
+                }
+                taken += 1;
+                // Latest net first: walk back to the start, a hop per net
+                // driven by a combinational cell
+                let mut hops = Vec::new();
+                let mut ok = true;
+                for pair in nets.windows(2) {
+                    let (net, prev) = (pair[0], pair[1]);
+                    let n = &netlist.nets[net.0 as usize];
+                    let Some(driver) = n.driver else {
+                        ok = false;
+                        break;
+                    };
+                    let cell = &netlist.cells[driver.0 as usize];
+                    let output = n.driver_pin.unwrap_or(0);
+                    let Some(input) = cell.inputs.iter().position(|&i| i == prev) else {
+                        ok = false;
+                        break;
+                    };
+                    hops.push(PathHop {
+                        cell: driver,
+                        input,
+                        output,
+                    });
+                }
+                if !ok {
+                    continue;
+                }
+                hops.reverse();
+                paths.push(DataPath {
+                    prefix: md.prefix.clone(),
+                    delay_path: delay_path.clone(),
+                    times: times.to_string(),
+                    arrival_ps: t,
+                    start,
+                    hops,
+                    end_cell,
+                    end_input,
+                });
+            }
+        }
+    }
+    paths
+}
+
 /// `times` of the check that a latch block's slaves open only once its
 /// masters have closed (see [`check_latch_blocks`])
 pub const LATCH_OVERLAP: &str = "latch overlap";
