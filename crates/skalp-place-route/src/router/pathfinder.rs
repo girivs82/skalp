@@ -54,10 +54,22 @@ const MAX_BUDGET_DOUBLINGS: u32 = 6;
 const STALL_MIN_ITERATIONS: usize = 10;
 const STALL_WINDOW: usize = 5;
 const STALL_GAIN: f64 = 0.03;
-/// Routing time before a stall stops it: while passes are cheap (a rerun
-/// that routes a few nets against kept routes, a small design), going on to
-/// the iteration limit costs little and often clears the last shared wires
+/// Time the stall check's window of iterations must have taken before a
+/// stall stops the routing: while passes are cheap (the last few shared
+/// wires of a large design, a rerun that routes a few nets against kept
+/// routes, a small design), going on costs little and often clears them.
+/// (Counting the time since routing began instead stopped a 72K-net design
+/// at 1 to 5 shared wires, with passes taking 2 s each.)
 const STALL_MIN_SECONDS: f64 = 60.0;
+
+/// Most shared wires for which a stall rips up the routes around them
+/// ([`neighbourhood_nets`]) rather than stopping: a last few wires two nets
+/// keep trading back and forth are often cleared only once the nets beside
+/// them move too, which rerouting only the nets on shared wires never does
+const TAIL_MAX_OVERUSE: usize = 100;
+/// Most times a stall rips up the routes around the shared wires, each time
+/// over a wider region (radius 1, 2, 3, ... tiles)
+const TAIL_RIPUPS: usize = 6;
 
 /// A net whose route has more wires than this starts each sink's search
 /// only from the route wires near the sink ([`TreeIndex::seeds_near`]).
@@ -532,8 +544,15 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
         let mut budget_fails: HashMap<GateNetId, u32> = HashMap::new();
         let base_present_factor = self.present_factor;
         let base_history_factor = self.history_factor;
+        // When each iteration began (seconds since routing began)
+        let mut iteration_starts: Vec<f64> = Vec::new();
+        // Rip-ups of the routes around the shared wires so far, and the
+        // iteration of the last one
+        let mut tail_ripups = 0usize;
+        let mut last_tail_ripup = 0usize;
 
         for iteration in 0..self.max_iterations {
+            iteration_starts.push(t_start.elapsed().as_secs_f64());
             log::info!(
                 "pathfinder: iteration {iteration} at {:.1} s: {} overused wires, total overuse {}",
                 t_start.elapsed().as_secs_f64(),
@@ -629,10 +648,25 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             // search wider, so a design too dense to route spent hours here
             // before this stopped it at 15 iterations.
             congestion_history.push(congestion.total_overuse() as f64);
-            if congestion_history.len() >= STALL_MIN_ITERATIONS
-                && t_start.elapsed().as_secs_f64() >= STALL_MIN_SECONDS
-                && stalled(&congestion_history, STALL_WINDOW, STALL_GAIN)
-            {
+            let is_stalled = congestion_history.len() >= STALL_MIN_ITERATIONS
+                && stalled(&congestion_history, STALL_WINDOW, STALL_GAIN);
+            // A stall with only a few shared wires left first rips up the
+            // routes around them, once per stall window
+            let overused_now = congestion.overused_wires().len();
+            let tail_ripup = is_stalled
+                && overused_now <= TAIL_MAX_OVERUSE
+                && tail_ripups < TAIL_RIPUPS
+                && (tail_ripups == 0 || iteration >= last_tail_ripup + STALL_WINDOW);
+            // The window's iterations took long enough that going on costs
+            // more than it is likely to give
+            let window_cost = iteration_starts
+                .len()
+                .checked_sub(STALL_WINDOW + 1)
+                .map_or(0.0, |i| {
+                    t_start.elapsed().as_secs_f64() - iteration_starts[i]
+                });
+            let tail_left = overused_now <= TAIL_MAX_OVERUSE && tail_ripups < TAIL_RIPUPS;
+            if is_stalled && !tail_left && window_cost >= STALL_MIN_SECONDS {
                 let best = congestion_history
                     .iter()
                     .copied()
@@ -668,6 +702,24 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
                 .filter(|(_, route)| route.wires.iter().any(|w| overused_set.contains(w)))
                 .map(|(&id, _)| id)
                 .collect();
+            // The nets routed through the tiles around the shared wires,
+            // rerouted whole with them
+            let neighbours: HashSet<GateNetId> = if tail_ripup {
+                tail_ripups += 1;
+                last_tail_ripup = iteration;
+                let radius = tail_ripups as u32;
+                let nets = self.neighbourhood_nets(&overused, radius, &result);
+                log::info!(
+                    "pathfinder: {overused_now} wires still shared after {iteration} iterations; \
+                     rerouting the {} nets within {radius} tiles of them",
+                    nets.len()
+                );
+                nets
+            } else {
+                HashSet::new()
+            };
+            let reroute_nets: HashSet<GateNetId> =
+                reroute_nets.union(&neighbours).copied().collect();
 
             // In the initial routing order (largest or most critical first),
             // so a run is deterministic
@@ -702,7 +754,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
                     NetJob {
                         net_id,
                         margin,
-                        keep: *reroutes <= PARTIAL_REROUTES,
+                        keep: *reroutes <= PARTIAL_REROUTES && !tail_ripup,
                         budget: Some(
                             REROUTE_SEARCH_BUDGET << (2 * fails).min(MAX_BUDGET_DOUBLINGS),
                         ),
@@ -725,6 +777,10 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             }
 
             result.iterations = iteration + 1;
+        }
+
+        if congestion.has_overuse() {
+            self.log_shared_wires(&congestion, &result, netlist);
         }
 
         // Calculate final metrics
@@ -765,6 +821,79 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
         result.success = result.congestion <= 1.0 && result.unrouted_connections == 0;
 
         Ok(result)
+    }
+
+    /// The nets whose routes pass through a tile within `radius` tiles of
+    /// a tile holding one of the `shared` wires
+    fn neighbourhood_nets(
+        &self,
+        shared: &[WireId],
+        radius: u32,
+        result: &RoutingResult,
+    ) -> HashSet<GateNetId> {
+        let mut tiles: HashSet<(u32, u32)> = HashSet::new();
+        for &w in shared {
+            if let Some(wire) = self.device.wire(w) {
+                let (x, y) = (wire.tile_x, wire.tile_y);
+                for tx in x.saturating_sub(radius)..=x + radius {
+                    for ty in y.saturating_sub(radius)..=y + radius {
+                        tiles.insert((tx, ty));
+                    }
+                }
+            }
+        }
+        result
+            .routes
+            .iter()
+            .filter(|(_, route)| {
+                route.wires.iter().any(|&w| {
+                    self.device
+                        .wire(w)
+                        .is_some_and(|wire| tiles.contains(&(wire.tile_x, wire.tile_y)))
+                })
+            })
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    /// Report the wires still shared when routing ends, and the nets on
+    /// them, so a design that does not route says where
+    fn log_shared_wires(
+        &self,
+        congestion: &CongestionTracker,
+        result: &RoutingResult,
+        netlist: &GateNetlist,
+    ) {
+        let shared: HashSet<WireId> = congestion.overused_wires().into_iter().collect();
+        let mut lines: Vec<String> = shared
+            .iter()
+            .map(|&w| {
+                let mut nets: Vec<&str> = result
+                    .routes
+                    .iter()
+                    .filter(|(_, r)| r.wires.contains(&w))
+                    .filter_map(|(id, _)| netlist.nets.get(id.0 as usize).map(|n| n.name.as_str()))
+                    .collect();
+                nets.sort_unstable();
+                let name = self
+                    .device
+                    .wire(w)
+                    .map_or("?".to_string(), |w| w.name.clone());
+                format!("{name} ({})", nets.join(", "))
+            })
+            .collect();
+        lines.sort_unstable();
+        let more = lines.len().saturating_sub(20);
+        lines.truncate(20);
+        log::warn!(
+            "routing: wires still shared, with their nets: {}{}",
+            lines.join("; "),
+            if more > 0 {
+                format!("; and {more} more")
+            } else {
+                String::new()
+            }
+        );
     }
 
     /// Reroute `jobs` (in routing order), replacing each net's current
