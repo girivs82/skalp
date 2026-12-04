@@ -3078,6 +3078,7 @@ impl Stimulus {
             || !self.sets.is_empty()
             || !self.watch.is_empty()
             || self.watch_from.is_some()
+            || self.watch_file.is_some()
             || self.until.is_some()
             || self.uart.is_some()
     }
@@ -9798,6 +9799,10 @@ struct Stimulus {
     /// this time on (such as 655us)
     #[arg(long, value_name = "TIME")]
     watch_from: Option<String>,
+    /// Also write every change of the watched signals to this CSV file
+    /// (signal, time in ns, value): the report lists only the first ones
+    #[arg(long, value_name = "FILE")]
+    watch_file: Option<PathBuf>,
     /// Stop once a signal has a value, as NET=VALUE
     #[arg(long, value_name = "NET=VALUE")]
     until: Option<String>,
@@ -10731,6 +10736,17 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
 
     // Watched changes
     const MAX_CHANGES_SHOWN: usize = 50;
+    if let Some(path) = &args.stimulus.watch_file {
+        let mut csv = String::from("signal,time_ns,value\n");
+        for (name, bits) in &watched {
+            for (t, v) in sim.bus_changes(bits) {
+                let value = v.map_or_else(|| "X".to_string(), |v| format!("0x{v:x}"));
+                csv.push_str(&format!("{name},{:.3},{value}\n", t as f64 / 1e3));
+            }
+        }
+        fs::write(path, csv).with_context(|| format!("writing {}", path.display()))?;
+        println!("Wrote every watched change to {}", path.display());
+    }
     for (name, bits) in &watched {
         let changes = sim.bus_changes(bits);
         println!("{} ({} changes):", name, changes.len());

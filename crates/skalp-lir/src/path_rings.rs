@@ -116,6 +116,10 @@ pub struct PathRings {
     pub skipped: Vec<SkippedPath>,
 }
 
+/// What the controller's cell paths and net names start with in the ring
+/// netlist (`ring_ctl.top.clk`)
+pub const CONTROLLER_PREFIX: &str = "ring_ctl.";
+
 /// A carry cell's carry-in pin: `[A0, B0, C0, D0, A1, B1, C1, D1, CIN]`
 const CARRY_IN: usize = 8;
 /// A carry cell's carry-out pin: `[S0, S1, COUT]`
@@ -353,10 +357,14 @@ pub fn build_path_rings(
         dropped_nets.insert(port);
     }
 
-    // The controller, without those pads; its nets keep their ids
+    // The controller, without those pads; its nets keep their ids. Its
+    // cells and nets go under their own prefix: synthesis names both
+    // designs' cells alike (`top.aig.n123`), and a controller cell named as
+    // a product cell would take that cell's place, and a net its route
     let mut out = GateNetlist::new(controller.name.clone(), controller.library_name.clone());
     for net in &controller.nets {
         let mut copy = net.clone();
+        copy.name = format!("{CONTROLLER_PREFIX}{}", net.name);
         copy.driver = None;
         copy.driver_pin = None;
         copy.fanout.clear();
@@ -369,7 +377,9 @@ pub fn build_path_rings(
     out.nets[osc_net.0 as usize].is_input = false;
     for cell in &controller.cells {
         if !dropped.contains(&cell.id) {
-            out.add_cell(cell.clone());
+            let mut copy = cell.clone();
+            copy.path = format!("{CONTROLLER_PREFIX}{}", cell.path);
+            out.add_cell(copy);
         }
     }
     let kept = |ids: &[GateNetId]| -> Vec<GateNetId> {
@@ -788,5 +798,145 @@ mod tests {
             .filter(|&i| how.constants[i] == Some(true))
             .collect();
         assert_eq!(ones, vec![18 + 7]);
+    }
+
+    /// Two look-up tables of a product closed into a ring with a
+    /// controller: the cells and nets keep their names, the tables copy the
+    /// path, the controller's ports lose their pads and the rings drive its
+    /// counting net
+    #[test]
+    fn a_path_is_closed_into_a_ring_with_the_controller() {
+        let lut = |path: &str, inputs: Vec<GateNetId>, out: GateNetId, init: u64| {
+            let mut c = Cell::new_comb(
+                CellId(0),
+                "LUT4".into(),
+                "lib".into(),
+                0.0,
+                path.into(),
+                inputs,
+                vec![out],
+            );
+            c.function = Some(CellFunction::Lut4);
+            c.lut_init = Some(init);
+            c
+        };
+        let mut product = GateNetlist::new("p".into(), "lib".into());
+        let net =
+            |n: &mut GateNetlist, name: &str| n.add_net(GateNet::new(GateNetId(0), name.into()));
+        let (a, x, y, n1, n2) = (
+            net(&mut product, "top.a"),
+            net(&mut product, "top.x"),
+            net(&mut product, "top.y"),
+            net(&mut product, "top.n1"),
+            net(&mut product, "top.n2"),
+        );
+        product.add_cell(lut("top.l0", vec![a, x], n1, 0x8888));
+        product.add_cell(lut("top.l1", vec![y, n1], n2, 0x6666));
+        product.rebuild_cache();
+
+        let mut ctl = GateNetlist::new("c".into(), "lib".into());
+        let pad = |path: &str, f: CellFunction, i: GateNetId, o: GateNetId| {
+            let mut c = Cell::new_comb(
+                CellId(0),
+                "PAD".into(),
+                "lib".into(),
+                0.0,
+                path.into(),
+                vec![i],
+                vec![o],
+            );
+            c.function = Some(f);
+            c
+        };
+        let osc_port = ctl.add_input("top.ring_osc".into());
+        let osc = net(&mut ctl, "top.ring_osc_i");
+        ctl.add_cell(pad(
+            "top.ring_osc_ibuf",
+            CellFunction::InputPad,
+            osc_port,
+            osc,
+        ));
+        let seen = net(&mut ctl, "top.seen");
+        ctl.add_cell(lut("top.aig.n1", vec![osc], seen, 0xAAAA));
+        for k in 0..2 {
+            let en = ctl.add_output(format!("top.ring_en[{k}]"));
+            ctl.add_cell(lut(&format!("top.aig.n{}", 2 + k), vec![seen], en, 0x5555));
+            let pin = net(&mut ctl, &format!("top.ring_en[{k}]_pad"));
+            ctl.add_cell(pad(
+                &format!("top.ring_en[{k}]_obuf"),
+                CellFunction::OutputPad,
+                en,
+                pin,
+            ));
+        }
+        ctl.rebuild_cache();
+
+        let path = RingPath {
+            name: "p".into(),
+            start_net: "top.a".into(),
+            hops: vec![
+                RingHop {
+                    cell: "top.l0".into(),
+                    input: 0,
+                    output: 0,
+                },
+                RingHop {
+                    cell: "top.l1".into(),
+                    input: 1,
+                    output: 0,
+                },
+            ],
+        };
+        let built = build_path_rings(
+            &product,
+            &[path],
+            &ctl,
+            &RingController {
+                osc_input: "ring_osc".into(),
+                enable_output: "ring_en".into(),
+            },
+        )
+        .expect("built");
+        assert_eq!(built.rings.len(), 1);
+        let ring = &built.rings[0];
+        assert_eq!((ring.hops, ring.inverting_hops, ring.retabled), (2, 0, 2));
+        assert_eq!(ring.closing, "nand");
+        assert_eq!(ring.tap_net, "top.a");
+        let n = &built.netlist;
+        let cell = |path: &str| {
+            n.cells
+                .iter()
+                .find(|c| c.path == path)
+                .unwrap_or_else(|| panic!("{path}"))
+        };
+        let name = |id: GateNetId| n.nets[id.0 as usize].name.as_str();
+        // The path, with its names, copying tables and its side inputs tied
+        let l0 = cell("top.l0");
+        assert_eq!(
+            (name(l0.inputs[0]), name(l0.outputs[0])),
+            ("top.a", "top.n1")
+        );
+        assert_eq!(l0.lut_init, Some(0xAAAA));
+        assert_eq!(name(l0.inputs[1]), "path_rings.zero");
+        let l1 = cell("top.l1");
+        assert_eq!(name(l1.inputs[1]), "top.n1");
+        assert_eq!(l1.lut_init, Some(0xCCCC));
+        // Closed back to the start by the enable
+        let close = cell("path_rings.ring0.close");
+        assert_eq!(name(close.outputs[0]), "top.a");
+        assert_eq!(name(close.inputs[0]), "top.n2");
+        assert_eq!(name(close.inputs[1]), "ring_ctl.top.ring_en[0]");
+        // The controller: renamed, no pads on its ring ports, its counting
+        // net driven by the rings
+        assert!(n
+            .cells
+            .iter()
+            .all(|c| !c.path.contains("ibuf") && !c.path.contains("obuf")));
+        assert!(n.cells.iter().any(|c| c.path == "ring_ctl.top.aig.n1"));
+        let counted = n.get_net("ring_ctl.top.ring_osc_i").expect("counting net");
+        let driver = &n.cells[counted.driver.expect("driven").0 as usize];
+        assert!(driver.path.starts_with("path_rings.or"));
+        assert!(n.inputs.is_empty() && n.outputs.is_empty());
+        assert_eq!(n.multiply_driven_nets(), Vec::<GateNetId>::new());
     }
 }

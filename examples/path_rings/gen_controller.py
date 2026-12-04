@@ -16,7 +16,7 @@ The controller:
   rising edges on the board clock, from 256 clocks after the ring is enabled to the end of its turn;
 - adds each turn's count to that ring's 32-bit total;
 - every 2^report board clocks sends a line of sixteen 8-digit hex words (8N1): w0 = 4d0000PP (PP
-  the page), w1 = line number, w2 = rounds done, w3 = board clocks counted per turn, w4..w15 = the
+  the page), w1 = line number, w2 = rounds done (24 bits), w3 = board clocks counted per turn, w4..w15 = the
   totals of rings 12*PP .. 12*PP+11. Pages go round.
 
 A ring's period is then 16 * rounds * w3 / total board clocks.
@@ -84,10 +84,17 @@ def main():
     w("    // turns")
     w(f"    signal sel: bit[{sel_bits}] = 0")
     w(f"    signal dw: bit[{d}] = 0")
-    w("    signal cnt: bit[32] = 0")
+    w("    signal cnt: bit[16] = 0")
     w(f"    signal en: bit[{n}] = 0")
-    w("    signal rounds: bit[32] = 0")
-    w(f"    signal acc: bit[32][{n}] = [" + ", ".join(["0"] * n) + "]")
+    w("    signal rounds: bit[24] = 0")
+    # one register per ring (an array would become a RAM, which a placement kept from the design
+    # being measured has no place for)
+    # being measured has no place for); each total is added in two 16-bit halves, the upper one
+    # a clock later, so no carry chain is longer than 16 bits
+    for k in range(n):
+        w(f"    signal accl{k}: bit[16] = 0\n    signal acch{k}: bit[16] = 0\n    signal accc{k}: bit = 0")
+        w(f"    signal acc{k}: bit[32]\n    acc{k} = {{acch{k}, accl{k}}}")
+        w(f"    signal accs{k}: bit[17]\n    accs{k} = {{1'b0, accl{k}}} + {{1'b0, cnt}}")
     w("    ring_en = en")
     w("    on(clk.rise) {")
     w(f"        os1 = pre[{PRESCALE_BITS - 1}]\n        os2 = os1\n        os3 = os2")
@@ -95,18 +102,21 @@ def main():
     w(f"            dw = dw + {d}'h1")
     # enable: one-hot of sel, registered
     w("            en = " + "{" + ", ".join(f"sel == {k}" for k in range(n - 1, -1, -1)) + "}")
-    w(f"            if dw >= {d}'h{SETTLE:x} && os2 == 1 && os3 == 0 {{\n                cnt = cnt + 32'h1\n            }}")
+    w(f"            if dw >= {d}'h{SETTLE:x} && os2 == 1 && os3 == 0 {{\n                cnt = cnt + 16'h1\n            }}")
     w(f"            if dw == {d}'h{(1 << d) - 1:x} {{")
-    w("                acc[sel] = acc[sel] + cnt")
+    for k in range(n):
+        w(f"                if sel == {k} {{\n                    accl{k} = accs{k}[15:0]\n                    accc{k} = accs{k}[16]\n                }}")
     w("                cnt = 0")
-    w(f"                if sel == {n - 1} {{\n                    sel = 0\n                    rounds = rounds + 32'h1\n"
+    w(f"                if sel == {n - 1} {{\n                    sel = 0\n                    rounds = rounds + 24'h1\n"
       f"                }} else {{\n                    sel = sel + {sel_bits}'h1\n                }}")
     w("            }")
     w("        }")
+    for k in range(n):
+        w(f"        if accc{k} == 1 {{\n            acch{k} = acch{k} + 16'h1\n            accc{k} = 0\n        }}")
     w("    }")
     w("")
     w("    // UART report")
-    w(f"    signal rp_page: bit[{page_bits}] = 0\n    signal rp_seq: bit[32] = 0\n    signal rp_pend: bit = 0")
+    w(f"    signal rp_page: bit[{page_bits}] = 0\n    signal rp_seq: bit[16] = 0\n    signal rp_pend: bit = 0")
     w(f"    signal rp_hb: bit[{a.report}] = 0\n    signal rp_send: bit\n    rp_send = rp_pend & ~rpt.busy")
     w("    signal rp_w0: bit[32]")
     w(f"    rp_w0 = {{24'h4d0000, {8 - page_bits}'h0, rp_page}}" if page_bits < 8 else "    rp_w0 = {24'h4d0000, rp_page}")
@@ -116,11 +126,11 @@ def main():
         for p in range(pages - 1, -1, -1):
             k = 12 * p + i
             if k < n:
-                expr = f"if rp_page == {p} {{ acc[{k}] }} else {{ {expr} }}"
+                expr = f"if rp_page == {p} {{ acc{k} }} else {{ {expr} }}"
         w(f"    rp_w{4 + i} = {expr}")
     w("    inst rpt = HexReport {")
-    w("        clk: clk,\n        send: rp_send,\n        w0: rp_w0,\n        w1: rp_seq,")
-    w(f"        w2: rounds,\n        w3: 32'h{window:08x},")
+    w("        clk: clk,\n        send: rp_send,\n        w0: rp_w0,\n        w1: {16'h0000, rp_seq},")
+    w(f"        w2: {{8'h00, rounds}},\n        w3: 32'h{window:08x},")
     for k in range(4, 16):
         w(f"        w{k}: rp_w{k}" + ("," if k < 15 else ""))
     w("    }")

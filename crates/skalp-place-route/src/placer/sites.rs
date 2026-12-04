@@ -191,7 +191,6 @@ impl SiteMap {
     }
 
     /// Whether a BEL is taken (a missing BEL counts as taken).
-    #[cfg(test)]
     pub fn is_taken(&self, x: u32, y: u32, bel_index: usize) -> bool {
         if x >= self.width || y >= self.height {
             return true;

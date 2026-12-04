@@ -1212,6 +1212,23 @@ pub fn place_and_route_nexus_real_from(
         .iter()
         .filter(|c| c.dsp_ports().is_some())
         .count();
+    let loaded: Option<crate::collections::HashMap<String, crate::placer::PlacementLoc>> =
+        match &config.load_placement {
+            Some(path) if previous.is_none() => {
+                let text = std::fs::read_to_string(path).map_err(|e| {
+                    PlaceRouteError::PlacementFailed(format!("Cannot read {}: {e}", path.display()))
+                })?;
+                let cells: Vec<(String, crate::placer::PlacementLoc)> = serde_json::from_str(&text)
+                    .map_err(|e| {
+                        PlaceRouteError::PlacementFailed(format!(
+                            "Cannot read the placement in {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                Some(cells.into_iter().collect())
+            }
+            _ => None,
+        };
     let region = match &previous {
         Some(previous) => previous.region,
         None => sites::design_region(
@@ -1229,6 +1246,13 @@ pub fn place_and_route_nexus_real_from(
                 .io_constraints
                 .regions()
                 .flat_map(|r| [(r.x_min, r.y_min), (r.x_max, r.y_max)])
+                // A loaded placement's cells keep their tiles, so the region
+                // must take them in
+                .chain(
+                    loaded
+                        .iter()
+                        .flat_map(|cells| cells.values().map(|l| (l.tile_x, l.tile_y))),
+                )
                 .collect::<Vec<_>>(),
         ),
     };
@@ -1309,27 +1333,10 @@ pub fn place_and_route_nexus_real_from(
     stages.mark("placer setup");
     // Retiming after placement makes registers the earlier run's paths do
     // not name: such a design is placed from scratch
-    let loaded: Option<crate::collections::HashMap<String, crate::placer::PlacementLoc>> =
-        match &config.load_placement {
-            Some(path) if previous.is_none() => {
-                let text = std::fs::read_to_string(path).map_err(|e| {
-                    PlaceRouteError::PlacementFailed(format!("Cannot read {}: {e}", path.display()))
-                })?;
-                let cells: Vec<(String, crate::placer::PlacementLoc)> = serde_json::from_str(&text)
-                    .map_err(|e| {
-                        PlaceRouteError::PlacementFailed(format!(
-                            "Cannot read the placement in {}: {e}",
-                            path.display()
-                        ))
-                    })?;
-                Some(cells.into_iter().collect())
-            }
-            _ => None,
-        };
     let start_from = previous.as_ref().map(|p| &p.cells).or(loaded.as_ref());
     let around = start_from
         .filter(|_| retime_delays.is_none())
-        .and_then(|cells| placer.place_around(&logic, cells));
+        .and_then(|cells| placer.place_around_with_chains(&logic, cells, &packing.carry_chains));
     let mut placement = match around {
         Some(around) => {
             log::info!(
