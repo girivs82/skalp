@@ -1,0 +1,792 @@
+//! Ring oscillators through a design's own paths, for measuring their delay
+//! on a chip.
+//!
+//! A bundled-data async block's matched delays are sized from the timing
+//! model. To check that model against one chip, a separate *ring build*
+//! closes each of a block's slowest data paths into a ring oscillator while
+//! keeping the path's cells, their sites and (with the router's route hints)
+//! their routes: the ring then runs at the speed of the very wires and cells
+//! the product build uses, on that die.
+//!
+//! [`build_path_rings`] makes that netlist from three parts:
+//!
+//! - the product's gate netlist, from which each path's cells are copied
+//!   with their paths (so a placement from the product build places them
+//!   where they were) and each net between them keeps its name (so the
+//!   product's routes can be given as hints);
+//! - the paths, as a list of hops (cell, input pin, output pin);
+//! - a controller netlist with an input that counts the rings' oscillation
+//!   and an output bus with one enable per ring.
+//!
+//! Every hop is made to pass its path input on to its path output whatever
+//! the cell's other inputs do:
+//!
+//! - a look-up table is given a new truth table that copies the path input
+//!   (its input-to-output delay depends on the pin, not on the table), and
+//!   its other inputs are tied low;
+//! - any other cell (a carry cell, a multiplier) keeps its function, and its
+//!   other inputs are tied to constants found by search that make the output
+//!   follow the input. An input the netlist cannot set (a carry cell's carry
+//!   in, wired to the cell below it) must not matter: the constants have to
+//!   work for either value of it.
+//!
+//! Each ring is closed by one new look-up table from the last hop's output
+//! back to the path's start net, gated by the ring's enable: a NAND when the
+//! path itself does not invert (so the loop inverts once), an AND when it
+//! does. A disabled ring stands still. The rings' start nets, each gated by
+//! its enable, are ORed into the controller's counting input, so the
+//! controller counts whichever ring it has enabled.
+
+use crate::gate_netlist::{Cell, CellId, GateNet, GateNetId, GateNetlist};
+use crate::primitive_eval::{evaluate_primitive, primitive_for_cell};
+use crate::tech_library::CellFunction;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+/// One cell a path passes through
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingHop {
+    /// The cell's hierarchical path in the product netlist
+    pub cell: String,
+    /// The input pin the path enters by
+    pub input: usize,
+    /// The output pin it leaves by
+    pub output: usize,
+}
+
+/// A path to close into a ring
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingPath {
+    /// A name for reports (the block and the check the path came from)
+    pub name: String,
+    /// The net the path starts from, which drives the first hop
+    pub start_net: String,
+    /// The cells it passes, in order
+    pub hops: Vec<RingHop>,
+}
+
+/// Where the controller connects
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingController {
+    /// The controller's input that counts the enabled ring's oscillation
+    pub osc_input: String,
+    /// The controller's output bus of ring enables (`NAME[k]` for ring k)
+    pub enable_output: String,
+}
+
+/// A ring in a built netlist
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BuiltRing {
+    /// Its enable bit
+    pub index: usize,
+    /// The path's name
+    pub name: String,
+    /// The net the closing gate drives (the path's start net): it changes
+    /// twice per period while the ring runs
+    pub tap_net: String,
+    /// The path's cells
+    pub hops: usize,
+    /// How many of them invert
+    pub inverting_hops: usize,
+    /// The closing gate: `nand` or `and`
+    pub closing: String,
+    /// Look-up tables given a copying truth table
+    pub retabled: usize,
+    /// Other cells' inputs tied to constants, as (cell, input, value)
+    pub ties: Vec<(String, usize, bool)>,
+}
+
+/// A path left out, and why
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedPath {
+    /// The path's name
+    pub name: String,
+    /// Why it was left out
+    pub reason: String,
+}
+
+/// The ring build's netlist and what it holds
+#[derive(Debug, Clone)]
+pub struct PathRings {
+    /// The controller with the rings in it
+    pub netlist: GateNetlist,
+    /// The rings, by enable bit
+    pub rings: Vec<BuiltRing>,
+    /// The paths left out
+    pub skipped: Vec<SkippedPath>,
+}
+
+/// A carry cell's carry-in pin: `[A0, B0, C0, D0, A1, B1, C1, D1, CIN]`
+const CARRY_IN: usize = 8;
+/// A carry cell's carry-out pin: `[S0, S1, COUT]`
+const CARRY_OUT: usize = 2;
+
+/// What a carry cell's carry in is when the path does not enter by it. It
+/// comes from the cell below on the carry chain's own wire, whatever sits
+/// there, so the netlist cannot simply tie it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CarryIn {
+    /// Not known: the constants must work for either value
+    Unknown,
+    /// Held at this value (the design ties it)
+    Fixed(bool),
+    /// Whatever the search picks: the cell below is added to hold it
+    Free,
+}
+
+/// The carry cell below `cell` on its chain, from which its carry in comes
+fn carry_source<'a>(product: &'a GateNetlist, cell: &Cell) -> Option<&'a Cell> {
+    let net = &product.nets[cell.inputs.get(CARRY_IN)?.0 as usize];
+    let driver = &product.cells[net.driver?.0 as usize];
+    (driver.function == Some(CellFunction::Ccu2) && net.driver_pin == Some(CARRY_OUT))
+        .then_some(driver)
+}
+
+/// Truth tables (INIT0, INIT1) and input values that make a carry cell's
+/// carry out `value` whatever its own carry in: its upper half neither
+/// propagates (the table at the row its inputs select is 0) nor, for 0,
+/// generates. The generate bit is read from the table's row of A and B
+/// alone, so C1 = 1 moves the propagate row away from it.
+fn carry_holding(value: bool) -> (u16, u16, [bool; 9]) {
+    let mut inputs = [false; 9];
+    if value {
+        inputs[6] = true; // C1
+        (0, 0x0001, inputs)
+    } else {
+        (0, 0, inputs)
+    }
+}
+
+/// A truth table over `inputs` inputs whose output copies input `pin`
+fn copying_table(pin: usize, inputs: usize) -> u64 {
+    let rows = 1usize << inputs.clamp(4, 6);
+    (0..rows)
+        .filter(|row| (row >> pin) & 1 == 1)
+        .fold(0u64, |table, row| table | (1u64 << row))
+}
+
+/// How a hop passes its input on, once sensitised
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Sensitised {
+    /// A copying truth table to give the cell
+    table: Option<u64>,
+    /// Constant for each input other than the path's (None: left as the
+    /// unsettable input it is, or the path input itself)
+    constants: Vec<Option<bool>>,
+    /// The output is the inverse of the input
+    inverts: bool,
+}
+
+/// Small deterministic generator for the search's random assignments
+struct Lcg(u64);
+impl Lcg {
+    fn next_bit(&mut self) -> bool {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) & 1 == 1
+    }
+}
+
+/// Make `cell` pass input `pin` to output `out`
+fn sensitise(cell: &Cell, pin: usize, out: usize, carry: CarryIn) -> Result<Sensitised, String> {
+    let n = cell.inputs.len();
+    if pin >= n || out >= cell.outputs.len() {
+        return Err(format!(
+            "has {n} inputs and {} outputs, not input {pin} and output {out}",
+            cell.outputs.len()
+        ));
+    }
+    if cell.clock.is_some() {
+        return Err("is a register or latch".into());
+    }
+    if cell.lut_init.is_some() {
+        let mut constants = vec![Some(false); n];
+        constants[pin] = None;
+        return Ok(Sensitised {
+            table: Some(copying_table(pin, n)),
+            constants,
+            inverts: false,
+        });
+    }
+    let primitive = primitive_for_cell(cell);
+    let is_carry = cell.function == Some(CellFunction::Ccu2) && pin != CARRY_IN;
+    let (unknown, fixed) = match carry {
+        CarryIn::Unknown if is_carry => (vec![CARRY_IN], None),
+        CarryIn::Fixed(v) if is_carry => (Vec::new(), Some(v)),
+        _ => (Vec::new(), None),
+    };
+    let side: Vec<usize> = (0..n)
+        .filter(|&i| i != pin && !unknown.contains(&i) && !(fixed.is_some() && i == CARRY_IN))
+        .collect();
+    // The output for each value of the path input, under every value of the
+    // unsettable inputs: Some(inverts) if it always follows the same way
+    let follows = |values: &[bool]| -> Option<bool> {
+        let mut way = None;
+        for u in 0..(1usize << unknown.len()) {
+            let mut inputs = vec![false; n];
+            for (&i, &v) in side.iter().zip(values) {
+                inputs[i] = v;
+            }
+            for (j, &i) in unknown.iter().enumerate() {
+                inputs[i] = (u >> j) & 1 == 1;
+            }
+            if let Some(v) = fixed {
+                inputs[CARRY_IN] = v;
+            }
+            inputs[pin] = false;
+            let low = *evaluate_primitive(&primitive, &inputs).get(out)?;
+            inputs[pin] = true;
+            let high = *evaluate_primitive(&primitive, &inputs).get(out)?;
+            if low == high || way.is_some_and(|w| w != low) {
+                return None;
+            }
+            way = Some(low);
+        }
+        way
+    };
+    let s = side.len();
+    let mut candidates: Vec<Vec<bool>> = vec![vec![false; s], vec![true; s]];
+    for base in [false, true] {
+        for i in 0..s {
+            let mut v = vec![base; s];
+            v[i] = !base;
+            candidates.push(v);
+        }
+    }
+    if s <= 12 {
+        candidates.extend((0..1usize << s).map(|m| (0..s).map(|i| (m >> i) & 1 == 1).collect()));
+    } else {
+        let mut lcg = Lcg(0x5eed ^ pin as u64);
+        candidates.extend((0..4096).map(|_| (0..s).map(|_| lcg.next_bit()).collect()));
+    }
+    for values in candidates {
+        if let Some(inverts) = follows(&values) {
+            let mut constants = vec![None; n];
+            for (&i, &v) in side.iter().zip(&values) {
+                constants[i] = Some(v);
+            }
+            return Ok(Sensitised {
+                table: None,
+                constants,
+                inverts,
+            });
+        }
+    }
+    Err(format!(
+        "found no constants on its other inputs that pass input {pin} to output {out}"
+    ))
+}
+
+/// The product's 4-input look-up table cell type and library, for the gates
+/// this adds
+fn lut_kind(product: &GateNetlist) -> Result<(String, String), String> {
+    product
+        .cells
+        .iter()
+        .find(|c| c.function == Some(CellFunction::Lut4) && c.lut_init.is_some())
+        .map(|c| (c.cell_type.clone(), c.library.clone()))
+        .ok_or_else(|| "the product netlist has no 4-input look-up table to copy".to_string())
+}
+
+/// Build the ring netlist: see the module documentation. Paths are taken in
+/// order; a path that shares a cell or net with one already taken, or whose
+/// hop cannot be sensitised, is left out (with the reason), and at most as
+/// many are taken as the controller has enables.
+pub fn build_path_rings(
+    product: &GateNetlist,
+    paths: &[RingPath],
+    controller: &GateNetlist,
+    ports: &RingController,
+) -> Result<PathRings, String> {
+    let (lut_type, lut_library) = lut_kind(product)?;
+    let cells: HashMap<&str, &Cell> = product.cells.iter().map(|c| (c.path.as_str(), c)).collect();
+    let net_name = |id: GateNetId| product.nets[id.0 as usize].name.clone();
+
+    // The controller's ports and their pads
+    let find = |name: &str| {
+        controller
+            .nets
+            .iter()
+            .find(|n| n.name == name || n.name.ends_with(&format!(".{name}")))
+            .map(|n| n.id)
+    };
+    let osc_port = find(&ports.osc_input)
+        .ok_or_else(|| format!("the controller has no input {}", ports.osc_input))?;
+    let mut enable_ports: Vec<GateNetId> = Vec::new();
+    while let Some(id) = find(&format!("{}[{}]", ports.enable_output, enable_ports.len())) {
+        enable_ports.push(id);
+    }
+    if enable_ports.is_empty() {
+        return Err(format!(
+            "the controller has no output bus {}",
+            ports.enable_output
+        ));
+    }
+    let is_pad = |c: &Cell| {
+        matches!(
+            c.function,
+            Some(CellFunction::InputPad)
+                | Some(CellFunction::OutputPad)
+                | Some(CellFunction::ClockPad)
+        )
+    };
+    // The input pad of the counting input: its output net is what the
+    // controller's logic reads
+    let osc_pad = controller
+        .cells
+        .iter()
+        .find(|c| is_pad(c) && c.inputs.contains(&osc_port));
+    let osc_net = osc_pad.map_or(osc_port, |c| c.outputs[0]);
+    let mut dropped: HashSet<CellId> = osc_pad.map(|c| c.id).into_iter().collect();
+    let mut dropped_nets: HashSet<GateNetId> = [osc_port].into_iter().collect();
+    for &port in &enable_ports {
+        for c in controller
+            .cells
+            .iter()
+            .filter(|c| is_pad(c) && c.inputs.contains(&port))
+        {
+            dropped.insert(c.id);
+            dropped_nets.extend(c.outputs.iter().copied());
+        }
+        dropped_nets.insert(port);
+    }
+
+    // The controller, without those pads; its nets keep their ids
+    let mut out = GateNetlist::new(controller.name.clone(), controller.library_name.clone());
+    for net in &controller.nets {
+        let mut copy = net.clone();
+        copy.driver = None;
+        copy.driver_pin = None;
+        copy.fanout.clear();
+        if dropped_nets.contains(&net.id) && net.id != osc_net {
+            copy.is_input = false;
+            copy.is_output = false;
+        }
+        out.add_net(copy);
+    }
+    out.nets[osc_net.0 as usize].is_input = false;
+    for cell in &controller.cells {
+        if !dropped.contains(&cell.id) {
+            out.add_cell(cell.clone());
+        }
+    }
+    let kept = |ids: &[GateNetId]| -> Vec<GateNetId> {
+        ids.iter()
+            .copied()
+            .filter(|id| !dropped_nets.contains(id) && *id != osc_net)
+            .collect()
+    };
+    out.inputs = kept(&controller.inputs);
+    out.outputs = kept(&controller.outputs);
+    out.clocks = kept(&controller.clocks);
+    out.resets = kept(&controller.resets);
+    out.floorplan = controller.floorplan.clone();
+    out.settle_wait_ps = controller.settle_wait_ps;
+    // The enables, now internal nets
+    for &port in &enable_ports {
+        let net = &mut out.nets[port.0 as usize];
+        net.is_output = false;
+    }
+
+    let zero = out.add_net(GateNet::new(GateNetId(0), "path_rings.zero".into()));
+    let one = out.add_net(GateNet::new(GateNetId(0), "path_rings.one".into()));
+    let tie = |out: &mut GateNetlist, net: GateNetId, function: CellFunction, ty: &str| {
+        let mut cell = Cell::new_comb(
+            CellId(0),
+            ty.into(),
+            out.library_name.clone(),
+            0.0,
+            format!("{}_driver", out.nets[net.0 as usize].name),
+            Vec::new(),
+            vec![net],
+        );
+        cell.function = Some(function);
+        out.add_cell(cell);
+    };
+    tie(&mut out, zero, CellFunction::TieLow, "TIE0_X1");
+    tie(&mut out, one, CellFunction::TieHigh, "TIE1_X1");
+
+    let lut = |path: String, inputs: Vec<GateNetId>, output: GateNetId, table: u64| {
+        let mut cell = Cell::new_comb(
+            CellId(0),
+            lut_type.clone(),
+            lut_library.clone(),
+            0.0,
+            path,
+            inputs,
+            vec![output],
+        );
+        cell.function = Some(CellFunction::Lut4);
+        cell.lut_init = Some(table);
+        cell
+    };
+
+    let mut used_cells: HashSet<&str> = HashSet::new();
+    let mut used_nets: HashSet<String> = out.nets.iter().map(|n| n.name.clone()).collect();
+    let mut rings = Vec::new();
+    let mut skipped = Vec::new();
+    let mut taps: Vec<(GateNetId, GateNetId)> = Vec::new();
+    'paths: for path in paths {
+        let skip = |reason: String| SkippedPath {
+            name: path.name.clone(),
+            reason,
+        };
+        if rings.len() == enable_ports.len() {
+            skipped.push(skip(format!(
+                "the controller has {} enables",
+                enable_ports.len()
+            )));
+            continue;
+        }
+        if path.hops.is_empty() {
+            skipped.push(skip("passes no cell".into()));
+            continue;
+        }
+        // The path's cells and the nets it names, all new to this build
+        let mut plan = Vec::new();
+        let mut names: Vec<String> = vec![path.start_net.clone()];
+        let on_path: HashSet<&str> = path.hops.iter().map(|h| h.cell.as_str()).collect();
+        // Carry cells below a hop, added to hold its carry in: (cell, value)
+        let mut supports: Vec<(&Cell, bool)> = Vec::new();
+        let mut fixed_carry: HashMap<CellId, bool> = HashMap::new();
+        for hop in &path.hops {
+            let Some(&cell) = cells.get(hop.cell.as_str()) else {
+                skipped.push(skip(format!("{} is not in the product netlist", hop.cell)));
+                continue 'paths;
+            };
+            if used_cells.contains(hop.cell.as_str())
+                || plan.iter().any(|(c, _, _): &(&Cell, _, _)| c.id == cell.id)
+            {
+                skipped.push(skip(format!("{} is in a ring already", hop.cell)));
+                continue 'paths;
+            }
+            // Where the carry in comes from, if the path enters a carry
+            // cell another way
+            let mut below = None;
+            let carry = if cell.function == Some(CellFunction::Ccu2) && hop.input != CARRY_IN {
+                let net = &product.nets[cell.inputs[CARRY_IN].0 as usize];
+                let tie = net
+                    .driver
+                    .map(|d| &product.cells[d.0 as usize])
+                    .and_then(|d| match d.function {
+                        Some(CellFunction::TieLow) => Some(false),
+                        Some(CellFunction::TieHigh) => Some(true),
+                        _ => None,
+                    });
+                match (tie, carry_source(product, cell)) {
+                    (Some(v), _) => CarryIn::Fixed(v),
+                    (None, Some(source))
+                        if !used_cells.contains(source.path.as_str())
+                            && !on_path.contains(source.path.as_str()) =>
+                    {
+                        below = Some(source);
+                        CarryIn::Free
+                    }
+                    _ => CarryIn::Unknown,
+                }
+            } else {
+                CarryIn::Unknown
+            };
+            let how = match sensitise(cell, hop.input, hop.output, carry) {
+                Ok(how) => how,
+                Err(why) => {
+                    skipped.push(skip(format!("{} {why}", hop.cell)));
+                    continue 'paths;
+                }
+            };
+            if let CarryIn::Fixed(v) = carry {
+                fixed_carry.insert(cell.id, v);
+            }
+            names.extend(cell.outputs.iter().map(|&o| net_name(o)));
+            if let Some(source) = below {
+                if supports
+                    .iter()
+                    .any(|(c, _): &(&Cell, bool)| c.id == source.id)
+                {
+                    skipped.push(skip(format!("{} holds two carries", source.path)));
+                    continue 'paths;
+                }
+                names.extend(source.outputs.iter().map(|&o| net_name(o)));
+                let value = how.constants[CARRY_IN].unwrap_or(false);
+                supports.push((source, value));
+            }
+            plan.push((cell, hop, how));
+        }
+        let mut seen = HashSet::new();
+        if let Some(clash) = names
+            .iter()
+            .find(|n| used_nets.contains(*n) || !seen.insert(n.as_str()))
+        {
+            skipped.push(skip(format!("net {clash} is in a ring already")));
+            continue;
+        }
+
+        let k = rings.len();
+        let enable = enable_ports[k];
+        let start = out.add_net(GateNet::new(GateNetId(0), path.start_net.clone()));
+        let mut previous = start;
+        let mut ties = Vec::new();
+        let (mut retabled, mut inverting) = (0, 0);
+        // The carry cells holding carry ins: their carry outs, by the net
+        // name the hop reads
+        let mut held: HashMap<String, GateNetId> = HashMap::new();
+        for &(source, value) in &supports {
+            used_cells.insert(source.path.as_str());
+            let outputs: Vec<GateNetId> = source
+                .outputs
+                .iter()
+                .map(|&o| out.add_net(GateNet::new(GateNetId(0), net_name(o))))
+                .collect();
+            let (init0, init1, values) = carry_holding(value);
+            let mut copy = source.clone();
+            copy.inputs = values
+                .iter()
+                .take(source.inputs.len())
+                .map(|&v| if v { one } else { zero })
+                .collect();
+            copy.outputs = outputs.clone();
+            copy.parameters
+                .insert("INIT0".into(), crate::carry_chain::format_init(init0));
+            copy.parameters
+                .insert("INIT1".into(), crate::carry_chain::format_init(init1));
+            held.insert(net_name(source.outputs[CARRY_OUT]), outputs[CARRY_OUT]);
+            out.add_cell(copy);
+        }
+        for (cell, hop, how) in &plan {
+            used_cells.insert(hop.cell.as_str());
+            let outputs: Vec<GateNetId> = cell
+                .outputs
+                .iter()
+                .map(|&o| out.add_net(GateNet::new(GateNetId(0), net_name(o))))
+                .collect();
+            let carry_net = cell
+                .inputs
+                .get(CARRY_IN)
+                .and_then(|&n| held.get(&net_name(n)).copied())
+                .filter(|_| cell.function == Some(CellFunction::Ccu2));
+            let inputs: Vec<GateNetId> = (0..cell.inputs.len())
+                .map(|i| match how.constants[i] {
+                    _ if i == hop.input => previous,
+                    _ if i == CARRY_IN && carry_net.is_some() => carry_net.expect("checked"),
+                    _ if i == CARRY_IN && fixed_carry.contains_key(&cell.id) => {
+                        if fixed_carry[&cell.id] {
+                            one
+                        } else {
+                            zero
+                        }
+                    }
+                    Some(true) => one,
+                    Some(false) => zero,
+                    // A carry in from a cell the build does not hold: what
+                    // is below drives it, whatever the netlist says
+                    None => zero,
+                })
+                .collect();
+            if how.table.is_none() {
+                ties.extend(
+                    how.constants
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| i != hop.input)
+                        .filter_map(|(i, v)| v.map(|v| (hop.cell.clone(), i, v))),
+                );
+            }
+            let mut copy = (*cell).clone();
+            copy.inputs = inputs;
+            copy.outputs = outputs.clone();
+            if let Some(table) = how.table {
+                copy.lut_init = Some(table);
+                retabled += 1;
+            }
+            out.add_cell(copy);
+            inverting += usize::from(how.inverts);
+            previous = outputs[hop.output];
+        }
+        // NAND (inputs: end, enable) when the path keeps the sense, else AND
+        let (closing, table) = if inverting % 2 == 0 {
+            ("nand", 0x7777)
+        } else {
+            ("and", 0x8888)
+        };
+        let close = lut(
+            format!("path_rings.ring{k}.close"),
+            vec![previous, enable],
+            start,
+            table,
+        );
+        out.add_cell(close);
+        taps.push((start, enable));
+        used_nets.extend(names);
+        rings.push(BuiltRing {
+            index: k,
+            name: path.name.clone(),
+            tap_net: path.start_net.clone(),
+            hops: plan.len(),
+            inverting_hops: inverting,
+            closing: closing.into(),
+            retabled,
+            ties,
+        });
+    }
+    if rings.is_empty() {
+        return Err("no path could be closed into a ring".into());
+    }
+    // Enables of rings not built stay low: the controller still drives them
+
+    // Each tap gated by its enable, ORed in pairs, then four at a time
+    let mut level: Vec<GateNetId> = Vec::new();
+    for (j, pair) in taps.chunks(2).enumerate() {
+        let net = out.add_net(GateNet::new(GateNetId(0), format!("path_rings.or0_{j}")));
+        let (inputs, table) = match pair {
+            [(a, ea), (b, eb)] => (vec![*a, *ea, *b, *eb], 0xF888),
+            [(a, ea)] => (vec![*a, *ea], 0x8888),
+            _ => unreachable!(),
+        };
+        out.add_cell(lut(format!("path_rings.or0_{j}"), inputs, net, table));
+        level.push(net);
+    }
+    let mut depth = 1;
+    while level.len() > 1 {
+        let mut next = Vec::new();
+        for (j, group) in level.chunks(4).enumerate() {
+            let net = out.add_net(GateNet::new(
+                GateNetId(0),
+                format!("path_rings.or{depth}_{j}"),
+            ));
+            // OR of the inputs there are (missing inputs read low)
+            out.add_cell(lut(
+                format!("path_rings.or{depth}_{j}"),
+                group.to_vec(),
+                net,
+                0xFFFE,
+            ));
+            next.push(net);
+        }
+        level = next;
+        depth += 1;
+    }
+    // The last OR drives the controller's counting net
+    let root = level[0];
+    let root_driver = out.nets[root.0 as usize]
+        .driver
+        .expect("the OR tree drives its nets");
+    out.cells[root_driver.0 as usize].outputs[0] = osc_net;
+    out.nets[root.0 as usize].driver = None;
+    out.nets[root.0 as usize].driver_pin = None;
+    out.nets[osc_net.0 as usize].driver = Some(root_driver);
+    out.nets[osc_net.0 as usize].driver_pin = Some(0);
+    out.rebuild_cache();
+    Ok(PathRings {
+        netlist: out,
+        rings,
+        skipped,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copying_tables_follow_their_pin() {
+        assert_eq!(copying_table(0, 4), 0xAAAA);
+        assert_eq!(copying_table(1, 2), 0xCCCC);
+        assert_eq!(copying_table(3, 4), 0xFF00);
+        // A 5-input table: input 4 picks the upper half
+        assert_eq!(copying_table(4, 5) & 0xFFFF_FFFF, 0xFFFF_0000);
+    }
+
+    fn cell(function: CellFunction, inputs: usize, outputs: usize) -> Cell {
+        let mut c = Cell::new_comb(
+            CellId(0),
+            "X".into(),
+            "lib".into(),
+            0.0,
+            "c".into(),
+            (0..inputs as u32).map(GateNetId).collect(),
+            (100..100 + outputs as u32).map(GateNetId).collect(),
+        );
+        c.function = Some(function);
+        c
+    }
+
+    #[test]
+    fn a_carry_cell_is_sensitised_whatever_its_carry_in() {
+        // INIT 0x6666: each half's table is A ^ B. S0 = A0 ^ B0 ^ CIN
+        // follows A0 one way for CIN = 0 and the other for CIN = 1, and the
+        // carry in cannot be held: refused
+        let mut c = cell(CellFunction::Ccu2, 9, 3);
+        c.parameters.insert("INIT0".into(), "0x6666".into());
+        c.parameters.insert("INIT1".into(), "0x6666".into());
+        assert!(sensitise(&c, 0, 0, CarryIn::Unknown).is_err());
+        // B1 to S1: A0 = B0 stops the carry in at bit 0, so S1 follows B1
+        // the same way for either carry in
+        let how = sensitise(&c, 5, 1, CarryIn::Unknown).expect("sensitised");
+        let p = primitive_for_cell(&c);
+        for cin in [false, true] {
+            for b1 in [false, true] {
+                let mut inputs: Vec<bool> =
+                    how.constants.iter().map(|v| v.unwrap_or(false)).collect();
+                inputs[8] = cin;
+                inputs[5] = b1;
+                assert_eq!(evaluate_primitive(&p, &inputs)[1], b1 ^ how.inverts);
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_carry_out_ignores_its_own_carry_in() {
+        for value in [false, true] {
+            let (init0, init1, mut inputs) = carry_holding(value);
+            for cin in [false, true] {
+                inputs[CARRY_IN] = cin;
+                let out = crate::carry_chain::ccu2_eval(init0, init1, &inputs);
+                assert_eq!(out[CARRY_OUT], value);
+            }
+        }
+    }
+
+    #[test]
+    fn a_carry_cell_whose_carry_in_is_held_takes_a_path_the_unknown_one_cannot() {
+        // S0 = A0 ^ B0 ^ CIN: refused with the carry in unknown, but with
+        // it held (by the cell below, or tied) it follows A0
+        let mut c = cell(CellFunction::Ccu2, 9, 3);
+        c.parameters.insert("INIT0".into(), "0x6666".into());
+        c.parameters.insert("INIT1".into(), "0x6666".into());
+        assert!(sensitise(&c, 0, 0, CarryIn::Unknown).is_err());
+        let free = sensitise(&c, 0, 0, CarryIn::Free).expect("sensitised");
+        assert!(free.constants[CARRY_IN].is_some());
+        let fixed = sensitise(&c, 0, 0, CarryIn::Fixed(true)).expect("sensitised");
+        let p = primitive_for_cell(&c);
+        let mut inputs: Vec<bool> = fixed.constants.iter().map(|v| v.unwrap_or(false)).collect();
+        inputs[CARRY_IN] = true;
+        for a in [false, true] {
+            inputs[0] = a;
+            assert_eq!(evaluate_primitive(&p, &inputs)[0], a ^ fixed.inverts);
+        }
+    }
+
+    #[test]
+    fn a_multiplier_is_sensitised_by_a_single_bit_on_the_other_operand() {
+        let mut c = cell(
+            CellFunction::Dsp,
+            18 + 18 + crate::gate_netlist::DSP_C_BITS + 2,
+            36,
+        );
+        c.parameters
+            .insert(crate::gate_netlist::DSP_A_BITS_PARAM.into(), "18".into());
+        c.parameters
+            .insert(crate::gate_netlist::DSP_B_BITS_PARAM.into(), "18".into());
+        c.parameters
+            .insert(crate::gate_netlist::DSP_P_BITS_PARAM.into(), "36".into());
+        // A3 to P10: B7 = 1, everything else 0
+        let how = sensitise(&c, 3, 10, CarryIn::Unknown).expect("sensitised");
+        assert!(!how.inverts);
+        let ones: Vec<usize> = (0..c.inputs.len())
+            .filter(|&i| how.constants[i] == Some(true))
+            .collect();
+        assert_eq!(ones, vec![18 + 7]);
+    }
+}

@@ -497,28 +497,36 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
         let t_start = std::time::Instant::now();
         // The routes started from take their wires before anything routes
         let mut started = 0;
+        // Nets whose route to start from does not reach every sink of the
+        // net (a hint): routed at the start, keeping what of it they can
+        let mut partial: HashSet<GateNetId> = HashSet::new();
         for &net_id in &nets_to_route {
             if let Some(route) = self.initial.get(&net_id) {
                 for wire in Self::shared_wires(route) {
                     congestion.add_usage(wire);
                 }
                 result.routes.insert(net_id, route.clone());
-                started += 1;
+                if self.reaches_every_sink(route, net_id, netlist, placement) {
+                    started += 1;
+                } else {
+                    partial.insert(net_id);
+                }
             }
         }
-        if started > 0 {
+        if started > 0 || !partial.is_empty() {
             log::info!(
-                "pathfinder: started from {started} earlier routes, routing {} nets",
+                "pathfinder: started from {started} earlier routes and {} partial ones, routing {} nets",
+                partial.len(),
                 nets_to_route.len() - started
             );
         }
         let initial: Vec<NetJob> = nets_to_route
             .iter()
-            .filter(|net_id| !result.routes.contains_key(net_id))
+            .filter(|net_id| !result.routes.contains_key(net_id) || partial.contains(net_id))
             .map(|&net_id| NetJob {
                 net_id,
                 margin: SEARCH_MARGIN,
-                keep: false,
+                keep: partial.contains(&net_id),
                 budget: None,
             })
             .collect();
@@ -1571,25 +1579,67 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
         Ok(route)
     }
 
+    /// Whether `route` reaches exactly the pin wires of `net_id`'s placed
+    /// sinks (as a route kept from an earlier run of the same net does)
+    fn reaches_every_sink(
+        &self,
+        route: &Route,
+        net_id: GateNetId,
+        netlist: &GateNetlist,
+        placement: &PlacementResult,
+    ) -> bool {
+        let net = &netlist.nets[net_id.0 as usize];
+        let mut expected: Vec<WireId> = Vec::new();
+        for &(sink, pin) in &net.fanout {
+            let Some(loc) = placement.get(sink) else {
+                continue;
+            };
+            match self.get_sink_wire(sink, loc, pin, netlist) {
+                Some(w) => expected.push(w),
+                None => return false,
+            }
+        }
+        let mut have = route.sinks.clone();
+        have.sort_by_key(|w| w.0);
+        expected.sort_by_key(|w| w.0);
+        route.unrouted_sinks == 0 && have == expected
+    }
+
     /// The part of a net's previous route worth keeping when it is rerouted:
     /// its tree from the source with every wire `shared(w)` (used by
     /// another net) removed, along with everything downstream of such a
     /// wire, and then trimmed to the branches that still reach a sink.
     /// Returns the kept wires, PIPs (in tree order, parents first) and the
-    /// sinks still reached; `None` if the route is not a plain tree over
-    /// `expected` sinks (a matched-delay or alternate-pin route), which is
-    /// then rerouted whole.
+    /// sinks still reached. Only the route's sinks that are among the
+    /// `expected` sinks count (a route given as a hint may reach only some
+    /// of them, or other wires as well); `None` if it reaches none of them
+    /// or is not a plain tree (a matched-delay or alternate-pin route),
+    /// which is then rerouted whole.
     fn prune_route(
         route: &Route,
         expected: &[WireId],
         shared: impl Fn(WireId) -> bool,
         pip_ends: impl Fn(PipId) -> Option<(WireId, WireId)>,
     ) -> Option<(Vec<WireId>, Vec<PipId>, Vec<WireId>)> {
-        let mut a = route.sinks.clone();
-        let mut b = expected.to_vec();
-        a.sort_by_key(|w| w.0);
-        b.sort_by_key(|w| w.0);
-        if a != b || route.wires.is_empty() {
+        // The sinks of the route the net still has (a route given as a
+        // hint can reach only some of the net's sinks, or others besides)
+        let mut wanted: HashMap<WireId, usize> = HashMap::new();
+        for &w in expected {
+            *wanted.entry(w).or_default() += 1;
+        }
+        let sinks: Vec<WireId> = route
+            .sinks
+            .iter()
+            .copied()
+            .filter(|w| match wanted.get_mut(w) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    true
+                }
+                _ => false,
+            })
+            .collect();
+        if sinks.is_empty() || route.wires.is_empty() {
             return None;
         }
         // Children of each wire; every wire but the source has one parent
@@ -1603,7 +1653,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             children.entry(src).or_default().push((pip, dst));
         }
         // Breadth-first from the source, not entering shared wires
-        let sink_set: HashSet<WireId> = route.sinks.iter().copied().collect();
+        let sink_set: HashSet<WireId> = sinks.iter().copied().collect();
         let mut order: Vec<(Option<PipId>, WireId)> = vec![(None, route.source)];
         let mut i = 0;
         while i < order.len() {
@@ -1656,8 +1706,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             }
         }
         // A sink wire listed twice (two pins on one wire) is reached for both
-        let reached: Vec<WireId> = route
-            .sinks
+        let reached: Vec<WireId> = sinks
             .iter()
             .copied()
             .filter(|s| reached.contains(s))
@@ -2478,8 +2527,20 @@ mod tests {
         assert!(!wires.contains(&w(7)));
         assert_eq!(reached, vec![w(3), w(6)]);
 
-        // Sinks that differ from the net's pins: rerouted whole
-        assert!(PathFinder::<NexusDevice>::prune_route(&route, &[w(3)], |_| false, ends).is_none());
+        // A route reaching more than the net's sinks (a hint): only the
+        // branches to the net's own sinks stay
+        let (wires, _, reached) =
+            PathFinder::<NexusDevice>::prune_route(&route, &[w(3)], |_| false, ends).unwrap();
+        assert_eq!(wires, vec![w(0), w(1), w(2), w(3)]);
+        assert_eq!(reached, vec![w(3)]);
+
+        // A route reaching only some of them: the rest are routed afresh
+        let (_, _, reached) =
+            PathFinder::<NexusDevice>::prune_route(&route, &[w(3), w(9)], |_| false, ends).unwrap();
+        assert_eq!(reached, vec![w(3)]);
+
+        // A route reaching none of the net's sinks: rerouted whole
+        assert!(PathFinder::<NexusDevice>::prune_route(&route, &[w(9)], |_| false, ends).is_none());
     }
 
     #[test]

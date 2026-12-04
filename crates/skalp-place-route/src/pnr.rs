@@ -36,6 +36,12 @@ pub struct PnrConfig {
     /// Nexus: a placement written by `save_placement` to start from: the
     /// cells it names keep their places and only the rest are placed
     pub load_placement: Option<std::path::PathBuf>,
+    /// Nexus: another build's routed switches (`design_routes.json`) to
+    /// route from: a net named as one there starts from that net's route,
+    /// as far as it reaches this net's sinks, and only the rest of the net
+    /// is routed (a build that must reproduce some of another build's
+    /// routes, such as a ring build that measures them)
+    pub route_hints: Option<std::path::PathBuf>,
 }
 
 /// How place and route checks (and so sizes) the matched delays of
@@ -65,6 +71,7 @@ impl Default for PnrConfig {
             bundle_timing: BundleTiming::default(),
             save_placement: None,
             load_placement: None,
+            route_hints: None,
         }
     }
 }
@@ -88,6 +95,7 @@ impl PnrConfig {
             bundle_timing: BundleTiming::default(),
             save_placement: None,
             load_placement: None,
+            route_hints: None,
         }
     }
 
@@ -114,6 +122,7 @@ impl PnrConfig {
             bundle_timing: BundleTiming::default(),
             save_placement: None,
             load_placement: None,
+            route_hints: None,
         }
     }
 
@@ -889,6 +898,83 @@ impl StageTimes {
     }
 }
 
+/// The routed switches file (`design_routes.json`) as a source of route
+/// hints ([`PnrConfig::route_hints`])
+#[cfg(feature = "nexus-bitstream")]
+#[derive(serde::Deserialize)]
+struct RouteHints {
+    nets: Vec<crate::timing::RoutedNetSwitches>,
+}
+
+/// `hint`'s switches as a route of net `net` on `device`: its tree from the
+/// wire no switch drives, with every wire no switch leaves as a sink.
+/// `None` if a wire or switch is not on the device, or the switches are not
+/// one tree.
+#[cfg(feature = "nexus-bitstream")]
+fn hinted_route<D: crate::device::Device + ?Sized>(
+    device: &D,
+    net: GateNetId,
+    hint: &crate::timing::RoutedNetSwitches,
+) -> Option<crate::router::Route> {
+    let mut route = crate::router::Route::new(net);
+    let mut driven: crate::collections::HashSet<crate::device::WireId> = Default::default();
+    let mut drives: crate::collections::HashSet<crate::device::WireId> = Default::default();
+    let mut wires: Vec<crate::device::WireId> = Vec::new();
+    for switch in &hint.switches {
+        let from = device.wire_by_name(&switch.from)?;
+        let to = device.wire_by_name(&switch.to)?;
+        // The PIPs that drive `to` (a wire has far fewer drivers than loads)
+        let pip = device
+            .wire_pips(to)
+            .into_iter()
+            .find(|&p| device.pip(p).is_some_and(|p| p.src_wire == from))?;
+        if !driven.insert(to) {
+            return None;
+        }
+        drives.insert(from);
+        for w in [from, to] {
+            if !wires.contains(&w) {
+                wires.push(w);
+            }
+        }
+        route.pips.push(pip);
+        route.delay += device.pip(pip).map_or(0, |p| p.delay);
+    }
+    let mut roots = wires.iter().filter(|w| !driven.contains(w));
+    let root = *roots.next()?;
+    if roots.next().is_some() {
+        return None;
+    }
+    route.source = root;
+    route.sinks = wires
+        .iter()
+        .copied()
+        .filter(|w| !drives.contains(w))
+        .collect();
+    // Parents before children, as a route's PIPs are kept
+    let mut order = vec![root];
+    let mut pips = Vec::with_capacity(route.pips.len());
+    let mut i = 0;
+    while i < order.len() {
+        let w = order[i];
+        i += 1;
+        for &p in &route.pips {
+            if let Some(info) = device.pip(p) {
+                if info.src_wire == w {
+                    order.push(info.dst_wire);
+                    pips.push(p);
+                }
+            }
+        }
+    }
+    if pips.len() != route.pips.len() {
+        return None;
+    }
+    route.pips = pips;
+    route.wires = order;
+    Some(route)
+}
+
 /// [`place_and_route_nexus_real`], starting from an earlier run's result
 /// (`previous`) when there is one: on the same device region, every cell
 /// the earlier run placed keeps its BEL and each new cell goes beside the
@@ -1544,6 +1630,50 @@ pub fn place_and_route_nexus_real_from(
                 .collect()
         })
         .unwrap_or_default();
+    // Routes another build gives as hints, for the nets named as there that
+    // kept no route of their own
+    let mut kept_routes = kept_routes;
+    if let Some(path) = &config.route_hints {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            PlaceRouteError::RoutingFailed(format!("Cannot read {}: {e}", path.display()))
+        })?;
+        let hints: RouteHints = serde_json::from_str(&text).map_err(|e| {
+            PlaceRouteError::RoutingFailed(format!(
+                "Cannot read the routes in {}: {e}",
+                path.display()
+            ))
+        })?;
+        let by_name: crate::collections::HashMap<&str, &crate::timing::RoutedNetSwitches> =
+            hints.nets.iter().map(|n| (n.net.as_str(), n)).collect();
+        let (mut hinted, mut unusable) = (0usize, 0usize);
+        for net in &routable.nets {
+            if kept_routes.contains_key(&net.id) || net.driver.is_none() || net.fanout.is_empty() {
+                continue;
+            }
+            let Some(hint) = by_name.get(net.name.as_str()) else {
+                continue;
+            };
+            match hinted_route(&device, net.id, hint) {
+                Some(route) => {
+                    let clear = route
+                        .wires
+                        .iter()
+                        .all(|w| !clock_routes.claimed.contains(w));
+                    if clear {
+                        kept_routes.insert(net.id, route);
+                        hinted += 1;
+                    } else {
+                        unusable += 1;
+                    }
+                }
+                None => unusable += 1,
+            }
+        }
+        log::info!(
+            "nexus pnr: {hinted} nets start from the routes in {} ({unusable} hints not usable)",
+            path.display()
+        );
+    }
     // The general router starts from the kept routes: it routes the other
     // nets against them, and reroutes a kept one only where it then
     // shares a wire
@@ -2458,6 +2588,76 @@ fn adc_site(
 
 #[cfg(test)]
 mod tests {
+
+    /// A routes file's switches, named as the device names its wires, give
+    /// back the same tree: its source, its sinks and its PIPs parents first.
+    #[cfg(feature = "nexus-bitstream")]
+    #[test]
+    fn a_route_hint_rebuilds_the_tree_it_names() {
+        use crate::device::nexus::{NexusDevice, NexusVariant};
+        use crate::device::Device;
+        use crate::timing::{RoutedNetSwitches, RoutedSwitch};
+        let device = NexusDevice::new(NexusVariant::Lifcl40);
+        // A wire driving two others, one of which drives a third
+        let (root, a, b, c) = (0..device.wire_count() as u32)
+            .map(crate::device::WireId)
+            .find_map(|w| {
+                let out: Vec<_> = device
+                    .wire_src_pips(w)
+                    .iter()
+                    .filter_map(|&p| device.pip(p).map(|p| p.dst_wire))
+                    .filter(|&d| d != w)
+                    .collect();
+                let (&a, &b) = (out.first()?, out.get(1)?);
+                let c = device
+                    .wire_src_pips(a)
+                    .iter()
+                    .filter_map(|&p| device.pip(p).map(|p| p.dst_wire))
+                    .find(|&d| d != w && d != a && d != b)?;
+                Some((w, a, b, c))
+            })
+            .expect("a wire with a fork");
+        let name = |w| device.wire(w).unwrap().name.clone();
+        let switch = |from, to| RoutedSwitch {
+            from: name(from),
+            to: name(to),
+            class: None,
+            ps: 0,
+        };
+        // Children listed before their parent, as a file may list them
+        let hint = RoutedNetSwitches {
+            net: "n".into(),
+            switches: vec![switch(a, c), switch(root, b), switch(root, a)],
+        };
+        let route = hinted_route(&device, GateNetId(7), &hint).expect("a tree");
+        assert_eq!(route.net_id, GateNetId(7));
+        assert_eq!(route.source, root);
+        let mut sinks = route.sinks.clone();
+        sinks.sort_by_key(|w| w.0);
+        let mut want = vec![b, c];
+        want.sort_by_key(|w| w.0);
+        assert_eq!(sinks, want);
+        assert_eq!(route.wires[0], root);
+        let ends: Vec<_> = route
+            .pips
+            .iter()
+            .map(|&p| device.pip(p).map(|p| (p.src_wire, p.dst_wire)).unwrap())
+            .collect();
+        let at = |w| ends.iter().position(|e| e.1 == w).unwrap();
+        assert!(at(a) < at(c), "a parent's PIP comes before its child's");
+        assert_eq!(ends.len(), 3);
+
+        // Two switches into one wire: not a tree
+        let looped = RoutedNetSwitches {
+            net: "n".into(),
+            switches: vec![switch(root, a), switch(b, a)],
+        };
+        assert!(hinted_route(&device, GateNetId(7), &looped).is_none());
+        // A wire the device does not have
+        let mut unknown = hint.clone();
+        unknown.switches[0].to = "NO_SUCH_WIRE".into();
+        assert!(hinted_route(&device, GateNetId(7), &unknown).is_none());
+    }
 
     /// A pad's reference level, or a reference primitive, on a device
     /// without input reference generators is refused, naming the cell.

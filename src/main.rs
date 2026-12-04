@@ -383,6 +383,12 @@ enum Commands {
         /// keep their places
         #[arg(long, value_name = "FILE")]
         from_placement: Option<PathBuf>,
+
+        /// Nexus: route from another build's routes (its
+        /// `design_routes.json`): a net named as one there keeps that
+        /// net's route as far as it reaches this net's sinks
+        #[arg(long, value_name = "FILE")]
+        route_hints: Option<PathBuf>,
     },
 
     /// Program the FPGA device
@@ -449,6 +455,37 @@ enum Commands {
         /// Also write the paths as JSON to this file
         #[arg(long)]
         json: Option<PathBuf>,
+    },
+
+    /// Close a design's paths into ring oscillators, keeping their cells, for
+    /// measuring the paths' delay on a chip: writes a gate netlist to place
+    /// and route with `pnr --from-placement` and `--route-hints` from the
+    /// design's own build (see `skalp_lir::path_rings`)
+    PathRings {
+        /// The design's gate netlist (`design_gates.json` from synthesis)
+        #[arg(long)]
+        netlist: PathBuf,
+        /// The paths, as `async-paths --json` writes them (taken in order)
+        #[arg(long)]
+        paths: PathBuf,
+        /// The controller's gate netlist: it counts the enabled ring
+        #[arg(long)]
+        controller: PathBuf,
+        /// The controller's input the rings drive
+        #[arg(long, default_value = "ring_osc")]
+        osc: String,
+        /// The controller's output bus of ring enables
+        #[arg(long, default_value = "ring_en")]
+        enable: String,
+        /// Leave out paths through fewer cells than this
+        #[arg(long, default_value_t = 1)]
+        min_cells: usize,
+        /// Where to write the ring netlist
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Where to write the rings (JSON): enable bit, path, tap net
+        #[arg(long)]
+        manifest: PathBuf,
     },
 
     /// Read a logic analyzer capture from a board running a `synth --debug` build
@@ -1086,6 +1123,7 @@ fn main() -> Result<()> {
             constraints,
             bundle_timing,
             from_placement,
+            route_hints,
         } => {
             run_place_and_route(
                 &netlist,
@@ -1096,6 +1134,7 @@ fn main() -> Result<()> {
                 constraints.as_deref(),
                 parse_bundle_timing(&bundle_timing),
                 from_placement.as_deref(),
+                route_hints.as_deref(),
             )?;
         }
 
@@ -1116,6 +1155,25 @@ fn main() -> Result<()> {
             per_check,
             json,
         } => list_async_paths(&dir, corner.as_deref(), per_check, json.as_deref())?,
+        Commands::PathRings {
+            netlist,
+            paths,
+            controller,
+            osc,
+            enable,
+            min_cells,
+            output,
+            manifest,
+        } => build_path_rings(
+            &netlist,
+            &paths,
+            &controller,
+            &osc,
+            &enable,
+            min_cells,
+            &output,
+            &manifest,
+        )?,
         Commands::Debug {
             dir,
             board,
@@ -5349,6 +5407,7 @@ fn synthesize_design(
             constraints,
             bundle_timing,
             None,
+            None,
         )?;
     } else if full_flow {
         println!();
@@ -5371,6 +5430,7 @@ fn run_place_and_route(
     constraints: Option<&std::path::Path>,
     bundle_timing: skalp_place_route::BundleTiming,
     from_placement: Option<&std::path::Path>,
+    route_hints: Option<&std::path::Path>,
 ) -> Result<()> {
     println!("🔧 Place & Route");
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -5419,6 +5479,7 @@ fn run_place_and_route(
             constraints,
             bundle_timing,
             from_placement,
+            route_hints,
         )?;
     } else {
         run_pnr_on_netlist(
@@ -5532,6 +5593,7 @@ fn run_nexus_pnr_on_netlist(
     constraints: Option<&std::path::Path>,
     bundle_timing: skalp_place_route::BundleTiming,
     from_placement: Option<&std::path::Path>,
+    route_hints: Option<&std::path::Path>,
 ) -> Result<()> {
     use skalp_place_route::{PnrConfig, TimingConfig};
 
@@ -5559,6 +5621,7 @@ fn run_nexus_pnr_on_netlist(
     fs::create_dir_all(output_dir)?;
     config.save_placement = Some(output_dir.join("placement.json"));
     config.load_placement = from_placement.map(std::path::Path::to_path_buf);
+    config.route_hints = route_hints.map(std::path::Path::to_path_buf);
 
     println!("Variant: {:?}", nexus);
     println!("Preset: {}", preset);
@@ -10214,6 +10277,113 @@ fn list_async_paths(
             .with_context(|| format!("writing {}", json.display()))?;
         println!("Wrote {}", json.display());
     }
+    Ok(())
+}
+
+/// `skalp path-rings`: close paths into ring oscillators
+#[allow(clippy::too_many_arguments)]
+fn build_path_rings(
+    netlist: &std::path::Path,
+    paths: &std::path::Path,
+    controller: &std::path::Path,
+    osc: &str,
+    enable: &str,
+    min_cells: usize,
+    output: &std::path::Path,
+    manifest: &std::path::Path,
+) -> Result<()> {
+    use skalp_lir::path_rings::{RingController, RingHop, RingPath};
+    let read_netlist = |path: &std::path::Path| -> Result<skalp_lir::gate_netlist::GateNetlist> {
+        let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut netlist: skalp_lir::gate_netlist::GateNetlist =
+            serde_json::from_reader(std::io::BufReader::new(file))
+                .with_context(|| format!("reading {}", path.display()))?;
+        netlist.rebuild_cache();
+        Ok(netlist)
+    };
+    let product = read_netlist(netlist)?;
+    let control = read_netlist(controller)?;
+    let named: Vec<NamedDataPath> = serde_json::from_str(
+        &fs::read_to_string(paths).with_context(|| format!("reading {}", paths.display()))?,
+    )
+    .with_context(|| format!("reading the paths in {}", paths.display()))?;
+    let (short, named): (Vec<_>, Vec<_>) =
+        named.into_iter().partition(|p| p.hops.len() < min_cells);
+    let rings: Vec<RingPath> = named
+        .iter()
+        .map(|p| RingPath {
+            name: format!("{} [{}] {}", p.block, p.times, p.delay),
+            start_net: p.start_net.clone(),
+            hops: p
+                .hops
+                .iter()
+                .map(|h| RingHop {
+                    cell: h.0.clone(),
+                    input: h.2,
+                    output: h.3,
+                })
+                .collect(),
+        })
+        .collect();
+    let built = skalp_lir::path_rings::build_path_rings(
+        &product,
+        &rings,
+        &control,
+        &RingController {
+            osc_input: osc.to_string(),
+            enable_output: enable.to_string(),
+        },
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
+    println!(
+        "{} rings ({} paths left out, {} through fewer than {min_cells} cells)",
+        built.rings.len(),
+        built.skipped.len(),
+        short.len()
+    );
+    for r in &built.rings {
+        println!(
+            "  ring {:2}: {} cells, {} inverting, closed by {}: {}",
+            r.index, r.hops, r.inverting_hops, r.closing, r.name
+        );
+    }
+    for s in &built.skipped {
+        println!("  left out: {}: {}", s.name, s.reason);
+    }
+    if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(output, serde_json::to_string(&built.netlist)?)
+        .with_context(|| format!("writing {}", output.display()))?;
+    let arrival: std::collections::HashMap<String, i64> = named
+        .iter()
+        .map(|p| {
+            (
+                format!("{} [{}] {}", p.block, p.times, p.delay),
+                p.arrival_ps,
+            )
+        })
+        .collect();
+    let rings_json: Vec<serde_json::Value> = built
+        .rings
+        .iter()
+        .map(|r| {
+            let mut v = serde_json::to_value(r).expect("a ring serialises");
+            v["arrival_ps"] = serde_json::json!(arrival.get(&r.name));
+            v
+        })
+        .collect();
+    fs::write(
+        manifest,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "netlist": netlist,
+            "paths": paths,
+            "rings": rings_json,
+            "skipped": built.skipped,
+        }))?,
+    )
+    .with_context(|| format!("writing {}", manifest.display()))?;
+    println!("Wrote {} and {}", output.display(), manifest.display());
     Ok(())
 }
 
