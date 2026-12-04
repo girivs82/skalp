@@ -296,8 +296,8 @@ impl<'a> Writer<'a> {
                         ));
                     }
                     // each half: the LUT's output P propagates the carry in
-                    // (sum = P ^ carry in), else the LUT on A and B alone
-                    // generates the carry out
+                    // (sum = P ^ carry in), else the table's row of A, B and C
+                    // generates the carry out (A, B and C)
                     let t0 = self.table(4, *init0 as u64);
                     let t1 = self.table(4, *init1 as u64);
                     let (p0, c1, p1) = (
@@ -311,10 +311,10 @@ impl<'a> Writer<'a> {
                     format!(
                         "    {p0} = {t0}[{{{d0}, {cc0}, {b0}, {a0}}}]\n\
                          \x20   {s0} = {p0} ^ {cin}\n\
-                         \x20   {c1} = if {p0} == 1 {{ {cin} }} else {{ {t0}[{{{b0}, {a0}}}] }}\n\
+                         \x20   {c1} = if {p0} == 1 {{ {cin} }} else {{ {t0}[{{{cc0}, {b0}, {a0}}}] }}\n\
                          \x20   {p1} = {t1}[{{{d1}, {cc1}, {b1}, {a1}}}]\n\
                          \x20   {s1} = {p1} ^ {c1}\n\
-                         \x20   {co} = if {p1} == 1 {{ {c1} }} else {{ {t1}[{{{b1}, {a1}}}] }}\n",
+                         \x20   {co} = if {p1} == 1 {{ {c1} }} else {{ {t1}[{{{cc1}, {b1}, {a1}}}] }}\n",
                         a0 = ins[0],
                         b0 = ins[1],
                         cc0 = ins[2],

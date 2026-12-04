@@ -22,7 +22,7 @@
 //! Every bit of an arithmetic operation computes `x + y + c` where `x` and `y`
 //! are the operand bits, each possibly inverted (`a - b = a + ~b + 1`). With
 //! `Ci = 0` and `Di = 1` the LUT4 reads nibble 2 of INIT, which holds
-//! `P = x ^ y`; nibble 0 (the LUT2) holds `G = x` (when `P = 0`, `x == y` and
+//! `P = x ^ y`; nibble 0 (the LUT3's rows with C = 0) holds `G = x` (when `P = 0`, `x == y` and
 //! the carry out is `x & y = x`). Constant operand bits are folded into the
 //! truth tables.
 //!
@@ -43,13 +43,15 @@ pub const CARRY_CHAIN_MIN_WIDTH: u32 = 4;
 /// Evaluate a `CCU2` cell.
 ///
 /// `inputs` are `[A0, B0, C0, D0, A1, B1, C1, D1, CIN]` (missing pins read 0);
-/// the result is `[S0, S1, COUT]`.
+/// the result is `[S0, S1, COUT]`. A half's generate is the table's row of A,
+/// B and C (with D at 0), as on silicon: a chain whose C inputs are held high
+/// generates from INIT bits 4-7, not 0-3.
 pub fn ccu2_eval(init0: u16, init1: u16, inputs: &[bool]) -> [bool; 3] {
     let pin = |i: usize| inputs.get(i).copied().unwrap_or(false);
     let half = |init: u16, a: bool, b: bool, c: bool, d: bool, cin: bool| -> (bool, bool) {
         let idx = (a as u16) | ((b as u16) << 1) | ((c as u16) << 2) | ((d as u16) << 3);
         let p = (init >> idx) & 1 == 1;
-        let g = (init >> ((a as u16) | ((b as u16) << 1))) & 1 == 1;
+        let g = (init >> ((a as u16) | ((b as u16) << 1) | ((c as u16) << 2))) & 1 == 1;
         (p ^ cin, if p { cin } else { g })
     };
     let (s0, c1) = half(init0, pin(0), pin(1), pin(2), pin(3), pin(8));
@@ -484,6 +486,18 @@ mod tests {
             }
         }
         (result, sums[width as usize + 1])
+    }
+
+    #[test]
+    fn a_carry_half_generates_from_its_a_b_and_c_inputs() {
+        // INIT0 is 1 only at row C=1, B=A=0; D0 = 1 keeps P0 = 0, so the
+        // carry into the upper half (S1 with INIT1 = 0) is G0 = INIT0[{C, B, A}]
+        for c in [false, true] {
+            let mut inputs = [false; 9];
+            inputs[2] = c;
+            inputs[3] = true;
+            assert_eq!(ccu2_eval(0x0010, 0, &inputs)[1], c, "C0 = {c}");
+        }
     }
 
     #[test]

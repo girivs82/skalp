@@ -149,12 +149,12 @@ fn carry_source<'a>(product: &'a GateNetlist, cell: &Cell) -> Option<&'a Cell> {
 /// Truth tables (INIT0, INIT1) and input values that make a carry cell's
 /// carry out `value` whatever its own carry in: its upper half neither
 /// propagates (the table at the row its inputs select is 0) nor, for 0,
-/// generates. The generate bit is read from the table's row of A and B
-/// alone, so C1 = 1 moves the propagate row away from it.
+/// generates. The generate bit is read from the table's row of A, B and C
+/// (D at 0), so D1 = 1 moves the propagate row away from it.
 fn carry_holding(value: bool) -> (u16, u16, [bool; 9]) {
     let mut inputs = [false; 9];
     if value {
-        inputs[6] = true; // C1
+        inputs[7] = true; // D1
         (0, 0x0001, inputs)
     } else {
         (0, 0, inputs)
