@@ -1036,6 +1036,10 @@ pub enum BelType {
     /// synchronizer or divider (Lattice Nexus IOLOGIC, DQSBUF, DDRDLL,
     /// ECLKSYNC, ECLKDIV)
     DdrBlock,
+    /// A hard IP block configured over the configuration bus whose pins the
+    /// device data describes: a PCIe controller or a SERDES quad (Lattice
+    /// Nexus PCIELL, PCSX4)
+    HardIp,
 }
 
 impl BelType {

@@ -1,0 +1,76 @@
+// The hard PCIe controller of a CertusPro-NX with its SERDES quad and the
+// quad's reference clock mux, as Lattice's PCIe IP places them: link 0 four
+// lanes wide on quad 0. The controller's PIPE clock comes from lane 0 on a
+// hard wire, the quad's reference clock from its mux on another; the serial
+// pads are the quad's own and connect straight to the top-level ports. The
+// fabric reads the controller's register port and shows four bits on LEDs;
+// a counter runs on the controller's user clock, which reaches the fabric
+// over the clock network.
+#[lattice_ip(name = "PCIELL", MODESEL = "4CH", LINK0_VENDOR_ID_ID1A = "16'h1234")]
+entity PcieLl {
+    in LMMICLK: clock
+    in LMMIOFFSET: bit[2]
+    in LINK0_CK250I: clock
+    out LMMIRDATA: bit[4]
+    out LINK0_CKUSRO: clock
+}
+
+#[lattice_ip(name = "PCSX4", CH0_LANE_EN = "ENABLED", CH0_MODESEL = "PCIE", CH1_MODESEL = "PCIE", CH2_MODESEL = "PCIE", CH3_MODESEL = "PCIE", CH0_PHY_MODE = "PCIEMODE")]
+entity PcsQuad {
+    in ALTCLKIN: clock
+    in CH0_SDRXP: bit
+    in CH0_SDRXN: bit
+    out CH0_SDTXP: bit
+    out CH0_SDTXN: bit
+    out CH0_PIPE_PCLKOUT_LL0: clock
+}
+
+#[lattice_ip(name = "PCSREFMUX")]
+entity RefclkMux {
+    out CLKOUT: clock
+}
+
+entity NexusPcie {
+    in clk: clock @ { pin: "P24", io_standard: "LVCMOS33" }
+    in rxp: bit
+    in rxn: bit
+    out txp: bit
+    out txn: bit
+    out led: bit[4] @ { pins: ["R5", "R4", "R8", "R9"], io_standard: "LVCMOS33" }
+    out beat: bit @ { pin: "U8", io_standard: "LVCMOS33" }
+}
+
+impl NexusPcie {
+    signal t: bit[2] = 0
+    signal shown: bit[4] = 0
+    signal user: clock
+    signal ticks: bit[8] = 0
+
+    inst mux = RefclkMux {}
+    inst quad = PcsQuad {
+        ALTCLKIN: mux.CLKOUT,
+        CH0_SDRXP: rxp,
+        CH0_SDRXN: rxn
+    }
+    txp = quad.CH0_SDTXP
+    txn = quad.CH0_SDTXN
+    inst pcie = PcieLl {
+        LMMICLK: clk,
+        LMMIOFFSET: t,
+        LINK0_CK250I: quad.CH0_PIPE_PCLKOUT_LL0
+    }
+
+    user = pcie.LINK0_CKUSRO
+
+    on(user.rise) {
+        ticks = ticks + 1
+    }
+
+    on(clk.rise) {
+        t = t + 1
+        shown = pcie.LMMIRDATA
+    }
+
+    led = shown
+    beat = ticks[7]
+}
