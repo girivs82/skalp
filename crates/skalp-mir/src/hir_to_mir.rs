@@ -4882,6 +4882,12 @@ impl<'hir> HirToMir<'hir> {
 
         // Convert index expression
         let mir_index = self.convert_expression(index_expr, 0)?;
+        // A compile-time index names one element: it is read directly, as
+        // try_resolve_flattened_array_index reads it in an expression. (The
+        // mux tree's selects on a literal index, `(3 >> b) & 1`, lowered to
+        // the wrong element: `t = s[3]` of an 8-entry array read an element
+        // nothing drives.)
+        let const_index = self.try_eval_const_expr(index_expr);
 
         // Generate continuous assignments with multiplexer logic
         let mut assignments = Vec::new();
@@ -4936,6 +4942,13 @@ impl<'hir> HirToMir<'hir> {
                 return None;
             } else if num_elements == 1 {
                 Some(element_exprs.into_iter().next().unwrap())
+            } else if let Some(n) = const_index {
+                // The element the mux tree selects for index n: the tree is
+                // padded to a power of two with the last element, and sees
+                // only the index's low address bits
+                let padded = num_elements.next_power_of_two() as u64;
+                let at = ((n % padded) as usize).min(num_elements - 1);
+                Some(element_exprs.swap_remove(at))
             } else {
                 // Extract LValue from index for bit selection
                 let index_lvalue = match &mir_index.kind {
@@ -26165,6 +26178,13 @@ impl<'hir> HirToMir<'hir> {
         }
         if num_elements == 1 {
             return Some(element_exprs[0].1.clone());
+        }
+        // A compile-time index the lookup by name missed: the element the
+        // tree would select (padded with the last element, low address bits)
+        if let Some(n) = self.try_eval_const_expr(index) {
+            let padded = num_elements.next_power_of_two() as u64;
+            let at = ((n % padded) as usize).min(num_elements - 1);
+            return Some(element_exprs[at].1.clone());
         }
 
         // Extract LValue from index for bit selection

@@ -23,6 +23,7 @@ mod golden_file_tests;
 mod lpddr4_vref;
 mod test_32bit_match;
 mod test_64bit_reg_metal;
+mod test_array_const_read;
 mod test_assertions;
 mod test_async_any_family;
 mod test_async_reset;
