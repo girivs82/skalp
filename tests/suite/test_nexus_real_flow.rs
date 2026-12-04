@@ -1293,3 +1293,111 @@ fn a_rerun_of_the_same_netlist_keeps_everything() {
     let (a, b) = (first.timing.unwrap(), second.timing.unwrap());
     assert_eq!(a.design_frequency, b.design_frequency);
 }
+
+/// The hard PCIe controller, its SERDES quad and the quad's reference clock
+/// mux: each on its site, the hard-wired clocks left to their wires, the
+/// serial pads straight to the ports, the controller's user clock routed to
+/// the fabric, the controller's link mode in its tile and its registers on
+/// the configuration bus, the quad's lanes in PCIe mode.
+#[test]
+fn the_pcie_controller_builds_with_its_serdes_quad() {
+    use skalp_place_route::device::nexus::prjoxide_load::hard_block_base_address;
+    let Some(db) = find_database() else {
+        eprintln!("PRJOXIDE_DB not found — skipping");
+        return;
+    };
+    if !db.join("LFCPNX/primitive_ports.json").exists() {
+        eprintln!("no PCIe port data in this database — skipping");
+        return;
+    }
+    let mut netlist = netlist_with_pads("nexus_pcie.sk", "NexusPcie");
+    let names: Vec<String> = netlist.nets.iter().map(|n| n.name.clone()).collect();
+    let real_port = |net: &skalp_lir::GateNetId| {
+        let name = &names[net.0 as usize];
+        ["top.clk", "top.led", "top.beat", "top.rx", "top.tx"]
+            .iter()
+            .any(|p| name.starts_with(p))
+    };
+    netlist.inputs.retain(real_port);
+    netlist.outputs.retain(real_port);
+    let result = skalp_place_route::pnr::place_and_route_nexus_real(
+        &netlist,
+        NexusVariant::Lfcpnx100,
+        PnrConfig::default(),
+        &db,
+    )
+    .expect("the PCIe design should place, route and emit");
+    assert!(result.routing.success);
+    let blocks = result
+        .placement
+        .placements
+        .values()
+        .filter(|loc| loc.bel_type == skalp_place_route::device::BelType::HardIp)
+        .count();
+    assert_eq!(blocks, 3, "controller, quad and mux each on a site");
+    // The controller's user clock reaches its flip-flops
+    let controller = netlist
+        .cells
+        .iter()
+        .find(|c| c.cell_type == "BLACKBOX_PCIELL")
+        .expect("the controller");
+    let user_clock = (0..controller.outputs.len())
+        .find(|&i| controller.blackbox_pin(true, i) == Some("LINK0_CKUSRO"))
+        .map(|i| controller.outputs[i])
+        .expect("the user clock output");
+    let route = result
+        .routing
+        .routes
+        .get(&user_clock)
+        .expect("the user clock is routed");
+    assert!(!route.sinks.is_empty() && !route.pips.is_empty());
+    let data = &result.bitstream.data;
+    assert_eq!(tiles_with_option(&db, data, "MODESEL", "4CH"), 1);
+    // Every lane of quad 0 in PCIe mode, and used
+    assert_eq!(tiles_with_option(&db, data, "MODESEL", "PCIE"), 4);
+    assert_eq!(tiles_with_option(&db, data, "LANE_USED", "ENABLED"), 4);
+    assert_eq!(tiles_with_option(&db, data, "QUAD_USED", "ENABLED"), 1);
+    // The vendor ID: bytes 2-3 of the register at 0x4040, least significant
+    // byte last
+    let bus = skalp_place_route::device::nexus::prjoxide_pack::read_bus_config(&db, data)
+        .expect("bus writes read back");
+    let bus: std::collections::HashMap<u32, u8> = bus.into_iter().collect();
+    let base = hard_block_base_address(&db, NexusVariant::Lfcpnx100, "PCIE_LL").expect("base");
+    assert_eq!(bus.get(&(base + 0x4043)), Some(&0x34));
+    assert_eq!(bus.get(&(base + 0x4042)), Some(&0x12));
+    // Every byte of every lane's registers that the device data knows is
+    // written
+    let registers =
+        skalp_place_route::device::nexus::prjoxide_graph::load_iptype(&db, "LFCPNX", "PCS_LANE")
+            .expect("loads")
+            .expect("the lane IP type");
+    let mut known: std::collections::BTreeSet<u32> = registers
+        .always_on()
+        .iter()
+        .map(|b| b.frame as u32)
+        .collect();
+    for name in registers.word_names() {
+        known.extend(
+            registers
+                .word(name)
+                .unwrap_or_default()
+                .iter()
+                .flatten()
+                .map(|b| b.frame as u32),
+        );
+    }
+    for (_, options) in registers.enums() {
+        known.extend(options.values().flatten().map(|b| b.frame as u32));
+    }
+    for lane in 0..4 {
+        let lane_base =
+            hard_block_base_address(&db, NexusVariant::Lfcpnx100, &format!("PCS_LANE{lane}"))
+                .expect("lane base");
+        let missing: Vec<u32> = known
+            .iter()
+            .copied()
+            .filter(|o| !bus.contains_key(&(lane_base + o)))
+            .collect();
+        assert!(missing.is_empty(), "lane {lane}: {missing:x?}");
+    }
+}

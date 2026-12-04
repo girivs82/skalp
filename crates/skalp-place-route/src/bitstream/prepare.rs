@@ -195,11 +195,48 @@ pub fn drive_constant_inputs(netlist: &GateNetlist, device: &dyn Device) -> Gate
             copy.inputs[input] = net;
         }
         if extra_low_inputs > 0 {
+            let first = copy.inputs.len();
             copy.parameters.insert(
                 crate::device::EXTRA_INPUTS_PARAM.to_string(),
-                copy.inputs.len().to_string(),
+                first.to_string(),
             );
             copy.inputs.extend(vec![net; extra_low_inputs]);
+            // A tied pin on the clock network takes its own constant: a
+            // clock net enters the network once and reaches only clock pins
+            let probe = copy.clone();
+            let clock_inputs: Vec<usize> = (first..first + extra_low_inputs)
+                .filter(|&i| {
+                    device
+                        .hard_block_input_pin(&probe, i)
+                        .is_some_and(crate::device::is_clock_pin)
+                })
+                .collect();
+            if !clock_inputs.is_empty() {
+                let clock_net = driven.add_net(GateNet::new(
+                    GateNetId(0),
+                    format!("{}.zero_clock", ram.path),
+                ));
+                let mut zero = Cell::new_comb(
+                    CellId(0),
+                    "LUT4".to_string(),
+                    ram.library.clone(),
+                    0.0,
+                    format!("{}.zero_clock_driver", ram.path),
+                    Vec::new(),
+                    vec![clock_net],
+                );
+                zero.function = Some(CellFunction::Lut4);
+                zero.lut_init = Some(0);
+                driven.add_cell(zero);
+                let copy = driven
+                    .cells
+                    .iter_mut()
+                    .find(|c| c.id == ram.id)
+                    .expect("the RAM cell was copied");
+                for i in clock_inputs {
+                    copy.inputs[i] = clock_net;
+                }
+            }
         }
     }
     drive_constant_flip_flop_data(&mut driven, &constants);

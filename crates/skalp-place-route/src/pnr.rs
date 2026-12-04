@@ -217,6 +217,11 @@ fn refuse_unsupported_io(netlist: &GateNetlist, device: &str) -> Result<()> {
             "on-die termination"
         } else if crate::device::nexus::adc::is_adc(cell) {
             "an ADC"
+        } else if let Some(kind) = crate::device::nexus::hardip::kind_of(cell) {
+            match kind {
+                crate::device::nexus::hardip::Kind::PcieController => "a hard PCIe controller",
+                _ => "a SERDES quad",
+            }
         } else {
             continue;
         };
@@ -961,6 +966,19 @@ pub fn place_and_route_nexus_real_from(
         .io_constraints
         .add_floorplan(&netlist.floorplan, width, height);
     stages.mark("tilegrid");
+    // Hard IP blocks (PCIe controller, SERDES quads): their dedicated pads
+    // connect straight to the design's ports, and each block takes its site
+    let hard_ip =
+        crate::device::nexus::hardip::HardIp::load(db_root, variant.prjoxide_family(), &tiles)
+            .map_err(PlaceRouteError::BitstreamFailed)?;
+    let hard_ip_bypassed = hard_ip
+        .bypass_dedicated_pads(netlist, &prepare::is_pad)
+        .map_err(PlaceRouteError::PlacementFailed)?;
+    let netlist = hard_ip_bypassed.as_ref().unwrap_or(netlist);
+    let hard_ip_chosen = hard_ip
+        .choose_sites(netlist)
+        .map_err(PlaceRouteError::PlacementFailed)?;
+    stages.mark("hard ip");
     let packages =
         sites::package_pins(db_root, variant, &tiles).map_err(PlaceRouteError::BitstreamFailed)?;
     let pad_sites: Vec<(u32, u32)> = netlist
@@ -1103,6 +1121,12 @@ pub fn place_and_route_nexus_real_from(
     pad_sites.extend(pll_sites.values().copied());
     pad_sites.extend(vref_generator_sites.values().map(|s| (s.x, s.y)));
     pad_sites.extend(adc_site.map(|(_, site)| site));
+    for &index in hard_ip_chosen.values() {
+        let site = &hard_ip.sites()[index];
+        pad_sites.push((site.x, site.y));
+        pad_sites.extend(site.tiles.iter().map(|t| (t.x, t.y)));
+        pad_sites.extend(site.pins.values().map(|p| (p.x, p.y)));
+    }
     stages.mark("adc and pads");
     let clocks = crate::device::nexus::prjoxide_graph::ClockRegions::load(
         db_root,
@@ -1209,6 +1233,7 @@ pub fn place_and_route_nexus_real_from(
             || ddr_chosen.contains_key(&cell.id)
             || vref_generator_sites.contains_key(&cell.id)
             || adc_site.is_some_and(|(id, _)| id == cell.id)
+            || hard_ip_chosen.contains_key(&cell.id)
         {
             cell.cell_type = "TIE_HARD_BLOCK".to_string();
             cell.function = None;
@@ -1323,6 +1348,20 @@ pub fn place_and_route_nexus_real_from(
         placement.placements.insert(
             cell,
             crate::placer::PlacementLoc::new(x, y, bel, crate::device::BelType::Adc),
+        );
+    }
+    for (&cell, &index) in &hard_ip_chosen {
+        let site = &device.hard_ip().sites()[index];
+        // The device found the same blocks, in the same order
+        let bel = device.hard_ip_bel_index(site).ok_or_else(|| {
+            PlaceRouteError::PlacementFailed(format!(
+                "The hard IP block {} at ({}, {}) has no routing data in the device database",
+                site.name, site.x, site.y
+            ))
+        })?;
+        placement.placements.insert(
+            cell,
+            crate::placer::PlacementLoc::new(site.x, site.y, bel, crate::device::BelType::HardIp),
         );
     }
     log::info!("placement took {:.1} s", t_place.elapsed().as_secs_f64());
@@ -2496,10 +2535,14 @@ mod tests {
         ));
         assert!(refuse_unsupported_io(&netlist, "this device").is_err());
 
-        // On-die termination and the ADC are refused the same way
+        // On-die termination, the ADC and the PCIe and SERDES blocks are
+        // refused the same way
         for (cell_type, param) in [
             ("SB_IO", Some(skalp_lir::gate_netlist::ODT_OHMS_PARAM)),
             ("BLACKBOX_ADC", None),
+            ("BLACKBOX_PCIELL", None),
+            ("PCSX4", None),
+            ("BLACKBOX_PCSREFMUX", None),
         ] {
             let mut netlist = GateNetlist::new("top".into(), "ice40".into());
             let mut cell = Cell::new_comb(

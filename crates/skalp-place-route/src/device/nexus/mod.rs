@@ -18,6 +18,7 @@ pub mod ddr;
 pub mod dsp;
 pub mod ebr;
 pub mod emit;
+pub mod hardip;
 pub mod ipblock;
 pub mod ivref;
 pub mod lram;
@@ -27,6 +28,7 @@ pub mod prjoxide_bels;
 pub mod prjoxide_graph;
 pub mod prjoxide_load;
 pub mod prjoxide_pack;
+pub mod serdes;
 pub mod sites;
 pub mod tied_inputs;
 mod tiles;
@@ -221,6 +223,9 @@ pub struct NexusDevice {
     adc_low_pins: Arc<Vec<String>>,
     /// The family's DDR primitives, from the device data
     ddr_primitives: Arc<ddr::Primitives>,
+    /// The device's bus-configured hard IP blocks (PCIe controller, SERDES
+    /// quads), from the device data
+    hard_ip: Arc<hardip::HardIp>,
     /// Every DDR block of the device
     ddr_sites: Arc<Vec<ddr::Site>>,
     /// DDR blocks with a BEL in the window, by (tile, BEL name): their index
@@ -362,6 +367,18 @@ impl NexusDevice {
             .filter(|t| t.x >= x0 && t.x <= x1 && t.y >= y0 && t.y <= y1)
             .filter_map(|t| Some(((t.x, t.y), pll::corner_of_tile(&t.tiletype)?.to_string())))
             .collect();
+
+        // Bus-configured hard IP blocks of the device
+        let hard_ip = hardip::HardIp::load(db_root, family, &all_tiles)?;
+        let mut hard_ip_by_tile: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        for (index, site) in hard_ip.sites().iter().enumerate() {
+            if site.x >= x0 && site.x <= x1 && site.y >= y0 && site.y <= y1 {
+                hard_ip_by_tile
+                    .entry((site.x, site.y))
+                    .or_default()
+                    .push(index);
+            }
+        }
 
         // DDR blocks of the device, and those with their BEL in the window
         let ddr_primitives = ddr::Primitives::load(db_root, family)?;
@@ -673,6 +690,24 @@ impl NexusDevice {
                 });
                 bel_id_counter += 1;
             }
+            for &index in hard_ip_by_tile.get(&(x, y)).into_iter().flatten() {
+                let site = &hard_ip.sites()[index];
+                for (pin, at) in &site.pins {
+                    let wire =
+                        prjoxide_graph::resolve_with_clocks(Some(&clocks), at.x, at.y, &at.wire)
+                            .and_then(|n| graph.wire_names.get(&node_name(&n)).copied());
+                    if let Some(w) = wire {
+                        bel_wires.insert((x, y, format!("{}.{pin}", site.name)), w);
+                    }
+                }
+                bels.push(Bel {
+                    id: BelId(bel_id_counter),
+                    bel_type: BelType::HardIp,
+                    name: site.name.clone(),
+                    pins: Vec::new(),
+                });
+                bel_id_counter += 1;
+            }
             for &index in ddr_by_tile.get(&(x, y)).into_iter().flatten() {
                 let site = &ddr_sites[index];
                 for (pin, (tx, ty, name)) in &site.pins {
@@ -746,6 +781,7 @@ impl NexusDevice {
             large_ram_low_pins: Arc::new(large_ram_low_pins),
             adc_low_pins: Arc::new(adc_low_pins),
             ddr_primitives: Arc::new(ddr_primitives),
+            hard_ip: Arc::new(hard_ip),
             ddr_sites: Arc::new(ddr_sites),
             ddr_bels: Arc::new(ddr_bels),
             dsp_tiles: Vec::new(),
@@ -865,6 +901,33 @@ impl NexusDevice {
     /// The family's DDR primitives, from the device data.
     pub fn ddr_primitives(&self) -> &ddr::Primitives {
         &self.ddr_primitives
+    }
+
+    /// The device's bus-configured hard IP blocks.
+    pub fn hard_ip(&self) -> &hardip::HardIp {
+        &self.hard_ip
+    }
+
+    /// The hard IP block of BEL `bel_index` of the tile at (x, y), if it is
+    /// one.
+    pub fn hard_ip_site_at(&self, x: u32, y: u32, bel_index: usize) -> Option<&hardip::Site> {
+        let bel = Device::tile_at(self, x, y)?.bels().get(bel_index)?;
+        if bel.bel_type != BelType::HardIp {
+            return None;
+        }
+        self.hard_ip
+            .sites()
+            .iter()
+            .find(|s| s.x == x && s.y == y && s.name == bel.name)
+    }
+
+    /// The index of the BEL of hard IP block `site` in its tile, if the
+    /// window holds it.
+    pub fn hard_ip_bel_index(&self, site: &hardip::Site) -> Option<usize> {
+        Device::tile_at(self, site.x, site.y)?
+            .bels()
+            .iter()
+            .position(|b| b.bel_type == BelType::HardIp && b.name == site.name)
     }
 
     /// Every DDR block of the device.
@@ -998,6 +1061,7 @@ impl NexusDevice {
             large_ram_low_pins: Arc::new(Vec::new()),
             adc_low_pins: Arc::new(Vec::new()),
             ddr_primitives: Arc::new(ddr::Primitives::default()),
+            hard_ip: Arc::default(),
             ddr_sites: Arc::new(Vec::new()),
             ddr_bels: Arc::new(HashMap::new()),
             dsp_tiles: Vec::new(),
@@ -2594,6 +2658,10 @@ impl Device for NexusDevice {
         cell: &skalp_lir::gate_netlist::Cell,
         input: usize,
     ) -> Option<bool> {
+        if hardip::kind_of(cell).is_some() {
+            // A CIB input nothing is routed to reads 1
+            return Some(true);
+        }
         self.ddr_primitives.input_unrouted_value(cell, input)
     }
 
@@ -2604,6 +2672,9 @@ impl Device for NexusDevice {
     ) -> Option<usize> {
         if self.ddr_primitives.of(cell).is_some() {
             return self.ddr_primitives.input_router_pin(cell, input);
+        }
+        if hardip::kind_of(cell).is_some() {
+            return self.hard_ip.input_router_pin(cell, input);
         }
         if ivref::is_vref_generator(cell) {
             return ivref::input_router_pin(cell, input);
@@ -2630,6 +2701,9 @@ impl Device for NexusDevice {
         if self.ddr_primitives.of(cell).is_some() {
             return self.ddr_primitives.output_router_pin(cell, output);
         }
+        if hardip::kind_of(cell).is_some() {
+            return self.hard_ip.output_router_pin(cell, output);
+        }
         if adc::is_adc(cell) {
             return adc::output_router_pin(cell, output);
         }
@@ -2637,7 +2711,7 @@ impl Device for NexusDevice {
     }
 
     fn is_hard_block(&self, cell: &skalp_lir::gate_netlist::Cell) -> bool {
-        self.ddr_primitives.of(cell).is_some()
+        self.ddr_primitives.of(cell).is_some() || hardip::kind_of(cell).is_some()
     }
 
     fn dsp_input_pin(&self, cell: &skalp_lir::gate_netlist::Cell, input: usize) -> Option<usize> {
@@ -2659,6 +2733,8 @@ impl Device for NexusDevice {
             lram::low_pins_of(lram::is_single_port(cell), &self.large_ram_low_pins).len()
         } else if adc::is_adc(cell) {
             self.adc_low_pins.len()
+        } else if hardip::kind_of(cell).is_some() {
+            self.hard_ip.missing_tied(cell).len()
         } else {
             0
         }
@@ -2755,6 +2831,14 @@ impl Device for NexusDevice {
                 CellPin::Input(n) => lram::pin_of_router_pin(n)?.to_string(),
             };
             return self.bel_wires.get(&(x, y, format!("LRAM_{name}"))).copied();
+        }
+        if let Some(site) = self.hard_ip_site_at(x, y, bel_index) {
+            let (CellPin::Input(n) | CellPin::Output(n)) = pin;
+            let name = self.hard_ip.pin_of_router_pin(site.kind, n)?;
+            return self
+                .bel_wires
+                .get(&(x, y, format!("{}.{name}", site.name)))
+                .copied();
         }
         if let Some(bel) = self
             .tile_at(x, y)

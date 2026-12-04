@@ -1123,7 +1123,9 @@ impl<D: Device + Clone> Placer<D> {
             BelType::GlobalBuf => TileType::GlobalBuf,
             BelType::Pll => TileType::Pll,
             BelType::DspSlice => TileType::Dsp,
-            BelType::VrefGen | BelType::Adc | BelType::DdrBlock => TileType::IpCon,
+            BelType::VrefGen | BelType::Adc | BelType::DdrBlock | BelType::HardIp => {
+                TileType::IpCon
+            }
         }
     }
 

@@ -72,13 +72,15 @@ pub fn mode(cell: &Cell) -> Result<&str, String> {
 }
 
 /// Whether a parameter is one the backend handles itself rather than a
-/// register setting: the mode, settings without bitstream effect, and the
-/// netlist's own pin lists.
+/// register setting: the mode, settings without bitstream effect, the
+/// netlist's own pin lists, the inputs the backend added and the site.
 fn is_not_a_register(name: &str) -> bool {
     name == MODE_SETTING
         || PRIMITIVE_ONLY.contains(&name)
         || name == skalp_lir::gate_netlist::BLACKBOX_INPUTS_PARAM
         || name == skalp_lir::gate_netlist::BLACKBOX_OUTPUTS_PARAM
+        || name == skalp_lir::gate_netlist::EXTRA_INPUTS_PARAM
+        || name == super::hardip::LOC_PARAM
 }
 
 /// The register bits a cell's settings write, as `(byte offset from the
@@ -212,7 +214,12 @@ mod tests {
         let none = register_writes(
             &db,
             &BTreeMap::new(),
-            &controller(&[("MODESEL", "4CH"), ("GSR", "ENABLED")]),
+            &controller(&[
+                ("MODESEL", "4CH"),
+                ("GSR", "ENABLED"),
+                (skalp_lir::gate_netlist::EXTRA_INPUTS_PARAM, "3"),
+                ("LOC", "PCIELL"),
+            ]),
         )
         .expect("no settings");
         assert!(none.is_empty(), "{none:?}");

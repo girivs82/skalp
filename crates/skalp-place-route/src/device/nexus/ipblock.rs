@@ -209,6 +209,11 @@ pub fn apply_settings<'a>(
             }
         }
     }
+    // A bit an enum's chosen option sets is set; a bit only its other
+    // options set takes the value they do not set. Where two enums share a
+    // bit, the bit is set if either sets it (Radiant's output ORs them).
+    let mut set: Vec<&ConfigBit> = Vec::new();
+    let mut cleared: Vec<&ConfigBit> = Vec::new();
     for (name, options) in db.enums() {
         known.insert(name);
         let Some(option) = value(name) else { continue };
@@ -222,14 +227,22 @@ pub fn apply_settings<'a>(
         let mut written: BTreeSet<(usize, usize)> = BTreeSet::new();
         for bit in chosen {
             written.insert((bit.frame, bit.bit));
-            image.set(bit, true);
+            set.push(bit);
         }
-        // A bit only other options set takes the value they do not set
         for bit in options.values().flatten() {
             if written.insert((bit.frame, bit.bit)) {
-                image.set(bit, false);
+                cleared.push(bit);
             }
         }
+    }
+    let set_somewhere: BTreeSet<(usize, usize)> = set.iter().map(|b| (b.frame, b.bit)).collect();
+    for bit in cleared {
+        if !set_somewhere.contains(&(bit.frame, bit.bit)) {
+            image.set(bit, false);
+        }
+    }
+    for bit in set {
+        image.set(bit, true);
     }
     Ok(known)
 }
