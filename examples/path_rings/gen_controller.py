@@ -19,7 +19,7 @@ The controller:
   the page), w1 = line number, w2 = rounds done (24 bits), w3 = board clocks counted per turn, w4..w15 = the
   totals of rings 12*PP .. 12*PP+11. Pages go round.
 
-A ring's period is then 16 * rounds * w3 / total board clocks.
+A ring's period is then rounds * w3 * (board clock period) / (16 * total).
 """
 import argparse
 from pathlib import Path

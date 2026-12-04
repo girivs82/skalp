@@ -53,7 +53,8 @@ def chip_periods(path, n, clk_ns):
             if rounds <= 0 or counts == 0:
                 out[k] = None
                 continue
-            out[k] = PRESCALE * rounds * window * clk_ns / counts
+            # each turn counts window * clk_ns / (PRESCALE * period) edges
+            out[k] = rounds * window * clk_ns / (PRESCALE * counts)
     return out
 
 

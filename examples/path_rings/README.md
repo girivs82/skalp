@@ -107,4 +107,4 @@ Every 2^22 board clocks it sends one line of sixteen 8-digit hex words:
 | w3 | board clocks counted per turn |
 | w4..w15 | the totals of rings 12×PP to 12×PP+11 |
 
-A ring's period is 16 × rounds × w3 / total board clock periods.
+A ring's period is rounds × w3 × (board clock period) / (16 × total).
