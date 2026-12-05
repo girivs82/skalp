@@ -588,6 +588,8 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
         let mut tail_ripups = 0usize;
         // Shared wires at the last rip-up
         let mut ripup_overused = usize::MAX;
+        // The fewest wires shared since then (the count wanders up and down)
+        let mut best_since_ripup = usize::MAX;
         let mut last_tail_ripup = 0usize;
         let tail_max = tail_max_overuse(nets_to_route.len());
 
@@ -693,11 +695,12 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             // A stall with only a few shared wires left first rips up the
             // routes around them, once per stall window
             let overused_now = congestion.overused_wires().len();
+            best_since_ripup = best_since_ripup.min(overused_now);
             let quick_stall = congestion_history.len() >= STALL_MIN_ITERATIONS
                 && stalled(&congestion_history, QUICK_STALL_WINDOW, QUICK_STALL_GAIN);
             let tail_ripup = (is_stalled || quick_stall)
                 && overused_now <= tail_max
-                && ripups_left(tail_ripups, overused_now, ripup_overused)
+                && ripups_left(tail_ripups, best_since_ripup, ripup_overused)
                 && (tail_ripups == 0 || iteration >= last_tail_ripup + STALL_WINDOW);
             // The window's iterations took long enough that going on costs
             // more than it is likely to give
@@ -707,10 +710,18 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
                 .map_or(0.0, |i| {
                     t_start.elapsed().as_secs_f64() - iteration_starts[i]
                 });
-            let tail_left =
-                overused_now <= tail_max && ripups_left(tail_ripups, overused_now, ripup_overused);
+            let tail_left = overused_now <= tail_max
+                && ripups_left(tail_ripups, best_since_ripup, ripup_overused);
             let kept_stalled = !self.initial.is_empty() && overused_now > tail_max && quick_stall;
-            if (is_stalled || kept_stalled) && !tail_left && window_cost >= STALL_MIN_SECONDS {
+            // A rip-up first has its stall window: the wires shared just
+            // after one say little (a rip-up that left 6 wires shared was
+            // judged two iterations later, at 10, and the routing stopped)
+            let ripup_settled = tail_ripups == 0 || iteration >= last_tail_ripup + STALL_WINDOW;
+            if (is_stalled || kept_stalled)
+                && !tail_left
+                && ripup_settled
+                && window_cost >= STALL_MIN_SECONDS
+            {
                 let best = congestion_history
                     .iter()
                     .copied()
@@ -751,6 +762,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             let neighbours: HashSet<GateNetId> = if tail_ripup {
                 tail_ripups += 1;
                 ripup_overused = overused_now;
+                best_since_ripup = usize::MAX;
                 last_tail_ripup = iteration;
                 let radius = tail_ripups.min(TAIL_RIPUPS) as u32;
                 let nets = self.neighbourhood_nets(&overused, radius, &result);
@@ -2398,10 +2410,11 @@ fn settle_batch(new: &[Vec<WireId>], old: &[HashSet<WireId>]) -> Vec<bool> {
         .collect()
 }
 
-/// Whether a stall may rip up the routes around the `overused` wires
-/// still shared, after `done` rip-ups, the last with `last` shared wires:
-/// the first [`TAIL_RIPUPS`] always, then up to [`TAIL_MORE_RIPUPS`] more
-/// while each finds fewer shared wires than the one before
+/// Whether a stall may rip up the routes around the wires still shared,
+/// after `done` rip-ups, the last with `last` shared wires and the fewest
+/// since then `overused`: the first [`TAIL_RIPUPS`] always, then up to
+/// [`TAIL_MORE_RIPUPS`] more while each has brought the count below the
+/// one before
 fn ripups_left(done: usize, overused: usize, last: usize) -> bool {
     done < TAIL_RIPUPS || (done < TAIL_RIPUPS + TAIL_MORE_RIPUPS && overused < last)
 }
