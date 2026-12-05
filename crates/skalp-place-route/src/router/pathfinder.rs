@@ -94,6 +94,11 @@ const TAIL_NETS_PER_WIRE: usize = 100;
 /// Most times a stall rips up the routes around the shared wires, each time
 /// over a wider region (radius 1, 2, 3, ... tiles)
 const TAIL_RIPUPS: usize = 6;
+/// Rip-ups past [`TAIL_RIPUPS`], each over the widest region, while each
+/// leaves fewer wires shared than the one before: a 74K-net design's
+/// routing went from 302 shared wires to 33 over six rip-ups, then to 5
+/// with nothing left to clear them, and its hour of routing was lost.
+const TAIL_MORE_RIPUPS: usize = 6;
 
 /// A net whose route has more wires than this starts each sink's search
 /// only from the route wires near the sink ([`TreeIndex::seeds_near`]).
@@ -581,6 +586,8 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
         // Rip-ups of the routes around the shared wires so far, and the
         // iteration of the last one
         let mut tail_ripups = 0usize;
+        // Shared wires at the last rip-up
+        let mut ripup_overused = usize::MAX;
         let mut last_tail_ripup = 0usize;
         let tail_max = tail_max_overuse(nets_to_route.len());
 
@@ -690,7 +697,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
                 && stalled(&congestion_history, QUICK_STALL_WINDOW, QUICK_STALL_GAIN);
             let tail_ripup = (is_stalled || quick_stall)
                 && overused_now <= tail_max
-                && tail_ripups < TAIL_RIPUPS
+                && ripups_left(tail_ripups, overused_now, ripup_overused)
                 && (tail_ripups == 0 || iteration >= last_tail_ripup + STALL_WINDOW);
             // The window's iterations took long enough that going on costs
             // more than it is likely to give
@@ -700,7 +707,8 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
                 .map_or(0.0, |i| {
                     t_start.elapsed().as_secs_f64() - iteration_starts[i]
                 });
-            let tail_left = overused_now <= tail_max && tail_ripups < TAIL_RIPUPS;
+            let tail_left =
+                overused_now <= tail_max && ripups_left(tail_ripups, overused_now, ripup_overused);
             let kept_stalled = !self.initial.is_empty() && overused_now > tail_max && quick_stall;
             if (is_stalled || kept_stalled) && !tail_left && window_cost >= STALL_MIN_SECONDS {
                 let best = congestion_history
@@ -742,8 +750,9 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             // rerouted whole with them
             let neighbours: HashSet<GateNetId> = if tail_ripup {
                 tail_ripups += 1;
+                ripup_overused = overused_now;
                 last_tail_ripup = iteration;
-                let radius = tail_ripups as u32;
+                let radius = tail_ripups.min(TAIL_RIPUPS) as u32;
                 let nets = self.neighbourhood_nets(&overused, radius, &result);
                 log::info!(
                     "pathfinder: {overused_now} wires still shared after {iteration} iterations; \
@@ -2389,6 +2398,14 @@ fn settle_batch(new: &[Vec<WireId>], old: &[HashSet<WireId>]) -> Vec<bool> {
         .collect()
 }
 
+/// Whether a stall may rip up the routes around the `overused` wires
+/// still shared, after `done` rip-ups, the last with `last` shared wires:
+/// the first [`TAIL_RIPUPS`] always, then up to [`TAIL_MORE_RIPUPS`] more
+/// while each finds fewer shared wires than the one before
+fn ripups_left(done: usize, overused: usize, last: usize) -> bool {
+    done < TAIL_RIPUPS || (done < TAIL_RIPUPS + TAIL_MORE_RIPUPS && overused < last)
+}
+
 /// Most shared wires for which a stall rips up the routes around them
 /// rather than stopping, for a routing of `nets` nets
 fn tail_max_overuse(nets: usize) -> usize {
@@ -2483,6 +2500,18 @@ mod tests {
             [true, false, true, false, true, true]
         );
         assert_eq!(settle_batch(&[], &[]), Vec::<bool>::new());
+    }
+
+    #[test]
+    fn rip_ups_go_on_while_each_leaves_fewer_shared_wires() {
+        assert!(ripups_left(0, 300, usize::MAX));
+        assert!(ripups_left(5, 50, 66));
+        // Past the six: a 74K-net routing's last rip-up left 33 shared
+        // wires and the routing then 5, which another one may clear
+        assert!(ripups_left(6, 5, 33));
+        assert!(!ripups_left(7, 5, 5));
+        assert!(!ripups_left(6, 40, 33));
+        assert!(!ripups_left(TAIL_RIPUPS + TAIL_MORE_RIPUPS, 1, 2));
     }
 
     #[test]
