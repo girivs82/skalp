@@ -709,10 +709,12 @@ pub struct NexusRerun {
     graph: Option<std::sync::Arc<crate::router::RoutingGraph>>,
     /// The clock routes, kept while no clock net's ends move
     clocks: Option<KeptClocks>,
-    /// An earlier run's routing around the routes it kept failed: the
-    /// design is too dense for that, and each later run routes every net
-    /// at once rather than spend as long again on the same failure
-    kept_routes_failed: bool,
+    /// The fewest cells placed anew in an earlier run whose routing around
+    /// the routes it kept failed. A later run placing as many routes every
+    /// net at once rather than spend as long again on the same failure; one
+    /// placing fewer (a top-up of a few matched delays after a run that
+    /// placed a thousand new cells) still starts from its kept routes.
+    kept_routes_failed: Option<usize>,
 }
 
 /// A net's driver and then each load, by (path, router pin, placement),
@@ -1341,8 +1343,12 @@ pub fn place_and_route_nexus_real_from(
     let around = start_from
         .filter(|_| retime_delays.is_none())
         .and_then(|cells| placer.place_around_with_chains(&logic, cells, &packing.carry_chains));
+    // The cells placed anew around the earlier placement (all of them when
+    // placed from scratch)
+    let mut added_cells = usize::MAX;
     let mut placement = match around {
         Some(around) => {
+            added_cells = around.added;
             log::info!(
                 "nexus pnr: placed around the earlier placement: {} cells kept their place, {} placed beside them",
                 around.kept,
@@ -1618,10 +1624,12 @@ pub fn place_and_route_nexus_real_from(
     };
     // The earlier run's route of each net whose ends all kept their
     // places (and whose wires the clocks did not take this time)
-    let kept_routes_failed = previous.as_ref().is_some_and(|p| p.kept_routes_failed);
+    let failed_with = previous.as_ref().and_then(|p| p.kept_routes_failed);
+    let kept_routes_failed = failed_with.is_some_and(|n| added_cells >= n);
     if kept_routes_failed {
         log::info!(
-            "nexus pnr: an earlier run could not route around its kept routes; routing every net"
+            "nexus pnr: an earlier run placing as many new cells could not route around its \
+             kept routes; routing every net"
         );
     }
     let kept_routes: crate::collections::HashMap<GateNetId, crate::router::Route> = previous
@@ -1651,7 +1659,7 @@ pub fn place_and_route_nexus_real_from(
     // Routes another build gives as hints, for the nets named as there that
     // kept no route of their own
     let mut kept_routes = kept_routes;
-    let mut kept_routes_failed = kept_routes_failed;
+    let mut failed_with = failed_with;
     if let Some(path) = config.route_hints.as_ref().filter(|_| !kept_routes_failed) {
         let text = std::fs::read_to_string(path).map_err(|e| {
             PlaceRouteError::RoutingFailed(format!("Cannot read {}: {e}", path.display()))
@@ -1726,7 +1734,7 @@ pub fn place_and_route_nexus_real_from(
         // they were: then every net is routed again
         if !routing.success {
             log::info!("nexus pnr: the kept routes left nets unroutable; routing every net again");
-            kept_routes_failed = true;
+            failed_with = Some(failed_with.map_or(added_cells, |n| n.min(added_cells)));
             routing = Router::new(router_config, general_device)
                 .with_graph((graph.clone(), excluded))
                 .route(&routable, &placement)?;
@@ -1972,7 +1980,7 @@ pub fn place_and_route_nexus_real_from(
         routes: rerun_routes,
         graph: Some(graph),
         clocks: Some(clocks),
-        kept_routes_failed,
+        kept_routes_failed: failed_with,
     };
     stages.mark("rerun state");
     stages.log("nexus pnr: time by stage");
