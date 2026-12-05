@@ -5835,13 +5835,16 @@ fn fit_matched_delays_to_routing(
     let mut result = place_and_route(netlist)?;
     let mut changed = true;
     // Lengthen what is short; once nothing is, shorten what is long (at
-    // most three times), and lengthen again what that left short
+    // most three times), and lengthen again what that left short. Tapped
+    // delays are not shortened here: their taps shorten them on the die,
+    // where the die's own speed is known, and each shortening costs a
+    // placement and routing that moves the routes of other delays.
     let mut shortened = 0;
     for _ in 0..16 {
         let timing = result.timing.as_ref();
         changed = if lengthen_short_matched_delays(netlist, timing) {
             true
-        } else if shortened < 3 && shorten_long_matched_delays(netlist, timing) {
+        } else if taps.count == 0 && shortened < 3 && shorten_long_matched_delays(netlist, timing) {
             shortened += 1;
             true
         } else {
@@ -5980,8 +5983,12 @@ fn shorten_long_matched_delays(
 }
 
 /// Lengthen each matched delay that routed timing found too short, by its
-/// shortfall (from the delay its chain has per buffer) plus a margin.
-/// Returns whether any changed.
+/// worst shortfall over its checks (from the delay its chain has per
+/// buffer) plus the slack [`shorten_long_matched_delays`] leaves
+/// ([`MATCHED_DELAY_KEEP_PERCENT`] of the data). Lengthening to only just
+/// enough left the next routing, which moves other routes a little, short
+/// again: on a dense design each placement and routing takes an hour, and
+/// rounds of top-ups did not converge. Returns whether any changed.
 fn lengthen_short_matched_delays(
     netlist: &mut skalp_lir::gate_netlist::GateNetlist,
     timing: Option<&skalp_place_route::timing::TimingReport>,
@@ -5990,7 +5997,9 @@ fn lengthen_short_matched_delays(
         return false;
     };
     let matched = skalp_lir::ncl_bundle::find_matched_delays(netlist);
-    let mut changed = false;
+    // The buffers each short delay needs, the most over its checks (a delay
+    // timing a channel and registers is short by the same amount in both)
+    let mut needs: Vec<(usize, usize, String, String, f64)> = Vec::new();
     // A longer delay cannot fix an in-block hold or a latch race: those are
     // reported only
     for b in timing
@@ -5998,23 +6007,31 @@ fn lengthen_short_matched_delays(
         .iter()
         .filter(|b| b.slack_ns < 0.0 && !skalp_lir::ncl_bundle::is_report_only(&b.times))
     {
-        let Some(md) = matched
+        let Some(index) = matched
             .iter()
-            .find(|m| netlist.cells[m.and_cell.0 as usize].path == b.delay)
+            .position(|m| netlist.cells[m.and_cell.0 as usize].path == b.delay)
         else {
             continue;
         };
+        let md = &matched[index];
         // The control arrives after the chain plus the AND; spread that over
         // the cells to get the delay one more buffer adds
         let per_buffer_ns = (b.control_ns / (md.chain.len() + 1) as f64).max(0.1);
-        let shortfall_ns = -b.slack_ns * 1.25;
-        let count = (shortfall_ns / per_buffer_ns).ceil() as usize + 1;
+        let needed_ns = -b.slack_ns + b.data_ns.abs() * MATCHED_DELAY_KEEP_PERCENT / 100.0;
+        let count = (needed_ns / per_buffer_ns).ceil() as usize + 1;
+        match needs.iter_mut().find(|n| n.0 == index) {
+            Some(n) if n.1 >= count => {}
+            Some(n) => *n = (index, count, b.block.clone(), b.times.clone(), -b.slack_ns),
+            None => needs.push((index, count, b.block.clone(), b.times.clone(), -b.slack_ns)),
+        }
+    }
+    let changed = !needs.is_empty();
+    for (index, count, block, times, short_ns) in needs {
         println!(
             "NCL: matched delay {} ({}) is {:.2} ns short after routing; adding {} buffer(s) and placing again",
-            b.block, b.times, -b.slack_ns, count
+            block, times, short_ns, count
         );
-        skalp_lir::ncl_bundle::extend_matched_delay(netlist, md, count);
-        changed = true;
+        skalp_lir::ncl_bundle::extend_matched_delay(netlist, &matched[index], count);
     }
     changed
 }
