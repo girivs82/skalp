@@ -27,6 +27,15 @@ pub struct PlacedAround {
     pub added: usize,
 }
 
+/// A new cell goes to the nearest tile within [`NEW_CELL_RADIUS`] tiles of
+/// where it belongs that holds under this share of its BELs of the type, and
+/// only failing that to the nearest free BEL. Placing 1,400 cells added to a
+/// placed 72K-cell design each at the nearest free BEL filled the full
+/// tiles around their neighbours, and routing stalled at 500 shared wires
+/// there
+const NEW_CELL_FILL: f64 = 0.75;
+const NEW_CELL_RADIUS: u32 = 6;
+
 impl<D: Device + Clone> Placer<D> {
     /// Place `netlist` keeping the BEL each of its cells had in `previous`
     /// (a placement by cell path), and putting each cell `previous` lacks
@@ -143,6 +152,9 @@ impl<D: Device + Clone> Placer<D> {
         // Place the new cells nearest the ones they connect to, those next
         // to placed cells first (a new chain grows out from its placed end)
         let mut pending: Vec<CellId> = new_cells;
+        // Where cells connected to nothing placed go, once nothing else can
+        // be placed: beside the new cells placed so far
+        let mut fallback: Option<(f64, f64)> = None;
         while !pending.is_empty() {
             let before = pending.len();
             let mut still = Vec::new();
@@ -173,10 +185,14 @@ impl<D: Device + Clone> Placer<D> {
                         .iter()
                         .filter_map(|&c| self.neighbours_centre(netlist, &placement, c))
                         .collect();
-                    if centres.is_empty() {
-                        still.push(id);
-                        continue;
-                    }
+                    let centres = match (centres.is_empty(), fallback) {
+                        (false, _) => centres,
+                        (true, Some(f)) => vec![f],
+                        (true, None) => {
+                            still.push(id);
+                            continue;
+                        }
+                    };
                     let n = centres.len() as f64;
                     let centre = (
                         centres.iter().map(|c| c.0).sum::<f64>() / n,
@@ -213,13 +229,21 @@ impl<D: Device + Clone> Placer<D> {
                     );
                     return None;
                 }
-                let Some((x, y)) = self.neighbours_centre(netlist, &placement, id) else {
+                let Some((x, y)) = self.neighbours_centre(netlist, &placement, id).or(fallback)
+                else {
                     still.push(id);
                     continue;
                 };
                 let set = sets.get(&id).copied();
-                let (tx, ty, bel) =
-                    sites.take_nearest(x, y, required, set, bel_types_compatible)?;
+                let (tx, ty, bel) = sites.take_nearest_spread(
+                    x,
+                    y,
+                    required,
+                    set,
+                    bel_types_compatible,
+                    NEW_CELL_FILL,
+                    NEW_CELL_RADIUS,
+                )?;
                 let bel_type = self
                     .device
                     .tile_at(tx, ty)
@@ -230,12 +254,37 @@ impl<D: Device + Clone> Placer<D> {
                     .insert(id, PlacementLoc::new(tx, ty, bel, bel_type));
             }
             if still.len() == before {
-                // Connected to nothing placed: no place to start from
+                // Connected to nothing placed (only to constants, or to each
+                // other): beside the other new cells, or where the design is
+                // when there are none
+                let around: Vec<(u32, u32)> = placement
+                    .placements
+                    .iter()
+                    .filter(|(c, _)| new_set.contains(c))
+                    .map(|(_, l)| l.coords())
+                    .collect();
+                let around = if around.is_empty() {
+                    placement.placements.values().map(|l| l.coords()).collect()
+                } else {
+                    around
+                };
+                if fallback.is_some() || around.is_empty() {
+                    log::info!(
+                        "placer: {} new cells connect to no placed cell; placing from scratch",
+                        still.len()
+                    );
+                    return None;
+                }
+                let n = around.len() as f64;
+                fallback = Some((
+                    around.iter().map(|l| l.0 as f64).sum::<f64>() / n,
+                    around.iter().map(|l| l.1 as f64).sum::<f64>() / n,
+                ));
                 log::info!(
-                    "placer: {} new cells connect to no placed cell; placing from scratch",
-                    still.len()
+                    "placer: {} new cells connect to no placed cell (first '{}'); placing them beside the other new cells",
+                    still.len(),
+                    netlist.cells[still[0].0 as usize].path
                 );
-                return None;
             }
             pending = still;
         }
@@ -348,6 +397,16 @@ impl<D: Device + Clone> Placer<D> {
             }
             placement.get(c).map(PlacementLoc::coords)
         };
+        // A copy of a placed cell goes next to it
+        if let Some(near) = cell
+            .parameters
+            .get(skalp_lir::gate_netlist::PLACE_NEAR_PARAM)
+            .and_then(|path| netlist.cells.iter().find(|c| &c.path == path))
+            .and_then(|c| placement.get(c.id))
+        {
+            let (x, y) = near.coords();
+            return Some((x as f64, y as f64));
+        }
         let drivers: Vec<(u32, u32)> = cell
             .inputs
             .iter()
@@ -441,6 +500,46 @@ mod tests {
             again.values().filter(|l| **l == extra).count() == 1,
             "new cell shares a BEL"
         );
+    }
+
+    /// A new cell connected to no placed cell (only to other new ones, or
+    /// to nothing) goes beside the new cells placed so far rather than
+    /// sending the caller back to the full placer; a copy of a placed cell
+    /// goes next to the cell it names
+    #[test]
+    fn placing_around_places_unconnected_new_cells_and_copies() {
+        let device = Ice40Device::new(Ice40Variant::Hx1k);
+        let mut netlist = chain(40);
+        let mut placer = Placer::new(PlacerConfig::default(), device.clone());
+        let first = placer.place(&netlist).expect("place");
+        let previous = by_path(&netlist, &first);
+
+        // A new cell beside its placed driver, and an island of two new
+        // cells driven by nothing
+        let last = netlist.cells.last().unwrap().outputs[0];
+        add_lut(&mut netlist, "top.extra", last);
+        let free = netlist.add_net(GateNet::new(GateNetId(0), "free".into()));
+        let island = add_lut(&mut netlist, "top.island0", free);
+        add_lut(&mut netlist, "top.island1", island);
+        // A copy of the chain's first cell, driven by nothing either
+        let copy_in = netlist.add_net(GateNet::new(GateNetId(0), "copy_in".into()));
+        add_lut(&mut netlist, "top.copy", copy_in);
+        let copy = netlist.cells.len() - 1;
+        netlist.cells[copy].parameters.insert(
+            skalp_lir::gate_netlist::PLACE_NEAR_PARAM.to_string(),
+            "top.c0".to_string(),
+        );
+        let around = placer
+            .place_around(&netlist, &previous)
+            .expect("place around");
+        assert_eq!((around.kept, around.added), (40, 4));
+        let again = by_path(&netlist, &around.placement);
+        let distance = |a: PlacementLoc, b: PlacementLoc| {
+            a.tile_x.abs_diff(b.tile_x) + a.tile_y.abs_diff(b.tile_y)
+        };
+        assert!(distance(again["top.copy"], previous["top.c0"]) <= 1);
+        assert!(distance(again["top.island0"], again["top.extra"]) <= 2);
+        assert!(distance(again["top.island1"], again["top.island0"]) <= 2);
     }
 
     /// A new cell that needs a block the incremental placement does not

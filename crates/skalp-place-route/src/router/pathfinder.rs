@@ -62,11 +62,35 @@ const STALL_GAIN: f64 = 0.03;
 /// at 1 to 5 shared wires, with passes taking 2 s each.)
 const STALL_MIN_SECONDS: f64 = 60.0;
 
+/// A quicker stall check: a shorter window and a larger least fall. It
+/// judges a routing whose iterations have grown long, where the general
+/// check's five iterations can take most of an hour:
+///
+/// - a routing that started from earlier routes
+///   ([`PathFinder::with_initial_routes`]) with many wires still shared stops
+///   (the caller routes every net afresh): such a routing is worth its cost
+///   only while it converges quickly, and on a dense 72K-net design one that
+///   plateaued at 1,200 shared wires ran 50 minutes before the general check
+///   stopped it, where a fresh routing took 15;
+/// - a routing with few wires still shared rips up the routes around them:
+///   the same design's fresh routing plateaued at 560, its iterations
+///   growing from one minute to seven.
+///
+/// Both apply after [`STALL_MIN_ITERATIONS`], as overuse first climbs while
+/// new nets route.
+const QUICK_STALL_WINDOW: usize = 3;
+const QUICK_STALL_GAIN: f64 = 0.10;
+
 /// Most shared wires for which a stall rips up the routes around them
 /// ([`neighbourhood_nets`]) rather than stopping: a last few wires two nets
 /// keep trading back and forth are often cleared only once the nets beside
-/// them move too, which rerouting only the nets on shared wires never does
+/// them move too, which rerouting only the nets on shared wires never does.
+/// At least this many, and one per [`TAIL_NETS_PER_WIRE`] nets: a 74K-net
+/// design whose fresh routing plateaued at 560 shared wires (iterations
+/// taking six minutes each, and longer) would have stopped there as too dense,
+/// though so few wires are a local knot the rip-ups clear
 const TAIL_MAX_OVERUSE: usize = 100;
+const TAIL_NETS_PER_WIRE: usize = 100;
 /// Most times a stall rips up the routes around the shared wires, each time
 /// over a wider region (radius 1, 2, 3, ... tiles)
 const TAIL_RIPUPS: usize = 6;
@@ -558,6 +582,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
         // iteration of the last one
         let mut tail_ripups = 0usize;
         let mut last_tail_ripup = 0usize;
+        let tail_max = tail_max_overuse(nets_to_route.len());
 
         for iteration in 0..self.max_iterations {
             iteration_starts.push(t_start.elapsed().as_secs_f64());
@@ -661,8 +686,10 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             // A stall with only a few shared wires left first rips up the
             // routes around them, once per stall window
             let overused_now = congestion.overused_wires().len();
-            let tail_ripup = is_stalled
-                && overused_now <= TAIL_MAX_OVERUSE
+            let quick_stall = congestion_history.len() >= STALL_MIN_ITERATIONS
+                && stalled(&congestion_history, QUICK_STALL_WINDOW, QUICK_STALL_GAIN);
+            let tail_ripup = (is_stalled || quick_stall)
+                && overused_now <= tail_max
                 && tail_ripups < TAIL_RIPUPS
                 && (tail_ripups == 0 || iteration >= last_tail_ripup + STALL_WINDOW);
             // The window's iterations took long enough that going on costs
@@ -673,8 +700,9 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
                 .map_or(0.0, |i| {
                     t_start.elapsed().as_secs_f64() - iteration_starts[i]
                 });
-            let tail_left = overused_now <= TAIL_MAX_OVERUSE && tail_ripups < TAIL_RIPUPS;
-            if is_stalled && !tail_left && window_cost >= STALL_MIN_SECONDS {
+            let tail_left = overused_now <= tail_max && tail_ripups < TAIL_RIPUPS;
+            let kept_stalled = !self.initial.is_empty() && overused_now > tail_max && quick_stall;
+            if (is_stalled || kept_stalled) && !tail_left && window_cost >= STALL_MIN_SECONDS {
                 let best = congestion_history
                     .iter()
                     .copied()
@@ -2363,6 +2391,12 @@ fn settle_batch(new: &[Vec<WireId>], old: &[HashSet<WireId>]) -> Vec<bool> {
 
 /// Whether the best of the last `window` values of `history` is less than
 /// `fraction` below the best before them
+/// Most shared wires for which a stall rips up the routes around them
+/// rather than stopping, for a routing of `nets` nets
+fn tail_max_overuse(nets: usize) -> usize {
+    TAIL_MAX_OVERUSE.max(nets / TAIL_NETS_PER_WIRE)
+}
+
 fn stalled(history: &[f64], window: usize, fraction: f64) -> bool {
     if history.len() <= window {
         return false;
@@ -2467,6 +2501,51 @@ mod tests {
             .find(|&n| stalled(&dense[..n], STALL_WINDOW, STALL_GAIN))
             .expect("stalls");
         assert_eq!(stop, 14);
+    }
+
+    #[test]
+    fn a_routing_around_kept_routes_gives_up_once_it_plateaus() {
+        // A dense 72K-net design routed around its earlier routes after
+        // 1,400 cells were added: overuse fell to ~1,200 by iteration 11 and
+        // stayed there while each iteration took longer (167 s to 560 s).
+        // The general check stopped it at iteration 18 (3,080 s); the kept
+        // routes' check stops it at 14 (1,220 s)
+        let kept = [
+            3205.0, 4270.0, 4735.0, 7007.0, 6616.0, 5686.0, 4313.0, 3208.0, 2345.0, 1762.0, 1498.0,
+            1260.0, 1234.0, 1181.0, 1175.0, 1214.0, 1268.0, 1371.0, 1565.0,
+        ];
+        let general = (STALL_MIN_ITERATIONS..=kept.len())
+            .find(|&n| stalled(&kept[..n], STALL_WINDOW, STALL_GAIN))
+            .expect("stalls");
+        let early = (STALL_MIN_ITERATIONS..=kept.len())
+            .find(|&n| stalled(&kept[..n], QUICK_STALL_WINDOW, QUICK_STALL_GAIN))
+            .expect("stalls");
+        assert_eq!((general, early), (19, 15));
+        // It stopped above the rip-up threshold of its 74K nets, which a
+        // fresh routing's plateau at 560 shared wires is under; a 77K-cell
+        // design too dense to route (5,200 shared) is not
+        assert_eq!(tail_max_overuse(74_484), 744);
+        assert!(1177 > tail_max_overuse(74_484) && 560 < tail_max_overuse(74_484));
+        assert!(5211 > tail_max_overuse(77_000));
+        assert_eq!(tail_max_overuse(2_000), TAIL_MAX_OVERUSE);
+        // A kept routing still converging (falling 15% an iteration) goes on
+        let falling: Vec<f64> = (0..12).map(|i| 3000.0 * 0.85f64.powi(i)).collect();
+        assert!(!stalled(&falling, QUICK_STALL_WINDOW, QUICK_STALL_GAIN));
+        // The same design's fresh routing: its plateau at ~560 is under the
+        // rip-up threshold, and the quick check finds it at iteration 15
+        // (1,900 s) rather than the general one at 21 or later
+        let fresh = [
+            31052.0, 21143.0, 14906.0, 12478.0, 8536.0, 5504.0, 3504.0, 2358.0, 1627.0, 1102.0,
+            831.0, 707.0, 613.0, 597.0, 566.0, 561.0, 520.0, 569.0,
+        ];
+        let quick = (STALL_MIN_ITERATIONS..=fresh.len())
+            .find(|&n| stalled(&fresh[..n], QUICK_STALL_WINDOW, QUICK_STALL_GAIN));
+        assert_eq!(quick, Some(16));
+        assert!(!(STALL_MIN_ITERATIONS..=fresh.len()).any(|n| stalled(
+            &fresh[..n],
+            STALL_WINDOW,
+            STALL_GAIN
+        )));
     }
 
     /// A large route's search for a sink starts from the route wires near

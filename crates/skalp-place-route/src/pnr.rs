@@ -709,6 +709,10 @@ pub struct NexusRerun {
     graph: Option<std::sync::Arc<crate::router::RoutingGraph>>,
     /// The clock routes, kept while no clock net's ends move
     clocks: Option<KeptClocks>,
+    /// An earlier run's routing around the routes it kept failed: the
+    /// design is too dense for that, and each later run routes every net
+    /// at once rather than spend as long again on the same failure
+    kept_routes_failed: bool,
 }
 
 /// A net's driver and then each load, by (path, router pin, placement),
@@ -1614,8 +1618,15 @@ pub fn place_and_route_nexus_real_from(
     };
     // The earlier run's route of each net whose ends all kept their
     // places (and whose wires the clocks did not take this time)
+    let kept_routes_failed = previous.as_ref().is_some_and(|p| p.kept_routes_failed);
+    if kept_routes_failed {
+        log::info!(
+            "nexus pnr: an earlier run could not route around its kept routes; routing every net"
+        );
+    }
     let kept_routes: crate::collections::HashMap<GateNetId, crate::router::Route> = previous
         .as_ref()
+        .filter(|_| !kept_routes_failed)
         .map(|previous| {
             routable
                 .nets
@@ -1640,7 +1651,8 @@ pub fn place_and_route_nexus_real_from(
     // Routes another build gives as hints, for the nets named as there that
     // kept no route of their own
     let mut kept_routes = kept_routes;
-    if let Some(path) = &config.route_hints {
+    let mut kept_routes_failed = kept_routes_failed;
+    if let Some(path) = config.route_hints.as_ref().filter(|_| !kept_routes_failed) {
         let text = std::fs::read_to_string(path).map_err(|e| {
             PlaceRouteError::RoutingFailed(format!("Cannot read {}: {e}", path.display()))
         })?;
@@ -1714,6 +1726,7 @@ pub fn place_and_route_nexus_real_from(
         // they were: then every net is routed again
         if !routing.success {
             log::info!("nexus pnr: the kept routes left nets unroutable; routing every net again");
+            kept_routes_failed = true;
             routing = Router::new(router_config, general_device)
                 .with_graph((graph.clone(), excluded))
                 .route(&routable, &placement)?;
@@ -1875,6 +1888,15 @@ pub fn place_and_route_nexus_real_from(
     }
     stages.mark("matched delay checks");
     timing.bundles = crate::timing::sta::summarize_bundles(&corners);
+    timing.bundles_by_corner = corners
+        .iter()
+        .map(|(name, checks)| {
+            (
+                name.to_string(),
+                crate::timing::sta::summarize_bundles(&[(*name, checks.clone())]),
+            )
+        })
+        .collect();
     for b in &timing.bundles {
         log::info!(
             "nexus pnr: matched delay {} ({}) slack {:.2} ns, data {:.2} ns, delay {:.2} ns",
@@ -1950,6 +1972,7 @@ pub fn place_and_route_nexus_real_from(
         routes: rerun_routes,
         graph: Some(graph),
         clocks: Some(clocks),
+        kept_routes_failed,
     };
     stages.mark("rerun state");
     stages.log("nexus pnr: time by stage");

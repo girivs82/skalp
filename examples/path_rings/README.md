@@ -108,3 +108,86 @@ Every 2^22 board clocks it sends one line of sixteen 8-digit hex words:
 | w4..w15 | the totals of rings 12×PP to 12×PP+11 |
 
 A ring's period is rounds × w3 × (board clock period) / (16 × total).
+
+## Choosing taps at power-up
+
+A design built with matched-delay taps (`skalp pnr --delay-taps N`) runs
+safely on any part with every tap clear: its delays are sized for the slowest
+paths against the fastest delays. A faster part can set taps and run its
+async blocks sooner. Rather than a separate ring build per board, the design
+can measure itself each time it powers up: *replica* rings, copies of each
+block's slowest path and of a few delay chains placed next to the originals,
+and a small selector that times them, sets the taps and only then lets the
+design start.
+
+The selector's logic is the same for every design of a given ring count. The
+numbers that depend on the design's timing (what each ring should count at
+the model, which taps are safe at which measured ratio) are look-up tables
+that `path-rings` adds beside it. A second build with the real numbers changes
+only those tables' truth tables, so it keeps every cell and route of the
+first, and the rings it measures are the ones the numbers came from.
+
+1. **Rings and tap groups**, from the tapped build (`DESIGN_BUILD`):
+
+   ```
+   skalp async-paths DESIGN_BUILD --corner calibrated --per-check 2 --json paths.json
+   python3 tap_rom.py select --paths paths.json --netlist DESIGN_BUILD/design_routed.json \
+       --out sel [--avoid <multiplier cell type>] [--chains 4] [--dwell 13]
+   ```
+
+   It keeps each block's slowest path it can copy (look-up tables, buffers and
+   carry cells), adds samples of the longest delay chains (at most 16 rings
+   in all), and makes one tap group per block and tap number, setting that
+   tap of every delay of the block.
+
+2. **First build**, whose tables expect nothing and set no tap:
+
+   ```
+   python3 gen_tap_selector.py --config sel/selector.json --out sel_src
+   (cd sel_src && skalp synth tap_selector.sk -d <device> -o ../sel_ctl)
+   python3 tap_rom.py tables --sel sel --out tables1.json
+   skalp path-rings --netlist DESIGN_BUILD/design_routed.json --paths sel/paths.json \
+       --controller sel_ctl/design_gates.json --replicas --clock-net <clock net> \
+       --tables tables1.json --hold-net <net> -o pass1_net/design_gates.json \
+       --manifest pass1_net/rings.json
+   skalp pnr pass1_net/design_gates.json -d <device> -o PASS1 --delay-taps N --tap-shortest S \
+       --from-placement DESIGN_BUILD/placement.json --route-hints DESIGN_BUILD/design_routes.json
+   ```
+
+   `--hold-net` names a net that starts the design (an initialisation done
+   flag): its loads see it ANDed with the selector's `done`. The copies carry
+   `PLACE_NEAR`, so the placer puts each next to the cell it copies.
+
+3. **Model periods**, from the first build's timed simulation, and the real
+   tables:
+
+   ```
+   python3 tap_rom.py periods --skalp skalp --build PASS1 --manifest pass1_net/rings.json \
+       --clock <clock net> --clk-ns <period> --duration <time> --out periods.json
+   python3 tap_rom.py tables --sel sel --manifest pass1_net/rings.json --periods periods.json \
+       --timing PASS1/timing_report.json --clk-ns <period> [--margin 0.15] --out tables2.json
+   ```
+
+4. **Second build**: the first build's netlist with the new truth tables,
+   placed and routed as the first:
+
+   ```
+   python3 tap_rom.py patch --netlist PASS1/design_routed.json --tables tables2.json \
+       --out pass2_net/design_gates.json
+   skalp pnr pass2_net/design_gates.json -d <device> -o PASS2 --delay-taps N --tap-shortest S \
+       --from-placement PASS1/placement.json --route-hints PASS1/design_routes.json
+   ```
+
+At power-up the selector waits 4096 clocks, runs each ring for 2^dwell clocks
+in turn and computes its period against the model. R is the largest path
+ratio over the smallest chain ratio: how much slower than the model the paths
+are, relative to the delays. The selector's output `level` counts the
+boundaries 0.8 × 1.03^k (k = 0 .. 14, by default) below R, and each tap
+group's table sets its taps at the levels whose upper boundary is at most the
+group's threshold, where every check of every delay of the group still holds
+with the margin:
+
+    T = min over checks of (control - save_k) / (data × (1 + margin))
+
+A ring that does not run, or an R outside 1/4 .. 4, gives level 15, at which
+every tap stays clear. Then `done` rises and the design starts.

@@ -169,6 +169,11 @@ pub struct TimingReport {
     /// delays (worst corner)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bundles: Vec<BundleReport>,
+    /// The same checks at each corner they were made at, by corner name
+    /// (`bundles` keeps the worst of them): for choosing matched-delay taps
+    /// for a part measured against one corner
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundles_by_corner: Vec<(String, Vec<BundleReport>)>,
     /// Failing endpoints counted by the instance they are in, worst first:
     /// where the design misses its target, beyond the few paths listed
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -301,6 +306,7 @@ impl Default for TimingReport {
             critical_paths: Vec::new(),
             hold: None,
             bundles: Vec::new(),
+            bundles_by_corner: Vec::new(),
             failing_by_instance: Vec::new(),
             untimed_switches: Vec::new(),
         }

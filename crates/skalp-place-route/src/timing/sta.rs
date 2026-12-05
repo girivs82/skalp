@@ -691,6 +691,7 @@ pub fn analyze<D: Device + ?Sized>(
         critical_paths: paths,
         hold: None,
         bundles: Vec::new(),
+        bundles_by_corner: Vec::new(),
         failing_by_instance,
         untimed_switches: Vec::new(),
     }

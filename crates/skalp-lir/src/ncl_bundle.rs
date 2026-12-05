@@ -3136,7 +3136,9 @@ pub fn tap_matched_delays(netlist: &mut GateNetlist, count: usize, shortest: f64
         for k in 1..=count {
             let name = format!("{base}{DELAY_TAP_SUFFIX}{k}");
             let net = match by_name.get(&name) {
-                Some(&net) => net,
+                // A tap net merged into another (one setting drives the
+                // same tap of several delays) is an alias of it
+                Some(&net) => netlist.resolve_alias(net),
                 None => {
                     let net = netlist.add_net(GateNet::new(GateNetId(0), name.clone()));
                     let mut tie = Cell::new_comb(

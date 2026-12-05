@@ -507,6 +507,27 @@ enum Commands {
         /// Where to write the rings (JSON): enable bit, path, tap net
         #[arg(long)]
         manifest: PathBuf,
+        /// Build the rings from copies of the paths' cells, placed next to
+        /// the originals, and add them and the controller to the product
+        /// (whose own cells stay as they are): for measuring a part at
+        /// power-up. Needs `--clock-net`
+        #[arg(long)]
+        replicas: bool,
+        /// With `--replicas`: the product net that clocks the controller
+        /// (its input `clk`)
+        #[arg(long, value_name = "NET")]
+        clock_net: Option<String>,
+        /// With `--replicas`: look-up tables to add beside the controller,
+        /// reading its outputs and driving its inputs or the product's tap
+        /// nets, as JSON: `[{"name", "inputs": [controller outputs, low bit
+        /// first], "init": truth table, "drives": {"controller": input} or
+        /// {"product": [tap nets]}}]` (see `skalp_lir::path_rings::RingTable`)
+        #[arg(long, value_name = "FILE")]
+        tables: Option<PathBuf>,
+        /// With `--replicas`: a product net held low until the controller's
+        /// output `done` rises (the taps are set)
+        #[arg(long, value_name = "NET")]
+        hold_net: Option<String>,
     },
 
     /// Read a logic analyzer capture from a board running a `synth --debug` build
@@ -1201,16 +1222,39 @@ fn main() -> Result<()> {
             min_cells,
             output,
             manifest,
-        } => build_path_rings(
-            &netlist,
-            &paths,
-            &controller,
-            &osc,
-            &enable,
-            min_cells,
-            &output,
-            &manifest,
-        )?,
+            replicas,
+            clock_net,
+            tables,
+            hold_net,
+        } => {
+            let hookup = if replicas {
+                let clock =
+                    clock_net.ok_or_else(|| anyhow::anyhow!("--replicas needs --clock-net"))?;
+                let tables: Vec<skalp_lir::path_rings::RingTable> = match &tables {
+                    Some(path) => serde_json::from_str(&fs::read_to_string(path)?)
+                        .with_context(|| format!("reading {}", path.display()))?,
+                    None => Vec::new(),
+                };
+                Some(skalp_lir::path_rings::ReplicaHookup {
+                    clock: ("clk".into(), clock),
+                    tables,
+                    hold: hold_net.map(|n| ("done".to_string(), n)),
+                })
+            } else {
+                None
+            };
+            build_path_rings(
+                &netlist,
+                &paths,
+                &controller,
+                &osc,
+                &enable,
+                min_cells,
+                &output,
+                &manifest,
+                hookup.as_ref(),
+            )?
+        }
         Commands::Debug {
             dir,
             board,
@@ -10369,6 +10413,7 @@ fn build_path_rings(
     min_cells: usize,
     output: &std::path::Path,
     manifest: &std::path::Path,
+    replicas: Option<&skalp_lir::path_rings::ReplicaHookup>,
 ) -> Result<()> {
     use skalp_lir::path_rings::{RingController, RingHop, RingPath};
     let read_netlist = |path: &std::path::Path| -> Result<skalp_lir::gate_netlist::GateNetlist> {
@@ -10403,15 +10448,16 @@ fn build_path_rings(
                 .collect(),
         })
         .collect();
-    let built = skalp_lir::path_rings::build_path_rings(
-        &product,
-        &rings,
-        &control,
-        &RingController {
-            osc_input: osc.to_string(),
-            enable_output: enable.to_string(),
-        },
-    )
+    let ports = RingController {
+        osc_input: osc.to_string(),
+        enable_output: enable.to_string(),
+    };
+    let built = match replicas {
+        Some(hookup) => {
+            skalp_lir::path_rings::build_replica_rings(&product, &rings, &control, &ports, hookup)
+        }
+        None => skalp_lir::path_rings::build_path_rings(&product, &rings, &control, &ports),
+    }
     .map_err(|e| anyhow::anyhow!(e))?;
     println!(
         "{} rings ({} paths left out, {} through fewer than {min_cells} cells)",

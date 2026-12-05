@@ -120,6 +120,10 @@ pub struct PathRings {
 /// netlist (`ring_ctl.top.clk`)
 pub const CONTROLLER_PREFIX: &str = "ring_ctl.";
 
+/// Prefix of a replica ring's cells and nets, followed by the ring's
+/// number and a dot (see [`build_replica_rings`])
+pub const REPLICA_PREFIX: &str = "path_rings.replica";
+
 /// A carry cell's carry-in pin: `[A0, B0, C0, D0, A1, B1, C1, D1, CIN]`
 const CARRY_IN: usize = 8;
 /// A carry cell's carry-out pin: `[S0, S1, COUT]`
@@ -304,6 +308,291 @@ pub fn build_path_rings(
     controller: &GateNetlist,
     ports: &RingController,
 ) -> Result<PathRings, String> {
+    build(product, paths, controller, ports, false).map(|(rings, _)| rings)
+}
+
+/// How a replica build's controller joins the product
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicaHookup {
+    /// The controller's clock input, and the product net that drives it
+    pub clock: (String, String),
+    /// Look-up tables added beside the controller, reading its outputs
+    pub tables: Vec<RingTable>,
+    /// The controller's output that rises once the taps are set, and the
+    /// product net held low until then (every load of it reads it ANDed with
+    /// that output)
+    pub hold: Option<(String, String)>,
+}
+
+/// A look-up table of a replica build, reading controller outputs.
+///
+/// The numbers that depend on the design's timing (what each ring should
+/// count, which taps are safe at which measured ratio) are kept out of the
+/// controller's logic and in tables like these: they are whole cells of
+/// their own that no synthesis folds into the logic around them, so a
+/// second build with other numbers changes only their truth tables and can
+/// keep every cell and route of the first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingTable {
+    /// The cell's name, under the controller's prefix (`ring_ctl.table.<name>`)
+    pub name: String,
+    /// The controller outputs it reads, first one the lowest bit of the
+    /// truth table's index (at most 4)
+    pub inputs: Vec<String>,
+    /// Its truth table: bit `i` is the output when the inputs read `i`
+    pub init: u64,
+    /// What it drives
+    pub drives: TableDrive,
+}
+
+/// What a [`RingTable`] drives
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableDrive {
+    /// An input of the controller (with no pad)
+    Controller(String),
+    /// Product nets: tap nets (`<delay>_tap<k>`, as place and route's
+    /// `--delay-taps` names them), the same tap of several delays. The first
+    /// the product already has (place and route tapped it before) is driven
+    /// by the table instead of the tie cell that held it, the loads of the
+    /// others move to it, and they stay as its aliases (so place and route
+    /// finds each tap by its name when it moves a delay's taps); when the
+    /// product has none, the table's output takes the first name
+    Product(Vec<String>),
+}
+
+/// The truth table of a look-up table of four inputs that computes `init`
+/// of its first `inputs` (the others are not connected and read low)
+fn table_init(init: u64, inputs: usize) -> u64 {
+    let entries = 1usize << inputs;
+    (0..16).fold(0, |acc, i| acc | (((init >> (i % entries)) & 1) << i))
+}
+
+/// The product with rings made of *copies* of the paths' cells added to it,
+/// for measuring at power-up how fast a part runs against the model, beside
+/// the design rather than in place of it.
+///
+/// Each hop's cell is copied under [`REPLICA_PREFIX`] (`<prefix><ring>.`),
+/// as are the nets between them, and marked to be placed next to the
+/// original ([`crate::gate_netlist::PLACE_NEAR_PARAM`]); the copies are
+/// sensitised and the rings closed and gathered as [`build_path_rings`]
+/// does. A path through a cell that is neither a look-up table nor a carry
+/// cell is left out. The controller's pads are dropped and its ports joined
+/// to the product as `hookup` says; the product's own cells and nets are
+/// kept as they are.
+pub fn build_replica_rings(
+    product: &GateNetlist,
+    paths: &[RingPath],
+    controller: &GateNetlist,
+    ports: &RingController,
+    hookup: &ReplicaHookup,
+) -> Result<PathRings, String> {
+    let (mut rings, port_nets) = build(product, paths, controller, ports, true)?;
+    let extra = std::mem::replace(
+        &mut rings.netlist,
+        GateNetlist::new(String::new(), String::new()),
+    );
+    let port = |name: &str| {
+        port_nets
+            .iter()
+            .find(|(n, _)| *n == name || n.ends_with(&format!(".{name}")))
+            .map(|(_, &id)| id)
+            .ok_or_else(|| format!("the controller has no port {name}"))
+    };
+    let product_net = |name: &str| {
+        product
+            .nets
+            .iter()
+            .position(|n| n.name == name)
+            .map(|i| GateNetId(i as u32))
+            .ok_or_else(|| format!("the product has no net {name}"))
+    };
+    // The controller's clock is the product's net
+    let mut joined: HashMap<GateNetId, GateNetId> = HashMap::new();
+    joined.insert(port(&hookup.clock.0)?, product_net(&hookup.clock.1)?);
+    // Each table's output: a controller input, or the product's tap nets
+    let mut untied: HashSet<CellId> = HashSet::new();
+    let mut merged: HashMap<GateNetId, GateNetId> = HashMap::new();
+    // (table, the controller net it drives) or (table, product net, or the
+    // name of a new net)
+    let mut to_controller: Vec<(&RingTable, GateNetId)> = Vec::new();
+    let mut to_product: Vec<(&RingTable, Result<GateNetId, String>)> = Vec::new();
+    for table in &hookup.tables {
+        if table.inputs.is_empty() || table.inputs.len() > 4 {
+            return Err(format!(
+                "table {} reads {} inputs (1 to 4)",
+                table.name,
+                table.inputs.len()
+            ));
+        }
+        for input in &table.inputs {
+            port(input)?;
+        }
+        match &table.drives {
+            TableDrive::Controller(name) => to_controller.push((table, port(name)?)),
+            TableDrive::Product(group) => {
+                let Some(first_name) = group.first() else {
+                    return Err(format!("table {} drives no net", table.name));
+                };
+                let mut kept: Option<GateNetId> = None;
+                for name in group {
+                    let Some(i) = product.nets.iter().position(|n| &n.name == name) else {
+                        continue;
+                    };
+                    let id = GateNetId(i as u32);
+                    let tie = product.nets[i].driver.filter(|d| {
+                        matches!(
+                            product.cells[d.0 as usize].function,
+                            Some(CellFunction::TieLow) | Some(CellFunction::TieHigh)
+                        )
+                    });
+                    let Some(tie) = tie else {
+                        return Err(format!("the product's net {name} is driven by logic"));
+                    };
+                    untied.insert(tie);
+                    match kept {
+                        None => kept = Some(id),
+                        Some(to) => {
+                            merged.insert(id, to);
+                        }
+                    }
+                }
+                to_product.push((table, kept.ok_or_else(|| first_name.clone())));
+            }
+        }
+    }
+    let done = match &hookup.hold {
+        Some((output, _)) => Some(port(output)?),
+        None => None,
+    };
+
+    let mut out = product.clone();
+    out.cells.retain(|c| !untied.contains(&c.id));
+    for cell in out.cells.iter_mut() {
+        for input in cell.inputs.iter_mut() {
+            if let Some(&to) = merged.get(input) {
+                *input = to;
+            }
+        }
+    }
+    // A merged tap net stays as an alias, so place and route finds the tap
+    // by its name when it moves the delay's taps
+    for (&from, &to) in &merged {
+        out.nets[from.0 as usize].alias_of = Some(to);
+    }
+    out.rebuild_net_connectivity();
+    let mut map: Vec<GateNetId> = Vec::with_capacity(extra.nets.len());
+    for net in &extra.nets {
+        if let Some(&to) = joined.get(&net.id) {
+            map.push(to);
+            continue;
+        }
+        map.push(out.add_net(GateNet::new(GateNetId(0), net.name.clone())));
+    }
+    let remap = |ids: &[GateNetId]| ids.iter().map(|id| map[id.0 as usize]).collect::<Vec<_>>();
+    for cell in &extra.cells {
+        let mut copy = cell.clone();
+        copy.inputs = remap(&cell.inputs);
+        copy.outputs = remap(&cell.outputs);
+        copy.clock = cell.clock.map(|c| map[c.0 as usize]);
+        copy.reset = cell.reset.map(|r| map[r.0 as usize]);
+        out.add_cell(copy);
+    }
+    for (list, from) in [
+        (&mut out.inputs, &extra.inputs),
+        (&mut out.outputs, &extra.outputs),
+        (&mut out.clocks, &extra.clocks),
+        (&mut out.resets, &extra.resets),
+    ] {
+        for id in remap(from) {
+            if !list.contains(&id) {
+                list.push(id);
+            }
+        }
+    }
+    // The tables
+    let (lut_type, lut_library) = lut_kind(product)?;
+    let drives: Vec<(&RingTable, GateNetId)> = to_controller
+        .into_iter()
+        .map(|(table, net)| (table, map[net.0 as usize]))
+        .chain(to_product.into_iter().map(|(table, net)| {
+            let net = net.unwrap_or_else(|name| out.add_net(GateNet::new(GateNetId(0), name)));
+            (table, net)
+        }))
+        .collect();
+    for (table, output) in drives {
+        let inputs = table
+            .inputs
+            .iter()
+            .map(|name| port(name).map(|id| map[id.0 as usize]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut cell = Cell::new_comb(
+            CellId(0),
+            lut_type.clone(),
+            lut_library.clone(),
+            0.0,
+            format!("{CONTROLLER_PREFIX}table.{}", table.name),
+            inputs,
+            vec![output],
+        );
+        cell.function = Some(CellFunction::Lut4);
+        cell.lut_init = Some(table_init(table.init, table.inputs.len()));
+        out.add_cell(cell);
+    }
+    // Hold the product's net until the taps are set
+    if let (Some(done), Some((_, held))) = (done, &hookup.hold) {
+        let held = product_net(held)?;
+        let done = map[done.0 as usize];
+        let gated = out.add_net(GateNet::new(
+            GateNetId(0),
+            format!(
+                "{CONTROLLER_PREFIX}held.{}",
+                product.nets[held.0 as usize].name
+            ),
+        ));
+        for cell in out.cells.iter_mut() {
+            for input in cell.inputs.iter_mut() {
+                if *input == held {
+                    *input = gated;
+                }
+            }
+        }
+        for net in [&mut out.outputs] {
+            for id in net.iter_mut() {
+                if *id == held {
+                    *id = gated;
+                }
+            }
+        }
+        let mut and = Cell::new_comb(
+            CellId(0),
+            lut_type,
+            lut_library,
+            0.0,
+            format!("{CONTROLLER_PREFIX}held_and"),
+            vec![held, done],
+            vec![gated],
+        );
+        and.function = Some(CellFunction::Lut4);
+        and.lut_init = Some(0x8888);
+        out.add_cell(and);
+    }
+    out.rebuild_net_connectivity();
+    out.rebuild_cache();
+    rings.netlist = out;
+    Ok(rings)
+}
+
+/// [`build_path_rings`], or with `replica` the rings of copies of the
+/// paths' cells (see [`build_replica_rings`]); also the logic-side net of
+/// each controller port whose pad was dropped, by port name
+fn build(
+    product: &GateNetlist,
+    paths: &[RingPath],
+    controller: &GateNetlist,
+    ports: &RingController,
+    replica: bool,
+) -> Result<(PathRings, HashMap<String, GateNetId>), String> {
     let (lut_type, lut_library) = lut_kind(product)?;
     let cells: HashMap<&str, &Cell> = product.cells.iter().map(|c| (c.path.as_str(), c)).collect();
     let net_name = |id: GateNetId| product.nets[id.0 as usize].name.clone();
@@ -356,6 +645,36 @@ pub fn build_path_rings(
         }
         dropped_nets.insert(port);
     }
+    // A replica build drops every pad of the controller: its ports join the
+    // product's nets. The net the controller's logic uses for each
+    let mut port_nets: HashMap<String, GateNetId> = HashMap::new();
+    if replica {
+        for c in controller.cells.iter().filter(|c| is_pad(c)) {
+            let (Some(&port), Some(&logic)) = (c.inputs.first(), c.outputs.first()) else {
+                continue;
+            };
+            // An input pad reads the port and drives the logic; an output
+            // pad the other way round
+            let (port, logic) =
+                if controller.nets[port.0 as usize].is_input || controller.inputs.contains(&port) {
+                    (port, logic)
+                } else {
+                    (logic, port)
+                };
+            let name = controller.nets[port.0 as usize].name.clone();
+            port_nets.insert(name, logic);
+            dropped.insert(c.id);
+            dropped_nets.insert(port);
+        }
+        // A netlist without pads (synthesis leaves them to place and route):
+        // its logic uses the port nets themselves
+        for &port in controller.inputs.iter().chain(&controller.outputs) {
+            let name = &controller.nets[port.0 as usize].name;
+            if port != osc_net && !enable_ports.contains(&port) && !port_nets.contains_key(name) {
+                port_nets.insert(name.clone(), port);
+            }
+        }
+    }
 
     // The controller, without those pads; its nets keep their ids. Its
     // cells and nets go under their own prefix: synthesis names both
@@ -368,7 +687,9 @@ pub fn build_path_rings(
         copy.driver = None;
         copy.driver_pin = None;
         copy.fanout.clear();
-        if dropped_nets.contains(&net.id) && net.id != osc_net {
+        if (dropped_nets.contains(&net.id) || port_nets.values().any(|&n| n == net.id))
+            && net.id != osc_net
+        {
             copy.is_input = false;
             copy.is_output = false;
         }
@@ -386,6 +707,7 @@ pub fn build_path_rings(
         ids.iter()
             .copied()
             .filter(|id| !dropped_nets.contains(id) && *id != osc_net)
+            .filter(|id| !replica || !port_nets.values().any(|n| n == id))
             .collect()
     };
     out.inputs = kept(&controller.inputs);
@@ -454,6 +776,26 @@ pub fn build_path_rings(
             skipped.push(skip("passes no cell".into()));
             continue;
         }
+        // A replica ring's cells and nets: copies, under the ring's prefix
+        let ring_number = rings.len();
+        let rename = |name: &str| {
+            if replica {
+                format!("{REPLICA_PREFIX}{ring_number}.{name}")
+            } else {
+                name.to_string()
+            }
+        };
+        let copy_of = |cell: &Cell| {
+            let mut copy = cell.clone();
+            if replica {
+                copy.path = rename(&cell.path);
+                copy.parameters.insert(
+                    crate::gate_netlist::PLACE_NEAR_PARAM.to_string(),
+                    cell.path.clone(),
+                );
+            }
+            copy
+        };
         // The path's cells and the nets it names, all new to this build
         let mut plan = Vec::new();
         let mut names: Vec<String> = vec![path.start_net.clone()];
@@ -466,7 +808,22 @@ pub fn build_path_rings(
                 skipped.push(skip(format!("{} is not in the product netlist", hop.cell)));
                 continue 'paths;
             };
-            if used_cells.contains(hop.cell.as_str())
+            // A buffer or inverter is a look-up table of one input: its copy
+            // passes the path on as it is
+            if replica
+                && cell.lut_init.is_none()
+                && !matches!(
+                    cell.function,
+                    Some(CellFunction::Ccu2) | Some(CellFunction::Buf) | Some(CellFunction::Inv)
+                )
+            {
+                skipped.push(skip(format!(
+                    "{} is a {}: replicas are made of look-up tables and carry cells",
+                    hop.cell, cell.cell_type
+                )));
+                continue 'paths;
+            }
+            if (!replica && used_cells.contains(hop.cell.as_str()))
                 || plan.iter().any(|(c, _, _): &(&Cell, _, _)| c.id == cell.id)
             {
                 skipped.push(skip(format!("{} is in a ring already", hop.cell)));
@@ -488,7 +845,7 @@ pub fn build_path_rings(
                 match (tie, carry_source(product, cell)) {
                     (Some(v), _) => CarryIn::Fixed(v),
                     (None, Some(source))
-                        if !used_cells.contains(source.path.as_str())
+                        if (replica || !used_cells.contains(source.path.as_str()))
                             && !on_path.contains(source.path.as_str()) =>
                     {
                         below = Some(source);
@@ -527,7 +884,7 @@ pub fn build_path_rings(
         let mut seen = HashSet::new();
         if let Some(clash) = names
             .iter()
-            .find(|n| used_nets.contains(*n) || !seen.insert(n.as_str()))
+            .find(|n| (!replica && used_nets.contains(*n)) || !seen.insert(n.as_str()))
         {
             skipped.push(skip(format!("net {clash} is in a ring already")));
             continue;
@@ -535,7 +892,7 @@ pub fn build_path_rings(
 
         let k = rings.len();
         let enable = enable_ports[k];
-        let start = out.add_net(GateNet::new(GateNetId(0), path.start_net.clone()));
+        let start = out.add_net(GateNet::new(GateNetId(0), rename(&path.start_net)));
         let mut previous = start;
         let mut ties = Vec::new();
         let (mut retabled, mut inverting) = (0, 0);
@@ -547,10 +904,10 @@ pub fn build_path_rings(
             let outputs: Vec<GateNetId> = source
                 .outputs
                 .iter()
-                .map(|&o| out.add_net(GateNet::new(GateNetId(0), net_name(o))))
+                .map(|&o| out.add_net(GateNet::new(GateNetId(0), rename(&net_name(o)))))
                 .collect();
             let (init0, init1, values) = carry_holding(value);
-            let mut copy = source.clone();
+            let mut copy = copy_of(source);
             copy.inputs = values
                 .iter()
                 .take(source.inputs.len())
@@ -569,7 +926,7 @@ pub fn build_path_rings(
             let outputs: Vec<GateNetId> = cell
                 .outputs
                 .iter()
-                .map(|&o| out.add_net(GateNet::new(GateNetId(0), net_name(o))))
+                .map(|&o| out.add_net(GateNet::new(GateNetId(0), rename(&net_name(o)))))
                 .collect();
             let carry_net = cell
                 .inputs
@@ -603,7 +960,7 @@ pub fn build_path_rings(
                         .filter_map(|(i, v)| v.map(|v| (hop.cell.clone(), i, v))),
                 );
             }
-            let mut copy = (*cell).clone();
+            let mut copy = copy_of(cell);
             copy.inputs = inputs;
             copy.outputs = outputs.clone();
             if let Some(table) = how.table {
@@ -632,7 +989,7 @@ pub fn build_path_rings(
         rings.push(BuiltRing {
             index: k,
             name: path.name.clone(),
-            tap_net: path.start_net.clone(),
+            tap_net: rename(&path.start_net),
             hops: plan.len(),
             inverting_hops: inverting,
             closing: closing.into(),
@@ -688,11 +1045,14 @@ pub fn build_path_rings(
     out.nets[osc_net.0 as usize].driver = Some(root_driver);
     out.nets[osc_net.0 as usize].driver_pin = Some(0);
     out.rebuild_cache();
-    Ok(PathRings {
-        netlist: out,
-        rings,
-        skipped,
-    })
+    Ok((
+        PathRings {
+            netlist: out,
+            rings,
+            skipped,
+        },
+        port_nets,
+    ))
 }
 
 #[cfg(test)]
@@ -804,6 +1164,197 @@ mod tests {
     /// controller: the cells and nets keep their names, the tables copy the
     /// path, the controller's ports lose their pads and the rings drive its
     /// counting net
+    /// A replica build keeps the product as it is and adds copies of the
+    /// path next to the originals, its controller clocked by the product's
+    /// net, driving the named tap nets and holding the named net
+    #[test]
+    fn replicas_are_added_beside_the_product() {
+        let lut = |path: &str, inputs: Vec<GateNetId>, out: GateNetId, init: u64| {
+            let mut c = Cell::new_comb(
+                CellId(0),
+                "LUT4".into(),
+                "lib".into(),
+                0.0,
+                path.into(),
+                inputs,
+                vec![out],
+            );
+            c.function = Some(CellFunction::Lut4);
+            c.lut_init = Some(init);
+            c
+        };
+        let net =
+            |n: &mut GateNetlist, name: &str| n.add_net(GateNet::new(GateNetId(0), name.into()));
+        let mut product = GateNetlist::new("p".into(), "lib".into());
+        let (clk, a, x, n1, n2) = (
+            net(&mut product, "top.clk"),
+            net(&mut product, "top.a"),
+            net(&mut product, "top.x"),
+            net(&mut product, "top.n1"),
+            net(&mut product, "top.n2"),
+        );
+        product.add_cell(lut("top.l0", vec![a, x], n1, 0x8888));
+        product.add_cell(lut("top.l1", vec![n1, clk], n2, 0x6666));
+        // Two delays' first taps, held low by tie cells, which one tap bit sets
+        for d in ["d", "e"] {
+            let tap = net(&mut product, &format!("top.{d}_tap1"));
+            let out = net(&mut product, &format!("top.{d}_n"));
+            let mut tie = Cell::new_comb(
+                CellId(0),
+                "GND".into(),
+                "lib".into(),
+                0.0,
+                format!("top.{d}_tap1_tie"),
+                vec![],
+                vec![tap],
+            );
+            tie.function = Some(CellFunction::TieLow);
+            product.add_cell(tie);
+            product.add_cell(lut(&format!("top.{d}_stage"), vec![n1, tap], out, 0xEEEE));
+        }
+        product.rebuild_cache();
+
+        let mut ctl = GateNetlist::new("c".into(), "lib".into());
+        let pad =
+            |ctl: &mut GateNetlist, path: &str, f: CellFunction, i: GateNetId, o: GateNetId| {
+                let mut c = Cell::new_comb(
+                    CellId(0),
+                    "PAD".into(),
+                    "lib".into(),
+                    0.0,
+                    path.into(),
+                    vec![i],
+                    vec![o],
+                );
+                c.function = Some(f);
+                ctl.add_cell(c);
+            };
+        let input = |ctl: &mut GateNetlist, name: &str, f: CellFunction| {
+            let port = ctl.add_input(format!("top.{name}"));
+            let logic = net(ctl, &format!("top.{name}_i"));
+            pad(ctl, &format!("top.{name}_ibuf"), f, port, logic);
+            logic
+        };
+        let output = |ctl: &mut GateNetlist, name: &str, from: GateNetId| {
+            let logic = net(ctl, &format!("top.{name}_o"));
+            ctl.add_cell(lut(&format!("top.drive_{name}"), vec![from], logic, 0xAAAA));
+            let port = ctl.add_output(format!("top.{name}"));
+            pad(
+                ctl,
+                &format!("top.{name}_obuf"),
+                CellFunction::OutputPad,
+                logic,
+                port,
+            );
+        };
+        let cclk = input(&mut ctl, "clk", CellFunction::ClockPad);
+        let osc = input(&mut ctl, "ring_osc", CellFunction::InputPad);
+        let ex = input(&mut ctl, "ex", CellFunction::InputPad);
+        let seen = net(&mut ctl, "top.seen");
+        ctl.add_cell(lut("top.aig.n1", vec![osc, cclk], seen, 0x8888));
+        let uses_ex = net(&mut ctl, "top.uses_ex");
+        ctl.add_cell(lut("top.aig.n2", vec![ex, seen], uses_ex, 0x8888));
+        output(&mut ctl, "ring_en[0]", seen);
+        output(&mut ctl, "level[0]", uses_ex);
+        output(&mut ctl, "done", seen);
+        ctl.rebuild_cache();
+
+        let path = RingPath {
+            name: "p".into(),
+            start_net: "top.a".into(),
+            hops: vec![RingHop {
+                cell: "top.l0".into(),
+                input: 0,
+                output: 0,
+            }],
+        };
+        let built = build_replica_rings(
+            &product,
+            &[path],
+            &ctl,
+            &RingController {
+                osc_input: "ring_osc".into(),
+                enable_output: "ring_en".into(),
+            },
+            &ReplicaHookup {
+                clock: ("clk".into(), "top.clk".into()),
+                tables: vec![
+                    RingTable {
+                        name: "ex".into(),
+                        inputs: vec!["done".into()],
+                        init: 0b10,
+                        drives: TableDrive::Controller("ex".into()),
+                    },
+                    RingTable {
+                        name: "tap1".into(),
+                        inputs: vec!["level[0]".into(), "done".into()],
+                        init: 0b0110,
+                        drives: TableDrive::Product(vec!["top.d_tap1".into(), "top.e_tap1".into()]),
+                    },
+                ],
+                hold: Some(("done".into(), "top.x".into())),
+            },
+        )
+        .expect("built");
+        assert_eq!(built.rings.len(), 1);
+        assert_eq!(built.rings[0].tap_net, "path_rings.replica0.top.a");
+        let n = &built.netlist;
+        let cell = |path: &str| {
+            n.cells
+                .iter()
+                .find(|c| c.path == path)
+                .unwrap_or_else(|| panic!("{path}"))
+        };
+        let name = |id: GateNetId| n.nets[id.0 as usize].name.as_str();
+        // The product's cell is as it was, but reads the held net
+        let l0 = cell("top.l0");
+        assert_eq!(l0.lut_init, Some(0x8888));
+        assert_eq!(name(l0.inputs[0]), "top.a");
+        assert_eq!(name(l0.inputs[1]), "ring_ctl.held.top.x");
+        let held = cell("ring_ctl.held_and");
+        assert_eq!(name(held.inputs[0]), "top.x");
+        assert_eq!(name(held.inputs[1]), "ring_ctl.top.done_o");
+        // Its copy, next to it
+        let copy = cell("path_rings.replica0.top.l0");
+        assert_eq!(copy.lut_init, Some(0xAAAA));
+        assert_eq!(name(copy.inputs[0]), "path_rings.replica0.top.a");
+        assert_eq!(
+            copy.parameters
+                .get(crate::gate_netlist::PLACE_NEAR_PARAM)
+                .map(String::as_str),
+            Some("top.l0")
+        );
+        // The controller, clocked by the product's net, with its tables: one
+        // driving its own input, one the tap nets
+        let seen = cell("ring_ctl.top.aig.n1");
+        assert_eq!(name(seen.inputs[1]), "top.clk");
+        let ex = cell("ring_ctl.table.ex");
+        assert_eq!(name(ex.inputs[0]), "ring_ctl.top.done_o");
+        assert_eq!(name(ex.outputs[0]), "ring_ctl.top.ex_i");
+        assert_eq!(ex.lut_init, Some(0xAAAA));
+        assert_eq!(
+            name(cell("ring_ctl.top.aig.n2").inputs[0]),
+            "ring_ctl.top.ex_i"
+        );
+        let tap = cell("ring_ctl.table.tap1");
+        assert_eq!(name(tap.inputs[0]), "ring_ctl.top.level[0]_o");
+        assert_eq!(name(tap.inputs[1]), "ring_ctl.top.done_o");
+        assert_eq!(tap.lut_init, Some(0x6666));
+        assert_eq!(name(tap.outputs[0]), "top.d_tap1");
+        // ... and through it both delays' taps, their tie cells gone
+        assert_eq!(name(cell("top.d_stage").inputs[1]), "top.d_tap1");
+        assert_eq!(name(cell("top.e_stage").inputs[1]), "top.d_tap1");
+        assert!(!n.cells.iter().any(|c| c.path.ends_with("_tap1_tie")));
+        let e_tap = n
+            .nets
+            .iter()
+            .position(|x| x.name == "top.e_tap1")
+            .expect("kept");
+        assert_eq!(name(n.resolve_alias(GateNetId(e_tap as u32))), "top.d_tap1");
+        // No pads left of the controller
+        assert!(!n.cells.iter().any(|c| c.cell_type == "PAD"));
+    }
+
     #[test]
     fn a_path_is_closed_into_a_ring_with_the_controller() {
         let lut = |path: &str, inputs: Vec<GateNetId>, out: GateNetId, init: u64| {
