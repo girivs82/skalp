@@ -2389,20 +2389,31 @@ fn settle_batch(new: &[Vec<WireId>], old: &[HashSet<WireId>]) -> Vec<bool> {
         .collect()
 }
 
-/// Whether the best of the last `window` values of `history` is less than
-/// `fraction` below the best before them
 /// Most shared wires for which a stall rips up the routes around them
 /// rather than stopping, for a routing of `nets` nets
 fn tail_max_overuse(nets: usize) -> usize {
     TAIL_MAX_OVERUSE.max(nets / TAIL_NETS_PER_WIRE)
 }
 
+/// Whether the best of the last `window` values of `history` is less than
+/// `fraction` below the best before them, counted from the history's peak.
+/// The values before the peak are left out: a routing that starts from
+/// earlier routes ([`PathFinder::with_initial_routes`]) first shares few
+/// wires (only the new nets route, against routes that stay put), then
+/// climbs as they push the kept ones aside, then falls. Its first low is no
+/// best to beat: measured against it, such a routing falling 25% an
+/// iteration was stopped as stalled.
 fn stalled(history: &[f64], window: usize, fraction: f64) -> bool {
     if history.len() <= window {
         return false;
     }
     let (before, recent) = history.split_at(history.len() - window);
-    let best_before = before.iter().copied().fold(f64::INFINITY, f64::min);
+    // The last peak before the window: ties go to the later one
+    let peak = before
+        .iter()
+        .enumerate()
+        .fold(0, |p, (i, &v)| if v >= before[p] { i } else { p });
+    let best_before = before[peak..].iter().copied().fold(f64::INFINITY, f64::min);
     let best_recent = recent.iter().copied().fold(f64::INFINITY, f64::min);
     best_before > 0.0 && (best_before - best_recent) / best_before < fraction
 }
@@ -2541,6 +2552,21 @@ mod tests {
         let quick = (STALL_MIN_ITERATIONS..=fresh.len())
             .find(|&n| stalled(&fresh[..n], QUICK_STALL_WINDOW, QUICK_STALL_GAIN));
         assert_eq!(quick, Some(16));
+        // A routing around kept routes on the same design after 268 cells
+        // were added: few wires shared at first, a climb, then a fall of
+        // about 25% an iteration. It was stopped at iteration 9 against its
+        // first low (997); it is still converging
+        let around = [
+            997.0, 1289.0, 1770.0, 3766.0, 4152.0, 3802.0, 3350.0, 2480.0, 1871.0, 1361.0,
+        ];
+        assert!(!stalled(&around, QUICK_STALL_WINDOW, QUICK_STALL_GAIN));
+        assert!(!stalled(&around, STALL_WINDOW, STALL_GAIN));
+        // and once it flattens it stops as before
+        let flattened = [
+            997.0, 1289.0, 1770.0, 3766.0, 4152.0, 3802.0, 3350.0, 2480.0, 1871.0, 1361.0, 1300.0,
+            1290.0, 1295.0,
+        ];
+        assert!(stalled(&flattened, QUICK_STALL_WINDOW, QUICK_STALL_GAIN));
         assert!(!(STALL_MIN_ITERATIONS..=fresh.len()).any(|n| stalled(
             &fresh[..n],
             STALL_WINDOW,
