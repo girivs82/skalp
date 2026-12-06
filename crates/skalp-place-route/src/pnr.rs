@@ -1289,10 +1289,7 @@ pub fn place_and_route_nexus_real_from(
     // Delays for retiming the `#[pipeline]` and `#[retime]` regions: the
     // cells' own from the timing database, and before placement a
     // connection between cells a couple of tiles apart for every connection
-    let retime_model = crate::device::nexus::timing::NexusTiming {
-        device: &device,
-        db: &timing_db,
-    };
+    let retime_model = crate::device::nexus::timing::NexusTiming::new(&device, &timing_db);
     let retime_delays = (!netlist.retime_regions.is_empty()).then(|| {
         let (clk_to_q, setup) = timing_db.register_ps();
         let connection_ps = crate::timing::RouteDelayTable::measure(&device)
@@ -1430,19 +1427,6 @@ pub fn place_and_route_nexus_real_from(
     }
     log::info!("placement took {:.1} s", t_place.elapsed().as_secs_f64());
     Placer::<NexusDevice>::log_placement_stats(&placement, netlist);
-    if let Some(path) = &config.save_placement {
-        let mut cells: Vec<(&str, crate::placer::PlacementLoc)> = placement
-            .placements
-            .iter()
-            .filter_map(|(&id, &loc)| Some((netlist.get_cell(id)?.path.as_str(), loc)))
-            .collect();
-        cells.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        let text = serde_json::to_string(&cells)
-            .map_err(|e| PlaceRouteError::PlacementFailed(format!("placement: {e}")))?;
-        std::fs::write(path, text).map_err(|e| {
-            PlaceRouteError::PlacementFailed(format!("Cannot write {}: {e}", path.display()))
-        })?;
-    }
 
     stages.mark("placement");
     // Each clock is timed at the frequency its source runs at: a board
@@ -1556,6 +1540,24 @@ pub fn place_and_route_nexus_real_from(
         }
         None => (netlist, placement),
     };
+    // The placement a later run starts from holds the cells added since
+    // placing (copies of drivers and constants, registers retiming made):
+    // a run that starts from this one's routed netlist has them, and one
+    // that starts from the netlist as it was puts each constant's copies
+    // back where they are
+    if let Some(path) = &config.save_placement {
+        let mut cells: Vec<(&str, crate::placer::PlacementLoc)> = placement
+            .placements
+            .iter()
+            .filter_map(|(&id, &loc)| Some((netlist.get_cell(id)?.path.as_str(), loc)))
+            .collect();
+        cells.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let text = serde_json::to_string(&cells)
+            .map_err(|e| PlaceRouteError::PlacementFailed(format!("placement: {e}")))?;
+        std::fs::write(path, text).map_err(|e| {
+            PlaceRouteError::PlacementFailed(format!("Cannot write {}: {e}", path.display()))
+        })?;
+    }
 
     stages.mark("retiming and replication");
     let (mut routable, tied) = prepare::prepare_for_routing(netlist, &device);
@@ -1567,10 +1569,7 @@ pub fn place_and_route_nexus_real_from(
     }
     // Clocks made in the fabric enter the clock network where the timing
     // data times every switch, when such an entry exists
-    let clock_timing = crate::device::nexus::timing::NexusTiming {
-        device: &device,
-        db: &timing_db,
-    };
+    let clock_timing = crate::device::nexus::timing::NexusTiming::new(&device, &timing_db);
     let is_untimed = |pip| {
         use crate::timing::sta::TimingModel;
         clock_timing.untimed_pip(pip).is_some()
@@ -1875,10 +1874,8 @@ pub fn place_and_route_nexus_real_from(
         routing: &routing,
         tied: &tied,
     };
-    let timing_model = crate::device::nexus::timing::NexusTiming {
-        device: &device,
-        db: &timing_db,
-    };
+    let timing_model =
+        crate::device::nexus::timing::NexusTiming::for_routing(&device, &timing_db, &routing);
     let mut timing = crate::timing::sta::analyze(&device, &timing_model, &design, &clock_targets);
     stages.mark("setup timing");
     // Hold, with the fastest delays: the fast corner's tables
@@ -1887,10 +1884,8 @@ pub fn place_and_route_nexus_real_from(
         variant,
         crate::device::nexus::timing::Corner::Fast,
     )?;
-    let fast_model = crate::device::nexus::timing::NexusTiming {
-        device: &device,
-        db: &fast_db,
-    };
+    let fast_model =
+        crate::device::nexus::timing::NexusTiming::for_routing(&device, &fast_db, &routing);
     let hold = crate::timing::sta::analyze_hold(&device, &fast_model, &design, &clock_targets);
     // The other end of the range: what the design would reach on the
     // fastest silicon, for comparing against a part on the bench
