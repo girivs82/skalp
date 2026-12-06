@@ -528,6 +528,11 @@ enum Commands {
         /// output `done` rises (the taps are set)
         #[arg(long, value_name = "NET")]
         hold_net: Option<String>,
+        /// With `--replicas`: a product net whose loads read it ANDed with a
+        /// controller output (repeatable), such as a controller's own serial
+        /// line sharing the product's idle-high one
+        #[arg(long, value_name = "OUTPUT=NET")]
+        gate_net: Vec<String>,
     },
 
     /// Read a logic analyzer capture from a board running a `synth --debug` build
@@ -1226,6 +1231,7 @@ fn main() -> Result<()> {
             clock_net,
             tables,
             hold_net,
+            gate_net,
         } => {
             let hookup = if replicas {
                 let clock =
@@ -1235,10 +1241,20 @@ fn main() -> Result<()> {
                         .with_context(|| format!("reading {}", path.display()))?,
                     None => Vec::new(),
                 };
+                let mut gates: Vec<(String, String)> = hold_net
+                    .into_iter()
+                    .map(|n| ("done".to_string(), n))
+                    .collect();
+                for g in &gate_net {
+                    let (output, net) = g
+                        .split_once('=')
+                        .ok_or_else(|| anyhow::anyhow!("--gate-net takes OUTPUT=NET, not {g}"))?;
+                    gates.push((output.to_string(), net.to_string()));
+                }
                 Some(skalp_lir::path_rings::ReplicaHookup {
                     clock: ("clk".into(), clock),
                     tables,
-                    hold: hold_net.map(|n| ("done".to_string(), n)),
+                    gates,
                 })
             } else {
                 None

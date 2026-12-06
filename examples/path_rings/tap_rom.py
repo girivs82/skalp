@@ -4,7 +4,7 @@ matched-delay taps (`skalp pnr --delay-taps N`), around two builds. See README.m
 taps at power-up").
 
   python3 tap_rom.py select --paths paths.json --netlist BUILD/design_routed.json --out sel \
-      [--avoid MULT18X18] [--chains 4] [--chain-stages 24] [--dwell 13] [--low 0.8] [--step 1.03]
+      [--avoid MULT18X18] [--chains 4] [--chain-stages 24] [--dwell 13] [--low 0.8] [--step 1.03] [--report CLOCKS]
 
 picks the rings: each async block's slowest path from `skalp async-paths --json paths.json`
 (leaving out paths through cells of the --avoid types, which replica rings cannot copy), and
@@ -161,7 +161,7 @@ def select(a):
     (out / "paths.json").write_text(json.dumps(chosen, indent=1))
     (out / "groups.json").write_text(json.dumps(groups, indent=1))
     (out / "selector.json").write_text(json.dumps({
-        "dwell": a.dwell, "low": a.low, "step": a.step,
+        "dwell": a.dwell, "low": a.low, "step": a.step, "report": a.report,
         "rings": ["chain" if p["times"] == "chain" else "path" for p in chosen]}, indent=1))
     print(f"{len(chosen) - len(used)} path rings ({', '.join(sorted(best))}), "
           f"{len(used)} chain samples ({', '.join(sorted(used))}); "
@@ -314,6 +314,8 @@ def main():
     s.add_argument("--dwell", type=int, default=13)
     s.add_argument("--low", type=float, default=0.8)
     s.add_argument("--step", type=float, default=1.03)
+    s.add_argument("--report", type=int, default=0, metavar="CLOCKS",
+                   help="the selector sends a report line, CLOCKS a bit (gen_tap_selector.py)")
     s = sub.add_parser("periods")
     s.add_argument("--skalp", default="skalp")
     s.add_argument("--build", required=True)

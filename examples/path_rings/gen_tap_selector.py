@@ -12,7 +12,9 @@ selector.json:
 
   {"dwell": 13,                                  log2 clocks per ring turn
    "rings": ["path" | "chain", ...],             each ring's kind, in ring (enable bit) order
-   "low": 0.8, "step": 1.03}                     the ratio levels (below)
+   "low": 0.8, "step": 1.03,                     the ratio levels (below)
+   "report": 75,                                 optional: clocks a bit of a report line
+   "por": 12}                                    optional: log2 clocks waited at power-up
 
 Nothing in the selector depends on the design's timing: the numbers that do are look-up tables
 that `path-rings --tables` adds beside it, so a second build changes only their truth tables
@@ -30,13 +32,18 @@ the chain rings' (how much faster the matched delays' own stages are, at best), 
 R. Its output `level` is then the number of the boundaries low * step^k (k = 0 .. 14) below R,
 and `done` rises. A ring that does not run, or an R outside 1/4 .. 4, gives level 15, at which
 every table leaves its tap clear (the safe length); `level` is 15 until the selector is done.
+
+With "report", the selector first sends one line on `report_tx` (8N1, idle high, that many clocks
+a bit) before `done` rises: `TS LV=l R=rrrrrrrr SP=pppppppp SC=cccccccc C=c0 c1 ...` (hex: the
+level, R and the two ratios in 16.16, then each ring's count), so a board shows what the selector
+measured. `path-rings --gate-net report_tx=<serial line>` ANDs it into an idle-high line of the
+design's own; "por" can make the wait at power-up outlast a line the design sends then.
 """
 import argparse
 import json
 from pathlib import Path
 
 SETTLE = 256
-POR = 4096
 LEVELS = 15
 
 
@@ -53,6 +60,10 @@ def main():
     cfg = json.loads(Path(a.config).read_text())
     rings = [r if isinstance(r, str) else r["kind"] for r in cfg["rings"]]
     d = int(cfg.get("dwell", 13))
+    report = int(cfg.get("report", 0))
+    pb = int(cfg.get("por", 12))
+    if not 4 <= pb <= 24:
+        raise SystemExit("por: 4 to 24 (log2 clocks)")
     bounds = boundaries(float(cfg.get("low", 0.8)), float(cfg.get("step", 1.03)))
     n = len(rings)
     if not 1 <= n <= 16:
@@ -74,11 +85,17 @@ def main():
     w(f"    out ring_en: bit[{n}]")
     w("    out level: bit[4]")
     w("    out done: bit")
+    if report:
+        w("    out report_tx: bit")
     w("}\n")
+    if report:
+        w("fn hexc(n: bit[4]) -> bit[8] {")
+        w("    return if n < 10 { {4'h3, n} } else { 8'h37 + {4'h0, n} }")
+        w("}\n")
     w("impl TapSelector {")
     w("    // 0 power-up wait, 1 a ring's turn, 2 its ratio, 3 and 4 the die's ratio, 5 its level, 6 done")
     w("    signal st: bit[3] = 0")
-    w("    signal por: bit[12] = 0")
+    w(f"    signal por: bit[{pb}] = 0")
     w("    signal sl: bit[4] = 0")
     w(f"    signal dw: bit[{d}] = 0")
     w("    signal cnt: bit[16] = 0")
@@ -112,6 +129,58 @@ def main():
         w(f"        {k} => 32'h{b:08x},")
     w("        _ => 32'hFFFFFFFF\n    }")
     w("    ring_en = en\n    sel = sl\n    level = lv\n    done = dn")
+    msg = []
+    if report:
+        for k in range(n):
+            w(f"    signal c{k}: bit[16] = 0")
+
+        def text(t):
+            msg.extend(("lit", ord(ch)) for ch in t)
+
+        def hexf(sig, nibbles):
+            msg.extend(("hex", f"{sig}[{4 * i + 3}:{4 * i}]") for i in range(nibbles - 1, -1, -1))
+        text("TS LV=")
+        hexf("lv", 1)
+        text(" R=")
+        hexf("rr", 8)
+        text(" SP=")
+        hexf("sp", 8)
+        text(" SC=")
+        hexf("sc", 8)
+        text(" C=")
+        for k in range(n):
+            hexf(f"c{k}", 4)
+            if k < n - 1:
+                text(" ")
+        text("\r\n")
+        if len(msg) > 255:
+            raise SystemExit("the report line is too long")
+        w("    // the report line: the character, two register stages from its index")
+        w("    signal rci: bit[8] = 0\n    signal rbaud: bit[8] = 0\n    signal rbit: bit[4] = 0")
+        w("    signal rsh: bit[10] = 1023\n    signal rtx: bit = 1\n    signal rch: bit[8] = 32")
+        # The index picks a nibble or a literal; one hexc after a register
+        # (a hexc in each arm was a compare and an add per character, and a
+        # path too long for the clock)
+        w("    signal rnib: bit[4] = 0\n    signal rlit: bit[8] = 32\n    signal risl: bit = 1")
+        w("    report_tx = rtx")
+        w("    on(clk.rise) {")
+        w("        rnib = match rci {")
+        for i, (kind, v) in enumerate(msg):
+            if kind == "hex":
+                w(f"            {i} => {v},")
+        w("            _ => 4'h0\n        }")
+        w("        rlit = match rci {")
+        for i, (kind, v) in enumerate(msg):
+            if kind == "lit":
+                w(f"            {i} => 8'h{v:02X},")
+        w("            _ => 8'h20\n        }")
+        w("        risl = match rci {")
+        for i, (kind, v) in enumerate(msg):
+            if kind == "lit":
+                w(f"            {i} => 1,")
+        w("            _ => 0\n        }")
+        w("        rch = if risl == 1 { rlit } else { hexc(rnib) }")
+        w("    }")
     w("    on(clk.rise) {")
     w("        os1 = pre[3]\n        os2 = os1\n        os3 = os2")
     w("        if dvi != 0 {")
@@ -120,8 +189,8 @@ def main():
     w("            dvn = {dvn[46:0], 1'b0}\n            dvi = dvi - 6'h1")
     w("        }")
     w("        if st == 0 {")
-    w("            por = por + 12'h1")
-    w("            if por == 12'hFFF {\n                st = 1\n            }")
+    w(f"            por = por + {pb}'h1")
+    w(f"            if por == {pb}'h{(1 << pb) - 1:x} {{\n                st = 1\n            }}")
     w("        }")
     w("        if st == 1 {")
     w(f"            dw = dw + {d}'h1")
@@ -139,6 +208,9 @@ def main():
     w("            }")
     w("        }")
     w("        if st == 2 && dvi == 0 {")
+    if report:
+        for k in range(n):
+            w(f"            if sl == {k} {{\n                c{k} = cnt\n            }}")
     w("            if ex != 0 && cnt != 0 {")
     w("                if chain == 1 {\n                    if dvq[31:0] < sc {\n                        sc = dvq[31:0]\n                    }")
     w("                } else {\n                    if dvq[31:0] > sp {\n                        sp = dvq[31:0]\n                    }\n                }")
@@ -170,14 +242,36 @@ def main():
     w("                ix = ix + 4'h1")
     w("            }")
     w("        }")
-    w("        if st == 6 {\n            dn = 1\n        }")
+    if report:
+        if report > 256:
+            raise SystemExit("report: at most 256 clocks a bit")
+        w("        // the report line, then done")
+        w("        if st == 6 {")
+        w("            if rbaud == 0 {")
+        w("                if rbit == 0 {")
+        w("                    rsh = {1'b1, rch, 1'b0}\n                    rtx = 0\n                    rbit = 1")
+        w("                } else {")
+        w("                    if rbit == 10 {")
+        w("                        rbit = 0\n                        rtx = 1")
+        w(f"                        if rci == {len(msg) - 1} {{\n                            st = 7\n                        }}")
+        w("                        rci = rci + 8'h1")
+        w("                    } else {")
+        w("                        rtx = rsh[rbit]\n                        rbit = rbit + 4'h1")
+        w("                    }")
+        w("                }")
+        w("            }")
+        w(f"            rbaud = if rbaud == {report - 1} {{ 8'h0 }} else {{ rbaud + 8'h1 }}")
+        w("        }")
+        w("        if st == 7 {\n            dn = 1\n        }")
+    else:
+        w("        if st == 6 {\n            dn = 1\n        }")
     w("    }")
     w("}")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "tap_selector.sk").write_text("\n".join(L) + "\n")
     print(f"wrote {out / 'tap_selector.sk'}: {n} rings, "
-          f"{(POR + n * ((1 << d) + 52) + LEVELS + 60)} clocks to done")
+          f"{((1 << pb) + n * ((1 << d) + 52) + LEVELS + 60 + len(msg) * 10 * report)} clocks to done")
 
 
 if __name__ == "__main__":

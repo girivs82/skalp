@@ -318,10 +318,13 @@ pub struct ReplicaHookup {
     pub clock: (String, String),
     /// Look-up tables added beside the controller, reading its outputs
     pub tables: Vec<RingTable>,
-    /// The controller's output that rises once the taps are set, and the
-    /// product net held low until then (every load of it reads it ANDed with
-    /// that output)
-    pub hold: Option<(String, String)>,
+    /// Product nets gated by controller outputs: each (output, net) has
+    /// every load of the net read it ANDed with the output. The output that
+    /// rises once the taps are set holds a net that starts the design low
+    /// until then; an idle-high serial line of the controller's own can
+    /// share the product's (its report goes out while the product's line
+    /// is idle).
+    pub gates: Vec<(String, String)>,
 }
 
 /// A look-up table of a replica build, reading controller outputs.
@@ -461,10 +464,11 @@ pub fn build_replica_rings(
             }
         }
     }
-    let done = match &hookup.hold {
-        Some((output, _)) => Some(port(output)?),
-        None => None,
-    };
+    let gates = hookup
+        .gates
+        .iter()
+        .map(|(output, net)| Ok((port(output)?, product_net(net)?)))
+        .collect::<Result<Vec<_>, String>>()?;
 
     let mut out = product.clone();
     out.cells.retain(|c| !untied.contains(&c.id));
@@ -539,10 +543,10 @@ pub fn build_replica_rings(
         cell.lut_init = Some(table_init(table.init, table.inputs.len()));
         out.add_cell(cell);
     }
-    // Hold the product's net until the taps are set
-    if let (Some(done), Some((_, held))) = (done, &hookup.hold) {
-        let held = product_net(held)?;
-        let done = map[done.0 as usize];
+    // Gate the product's nets: its loads read each one ANDed with the
+    // controller's output
+    for (k, (output, held)) in gates.into_iter().enumerate() {
+        let output = map[output.0 as usize];
         let gated = out.add_net(GateNet::new(
             GateNetId(0),
             format!(
@@ -557,20 +561,23 @@ pub fn build_replica_rings(
                 }
             }
         }
-        for net in [&mut out.outputs] {
-            for id in net.iter_mut() {
-                if *id == held {
-                    *id = gated;
-                }
+        for id in out.outputs.iter_mut() {
+            if *id == held {
+                *id = gated;
             }
         }
+        let name = if k == 0 {
+            format!("{CONTROLLER_PREFIX}held_and")
+        } else {
+            format!("{CONTROLLER_PREFIX}held_and{k}")
+        };
         let mut and = Cell::new_comb(
             CellId(0),
-            lut_type,
-            lut_library,
+            lut_type.clone(),
+            lut_library.clone(),
             0.0,
-            format!("{CONTROLLER_PREFIX}held_and"),
-            vec![held, done],
+            name,
+            vec![held, output],
             vec![gated],
         );
         and.function = Some(CellFunction::Lut4);
@@ -1292,7 +1299,7 @@ mod tests {
                         drives: TableDrive::Product(vec!["top.d_tap1".into(), "top.e_tap1".into()]),
                     },
                 ],
-                hold: Some(("done".into(), "top.x".into())),
+                gates: vec![("done".into(), "top.x".into())],
             },
         )
         .expect("built");

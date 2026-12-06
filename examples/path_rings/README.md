@@ -183,7 +183,7 @@ first, and the rings it measures are the ones the numbers came from.
        --bundle-timing calibrated --from-placement PASS1/placement.json --route-hints PASS1/design_routes.json
    ```
 
-At power-up the selector waits 4096 clocks, runs each ring for 2^dwell clocks
+At power-up the selector waits 2^por clocks (4096 by default), runs each ring for 2^dwell clocks
 in turn and computes its period against the model. R is the largest path
 ratio over the smallest chain ratio: how much slower than the model the paths
 are, relative to the delays. The selector's output `level` counts the
