@@ -328,7 +328,12 @@ pub(super) fn prove_resub(
     lits: &[AigLit],
     conflict_limit: u64,
 ) -> bool {
-    // Size the solver for the cones in the proof, not the whole design.
+    // Size the solver for the cones in the proof, not the whole design: up
+    // to the latches, whose outputs are free variables of the proof
+    // ([`CnfGenerator::add_cone`]). (Counting on through each latch's data
+    // took in most of a module's state logic, and the solver then held, and
+    // decided, tens of thousands of variables no clause mentions: 2.5 ms a
+    // proof, 90% of the resubstitution passes' time.)
     let mut cone = HashSet::new();
     let mut pending: Vec<AigNodeId> = lits.iter().map(|lit| lit.node).collect();
     pending.push(target);
@@ -341,7 +346,7 @@ pub(super) fn prove_resub(
                 pending.push(left.node);
                 pending.push(right.node);
             }
-            Some(AigNode::Latch { data, .. }) | Some(AigNode::Barrier { data, .. }) => {
+            Some(AigNode::Barrier { data, .. }) => {
                 pending.push(data.node);
             }
             _ => {}
