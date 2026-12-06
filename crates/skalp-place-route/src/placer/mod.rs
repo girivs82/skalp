@@ -173,6 +173,13 @@ pub struct PlacerConfig {
     pub parallel: bool,
     /// Batch size for parallel move evaluation
     pub parallel_batch_size: usize,
+    /// Simulated annealing: cool fast once few accepted moves still
+    /// change the cost. Moves between places that cost the same are always
+    /// accepted, and otherwise hold the cooling at `cooling_rate` for
+    /// hundreds of steps more. On a large design annealing then ends in
+    /// half the steps, at a placement cost a few percent higher: worth it
+    /// only where that cost still routes as easily.
+    pub quick_annealing: bool,
     /// Share (0..=1) of each tile's BELs of a type placement may fill.
     /// `None`: [`DEFAULT_TILE_FILL`], or more if the design needs it to fit
     /// ([`Placer::fill_limit`]).
@@ -213,6 +220,7 @@ impl Default for PlacerConfig {
             io_constraints: IoConstraints::new(),
             parallel: false, // Default to serial for determinism
             parallel_batch_size: 64,
+            quick_annealing: false,
             max_tile_fill: None,
             retime_after_placement: true,
             retime_target_mhz: None,
@@ -461,6 +469,7 @@ impl<D: Device + Clone> Placer<D> {
                 .with_parallel(self.config.parallel)
                 .with_refinement(true)
                 .with_batch_size(self.config.parallel_batch_size)
+                .with_quick_cooling(self.config.quick_annealing)
                 .with_seed(self.config.seed)
                 .with_fill_limit(fill_limit)
                 .with_delay_model(self.delay_model())
@@ -652,6 +661,7 @@ impl<D: Device + Clone> Placer<D> {
                 )
                 .with_parallel(self.config.parallel)
                 .with_batch_size(self.config.parallel_batch_size)
+                .with_quick_cooling(self.config.quick_annealing)
                 .with_seed(self.config.seed)
                 .with_fill_limit(fill_limit);
                 annealer.optimize(initial, netlist)?
@@ -679,6 +689,7 @@ impl<D: Device + Clone> Placer<D> {
                 .with_parallel(self.config.parallel)
                 .with_refinement(true)
                 .with_batch_size(self.config.parallel_batch_size)
+                .with_quick_cooling(self.config.quick_annealing)
                 .with_seed(self.config.seed)
                 .with_fill_limit(fill_limit)
                 .with_fixed_cells(regions.keys().copied().collect());
@@ -696,6 +707,7 @@ impl<D: Device + Clone> Placer<D> {
                 )
                 .with_parallel(self.config.parallel)
                 .with_batch_size(self.config.parallel_batch_size)
+                .with_quick_cooling(self.config.quick_annealing)
                 .with_seed(self.config.seed)
                 .with_fill_limit(fill_limit);
                 annealer.optimize(initial, netlist)?
@@ -725,6 +737,7 @@ impl<D: Device + Clone> Placer<D> {
                 .with_parallel(self.config.parallel)
                 .with_refinement(true)
                 .with_batch_size(self.config.parallel_batch_size)
+                .with_quick_cooling(self.config.quick_annealing)
                 .with_seed(self.config.seed)
                 .with_fill_limit(fill_limit)
                 .with_delay_model(self.delay_model())
