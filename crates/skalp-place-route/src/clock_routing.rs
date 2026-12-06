@@ -124,37 +124,36 @@ fn reaching<D: Device + ?Sized>(
     seen
 }
 
-/// The PIPs of a shortest path from one of the wires `from` to `sink`, off
-/// the wires of `tree` (they have a driver already) and of other nets.
-fn branch_from<D: Device + ?Sized>(
+/// For every wire a breadth-first search from the wires `from` reaches
+/// before it has reached all of `sinks`, the PIP that first reached it: the
+/// PIPs back from a sink are a shortest path to it from `from`, and the
+/// paths to all the sinks form a tree. The search stays off the wires of
+/// `tree` (they have a driver already) and of other nets.
+///
+/// One search serves every sink. (A search per sink, each from the paths
+/// found so far, walked the same fabric once per sink: a clock with a few
+/// hundred other inputs took up to 25 s of the 94 s that the 14 clocks of a
+/// 74,000-cell design took.) A sink the search did not reach is not in the
+/// map.
+fn branches_from<D: Device + ?Sized>(
     device: &D,
     from: &[WireId],
     tree: &HashSet<WireId>,
-    sink: WireId,
+    sinks: &[WireId],
     other_nets: &HashMap<WireId, GateNetId>,
-) -> Option<Vec<PipId>> {
-    if from.contains(&sink) {
-        return Some(Vec::new());
-    }
+) -> HashMap<WireId, PipId> {
     let mut came_from: HashMap<WireId, PipId> = HashMap::new();
     let mut seen: HashSet<WireId> = tree.clone();
     seen.extend(from.iter().copied());
+    let mut wanted: HashSet<WireId> = sinks
+        .iter()
+        .copied()
+        .filter(|sink| !seen.contains(sink))
+        .collect();
     let mut queue: VecDeque<WireId> = from.iter().copied().collect();
-    let starts: HashSet<WireId> = from.iter().copied().collect();
     while let Some(wire) = queue.pop_front() {
-        if wire == sink {
-            let mut path = Vec::new();
-            let mut cursor = wire;
-            while !starts.contains(&cursor) {
-                let &pip = came_from.get(&cursor)?;
-                path.push(pip);
-                cursor = device.pip(pip)?.src_wire;
-            }
-            path.reverse();
-            return Some(path);
-        }
-        if seen.len() > MAX_ENTRY_SEARCH {
-            return None;
+        if wanted.is_empty() || seen.len() > MAX_ENTRY_SEARCH {
+            break;
         }
         for &pip_id in device.wire_src_pips(wire) {
             let Some(pip) = device.pip(pip_id) else {
@@ -164,10 +163,11 @@ fn branch_from<D: Device + ?Sized>(
                 continue;
             }
             came_from.insert(pip.dst_wire, pip_id);
+            wanted.remove(&pip.dst_wire);
             queue.push_back(pip.dst_wire);
         }
     }
-    None
+    came_from
 }
 
 /// Most wires searched for an entry point.
@@ -660,15 +660,22 @@ fn route_clock_nets_ordered<D: Device + ?Sized>(
         if !stem.is_empty() {
             let mut from: Vec<WireId> = vec![source];
             from.extend(stem.iter().copied());
-            for &(cell, pin) in net.fanout.iter().filter(|(_, pin)| !is_clock_pin(*pin)) {
-                if routing.dedicated_inputs.contains(&(cell, pin)) {
-                    continue;
-                }
-                let Some(sink) = clock_pin_wire(device, placement, cell, CellPin::Input(pin))
-                else {
-                    continue;
-                };
-                let Some(path) = branch_from(device, &from, &tree, sink, &owners) else {
+            let others: Vec<(skalp_lir::gate_netlist::CellId, usize, WireId)> = net
+                .fanout
+                .iter()
+                .filter(|(_, pin)| !is_clock_pin(*pin))
+                .filter(|&&(cell, pin)| !routing.dedicated_inputs.contains(&(cell, pin)))
+                .filter_map(|&(cell, pin)| {
+                    clock_pin_wire(device, placement, cell, CellPin::Input(pin))
+                        .map(|sink| (cell, pin, sink))
+                })
+                .collect();
+            let other_sinks: Vec<WireId> = others.iter().map(|&(_, _, sink)| sink).collect();
+            let branches = branches_from(device, &from, &tree, &other_sinks, &owners);
+            for (cell, pin, sink) in others {
+                // (A sink on the stem itself, or on a branch to an earlier
+                // sink, has its path already.)
+                let Some(path) = path_to(device, sink, &tree, &branches) else {
                     return Err(PlaceRouteError::RoutingFailed(format!(
                         "Clock net '{}' enters the clock network through the fabric, and one of its other inputs cannot be reached from that path",
                         net.name
@@ -681,7 +688,6 @@ fn route_clock_nets_ordered<D: Device + ?Sized>(
                     route.pips.push(pip_id);
                     route.wires.push(pip.dst_wire);
                     tree.insert(pip.dst_wire);
-                    from.push(pip.dst_wire);
                 }
                 route.sinks.push(sink);
                 routing.dedicated_inputs.insert((cell, pin));
@@ -864,6 +870,70 @@ mod tests {
     /// A pad with no dedicated path of its own (an ordinary I/O pin, not a
     /// clock pin) enters the network after a few fabric hops, and the rest
     /// of the way is dedicated.
+    /// One search from a clock's fabric path finds the way to each of its
+    /// other inputs: every path starts on the path, the paths share wires
+    /// only where they share a driver, and a wire of another net or of the
+    /// clock's own tree is never crossed
+    #[test]
+    fn one_search_branches_to_every_other_input() {
+        let Some(db) = find_database() else {
+            eprintln!("PRJOXIDE_DB not found — skipping");
+            return;
+        };
+        let device = NexusDevice::from_prjoxide_bbox(NexusVariant::Lfcpnx100, &db, (0, 0, 80, 60))
+            .expect("build device");
+        let wire = |x, y, name: &str| {
+            device
+                .wire_by_name(&node_name(&resolve_wire(x, y, name).unwrap()))
+                .unwrap()
+        };
+        let source = wire(40, 20, "JF0");
+        let sinks = [
+            wire(41, 21, "JA1"),
+            wire(44, 18, "JB3"),
+            wire(36, 24, "JC5"),
+            // Twice on the net, as two pins on one wire are
+            wire(41, 21, "JA1"),
+        ];
+        let tree = HashSet::from_iter([source]);
+        let free: HashMap<WireId, GateNetId> = HashMap::new();
+        let branches = branches_from(&device, &[source], &tree, &sinks, &free);
+
+        let mut grown = tree.clone();
+        let mut driver: HashMap<WireId, PipId> = HashMap::new();
+        for sink in sinks {
+            let path = path_to(&device, sink, &grown, &branches).expect("a path to the input");
+            let mut at = None;
+            for &pip_id in &path {
+                let pip = device.pip(pip_id).unwrap();
+                assert!(at.is_none_or(|w| w == pip.src_wire), "the path is broken");
+                assert!(
+                    grown.contains(&pip.src_wire) || at.is_some(),
+                    "the path starts off the tree"
+                );
+                assert!(
+                    *driver.entry(pip.dst_wire).or_insert(pip_id) == pip_id,
+                    "a wire with two drivers"
+                );
+                at = Some(pip.dst_wire);
+            }
+            assert!(path.is_empty() || at == Some(sink));
+            grown.extend(path.iter().map(|&p| device.pip(p).unwrap().dst_wire));
+        }
+
+        // Around a wire another net holds: the first wire of the first path
+        let first = path_to(&device, sinks[1], &tree, &branches).unwrap();
+        let held = device.pip(first[0]).unwrap().dst_wire;
+        let taken: HashMap<WireId, GateNetId> = HashMap::from_iter([(held, GateNetId(1))]);
+        let around = branches_from(&device, &[source], &tree, &sinks, &taken);
+        for sink in sinks {
+            let path = path_to(&device, sink, &tree, &around).expect("a path around");
+            assert!(path
+                .iter()
+                .all(|&p| device.pip(p).unwrap().dst_wire != held));
+        }
+    }
+
     #[test]
     fn a_pad_without_a_dedicated_path_enters_the_clock_network() {
         let Some(db) = find_database() else {
