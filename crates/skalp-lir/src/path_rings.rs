@@ -652,11 +652,13 @@ fn join_in_place_rings(
     lut: (&str, &str),
 ) -> Result<(), String> {
     use crate::ncl_bundle::{find_matched_delays, ring_matched_delay, DELAY_RING_SUFFIX};
+    // (a port net of a flattened block is often an alias of the net its
+    // driver drives)
     let net_named = |out: &GateNetlist, name: &str| {
         out.nets
             .iter()
             .position(|n| n.name == name)
-            .map(|i| GateNetId(i as u32))
+            .map(|i| out.resolve_alias(GateNetId(i as u32)))
             .ok_or_else(|| format!("the product has no net {name}"))
     };
     let lut_cell = |path: String, inputs: Vec<GateNetId>, output: GateNetId, init: u64| {
@@ -1385,8 +1387,13 @@ mod tests {
         let product = |delay_of: &str| {
             let mut p = GateNetlist::new("p".into(), "lib".into());
             let clk = net(&mut p, "top.clk");
-            let req = net(&mut p, "top.u.ncl_req");
-            let ack = net(&mut p, "top.u.ncl_ack");
+            // The block's ports are aliases of the nets their drivers drive
+            let req = net(&mut p, "top.u__ncl_req_q");
+            let ack = net(&mut p, "top.u__ncl_ack_raw");
+            for (alias, of) in [("top.u.ncl_req", req), ("top.u.ncl_ack", ack)] {
+                let a = net(&mut p, alias);
+                p.nets[a.0 as usize].alias_of = Some(of);
+            }
             let step = net(&mut p, "top.u.__ncl_step_req");
             let go = net(&mut p, "top.u.__ncl_go");
             let done = net(&mut p, "top.u.__ncl_done");
@@ -1475,7 +1482,7 @@ mod tests {
             [
                 "ring_ctl.top.ring_en[0]",
                 "ring_ctl.top.ring_on",
-                "top.u.ncl_ack"
+                "top.u__ncl_ack_raw"
             ]
         );
         let first = n.cells[md.chain[0].0 as usize].outputs[0];
@@ -1494,7 +1501,7 @@ mod tests {
             .unwrap()
             .0 as usize];
         let ins: Vec<&str> = park.inputs.iter().map(|&i| name(i)).collect();
-        assert_eq!(ins, ["top.u.ncl_req", "ring_ctl.top.ring_en[0]"]);
+        assert_eq!(ins, ["top.u__ncl_req_q", "ring_ctl.top.ring_en[0]"]);
         assert_eq!(park.lut_init, Some(0x2222));
         // The counting OR reads the first stage
         assert!(n

@@ -2226,6 +2226,17 @@ impl<'a> TimedSim<'a> {
         }
     }
 
+    /// Whether clocked cell `s` is a register whose enable its last edge
+    /// took low: that edge kept the register's state, whatever its data
+    fn surely_held(&self, s: usize) -> bool {
+        match self.seqs[s].kind {
+            SeqKind::Register(Register {
+                enable: Some(e), ..
+            }) => self.pin_cap[self.seqs[s].pin_start as usize + e as usize] == Logic::Zero,
+            _ => false,
+        }
+    }
+
     fn mark_node(&mut self, node: usize) {
         if !self.nodes[node].dirty {
             self.nodes[node].dirty = true;
@@ -2254,8 +2265,9 @@ impl<'a> TimedSim<'a> {
         let s = self.pin_seq[slot] as usize;
         let pin = slot - self.seqs[s].pin_start as usize;
         // A change inside the hold window: the last edge may have taken the
-        // new value instead
-        if !self.pin_is_clock[slot] {
+        // new value instead (unless it is the data of a register that edge
+        // surely held)
+        if !self.pin_is_clock[slot] && !(pin == 0 && self.surely_held(s)) {
             let last_edge = self.seqs[s].last_edge_ps;
             let window_end = last_edge + self.pin_hold_ps[slot];
             if now >= last_edge && now < window_end {
@@ -2422,8 +2434,19 @@ impl<'a> TimedSim<'a> {
             }
         }
         // Setup: a pin that changed within its setup time before the edge
-        // may be taken at its old or its new value
-        for slot in start..start + pins {
+        // may be taken at its old or its new value. A register's enable is
+        // taken first: a register it surely holds does not take its data,
+        // so a change of the data near the edge is no violation
+        let enable_slot = match self.seqs[s].kind {
+            SeqKind::Register(Register {
+                enable: Some(e), ..
+            }) => Some(start + e as usize),
+            _ => None,
+        };
+        let order = enable_slot
+            .into_iter()
+            .chain((start..start + pins).filter(|&slot| Some(slot) != enable_slot));
+        for slot in order {
             let current = self.pin_val[slot];
             if self.pin_is_clock[slot] {
                 self.pin_cap[slot] = current;
@@ -2431,9 +2454,10 @@ impl<'a> TimedSim<'a> {
             }
             let window_start = now - self.pin_setup_ps[slot];
             let changed = self.pin_changed_ps[slot];
+            let held = slot == start && self.surely_held(s);
             let taken = if unknown_edge {
                 Logic::X
-            } else if changed > window_start && changed <= now {
+            } else if changed > window_start && changed <= now && !held {
                 self.window_change(
                     s,
                     Violation {
@@ -3476,6 +3500,57 @@ mod tests {
                     assert!(got.is_empty(), "offset {offset}: {got:?}");
                     let expected = if offset < 0 { Logic::One } else { Logic::Zero };
                     assert_eq!(sim.value(q), expected, "offset {offset}");
+                }
+            }
+        }
+    }
+
+    /// A register whose enable is low keeps its state, so its data changing
+    /// near the edge is no violation; with the enable high it is
+    #[test]
+    fn a_held_register_ignores_its_data_near_the_edge() {
+        for enable in [Logic::Zero, Logic::One] {
+            for offset in [-30i64, 20] {
+                let mut nl = GateNetlist::new("t".into(), "test".into());
+                let clk = nl.add_clock("clk".into());
+                let d = nl.add_input("d".into());
+                let en = nl.add_input("en".into());
+                let q = nl.add_output("q".into());
+                let mut cell = Cell::new_seq(
+                    CellId(0),
+                    "DFFE".into(),
+                    "test".into(),
+                    0.0,
+                    "r".into(),
+                    vec![d, en],
+                    vec![q],
+                    clk,
+                    None,
+                );
+                cell.function = Some(CellFunction::DffE);
+                nl.add_cell(cell);
+                let delays = TestDelays {
+                    setup_ps: 80,
+                    hold_ps: 40,
+                    ..Default::default()
+                };
+                let mut sim = TimedSim::new(&nl, &delays).unwrap();
+                sim.set(d, Logic::Zero);
+                sim.set(en, enable);
+                sim.set(clk, Logic::Zero);
+                let mut steps = [(1_000, clk), (1_000 + offset, d)];
+                steps.sort_by_key(|(t, _)| *t);
+                for (t, net) in steps {
+                    sim.run_until(t).unwrap();
+                    sim.set(net, Logic::One);
+                }
+                sim.run_until(3_000).unwrap();
+                let n = sim.violations().len();
+                if enable == Logic::Zero {
+                    assert_eq!(n, 0, "offset {offset}");
+                    assert_ne!(sim.value(q), Logic::X, "offset {offset}");
+                } else {
+                    assert_eq!(n, 1, "offset {offset}");
                 }
             }
         }
