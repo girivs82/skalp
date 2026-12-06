@@ -22,7 +22,7 @@ pub use lut_permutation::{
 };
 pub use pathfinder::{PathFinder, SharedGraph};
 
-use crate::collections::{HashMap, HashMapExt};
+use crate::collections::{HashMap, HashMapExt, HashSet, HashSetExt};
 use crate::device::{Device, PipId, WireId};
 use crate::error::Result;
 use crate::placer::PlacementResult;
@@ -244,6 +244,8 @@ pub struct Router<D: Device> {
     device: D,
     /// Routes the general router starts from
     initial: HashMap<GateNetId, Route>,
+    /// The nets whose route to start from is not known to fit the others
+    unchecked: HashSet<GateNetId>,
     /// The general router's graph, built earlier
     graph: Option<pathfinder::SharedGraph>,
 }
@@ -255,6 +257,7 @@ impl<D: Device + Clone> Router<D> {
             config,
             device,
             initial: HashMap::new(),
+            unchecked: HashSet::new(),
             graph: None,
         }
     }
@@ -270,6 +273,13 @@ impl<D: Device + Clone> Router<D> {
     /// whose ends have not moved ([`PathFinder::with_initial_routes`])
     pub fn with_initial_routes(mut self, routes: HashMap<GateNetId, Route>) -> Self {
         self.initial = routes;
+        self
+    }
+
+    /// The nets among the routes to start from whose route is not known
+    /// to fit the others ([`PathFinder::with_unchecked_routes`])
+    pub fn with_unchecked_routes(mut self, nets: HashSet<GateNetId>) -> Self {
+        self.unchecked = nets;
         self
     }
 
@@ -356,6 +366,7 @@ impl<D: Device + Clone> Router<D> {
                     self.config.present_congestion_factor,
                 )
                 .with_initial_routes(std::mem::take(&mut self.initial))
+                .with_unchecked_routes(std::mem::take(&mut self.unchecked))
                 .with_graph_if(self.graph.clone());
                 pathfinder.route_nets(netlist, placement, &regular_net_ids)
             }
@@ -375,6 +386,7 @@ impl<D: Device + Clone> Router<D> {
                     self.config.timing_weight,
                 )
                 .with_initial_routes(std::mem::take(&mut self.initial))
+                .with_unchecked_routes(std::mem::take(&mut self.unchecked))
                 .with_graph_if(self.graph.clone());
                 pathfinder.route_nets(netlist, placement, &regular_net_ids)
             }

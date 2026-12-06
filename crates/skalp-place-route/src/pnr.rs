@@ -1656,9 +1656,50 @@ pub fn place_and_route_nexus_real_from(
                 .collect()
         })
         .unwrap_or_default();
+    let mut kept_routes = kept_routes;
+    // The nets whose route to start from may not fit the others: the
+    // router cuts each back to what does
+    let mut unchecked: crate::collections::HashSet<GateNetId> = Default::default();
+    // A net whose driver is where it was but whose loads changed (a load
+    // added or taken away, as when a delay chain grows) starts from its
+    // earlier route too, for the loads it still has
+    if let Some(previous) = previous.as_ref().filter(|_| !kept_routes_failed) {
+        let by_driver: crate::collections::HashMap<
+            &(String, usize, crate::placer::PlacementLoc),
+            &crate::router::Route,
+        > = previous
+            .routes
+            .iter()
+            .map(|((driver, _), route)| (driver, route))
+            .collect();
+        let mut changed = 0usize;
+        for net in &routable.nets {
+            if kept_routes.contains_key(&net.id) || net.fanout.is_empty() {
+                continue;
+            }
+            let Some((driver, _)) = net_ends(&routable, &placement, net) else {
+                continue;
+            };
+            let Some(route) = by_driver.get(&driver) else {
+                continue;
+            };
+            if route.wires.iter().any(|w| clock_routes.claimed.contains(w)) {
+                continue;
+            }
+            let mut route = (*route).clone();
+            route.net_id = net.id;
+            kept_routes.insert(net.id, route);
+            unchecked.insert(net.id);
+            changed += 1;
+        }
+        if changed > 0 {
+            log::info!(
+                "nexus pnr: {changed} nets whose loads changed start from their earlier routes"
+            );
+        }
+    }
     // Routes another build gives as hints, for the nets named as there that
     // kept no route of their own
-    let mut kept_routes = kept_routes;
     let mut failed_with = failed_with;
     if let Some(path) = config.route_hints.as_ref().filter(|_| !kept_routes_failed) {
         let text = std::fs::read_to_string(path).map_err(|e| {
@@ -1688,6 +1729,7 @@ pub fn place_and_route_nexus_real_from(
                         .all(|w| !clock_routes.claimed.contains(w));
                     if clear {
                         kept_routes.insert(net.id, route);
+                        unchecked.insert(net.id);
                         hinted += 1;
                     } else {
                         unusable += 1;
@@ -1723,6 +1765,7 @@ pub fn place_and_route_nexus_real_from(
     let excluded = Some(std::sync::Arc::new(excluded));
     let mut routing = Router::new(router_config.clone(), general_device.clone())
         .with_initial_routes(kept_routes)
+        .with_unchecked_routes(unchecked)
         .with_graph((graph.clone(), excluded.clone()))
         .route(&routable, &placement)?;
     if kept > 0 {
