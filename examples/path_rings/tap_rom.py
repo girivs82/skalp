@@ -18,7 +18,8 @@ and tap number, setting that tap of every delay of the block.
       [--margin 0.15] [--corner calibrated]]
 
 writes the look-up tables for `skalp path-rings --tables`: `ex[0..15]` from `sel[0..3]`, each
-ring's expected count, and for each tap group a table from `level[0..3]` that sets the group's
+ring's expected count, and for each tap group a table from its block's ring's level
+(`levels[4k..4k+3]`, or the die's `level[0..3]` for a block without a path ring) that sets the group's
 taps at the levels where they are safe. Without --periods (the first build) every expected count
 is 0 and no tap is ever set. With them, a ring's expected count is what it counts in a turn at
 its model period, and a group's tap is set at level q when the level's upper boundary is at most
@@ -217,6 +218,11 @@ def tables(a):
         sys.exit(f"the build's rings ({kinds}) are not the selector's ({cfg['rings']}): "
                  "path-rings left a path out; select again without it")
     bounds = [cfg["low"] * cfg["step"] ** k for k in range(15)]
+    # Each block's path ring (sel/paths.json is in ring order)
+    ring_of = {}
+    for i, (p, kind) in enumerate(zip(json.loads((sel / "paths.json").read_text()), cfg["rings"])):
+        if kind == "path":
+            ring_of.setdefault(p["block"], i)
     window = (1 << cfg["dwell"]) - SETTLE
     expected = [0] * 16
     th = [None] * len(groups)
@@ -265,7 +271,12 @@ def tables(a):
         t = th[gi]
         init = 0 if t is None else sum(1 << q for q in range(15) if bounds[q] <= t)
         name = g["block"].split(".")[-1] + f"_tap{g['tap']}"
-        out.append({"name": name, "inputs": [f"level[{i}]" for i in range(4)], "init": init,
+        # The block's own level where it has a path ring (the selector's
+        # `levels`), else the die's
+        ring = ring_of.get(g["block"])
+        inputs = ([f"levels[{4 * ring + i}]" for i in range(4)] if ring is not None
+                  else [f"level[{i}]" for i in range(4)])
+        out.append({"name": name, "inputs": inputs, "init": init,
                     "drives": {"product": g["nets"]}})
         if t is not None:
             first = next((q for q in range(15) if bounds[q] <= t), None)

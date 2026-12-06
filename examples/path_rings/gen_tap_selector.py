@@ -29,13 +29,18 @@ counts its oscillation divided by 16 from 256 clocks into its turn, and computes
 period on this part against the model, as ex / count (16.16). It keeps the largest of the path
 rings' (how much slower than the model the design's paths are, at worst) and the smallest of
 the chain rings' (how much faster the matched delays' own stages are, at best), and their ratio
-R. Its output `level` is then the number of the boundaries low * step^k (k = 0 .. 14) below R,
-and `done` rises. A ring that does not run, or an R outside 1/4 .. 4, gives level 15, at which
+R. Its output `level` is then the number of the boundaries low * step^k (k = 0 .. 14) below R.
+It then does the same for each path ring alone, its ratio over the smallest chain ratio, giving
+that ring's level on `levels` (4 bits a ring; a chain ring, or a ring left out, gets `level`),
+and `done` rises. A tap group's table reads its block's ring's level where it has one: a block
+whose ring alone reads slow on a part (a short ring, where the ring's own closing gate and wiring
+dominate) then keeps its own taps clear without holding back the others. A ring that does not run, or an R outside 1/4 .. 4, gives level 15, at which
 every table leaves its tap clear (the safe length); `level` is 15 until the selector is done.
 
 With "report", the selector first sends one line on `report_tx` (8N1, idle high, that many clocks
-a bit) before `done` rises: `TS LV=l R=rrrrrrrr SP=pppppppp SC=cccccccc C=c0 c1 ...` (hex: the
-level, R and the two ratios in 16.16, then each ring's count), so a board shows what the selector
+a bit) before `done` rises: `TS LV=l R=rrrrrrrr SP=pppppppp SC=cccccccc L=ll.. C=c0 c1 ...` (hex: the
+level, R and the two ratios in 16.16, `L=` each ring's level from the last ring down to ring 0,
+then each ring's count), so a board shows what the selector
 measured. `path-rings --gate-net report_tx=<serial line>` ANDs it into an idle-high line of the
 design's own; "por" can make the wait at power-up outlast a line the design sends then.
 """
@@ -84,6 +89,9 @@ def main():
     w("    out sel: bit[4]")
     w(f"    out ring_en: bit[{n}]")
     w("    out level: bit[4]")
+    w("    // each ring's level, from its own ratio against the fastest chain's (4 bits a ring;")
+    w("    // a chain ring, or a ring left out, has the die's level)")
+    w(f"    out levels: bit[{4 * n}]")
     w("    out done: bit")
     if report:
         w("    out report_tx: bit")
@@ -93,8 +101,9 @@ def main():
         w("    return if n < 10 { {4'h3, n} } else { 8'h37 + {4'h0, n} }")
         w("}\n")
     w("impl TapSelector {")
-    w("    // 0 power-up wait, 1 a ring's turn, 2 its ratio, 3 and 4 the die's ratio, 5 its level, 6 done")
-    w("    signal st: bit[3] = 0")
+    w("    // 0 power-up wait, 1 a ring's turn, 2 its ratio, 3 and 4 a ratio against the fastest chain")
+    w("    // (the die's, then each ring's), 5 its level, 6 kept, 7 the report, 8 done")
+    w("    signal st: bit[4] = 0")
     w(f"    signal por: bit[{pb}] = 0")
     w("    signal sl: bit[4] = 0")
     w(f"    signal dw: bit[{d}] = 0")
@@ -104,6 +113,19 @@ def main():
     w("    // largest path ratio, smallest chain ratio (16.16), the die's ratio")
     w("    signal sp: bit[32] = 0\n    signal sc: bit[32] = 32'hFFFFFFFF\n    signal rr: bit[32] = 0")
     w("    signal ix: bit[4] = 0")
+    w("    // which ratio the divider takes: ring pk, or the die's (pk = ring count)")
+    w("    signal pk: bit[5] = 0\n    signal lvt: bit[4] = 0\n    signal rbad: bit = 0")
+    for k, kind in enumerate(rings):
+        if kind == "path":
+            w(f"    signal q{k}: bit[32] = 0")
+        w(f"    signal l{k}: bit[4] = 4'hF")
+    w("    signal num: bit[32]")
+    w("    num = match pk {")
+    for k, kind in enumerate(rings):
+        if kind == "path":
+            w(f"        {k} => q{k},")
+    w(f"        {n} => sp,")
+    w("        _ => 32'h0\n    }")
     w("    signal lv: bit[4] = 4'hF")
     w("    signal dn: bit = 0")
     w("    // the enabled ring, divided by 16 where it runs")
@@ -129,6 +151,7 @@ def main():
         w(f"        {k} => 32'h{b:08x},")
     w("        _ => 32'hFFFFFFFF\n    }")
     w("    ring_en = en\n    sel = sl\n    level = lv\n    done = dn")
+    w("    levels = {" + ", ".join(f"l{k}" for k in range(n - 1, -1, -1)) + "}")
     msg = []
     if report:
         for k in range(n):
@@ -147,6 +170,9 @@ def main():
         hexf("sp", 8)
         text(" SC=")
         hexf("sc", 8)
+        text(" L=")
+        for k in range(n - 1, -1, -1):
+            hexf(f"l{k}", 1)
         text(" C=")
         for k in range(n):
             hexf(f"c{k}", 4)
@@ -214,46 +240,63 @@ def main():
     w("            if ex != 0 && cnt != 0 {")
     w("                if chain == 1 {\n                    if dvq[31:0] < sc {\n                        sc = dvq[31:0]\n                    }")
     w("                } else {\n                    if dvq[31:0] > sp {\n                        sp = dvq[31:0]\n                    }\n                }")
+    for k, kind in enumerate(rings):
+        if kind == "path":
+            w(f"                if sl == {k} {{\n                    q{k} = dvq[31:0]\n                }}")
     w("            }")
     w("            cnt = 0")
     w(f"            if sl == {n - 1} {{")
-    w("                st = 3")
+    w(f"                st = 3\n                pk = {n}")
     w("            } else {\n                sl = sl + 4'h1\n                st = 1\n            }")
     w("        }")
     w("        // a clock after the last ring's ratio is kept, so sp and sc hold it")
     w("        if st == 3 {")
-    w("            dvn = {sp, 16'h0000}\n            dvd = sc\n            dvr = 0\n            dvq = 0")
+    w("            dvn = {num, 16'h0000}\n            dvd = sc\n            dvr = 0\n            dvq = 0")
     w("            dvi = 6'h30\n            st = 4")
     w("        }")
     w("        if st == 4 && dvi == 0 {")
     w("            rr = dvq[31:0]")
-    w("            // implausible: no ring of a kind, or a ratio outside 1/4 .. 4")
-    w("            if sp == 0 || sc == 32'hFFFFFFFF || dvq[47:32] != 0 || dvq[31:0] < 32'h00004000 || dvq[31:0] > 32'h00040000 {")
-    w("                bad = 1\n            }")
-    w("            ix = 0\n            st = 5")
+    w("            // implausible: no ring of a kind (or this ring left out), or a ratio outside 1/4 .. 4")
+    w("            rbad = 0")
+    w("            if num == 0 || sc == 32'hFFFFFFFF || dvq[47:32] != 0 || dvq[31:0] < 32'h00004000 || dvq[31:0] > 32'h00040000 {")
+    w("                rbad = 1")
+    w(f"                if pk == {n} {{\n                    bad = 1\n                }}")
+    w("            }")
+    w("            ix = 0\n            lvt = 0\n            st = 5")
     w("        }")
-    w("        // the level: how many boundaries lie below R, one boundary a clock")
+    w("        // the level: how many boundaries lie below the ratio, one boundary a clock")
     w("        if st == 5 {")
-    w(f"            if ix == {LEVELS} || bad == 1 {{")
+    w(f"            if ix == {LEVELS} {{")
     w("                st = 6")
     w("            } else {")
-    w("                if rr > bnd {\n                    lv = ix + 4'h1\n                }")
-    w("                if ix == 0 && rr <= bnd {\n                    lv = 0\n                }")
+    w("                if rr > bnd {\n                    lvt = ix + 4'h1\n                }")
     w("                ix = ix + 4'h1")
+    w("            }")
+    w("        }")
+    w("        // keep it: the die's level, or ring pk's (the die's where its own is implausible)")
+    w("        if st == 6 {")
+    w(f"            if pk == {n} {{")
+    w("                lv = if bad == 1 { 4'hF } else { lvt }")
+    w("                pk = 0")
+    w("                st = 3")
+    w("            } else {")
+    for k in range(n):
+        w(f"                if pk == {k} {{\n                    l{k} = if bad == 1 {{ 4'hF }} else {{ if rbad == 1 {{ lv }} else {{ lvt }} }}\n                }}")
+    w(f"                if pk == {n - 1} {{\n                    st = 7\n                }} else {{\n                    pk = pk + 5'h1\n                    st = 3\n                }}")
     w("            }")
     w("        }")
     if report:
         if report > 256:
             raise SystemExit("report: at most 256 clocks a bit")
         w("        // the report line, then done")
-        w("        if st == 6 {")
+        w("        if st == 7 {")
         w("            if rbaud == 0 {")
         w("                if rbit == 0 {")
         w("                    rsh = {1'b1, rch, 1'b0}\n                    rtx = 0\n                    rbit = 1")
         w("                } else {")
         w("                    if rbit == 10 {")
         w("                        rbit = 0\n                        rtx = 1")
-        w(f"                        if rci == {len(msg) - 1} {{\n                            st = 7\n                        }}")
+        w(f"                        if rci == {len(msg) - 1} {{\n                            st = 8\n                        }}")
         w("                        rci = rci + 8'h1")
         w("                    } else {")
         w("                        rtx = rsh[rbit]\n                        rbit = rbit + 4'h1")
@@ -262,16 +305,16 @@ def main():
         w("            }")
         w(f"            rbaud = if rbaud == {report - 1} {{ 8'h0 }} else {{ rbaud + 8'h1 }}")
         w("        }")
-        w("        if st == 7 {\n            dn = 1\n        }")
+        w("        if st == 8 {\n            dn = 1\n        }")
     else:
-        w("        if st == 6 {\n            dn = 1\n        }")
+        w("        if st == 7 {\n            dn = 1\n        }")
     w("    }")
     w("}")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "tap_selector.sk").write_text("\n".join(L) + "\n")
     print(f"wrote {out / 'tap_selector.sk'}: {n} rings, "
-          f"{((1 << pb) + n * ((1 << d) + 52) + LEVELS + 60 + len(msg) * 10 * report)} clocks to done")
+          f"{((1 << pb) + n * ((1 << d) + 52) + (n + 1) * (LEVELS + 55) + len(msg) * 10 * report)} clocks to done")
 
 
 if __name__ == "__main__":
