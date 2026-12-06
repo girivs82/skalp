@@ -758,9 +758,12 @@ impl NexusDevice {
     pub fn set_pip_delays(&mut self, db: &timing::TimingDb) {
         let wires = &self.wires;
         let name = |w: WireId| wires.get(w.0 as usize).map(|wire| wire.name.as_str());
+        // (In parallel: classifying a PIP works on its wires' names, and
+        // one after another the PIPs of a 100k-LUT device took 15 s.)
+        use rayon::prelude::*;
         let delays: Vec<Option<u32>> = self
             .pips
-            .iter()
+            .par_iter()
             .map(|pip| {
                 let (src, dst) = (name(pip.src_wire)?, name(pip.dst_wire)?);
                 Some(db.pip_delay_ps(src, dst).max(0) as u32)

@@ -204,37 +204,7 @@ impl SimSignatures {
     }
 }
 
-/// Count MFFC nodes by decrementing reference counts.
-/// Returns the number of AND nodes in the MFFC.
-/// WARNING: Mutates ref_counts. Call mffc_ref to restore.
-fn mffc_deref(aig: &Aig, root: AigNodeId, ref_counts: &mut IndexMap<AigNodeId, usize>) -> usize {
-    let (left, right) = match aig.get_node(root) {
-        Some(AigNode::And { left, right }) => (*left, *right),
-        _ => return 0,
-    };
-
-    let mut count = 1;
-
-    let left_rc = ref_counts.get(&left.node).copied().unwrap_or(0);
-    if left_rc > 0 {
-        *ref_counts.entry(left.node).or_insert(0) = left_rc - 1;
-        if left_rc == 1 {
-            count += mffc_deref(aig, left.node, ref_counts);
-        }
-    }
-
-    let right_rc = ref_counts.get(&right.node).copied().unwrap_or(0);
-    if right_rc > 0 {
-        *ref_counts.entry(right.node).or_insert(0) = right_rc - 1;
-        if right_rc == 1 {
-            count += mffc_deref(aig, right.node, ref_counts);
-        }
-    }
-
-    count
-}
-
-/// Restore reference counts after mffc_deref.
+/// Restore the reference counts that [`collect_mffc_recursive`] lowered.
 fn mffc_ref(aig: &Aig, root: AigNodeId, ref_counts: &mut IndexMap<AigNodeId, usize>) -> usize {
     let (left, right) = match aig.get_node(root) {
         Some(AigNode::And { left, right }) => (*left, *right),
@@ -258,15 +228,21 @@ fn mffc_ref(aig: &Aig, root: AigNodeId, ref_counts: &mut IndexMap<AigNodeId, usi
     count
 }
 
-/// Collect nodes in the MFFC (nodes that become dead when root is removed)
+/// Collect nodes in the MFFC (nodes that become dead when root is removed).
+/// The reference counts are lowered through the cone to find it and raised
+/// again before returning. (A copy of every node's count was made for each
+/// target instead, so a pass over a module cost its size squared: 70 s of
+/// the 400 s that a 50,000-cell design took to synthesize.)
 fn collect_mffc_nodes(
     aig: &Aig,
     root: AigNodeId,
-    ref_counts: &IndexMap<AigNodeId, usize>,
+    ref_counts: &mut IndexMap<AigNodeId, usize>,
 ) -> Vec<AigNodeId> {
     let mut mffc = Vec::new();
-    let mut temp_refs = ref_counts.clone();
-    collect_mffc_recursive(aig, root, &mut temp_refs, &mut mffc);
+    collect_mffc_recursive(aig, root, ref_counts, &mut mffc);
+    if !mffc.is_empty() {
+        mffc_ref(aig, root, ref_counts);
+    }
     mffc
 }
 
@@ -748,15 +724,12 @@ impl Pass for Resub {
                 continue;
             }
 
-            // Compute MFFC size
-            let mffc_size = mffc_deref(aig, *target, &mut ref_counts);
-            mffc_ref(aig, *target, &mut ref_counts);
-
+            // The MFFC and its size
+            let mffc_nodes = collect_mffc_nodes(aig, *target, &mut ref_counts);
+            let mffc_size = mffc_nodes.len();
             if mffc_size == 0 {
                 continue;
             }
-
-            let mffc_nodes = collect_mffc_nodes(aig, *target, &fanout_counts);
             if mffc_nodes.iter().any(|n| substituted_nodes.contains(n)) {
                 continue;
             }
@@ -993,8 +966,8 @@ mod tests {
         let abc = aig.add_and(ab, AigLit::new(c));
         aig.add_output("y".to_string(), abc);
 
-        let fanout_counts = compute_fanout_counts(&aig);
-        let mffc_nodes = collect_mffc_nodes(&aig, abc.node, &fanout_counts);
+        let mut fanout_counts = compute_fanout_counts(&aig);
+        let mffc_nodes = collect_mffc_nodes(&aig, abc.node, &mut fanout_counts);
         let divisors = collect_divisors(&aig, abc.node, &mffc_nodes, &fanout_counts);
 
         // Should include some fanin nodes (a, b, c, possibly ab)
@@ -1041,10 +1014,12 @@ mod tests {
         aig.add_output("y".to_string(), abc);
 
         let mut ref_counts = compute_fanout_counts(&aig);
-        let mffc = mffc_deref(&aig, abc.node, &mut ref_counts);
-        mffc_ref(&aig, abc.node, &mut ref_counts);
+        let before = ref_counts.clone();
+        let mffc = collect_mffc_nodes(&aig, abc.node, &mut ref_counts);
 
         // MFFC of abc includes both abc and ab (ab has single fanout)
-        assert_eq!(mffc, 2);
+        assert_eq!(mffc, vec![abc.node, ab.node]);
+        // The counts are as they were, so the next target sees the same graph
+        assert_eq!(ref_counts, before);
     }
 }

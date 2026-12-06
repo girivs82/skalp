@@ -32,10 +32,6 @@ const MAX_BATCH: usize = 256;
 /// Least nets in a batch, however often its routes clash
 const MIN_BATCH: usize = 8;
 
-/// How many times a net is rerouted keeping its uncongested branches before
-/// it is rerouted whole
-const PARTIAL_REROUTES: u32 = 2;
-
 /// Factor by which the present-congestion cost grows each rip-up iteration
 const PRESENT_FACTOR_GROWTH: f64 = 1.3;
 
@@ -332,6 +328,9 @@ pub struct PathFinder<'a, D: Device> {
     timing_weight: f64,
     /// Routes to start from (see [`Self::with_initial_routes`])
     initial: HashMap<GateNetId, Route>,
+    /// The nets among those whose route to start from is not known to fit
+    /// the others (see [`Self::with_unchecked_routes`])
+    unchecked: HashSet<GateNetId>,
     /// A routing graph built earlier, and the wires to avoid in it (see
     /// [`Self::with_graph`])
     graph: Option<SharedGraph>,
@@ -360,6 +359,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             present_factor,
             timing_weight: 0.0, // Default: no timing-driven routing
             initial: HashMap::new(),
+            unchecked: HashSet::new(),
             graph: None,
         }
     }
@@ -379,6 +379,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             present_factor,
             timing_weight,
             initial: HashMap::new(),
+            unchecked: HashSet::new(),
             graph: None,
         }
     }
@@ -389,6 +390,22 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
     /// rerouted like any other net only where they then share a wire.
     pub fn with_initial_routes(mut self, routes: HashMap<GateNetId, Route>) -> Self {
         self.initial = routes;
+        self
+    }
+
+    /// Of the routes to start from, those of `nets` come from somewhere
+    /// other than the routing the rest were taken from together (another
+    /// build's routes given as hints, the earlier route of a net whose loads
+    /// have changed since). The rest share no wire with each other; these
+    /// may share wires with them or with each other, or reach wires that
+    /// are no longer the net's sinks. Each is cut back to the part that is
+    /// clear of the routes taken before it and still leads to a sink of
+    /// its net, and the sinks it then lacks are routed at the start. (Taken
+    /// whole, one such tree of a thousand-load net laid over the routes of
+    /// three hundred other nets left a run that had 16 nets to route with
+    /// 473 shared wires, which it never cleared.)
+    pub fn with_unchecked_routes(mut self, nets: HashSet<GateNetId>) -> Self {
+        self.unchecked = nets;
         self
     }
 
@@ -530,6 +547,9 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
         // net (a hint): routed at the start, keeping what of it they can
         let mut partial: HashSet<GateNetId> = HashSet::new();
         for &net_id in &nets_to_route {
+            if self.unchecked.contains(&net_id) {
+                continue;
+            }
             if let Some(route) = self.initial.get(&net_id) {
                 for wire in Self::shared_wires(route) {
                     congestion.add_usage(wire);
@@ -541,6 +561,40 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
                     partial.insert(net_id);
                 }
             }
+        }
+        // Then the routes not known to fit those: each cut back to its part
+        // clear of every route taken so far
+        let (mut cut_back, mut dropped) = (0usize, 0usize);
+        for &net_id in &nets_to_route {
+            if !self.unchecked.contains(&net_id) {
+                continue;
+            }
+            let Some(route) = self.initial.get(&net_id) else {
+                continue;
+            };
+            match self.clear_part(route, net_id, netlist, placement, &congestion) {
+                Some(clear) => {
+                    for wire in Self::shared_wires(&clear) {
+                        congestion.add_usage(wire);
+                    }
+                    if self.reaches_every_sink(&clear, net_id, netlist, placement) {
+                        started += 1;
+                    } else {
+                        partial.insert(net_id);
+                    }
+                    if clear.wires.len() < route.wires.len() {
+                        cut_back += 1;
+                    }
+                    result.routes.insert(net_id, clear);
+                }
+                None => dropped += 1,
+            }
+        }
+        if cut_back > 0 || dropped > 0 {
+            log::info!(
+                "pathfinder: of the routes started from, {cut_back} were cut back to the part \
+                 clear of the others and {dropped} could not be used"
+            );
         }
         if started > 0 || !partial.is_empty() {
             log::info!(
@@ -795,27 +849,10 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             let jobs: Vec<NetJob> = reroute_list
                 .iter()
                 .map(|&net_id| {
-                    // A net still congested gets a wider search region each
-                    // time. Its first reroutes keep the branches clear of
-                    // other nets; one that stays congested is rerouted whole,
-                    // since the branches it keeps may be what blocks the
-                    // others.
                     let reroutes = reroute_counts.entry(net_id).or_insert(0);
                     *reroutes += 1;
-                    let margin = SEARCH_MARGIN.saturating_mul(1 << (*reroutes).min(16));
-                    // A net whose search ran out of budget gets four times
-                    // the budget the next time (reaching the most within the
-                    // stall check's window), so the last congested nets of a
-                    // design that routes still find their way
                     let fails = budget_fails.get(&net_id).copied().unwrap_or(0);
-                    NetJob {
-                        net_id,
-                        margin,
-                        keep: *reroutes <= PARTIAL_REROUTES && !tail_ripup,
-                        budget: Some(
-                            REROUTE_SEARCH_BUDGET << (2 * fails).min(MAX_BUDGET_DOUBLINGS),
-                        ),
-                    }
+                    reroute_job(net_id, *reroutes, fails, tail_ripup)
                 })
                 .collect();
             let gave_up = self.route_in_batches(
@@ -1654,6 +1691,60 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
         route.unrouted_sinks == 0 && have == expected
     }
 
+    /// The part of `route`, a route to start net `net_id` from, that the
+    /// net can keep: from the net's source as it is now, along wires no
+    /// route taken so far uses, to wires that are sinks of the net now.
+    /// `None` if nothing of it can be kept (the driver has moved, it is not
+    /// a plain tree, or no sink is left on a clear branch).
+    fn clear_part(
+        &self,
+        route: &Route,
+        net_id: GateNetId,
+        netlist: &GateNetlist,
+        placement: &PlacementResult,
+        congestion: &CongestionTracker,
+    ) -> Option<Route> {
+        let net = &netlist.nets[net_id.0 as usize];
+        let driver = net.driver?;
+        let source = self.get_source_wire(driver, placement.get(driver)?, net_id, netlist)?;
+        if route.source != source || !route.branches.is_empty() {
+            return None;
+        }
+        let expected: Vec<WireId> = net
+            .fanout
+            .iter()
+            .filter_map(|&(sink, pin)| self.get_sink_wire(sink, placement.get(sink)?, pin, netlist))
+            .collect();
+        let (wires, pips, reached) = Self::prune_route(
+            route,
+            &expected,
+            |w| congestion.usage(w) > 0,
+            |p| self.device.pip(p).map(|pip| (pip.src_wire, pip.dst_wire)),
+        )?;
+        if reached.is_empty() {
+            return None;
+        }
+        let mut clear = Route::new(net_id);
+        clear.source = source;
+        // Delay from the source to each wire, in tree order
+        let mut arrival: HashMap<WireId, u32> = [(source, 0)].into_iter().collect();
+        for &pip in &pips {
+            if let Some(p) = self.device.pip(pip) {
+                let t = arrival.get(&p.src_wire).copied().unwrap_or(0) + p.delay;
+                arrival.entry(p.dst_wire).or_insert(t);
+            }
+        }
+        clear.delay = reached
+            .iter()
+            .map(|w| arrival.get(w).copied().unwrap_or(0))
+            .max()
+            .unwrap_or(0);
+        clear.wires = wires;
+        clear.pips = pips;
+        clear.sinks = reached;
+        Some(clear)
+    }
+
     /// The part of a net's previous route worth keeping when it is rerouted:
     /// its tree from the source with every wire `shared(w)` (used by
     /// another net) removed, along with everything downstream of such a
@@ -2390,6 +2481,33 @@ struct NetJob {
     budget: Option<usize>,
 }
 
+/// How a net on a shared wire is rerouted, the `reroutes`th time, after
+/// `fails` searches of its that ran out of budget; `tail_ripup` when the
+/// routing has stalled on its last shared wires.
+///
+/// A net still congested gets a wider search region each time, and keeps
+/// the branches clear of other nets every time. (A net that stayed
+/// congested used to be rerouted whole from its third reroute on. A net
+/// with a thousand loads then moved thousands of wires to clear a few, took
+/// wires its neighbours held, and a handful of shared wires grew into
+/// hundreds: a build of 74,000 cells took 60% longer to route, and a few
+/// added cells could not be routed onto its kept routes at all. Over eight
+/// seeds of a small design the fastest clock was no lower without it.) Only
+/// a tail rip-up reroutes whole: there the routes around the last shared
+/// wires are what is in the way.
+///
+/// A net whose search ran out of budget gets four times the budget the next
+/// time (reaching the most within the stall check's window), so the last
+/// congested nets of a design that routes still find their way.
+fn reroute_job(net_id: GateNetId, reroutes: u32, fails: u32, tail_ripup: bool) -> NetJob {
+    NetJob {
+        net_id,
+        margin: SEARCH_MARGIN.saturating_mul(1 << reroutes.min(16)),
+        keep: !tail_ripup,
+        budget: Some(REROUTE_SEARCH_BUDGET << (2 * fails).min(MAX_BUDGET_DOUBLINGS)),
+    }
+}
+
 /// Which routes of a batch, in order, to record. Each was found against
 /// the routes as they stood before the batch, less its own old route
 /// (`old`); it is recorded if it takes no wire that a route recorded before
@@ -2688,6 +2806,79 @@ mod tests {
 
         // A route reaching none of the net's sinks: rerouted whole
         assert!(PathFinder::<NexusDevice>::prune_route(&route, &[w(9)], |_| false, ends).is_none());
+    }
+
+    /// A route to start from that is not known to fit the others is used
+    /// as far as it is clear of them: whole when it is, not at all when a
+    /// wire on the way to its only sink is another net's
+    #[test]
+    fn a_net_still_on_shared_wires_keeps_its_clear_branches_every_time() {
+        // However often it has been rerouted: rerouting it whole moved
+        // every wire of a large net to clear a few
+        for reroutes in [1, 2, 3, 10, 40] {
+            let job = reroute_job(GateNetId(7), reroutes, 0, false);
+            assert!(job.keep, "reroute {reroutes} keeps the clear branches");
+        }
+        // The search region still widens with each reroute, and the budget
+        // with each search that ran out
+        assert!(
+            reroute_job(GateNetId(7), 3, 0, false).margin
+                > reroute_job(GateNetId(7), 2, 0, false).margin
+        );
+        assert!(
+            reroute_job(GateNetId(7), 3, 1, false).budget
+                > reroute_job(GateNetId(7), 3, 0, false).budget
+        );
+        // A tail rip-up is the one whole reroute left
+        assert!(!reroute_job(GateNetId(7), 1, 0, true).keep);
+    }
+
+    #[test]
+    fn an_unchecked_route_is_used_only_where_it_is_clear() {
+        let device = NexusDevice::new(NexusVariant::Lifcl40);
+        let (netlist, placement, [a, b]) = two_nets(&device);
+        let pathfinder = PathFinder::new(&device, 20, 1.0, 1.5);
+        let routed = pathfinder
+            .route_nets(&netlist, &placement, &[a, b])
+            .unwrap();
+        assert!(routed.success);
+        let (route_a, route_b) = (routed.routes[&a].clone(), routed.routes[&b].clone());
+        assert!(
+            route_b.wires.len() > 2,
+            "a route with wires between its ends"
+        );
+
+        let mut tracker = CongestionTracker::new(device.wire_count());
+        let whole = pathfinder
+            .clear_part(&route_b, b, &netlist, &placement, &tracker)
+            .expect("nothing else is routed");
+        assert_eq!(whole.wires, route_b.wires);
+        assert_eq!(whole.sinks, route_b.sinks);
+        assert_eq!(whole.delay, route_b.delay);
+        // Another net's route, as far as net b knows, is not its own
+        assert!(pathfinder
+            .clear_part(&route_a, b, &netlist, &placement, &tracker)
+            .is_none());
+        tracker.add_usage(route_b.wires[route_b.wires.len() / 2]);
+        assert!(pathfinder
+            .clear_part(&route_b, b, &netlist, &placement, &tracker)
+            .is_none());
+
+        // Started from both routes, one of them unchecked, nothing is left
+        // to route and both stay as they were
+        let again = PathFinder::new(&device, 20, 1.0, 1.5)
+            .with_initial_routes(
+                [(a, route_a.clone()), (b, route_b.clone())]
+                    .into_iter()
+                    .collect(),
+            )
+            .with_unchecked_routes([b].into_iter().collect())
+            .route_nets(&netlist, &placement, &[a, b])
+            .unwrap();
+        assert!(again.success);
+        assert_eq!(again.iterations, 0);
+        assert_eq!(again.routes[&a].wires, route_a.wires);
+        assert_eq!(again.routes[&b].wires, route_b.wires);
     }
 
     #[test]

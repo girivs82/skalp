@@ -880,6 +880,9 @@ pub fn build_routing_graph(
     build_routing_graph_with_clocks(db_root, family, tiles, bbox, None)
 }
 
+/// Tiles whose edges [`build_routing_graph_with_clocks`] works out at a time
+const EDGE_BATCH_TILES: usize = 256;
+
 /// [`build_routing_graph`] with the clock network connected across regions.
 pub fn build_routing_graph_with_clocks(
     db_root: &Path,
@@ -894,6 +897,8 @@ pub fn build_routing_graph_with_clocks(
     let t = &super::data::TIMING_GRADE10;
     let pip_delay = (t.pip_local_to_local * 1000.0) as u32;
 
+    // Each tile with its routing data, read once per tile type
+    let mut placed: Vec<(&PrjoxideTile, String)> = Vec::new();
     for tile in tiles {
         if let Some((x0, y0, x1, y1)) = bbox {
             if tile.x < x0 || tile.x > x1 || tile.y < y0 || tile.y > y1 {
@@ -904,24 +909,46 @@ pub fn build_routing_graph_with_clocks(
         let db = cache
             .entry(routing_type.clone())
             .or_insert_with(|| load_tiletype(db_root, family, &routing_type).ok().flatten());
-        let Some(db) = db.clone() else { continue };
+        if db.is_some() {
+            placed.push((tile, routing_type));
+        }
+    }
 
-        for edge in tile_edges_with_clocks(tile, &db, clocks) {
-            let src = g.intern(edge.src);
-            let dst = g.intern(edge.dst);
-            let pid = PipId(g.pips.len() as u32);
-            g.pips.push(Pip {
-                id: pid,
-                src_wire: src,
-                dst_wire: dst,
-                delay: if edge.configurable { pip_delay } else { 0 },
-                configurable: edge.configurable,
-                tile_x: tile.x,
-                tile_y: tile.y,
-            });
-            g.pip_bits.push(edge.bits);
-            g.wire_to_pips.entry(dst).or_default().push(pid);
-            g.wire_src_pips.entry(src).or_default().push(pid);
+    // The tiles' edges are worked out side by side, a batch at a time (all
+    // at once they would hold every wire's name several times over), and
+    // added in tile order, so wires and PIPs get the numbers they would get
+    // one tile after another. (One after another, with the tile type's data
+    // copied for each tile, the graph of a 100k-LUT device took 28 s.)
+    use rayon::prelude::*;
+    for batch in placed.chunks(EDGE_BATCH_TILES) {
+        let edges: Vec<Vec<ResolvedEdge>> = batch
+            .par_iter()
+            .map(|(tile, routing_type)| {
+                cache
+                    .get(routing_type)
+                    .and_then(Option::as_ref)
+                    .map(|db| tile_edges_with_clocks(tile, db, clocks))
+                    .unwrap_or_default()
+            })
+            .collect();
+        for ((tile, _), edges) in batch.iter().zip(edges) {
+            for edge in edges {
+                let src = g.intern(edge.src);
+                let dst = g.intern(edge.dst);
+                let pid = PipId(g.pips.len() as u32);
+                g.pips.push(Pip {
+                    id: pid,
+                    src_wire: src,
+                    dst_wire: dst,
+                    delay: if edge.configurable { pip_delay } else { 0 },
+                    configurable: edge.configurable,
+                    tile_x: tile.x,
+                    tile_y: tile.y,
+                });
+                g.pip_bits.push(edge.bits);
+                g.wire_to_pips.entry(dst).or_default().push(pid);
+                g.wire_src_pips.entry(src).or_default().push(pid);
+            }
         }
     }
     Ok(g)

@@ -7,10 +7,17 @@
 //! device that made the bound three PIPs for paths costing nine to twelve,
 //! and the search expanded far more than it needed. Like VPR's lookahead,
 //! this measures instead: for each class of wire (the same wire in every
-//! tile, such as one track of the 6-tile horizontal wires), a search from a
-//! wire of the class near the middle of the device records the least cost of
-//! reaching each tile around it. A wire of that class anywhere else is
-//! estimated by its displacement to the sink's tile.
+//! tile, such as the tracks of the 6-tile horizontal wires), the least cost
+//! of reaching a tile from a wire of the class, by the wire's displacement
+//! from the tile. A wire of that class anywhere else is estimated by its
+//! displacement to the sink's tile.
+//!
+//! One search measures every class at once: backwards from all the wires of
+//! a tile near the middle of the device, over the wires within the radius.
+//! Each wire it reaches gives the cost from its class at its displacement.
+//! (A search forwards from one wire of each class, to every tile around it,
+//! took 27 s on four cores for the 166 classes of a 100k-LUT device, on
+//! every run: a third of the run time of a small design.)
 //!
 //! The same searches, run over the PIPs' timing terms instead of their base
 //! costs, give the least delay to each tile, which a timing-driven search
@@ -20,8 +27,8 @@
 //!
 //! The fabric repeats, but not perfectly (block RAM and DSP columns, IO
 //! edges), so the estimate is not a strict bound everywhere: it is the
-//! least of two sample wires of the class, and the router uses it for speed
-//! the way VPR does.
+//! least over the wires of the class around two sample tiles, and the
+//! router uses it for speed the way VPR does.
 
 use super::graph::RoutingGraph;
 use crate::device::WireId;
@@ -55,60 +62,88 @@ enum Measure {
 }
 
 impl Lookahead {
-    /// Measure every class with at least `min_count` wires
+    /// Measure every class with a wire in a good share of the tiles
     pub(super) fn build(graph: &RoutingGraph, class: &[u32], class_count: usize) -> Self {
-        let mut members: Vec<Vec<WireId>> = vec![Vec::new(); class_count];
-        for (w, &c) in class.iter().enumerate() {
-            members[c as usize].push(WireId(w as u32));
-        }
-        let (width, height) = class
-            .iter()
-            .enumerate()
-            .filter_map(|(w, _)| graph.tile(WireId(w as u32)))
+        let n = graph.wire_count();
+        let fabric = |w: usize| {
+            let wire = WireId(w as u32);
+            graph.tile(wire).filter(|_| !graph.is_global(wire))
+        };
+        let (width, height) = (0..n)
+            .filter_map(|w| graph.tile(WireId(w as u32)))
             .fold((0, 0), |(a, b), (x, y)| (a.max(x + 1), b.max(y + 1)));
         let tiles = (width as usize * height as usize).max(1);
         // A class present in a good share of the tiles is part of the
         // repeating fabric; the rest (hard block pins) keep the plain bound
         let min_count = (tiles / 8).max(16);
+        let mut members = vec![0usize; class_count];
+        for &c in class {
+            members[c as usize] += 1;
+        }
+
+        // The sample tiles: tiles of the commonest kind (by their number of
+        // fabric wires), nearest the middle of the device and a little off
+        // it, so that a block RAM column or an empty tile is never one
+        let mut per_tile = vec![0u32; tiles];
+        for w in 0..n {
+            if let Some((x, y)) = fabric(w) {
+                per_tile[y as usize * width as usize + x as usize] += 1;
+            }
+        }
+        let mut kinds: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+        for &wires in per_tile.iter().filter(|&&wires| wires > 0) {
+            *kinds.entry(wires).or_default() += 1;
+        }
+        let commonest = kinds
+            .iter()
+            .max_by_key(|&(&wires, &tiles)| (tiles, wires))
+            .map(|(&wires, _)| wires);
         let centre = (width as i64 / 2, height as i64 / 2);
-        let samples = [
+        let mut samples: Vec<(u32, u32)> = Vec::new();
+        for (sx, sy) in [
             centre,
             (centre.0 + RADIUS as i64 / 2, centre.1 + RADIUS as i64 / 3),
-        ];
-        let n = graph.wire_count();
-        let measure_all = |measure: Measure| -> Vec<Option<Box<[f32]>>> {
-            members
-                .par_iter()
-                .map_init(
-                    || Scratch::new(n),
-                    |scratch, wires| {
-                        if wires.len() < min_count {
-                            return None;
-                        }
-                        let mut table = vec![f32::INFINITY; SIDE * SIDE].into_boxed_slice();
-                        for &(sx, sy) in &samples {
-                            let start = wires.iter().copied().min_by_key(|&w| {
-                                let (x, y) = graph.tile(w).unwrap_or((0, 0));
-                                ((x as i64 - sx).abs() + (y as i64 - sy).abs(), w.0)
-                            })?;
-                            scratch.measure(graph, start, measure, &mut table);
-                        }
-                        Some(table)
-                    },
-                )
-                .collect()
-        };
-        let tables = measure_all(Measure::Cost);
+        ] {
+            let nearest = (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    Some(per_tile[y as usize * width as usize + x as usize]) == commonest
+                        && !samples.contains(&(x, y))
+                })
+                .min_by_key(|&(x, y)| ((x as i64 - sx).abs() + (y as i64 - sy).abs(), y, x));
+            samples.extend(nearest);
+        }
+
         // A graph without delays has nothing to measure
         let timed = (0..n).any(|w| graph.edges(WireId(w as u32)).iter().any(|e| e.timing > 0.0));
-        let delays = if timed {
-            measure_all(Measure::Delay)
-        } else {
-            Vec::new()
+        let empty = || -> Vec<Option<Box<[f32]>>> {
+            members
+                .iter()
+                .map(|&count| {
+                    (count >= min_count)
+                        .then(|| vec![f32::INFINITY; SIDE * SIDE].into_boxed_slice())
+                })
+                .collect()
         };
+        let mut tables = empty();
+        let mut delays = if timed { empty() } else { Vec::new() };
+        let regions: Vec<Region> = samples
+            .par_iter()
+            .map(|&sample| Region::around(graph, sample))
+            .collect();
+        for region in &regions {
+            let (cost, delay) = rayon::join(
+                || region.measure(Measure::Cost),
+                || timed.then(|| region.measure(Measure::Delay)),
+            );
+            region.lower(&cost, class, &mut tables);
+            if let Some(delay) = delay {
+                region.lower(&delay, class, &mut delays);
+            }
+        }
         let measured = tables.iter().filter(|t| t.is_some()).count();
         log::debug!(
-            "router lookahead: {measured} of {class_count} wire classes measured{}",
+            "router lookahead: {measured} of {class_count} wire classes measured around {samples:?}{}",
             if timed { ", with delays" } else { "" }
         );
         Self { tables, delays }
@@ -138,77 +173,116 @@ impl Lookahead {
     }
 }
 
-/// One thread's search state, reused across classes
-struct Scratch {
-    dist: Vec<f32>,
-    touched: Vec<u32>,
+/// The fabric wires within a little more than the radius of a sample tile,
+/// with the PIPs between them listed by the wire they drive
+struct Region {
+    /// The sample tile
+    tile: (u32, u32),
+    /// The wires, and each one's tile
+    wires: Vec<(WireId, (u32, u32))>,
+    /// `drivers[offsets[i]..offsets[i + 1]]` drive wire `i`: the driving
+    /// wire's index, the PIP's base cost and its timing term
+    offsets: Vec<u32>,
+    drivers: Vec<(u32, f32, f32)>,
 }
 
-impl Scratch {
-    fn new(n: usize) -> Self {
+impl Region {
+    fn around(graph: &RoutingGraph, tile: (u32, u32)) -> Self {
+        let reach = (RADIUS + 2) as u32;
+        let n = graph.wire_count();
+        let mut index = vec![u32::MAX; n];
+        let mut wires = Vec::new();
+        for (w, slot) in index.iter_mut().enumerate() {
+            let wire = WireId(w as u32);
+            let Some((x, y)) = graph.tile(wire).filter(|_| !graph.is_global(wire)) else {
+                continue;
+            };
+            if x.abs_diff(tile.0) <= reach && y.abs_diff(tile.1) <= reach {
+                *slot = wires.len() as u32;
+                wires.push((wire, (x, y)));
+            }
+        }
+        let inside = |wire: WireId| {
+            index
+                .get(wire.0 as usize)
+                .copied()
+                .filter(|&i| i != u32::MAX)
+        };
+        let mut offsets = vec![0u32; wires.len() + 1];
+        for &(wire, _) in &wires {
+            for to in graph.edges(wire).iter().filter_map(|e| inside(e.dst)) {
+                offsets[to as usize + 1] += 1;
+            }
+        }
+        for i in 0..wires.len() {
+            offsets[i + 1] += offsets[i];
+        }
+        let mut fill = offsets.clone();
+        let mut drivers = vec![(0u32, 0.0f32, 0.0f32); offsets[wires.len()] as usize];
+        for (from, &(wire, _)) in wires.iter().enumerate() {
+            for e in graph.edges(wire) {
+                if let Some(to) = inside(e.dst) {
+                    drivers[fill[to as usize] as usize] = (from as u32, e.cost, e.timing);
+                    fill[to as usize] += 1;
+                }
+            }
+        }
         Self {
-            dist: vec![f32::INFINITY; n],
-            touched: Vec::new(),
+            tile,
+            wires,
+            offsets,
+            drivers,
         }
     }
 
-    /// Search outward from `start` over the PIPs' base costs or timing
-    /// terms, keeping to the tiles within a little more than the radius,
-    /// and lower each tile's entry of `table` to the least sum reaching any
-    /// wire homed there
-    fn measure(
-        &mut self,
-        graph: &RoutingGraph,
-        start: WireId,
-        measure: Measure,
-        table: &mut [f32],
-    ) {
-        let Some((x0, y0)) = graph.tile(start) else {
-            return;
-        };
-        let reach = RADIUS + 2;
+    /// For each wire of the region, the least sum of the PIPs' base costs
+    /// or timing terms on a path from it, inside the region, to any wire of
+    /// the sample tile (infinite from a wire with no such path)
+    fn measure(&self, measure: Measure) -> Vec<f32> {
+        let mut dist = vec![f32::INFINITY; self.wires.len()];
         let mut heap = BinaryHeap::new();
-        self.dist[start.0 as usize] = 0.0;
-        self.touched.push(start.0);
-        heap.push(Reverse((Cost(0.0), start.0)));
+        for (i, &(_, tile)) in self.wires.iter().enumerate() {
+            if tile == self.tile {
+                dist[i] = 0.0;
+                heap.push(Reverse((Cost(0.0), i as u32)));
+            }
+        }
         while let Some(Reverse((Cost(d), w))) = heap.pop() {
-            if d > self.dist[w as usize] {
+            if d > dist[w as usize] {
                 continue;
             }
-            let Some((x, y)) = graph.tile(WireId(w)) else {
-                continue;
-            };
-            let (dx, dy) = (x as i32 - x0 as i32, y as i32 - y0 as i32);
-            if dx.abs() <= RADIUS && dy.abs() <= RADIUS {
-                let index = (dy + RADIUS) as usize * SIDE + (dx + RADIUS) as usize;
-                table[index] = table[index].min(d);
-            }
-            for e in graph.edges(WireId(w)) {
-                let to = e.dst.0 as usize;
-                if graph.is_global(e.dst) {
-                    continue;
-                }
-                let Some((tx, ty)) = graph.tile(e.dst) else {
-                    continue;
-                };
-                if (tx as i32 - x0 as i32).abs() > reach || (ty as i32 - y0 as i32).abs() > reach {
-                    continue;
-                }
+            let (a, b) = (self.offsets[w as usize], self.offsets[w as usize + 1]);
+            for &(from, cost, timing) in &self.drivers[a as usize..b as usize] {
                 let nd = d + match measure {
-                    Measure::Cost => e.cost,
-                    Measure::Delay => e.timing,
+                    Measure::Cost => cost,
+                    Measure::Delay => timing,
                 };
-                if nd < self.dist[to] {
-                    if self.dist[to].is_infinite() {
-                        self.touched.push(to as u32);
-                    }
-                    self.dist[to] = nd;
-                    heap.push(Reverse((Cost(nd), to as u32)));
+                if nd < dist[from as usize] {
+                    dist[from as usize] = nd;
+                    heap.push(Reverse((Cost(nd), from)));
                 }
             }
         }
-        for w in self.touched.drain(..) {
-            self.dist[w as usize] = f32::INFINITY;
+        dist
+    }
+
+    /// Lower each measured class's entry for a wire's displacement from the
+    /// sample tile to the wire's distance `dist`
+    fn lower(&self, dist: &[f32], class: &[u32], tables: &mut [Option<Box<[f32]>>]) {
+        for (&(wire, (x, y)), &d) in self.wires.iter().zip(dist) {
+            let (dx, dy) = (self.tile.0 as i32 - x as i32, self.tile.1 as i32 - y as i32);
+            if dx.abs() > RADIUS || dy.abs() > RADIUS {
+                continue;
+            }
+            let Some(table) = class
+                .get(wire.0 as usize)
+                .and_then(|&c| tables.get_mut(c as usize))
+                .and_then(|t| t.as_mut())
+            else {
+                continue;
+            };
+            let index = (dy + RADIUS) as usize * SIDE + (dx + RADIUS) as usize;
+            table[index] = table[index].min(d);
         }
     }
 }
@@ -275,5 +349,37 @@ mod tests {
         assert_eq!(class_key("R13C9_JF0_SLICEC"), class_key("R40C2_JF7_SLICEC"));
         assert_ne!(class_key("R2C97_H06E0003"), class_key("R2C97_H02E0003"));
         assert_eq!(class_key("sp4_h_r_3"), "sp_h_r_");
+    }
+
+    /// One search backwards from a sample tile measures every fabric class:
+    /// nothing to reach the tile a wire is in, more the further away, and
+    /// the same tables each time
+    #[test]
+    fn a_search_from_the_sample_tiles_measures_every_fabric_class() {
+        use crate::device::ice40::{Ice40Device, Ice40Variant};
+        let device = Ice40Device::new(Ice40Variant::Hx1k);
+        let graph = RoutingGraph::build(&device, None);
+        let lookahead = graph.lookahead();
+        let measured: Vec<u32> = (0..lookahead.tables.len() as u32)
+            .filter(|&c| lookahead.tables[c as usize].is_some())
+            .collect();
+        assert!(!measured.is_empty(), "no class was measured");
+        let (mut near, mut far) = (0, 0);
+        for &class in &measured {
+            if let Some(cost) = lookahead.cost(class, 0, 0) {
+                assert_eq!(cost, 0.0);
+                near += 1;
+            }
+            for (dx, dy) in [(3, 0), (0, 3), (-3, 2), (2, -4)] {
+                if let Some(cost) = lookahead.cost(class, dx, dy) {
+                    assert!(cost > 0.0, "class {class} reaches ({dx}, {dy}) for nothing");
+                    far += 1;
+                }
+            }
+        }
+        assert!(near > 0, "no class has a wire in a sample tile");
+        assert!(far > 0, "no class reaches another tile");
+        let again = RoutingGraph::build(&device, None);
+        assert_eq!(again.lookahead().tables, lookahead.tables);
     }
 }

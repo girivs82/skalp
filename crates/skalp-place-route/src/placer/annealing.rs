@@ -4,8 +4,9 @@
 //! Supports timing-driven placement by incorporating estimated path delays.
 //! Includes parallel move evaluation for improved performance on multi-core systems.
 
-use super::congestion::{net_box, CongestionMap, NetBox};
+use super::congestion::{CongestionMap, NetBox};
 use super::control_sets::{control_sets, fits_control_group, ControlSet};
+use super::site_map::SiteMap;
 use super::{is_routed_net, PlacementLoc, PlacementResult};
 use crate::collections::{HashMap, HashMapExt, HashSet, HashSetExt};
 use crate::device::{BelType, Device};
@@ -14,7 +15,7 @@ use crate::packing::CarryChain;
 use crate::timing::DelayModel;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
-use skalp_lir::gate_netlist::{CellId, GateNetId, GateNetlist};
+use skalp_lir::gate_netlist::{CellId, GateNet, GateNetId, GateNetlist};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Result of a placement-move cost evaluation:
@@ -32,6 +33,14 @@ struct SideUpdates {
     net_boxes: Vec<(usize, Option<NetBox>)>,
     /// Congestion: the demand change of each bin those boxes touch
     bin_demand: Vec<(usize, f64)>,
+    /// Congestion: the cost change those demand changes make
+    congestion_delta: f64,
+    /// The new site of each cell that moved
+    sites: Vec<(CellId, Site)>,
+    /// Each affected net's new bounds, in the order of the net updates
+    bounds: Vec<NetBounds>,
+    /// New costs of timed connections: (net, index in its list, cost)
+    timed_costs: Vec<cost_sum::Change>,
 }
 
 /// Weight of routing congestion ([`CongestionMap::total`]) against
@@ -181,10 +190,301 @@ impl ProximityCostTracker {
     }
 }
 
-/// Incremental cost cache for O(affected_nets) cost updates instead of O(all_nets).
+/// Tile and BEL of a placed cell
+type Site = (u32, u32, usize);
+
+fn site(loc: &PlacementLoc) -> Site {
+    (loc.tile_x, loc.tile_y, loc.bel_index)
+}
+
+/// The role a net's driver has among a cell's pins (its loads have their
+/// index in the net's fanout)
+const DRIVER: u32 = u32::MAX;
+
+/// Moves of this many cells or fewer look their new sites up in the move
+/// itself; larger ones (a whole carry chain) in the moved placement
+const SMALL_MOVE: usize = 8;
+
+/// The tiles a net's placed pins span, how many pins lie on each side of
+/// that box, and how many pins there are. With the counts, a pin that moves
+/// updates the box without a look at the net's other pins, unless it was
+/// the last one on a side (VPR's incremental bounding box).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct NetBounds {
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+    on_x0: u32,
+    on_x1: u32,
+    on_y0: u32,
+    on_y1: u32,
+    pins: u32,
+}
+
+impl NetBounds {
+    /// The bounds of `net` with its cells at `site_of`
+    fn of(net: &GateNet, site_of: impl Fn(CellId) -> Option<Site>) -> Self {
+        let mut bounds = Self::default();
+        let cells = net.driver.into_iter().chain(net.fanout.iter().map(|p| p.0));
+        for (x, y, _) in cells.filter_map(site_of) {
+            if bounds.pins == 0 {
+                bounds = Self {
+                    x0: x,
+                    x1: x,
+                    y0: y,
+                    y1: y,
+                    ..bounds
+                };
+            }
+            bounds.add(x, y);
+        }
+        bounds
+    }
+
+    /// Count a pin at tile (x, y)
+    fn add(&mut self, x: u32, y: u32) {
+        fn side(edge: &mut u32, count: &mut u32, v: u32, low: bool) {
+            if (low && v < *edge) || (!low && v > *edge) {
+                *edge = v;
+                *count = 1;
+            } else if v == *edge {
+                *count += 1;
+            }
+        }
+        side(&mut self.x0, &mut self.on_x0, x, true);
+        side(&mut self.x1, &mut self.on_x1, x, false);
+        side(&mut self.y0, &mut self.on_y0, y, true);
+        side(&mut self.y1, &mut self.on_y1, y, false);
+        self.pins += 1;
+    }
+
+    /// The bounds once the pins at each `(old, new)` pair of sites have
+    /// moved, or none if a side of the box lost its last pin and none moved
+    /// onto or past it (the box then shrinks: only all the pins tell how
+    /// far)
+    fn moved(mut self, pins: impl Iterator<Item = (Site, Site)> + Clone) -> Option<Self> {
+        for ((x, y, _), _) in pins.clone() {
+            self.on_x0 -= u32::from(x == self.x0);
+            self.on_x1 -= u32::from(x == self.x1);
+            self.on_y0 -= u32::from(y == self.y0);
+            self.on_y1 -= u32::from(y == self.y1);
+            self.pins -= 1;
+        }
+        for (_, (x, y, _)) in pins {
+            self.add(x, y);
+        }
+        let held = self.on_x0 > 0 && self.on_x1 > 0 && self.on_y0 > 0 && self.on_y1 > 0;
+        held.then_some(self)
+    }
+
+    /// Wirelength cost: the half-perimeter, weighted by sqrt(pins)
+    fn wirelength(&self) -> f64 {
+        if self.pins >= 2 {
+            let hpwl = (self.x1 - self.x0) + (self.y1 - self.y0);
+            hpwl as f64 * (self.pins as f64).sqrt()
+        } else {
+            0.0
+        }
+    }
+
+    /// The box `net` asks routing of ([`net_box`])
+    fn routed_box(&self, net: &GateNet) -> Option<NetBox> {
+        (!net.is_clock && self.pins >= 2).then_some((self.x0, self.y0, self.x1, self.y1, self.pins))
+    }
+}
+
+/// Costs added [`SUM_BLOCK`] at a time and the blocks pairwise, so that the
+/// sum after a few of them change is had from their blocks and a path of
+/// partial sums, not from adding them all again, and comes out the same to
+/// the bit as adding the changed list from scratch.
 ///
-/// Pre-computes per-net HPWL and timing costs, and maintains a cell→nets index
-/// so that move evaluation only recomputes costs for nets connected to moved cells.
+/// The partial sums (`nodes`) are a binary tree in heap order over the
+/// block sums, padded with zeros to a power of two; a list of one block or
+/// less has none.
+mod cost_sum {
+    /// Costs added in a row before sums are added pairwise
+    pub(super) const SUM_BLOCK: usize = 16;
+
+    /// A change to the list: (ignored, index in the list, new cost)
+    pub(super) type Change = (u32, u32, f64);
+
+    /// Sum of block `b` of `costs`, with `changes` (in index order) in
+    /// place of the costs they name
+    fn block_sum(costs: &[f64], b: usize, changes: &[Change]) -> f64 {
+        let low = b * SUM_BLOCK;
+        let high = costs.len().min(low + SUM_BLOCK);
+        let mut next = changes.partition_point(|c| (c.1 as usize) < low);
+        let mut sum = 0.0;
+        for (slot, &cost) in costs.iter().enumerate().take(high).skip(low) {
+            if changes.get(next).is_some_and(|c| c.1 as usize == slot) {
+                sum += changes[next].2;
+                next += 1;
+            } else {
+                sum += cost;
+            }
+        }
+        sum
+    }
+
+    /// The partial sums of `costs`
+    pub(super) fn nodes(costs: &[f64]) -> Vec<f64> {
+        if costs.len() <= SUM_BLOCK {
+            return Vec::new();
+        }
+        let leaves = costs.len().div_ceil(SUM_BLOCK).next_power_of_two();
+        let mut nodes = vec![0.0; 2 * leaves];
+        for b in 0..costs.len().div_ceil(SUM_BLOCK) {
+            nodes[leaves + b] = block_sum(costs, b, &[]);
+        }
+        for i in (1..leaves).rev() {
+            nodes[i] = nodes[2 * i] + nodes[2 * i + 1];
+        }
+        nodes
+    }
+
+    /// Sum of `costs`, whose partial sums are `nodes`
+    pub(super) fn total(costs: &[f64], nodes: &[f64]) -> f64 {
+        match nodes.get(1) {
+            Some(&root) => root,
+            None => block_sum(costs, 0, &[]),
+        }
+    }
+
+    /// Sum of `costs` with `changes` (in index order, each index once) in
+    /// place of the costs they name
+    pub(super) fn total_with(costs: &[f64], nodes: &[f64], changes: &[Change]) -> f64 {
+        if changes.is_empty() {
+            return total(costs, nodes);
+        }
+        if nodes.is_empty() {
+            return block_sum(costs, 0, changes);
+        }
+        // The changed blocks' sums, then level by level the sums above them
+        let leaves = nodes.len() / 2;
+        let mut level: Vec<(usize, f64)> = Vec::new();
+        for change in changes {
+            let b = change.1 as usize / SUM_BLOCK;
+            if level.last().is_none_or(|&(node, _)| node != leaves + b) {
+                level.push((leaves + b, block_sum(costs, b, changes)));
+            }
+        }
+        let mut above = Vec::with_capacity(level.len());
+        while level[0].0 > 1 {
+            let mut i = 0;
+            while i < level.len() {
+                let (node, sum) = level[i];
+                let pair = level.get(i + 1).filter(|next| next.0 == node ^ 1);
+                let (left, right) = match pair {
+                    Some(&(_, other)) => (sum, other),
+                    None if node % 2 == 0 => (sum, nodes[node + 1]),
+                    None => (nodes[node - 1], sum),
+                };
+                above.push((node / 2, left + right));
+                i += 1 + usize::from(pair.is_some());
+            }
+            std::mem::swap(&mut level, &mut above);
+            above.clear();
+        }
+        level[0].1
+    }
+
+    /// Bring `nodes` up to date after the costs at `slots` (in index order)
+    /// changed
+    pub(super) fn update(costs: &[f64], nodes: &mut [f64], slots: &[Change]) {
+        if nodes.is_empty() {
+            return;
+        }
+        let leaves = nodes.len() / 2;
+        // Many changes: every sum again costs less than a path for each
+        if slots.len() * SUM_BLOCK > costs.len() {
+            for b in 0..costs.len().div_ceil(SUM_BLOCK) {
+                nodes[leaves + b] = block_sum(costs, b, &[]);
+            }
+            for i in (1..leaves).rev() {
+                nodes[i] = nodes[2 * i] + nodes[2 * i + 1];
+            }
+            return;
+        }
+        for slot in slots {
+            let b = slot.1 as usize / SUM_BLOCK;
+            let mut node = leaves + b;
+            nodes[node] = block_sum(costs, b, &[]);
+            while node > 1 {
+                node /= 2;
+                nodes[node] = nodes[2 * node] + nodes[2 * node + 1];
+            }
+        }
+    }
+}
+
+/// A net's timed connections: those of criticality
+/// [`MIN_TIMED_CRITICALITY`] or more between placed cells, in fanout order
+#[derive(Debug, Clone, Default, PartialEq)]
+struct TimedNet {
+    /// Each one's timing cost: its delay times its criticality squared
+    costs: Vec<f64>,
+    /// Each one's load: (cell, input pin, criticality)
+    loads: Vec<(CellId, usize, f64)>,
+    /// Where in those lists each connection of the net's fanout is
+    /// ([`UNTIMED`] for one not timed); empty if none is
+    slots: Vec<u32>,
+    /// The partial sums of `costs` ([`cost_sum`])
+    sums: Vec<f64>,
+}
+
+/// The slot of a connection that is not timed
+const UNTIMED: u32 = u32::MAX;
+
+impl TimedNet {
+    /// The timed connections of `net` with its cells at `site_of`, by
+    /// `criticalities` in fanout order (empty: none)
+    fn of(
+        net: &GateNet,
+        site_of: impl Fn(CellId) -> Option<Site>,
+        criticalities: &[f64],
+        delay_model: &DelayModel,
+    ) -> Self {
+        let mut timed = Self::default();
+        let Some(from) = net.driver.and_then(&site_of) else {
+            return timed;
+        };
+        for (k, (&(cell_id, pin), &criticality)) in net.fanout.iter().zip(criticalities).enumerate()
+        {
+            if criticality < MIN_TIMED_CRITICALITY {
+                continue;
+            }
+            if let Some(to) = site_of(cell_id) {
+                if timed.slots.is_empty() {
+                    timed.slots = vec![UNTIMED; net.fanout.len()];
+                }
+                timed.slots[k] = timed.costs.len() as u32;
+                let delay = delay_model.bel_connection_delay(from, to, pin);
+                timed.costs.push(delay * criticality * criticality);
+                timed.loads.push((cell_id, pin, criticality));
+            }
+        }
+        timed.sums = cost_sum::nodes(&timed.costs);
+        timed
+    }
+
+    /// The net's timing cost
+    fn total(&self) -> f64 {
+        cost_sum::total(&self.costs, &self.sums)
+    }
+}
+
+/// Incremental cost cache: a move is priced from the pins that moved, not
+/// from every pin of every net they are on.
+///
+/// Holds each net's wirelength and timing cost, its bounding box with the
+/// pin counts on each side ([`NetBounds`]) and the cost of each of its timed
+/// connections with their partial sums ([`cost_sum`]), plus every cell's
+/// site and pins. A net of a thousand loads (a reset, an enable) is on a
+/// thousand cells, and re-reading all its pins for each move of one of them
+/// was most of the annealing time on large designs. The costs of a move are
+/// to the bit those of a cache built for the moved placement: the box is
+/// integers, and the timing sum takes the same shape however it is reached.
 struct NetCostCache {
     /// Per-net HPWL cost (already weighted by sqrt(fanout))
     net_wl_cost: Vec<f64>,
@@ -204,8 +504,15 @@ struct NetCostCache {
     /// unscaled the timing term all but vanished next to wirelength whatever
     /// the timing weight (VPR normalises both terms the same way).
     timing_scale: f64,
-    /// Cell → list of net indices that the cell participates in
-    cell_to_nets: HashMap<CellId, Vec<usize>>,
+    /// Each cell's site, by cell id (none: not placed)
+    sites: Vec<Option<Site>>,
+    /// Each cell's pins on routed nets, by cell id: (net index, [`DRIVER`]
+    /// or the index in the net's fanout)
+    cell_pins: Vec<Vec<(u32, u32)>>,
+    /// Per-net bounding box
+    bounds: Vec<NetBounds>,
+    /// Per-net timed connections
+    timed: Vec<TimedNet>,
     /// NCL proximity cost tracker
     proximity: ProximityCostTracker,
     /// Routing demand against supply, on devices that report their routing
@@ -224,7 +531,26 @@ impl NetCostCache {
         let num_nets = netlist.nets.len();
         let mut net_wl_cost = vec![0.0f64; num_nets];
         let mut net_timing_cost = vec![0.0f64; num_nets];
-        let mut cell_to_nets: HashMap<CellId, Vec<usize>> = HashMap::new();
+        let mut bounds = vec![NetBounds::default(); num_nets];
+        let mut timed = vec![TimedNet::default(); num_nets];
+
+        let pins = netlist
+            .nets
+            .iter()
+            .flat_map(|net| net.driver.into_iter().chain(net.fanout.iter().map(|p| p.0)));
+        let num_cells = placement
+            .placements
+            .keys()
+            .copied()
+            .chain(pins)
+            .map(|cell| cell.0 as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let mut sites = vec![None; num_cells];
+        for (cell, loc) in &placement.placements {
+            sites[cell.0 as usize] = Some(site(loc));
+        }
+        let mut cell_pins = vec![Vec::new(); num_cells];
 
         for (i, net) in netlist.nets.iter().enumerate() {
             // A net placement need not wire costs nothing, and no move
@@ -232,15 +558,14 @@ impl NetCostCache {
             if !is_routed_net(net, netlist) {
                 continue;
             }
-            // Build cell_to_nets index
+            // Each cell's pins
             if let Some(driver) = net.driver {
-                cell_to_nets.entry(driver).or_default().push(i);
+                cell_pins[driver.0 as usize].push((i as u32, DRIVER));
             }
-            for (cell_id, _) in &net.fanout {
-                cell_to_nets.entry(*cell_id).or_default().push(i);
+            for (k, (cell_id, _)) in net.fanout.iter().enumerate() {
+                cell_pins[cell_id.0 as usize].push((i as u32, k as u32));
             }
 
-            // Compute HPWL + timing in a single pass over the net's cells
             let criticalities = if timing_weight > 0.0 {
                 connection_criticalities
                     .get(i)
@@ -248,15 +573,11 @@ impl NetCostCache {
             } else {
                 &[]
             };
-            let (wl, timing) = Self::compute_net_costs(net, placement, delay_model, criticalities);
-            net_wl_cost[i] = wl;
-            net_timing_cost[i] = timing;
-        }
-
-        // Deduplicate net indices per cell (a cell can appear as both driver and fanout)
-        for nets in cell_to_nets.values_mut() {
-            nets.sort_unstable();
-            nets.dedup();
+            let site_of = |cell: CellId| sites[cell.0 as usize];
+            bounds[i] = NetBounds::of(net, site_of);
+            net_wl_cost[i] = bounds[i].wirelength();
+            timed[i] = TimedNet::of(net, site_of, criticalities, delay_model);
+            net_timing_cost[i] = timed[i].total();
         }
 
         let total_wl_cost: f64 = net_wl_cost.iter().sum();
@@ -275,7 +596,10 @@ impl NetCostCache {
             total_wl_cost,
             total_timing_cost,
             timing_scale,
-            cell_to_nets,
+            sites,
+            cell_pins,
+            bounds,
+            timed,
             proximity,
             congestion: None,
         }
@@ -286,7 +610,6 @@ impl NetCostCache {
     /// so costs before and after stay comparable.
     fn retime(
         &mut self,
-        placement: &PlacementResult,
         netlist: &GateNetlist,
         connection_criticalities: Vec<Vec<f64>>,
         delay_model: &DelayModel,
@@ -300,8 +623,9 @@ impl NetCostCache {
                 .connection_criticalities
                 .get(i)
                 .map_or(&[][..], Vec::as_slice);
-            self.net_timing_cost[i] =
-                Self::compute_net_costs(net, placement, delay_model, criticalities).1;
+            let site_of = |cell: CellId| self.sites[cell.0 as usize];
+            self.timed[i] = TimedNet::of(net, site_of, criticalities, delay_model);
+            self.net_timing_cost[i] = self.timed[i].total();
         }
         self.total_timing_cost = self.net_timing_cost.iter().sum();
     }
@@ -340,48 +664,81 @@ impl NetCostCache {
                 .map_or(0.0, |c| CONGESTION_WEIGHT * c.total())
     }
 
-    /// Collect the unique set of net indices affected by moving the given cells.
-    fn affected_nets(&self, cells: &[CellId]) -> Vec<usize> {
-        let mut nets: HashSet<usize> = HashSet::new();
-        for cell in cells {
-            if let Some(cell_nets) = self.cell_to_nets.get(cell) {
-                nets.extend(cell_nets);
-            }
-        }
-        nets.into_iter().collect()
-    }
-
-    /// Compute the cost delta for a new placement, updating only affected nets.
-    /// Returns (delta, net updates, proximity updates) for later commit.
-    #[allow(clippy::too_many_arguments)]
+    /// Compute the cost delta of the move that took the cache's placement to
+    /// `new_placement` by moving `moved_cells`. Returns (delta, updates of
+    /// the nets those cells are on, the other updates) for later commit.
     fn compute_delta(
         &self,
-        affected: &[usize],
         moved_cells: &[CellId],
         new_placement: &PlacementResult,
         netlist: &GateNetlist,
         delay_model: &DelayModel,
         timing_weight: f64,
     ) -> CostDelta {
+        // The cells that changed site: (cell, old site, new site)
+        let mut moved: Vec<(CellId, Site, Site)> = Vec::with_capacity(moved_cells.len());
+        for &cell in moved_cells {
+            let old = self.sites.get(cell.0 as usize).copied().flatten();
+            let new = new_placement.placements.get(&cell).map(site);
+            if let (Some(old), Some(new)) = (old, new) {
+                if old != new && moved.iter().all(|m| m.0 != cell) {
+                    moved.push((cell, old, new));
+                }
+            }
+        }
+        // Their pins, net by net: (net, role, index in `moved`)
+        let mut pins: Vec<(u32, u32, u32)> = Vec::new();
+        for (m, &(cell, _, _)) in moved.iter().enumerate() {
+            let cell_pins = &self.cell_pins[cell.0 as usize];
+            pins.extend(cell_pins.iter().map(|&(net, role)| (net, role, m as u32)));
+        }
+        pins.sort_unstable();
+        let site_of = |cell: CellId| -> Option<Site> {
+            if moved.len() <= SMALL_MOVE {
+                moved
+                    .iter()
+                    .find(|m| m.0 == cell)
+                    .map(|m| m.2)
+                    .or_else(|| self.sites.get(cell.0 as usize).copied().flatten())
+            } else {
+                new_placement.placements.get(&cell).map(site)
+            }
+        };
+
         let mut wl_delta = 0.0;
         let mut timing_delta = 0.0;
-        let mut updates = Vec::with_capacity(affected.len());
+        let mut updates = Vec::new();
+        let mut bounds = Vec::new();
+        let mut timed_costs = Vec::new();
 
-        for &net_idx in affected {
+        for net_pins in pins.chunk_by(|a, b| a.0 == b.0) {
+            let net_idx = net_pins[0].0 as usize;
             let net = &netlist.nets[net_idx];
-            let criticalities = if timing_weight > 0.0 {
-                self.connection_criticalities
-                    .get(net_idx)
-                    .map_or(&[][..], Vec::as_slice)
+            let sites = net_pins.iter().map(|p| {
+                let (_, old, new) = moved[p.2 as usize];
+                (old, new)
+            });
+            let new_bounds = self.bounds[net_idx]
+                .moved(sites)
+                .unwrap_or_else(|| NetBounds::of(net, site_of));
+            let new_wl = new_bounds.wirelength();
+            let new_timing = if timing_weight > 0.0 {
+                self.moved_timing(
+                    net_idx,
+                    net,
+                    net_pins,
+                    &site_of,
+                    delay_model,
+                    &mut timed_costs,
+                )
             } else {
-                &[]
+                self.net_timing_cost[net_idx]
             };
-            let (new_wl, new_timing) =
-                Self::compute_net_costs(net, new_placement, delay_model, criticalities);
 
             wl_delta += new_wl - self.net_wl_cost[net_idx];
             timing_delta += new_timing - self.net_timing_cost[net_idx];
             updates.push((net_idx, new_wl, new_timing));
+            bounds.push(new_bounds);
         }
 
         let base_delta = if timing_weight == 0.0 {
@@ -396,13 +753,16 @@ impl NetCostCache {
 
         // Congestion: the affected nets' new boxes
         let (mut net_boxes, mut bin_demand) = (Vec::new(), Vec::new());
+        let mut congestion = 0.0;
         if let Some(map) = &self.congestion {
-            let boxes: Vec<(usize, Option<NetBox>)> = affected
+            let boxes: Vec<(usize, Option<NetBox>)> = updates
                 .iter()
-                .map(|&i| (i, net_box(&netlist.nets[i], new_placement)))
+                .zip(&bounds)
+                .map(|(&(i, _, _), b)| (i, b.routed_box(&netlist.nets[i])))
                 .collect();
             let (congestion_delta, bins) = map.delta(&boxes);
             delta += CONGESTION_WEIGHT * congestion_delta;
+            congestion = congestion_delta;
             (net_boxes, bin_demand) = (boxes, bins);
         }
 
@@ -413,30 +773,86 @@ impl NetCostCache {
                 proximity: prox_updates,
                 net_boxes,
                 bin_demand,
+                congestion_delta: congestion,
+                sites: moved.iter().map(|&(cell, _, new)| (cell, new)).collect(),
+                bounds,
+                timed_costs,
             },
         )
     }
 
+    /// Timing cost of net `net_idx` once `net_pins` (its pins that moved, as
+    /// (net, role, _) in role order) are at `site_of`. Only the connections
+    /// of those pins are re-timed (all of them if the driver moved); their
+    /// new costs go on `timed_costs` as (net, index in `timed`, cost).
+    fn moved_timing(
+        &self,
+        net_idx: usize,
+        net: &GateNet,
+        net_pins: &[(u32, u32, u32)],
+        site_of: &impl Fn(CellId) -> Option<Site>,
+        delay_model: &DelayModel,
+        timed_costs: &mut Vec<cost_sum::Change>,
+    ) -> f64 {
+        let timed = &self.timed[net_idx];
+        if timed.costs.is_empty() {
+            return self.net_timing_cost[net_idx];
+        }
+        let Some(from) = net.driver.and_then(site_of) else {
+            return self.net_timing_cost[net_idx];
+        };
+        let first = timed_costs.len();
+        let mut retime = |slot: usize| {
+            let (cell, pin, criticality) = timed.loads[slot];
+            let to = site_of(cell).expect("a timed connection's load is placed");
+            let cost = delay_model.bel_connection_delay(from, to, pin) * criticality * criticality;
+            timed_costs.push((net_idx as u32, slot as u32, cost));
+        };
+        if net_pins.last().is_some_and(|p| p.1 == DRIVER) {
+            (0..timed.costs.len()).for_each(&mut retime);
+        } else {
+            // Roles are in fanout order, as the timed connections are
+            for &(_, k, _) in net_pins {
+                let slot = timed.slots[k as usize];
+                if slot != UNTIMED {
+                    retime(slot as usize);
+                }
+            }
+        }
+        cost_sum::total_with(&timed.costs, &timed.sums, &timed_costs[first..])
+    }
+
     /// Apply cached updates after a move is accepted.
     fn apply_updates(&mut self, net_updates: &[(usize, f64, f64)], side: &SideUpdates) {
-        for &(net_idx, new_wl, new_timing) in net_updates {
+        for (&(net_idx, new_wl, new_timing), &bounds) in net_updates.iter().zip(&side.bounds) {
             self.total_wl_cost += new_wl - self.net_wl_cost[net_idx];
             self.total_timing_cost += new_timing - self.net_timing_cost[net_idx];
             self.net_wl_cost[net_idx] = new_wl;
             self.net_timing_cost[net_idx] = new_timing;
+            self.bounds[net_idx] = bounds;
+        }
+        for &(cell, site) in &side.sites {
+            self.sites[cell.0 as usize] = Some(site);
+        }
+        for changes in side.timed_costs.chunk_by(|a, b| a.0 == b.0) {
+            let net_idx = changes[0].0 as usize;
+            let timed = &mut self.timed[net_idx];
+            for &(_, slot, cost) in changes {
+                timed.costs[slot as usize] = cost;
+            }
+            cost_sum::update(&timed.costs, &mut timed.sums, changes);
         }
         self.proximity.apply_updates(&side.proximity);
         if let Some(map) = &mut self.congestion {
-            map.apply(&side.net_boxes, &side.bin_demand);
+            map.apply(&side.net_boxes, &side.bin_demand, side.congestion_delta);
         }
     }
 
-    /// Compute HPWL and timing cost for a net in a single pass over its cells.
-    /// Returns (wirelength_cost, timing_cost). `criticalities` are the net's
-    /// connection criticalities in fanout order (empty: no timing cost);
-    /// connections below [`MIN_TIMED_CRITICALITY`] cost no timing.
+    /// HPWL and timing cost of a net counted from all its pins, as
+    /// (wirelength_cost, timing_cost): what the cache must agree with.
+    #[cfg(test)]
     fn compute_net_costs(
-        net: &skalp_lir::gate_netlist::GateNet,
+        net: &GateNet,
         placement: &PlacementResult,
         delay_model: &DelayModel,
         criticalities: &[f64],
@@ -576,7 +992,7 @@ struct MoveContext {
     critical: Vec<CellId>,
     /// BELs no move may target: the LUTs under fixed two-bit carry cells
     /// and under distributed-RAM cells
-    reserved: HashSet<(u32, u32, usize)>,
+    reserved: SiteMap<()>,
     /// Control set of every flip-flop: flip-flops of one control group
     /// ([`Device::ff_control_group`]) must all have the same one
     control_sets: HashMap<CellId, ControlSet>,
@@ -611,20 +1027,20 @@ impl MoveContext {
         footprint: &dyn Fn(u32, u32, usize) -> Vec<usize>,
         fixed: &HashSet<CellId>,
     ) -> Self {
-        let mut reserved = HashSet::new();
+        let mut reserved = SiteMap::new();
         for cell in fixed {
             if let Some(loc) = placement.placements.get(cell) {
-                reserved.insert((loc.tile_x, loc.tile_y, loc.bel_index));
+                reserved.insert((loc.tile_x, loc.tile_y, loc.bel_index), ());
                 for lut in footprint(loc.tile_x, loc.tile_y, loc.bel_index) {
-                    reserved.insert((loc.tile_x, loc.tile_y, lut));
+                    reserved.insert((loc.tile_x, loc.tile_y, lut), ());
                 }
             }
         }
         for loc in placement.placements.values() {
             if has_footprint(loc.bel_type) {
-                reserved.insert((loc.tile_x, loc.tile_y, loc.bel_index));
+                reserved.insert((loc.tile_x, loc.tile_y, loc.bel_index), ());
                 for lut in footprint(loc.tile_x, loc.tile_y, loc.bel_index) {
-                    reserved.insert((loc.tile_x, loc.tile_y, lut));
+                    reserved.insert((loc.tile_x, loc.tile_y, lut), ());
                 }
             }
         }
@@ -633,7 +1049,7 @@ impl MoveContext {
                 if let Some(loc) = placement.placements.get(cell) {
                     if let Some(slot) = layout.slots.iter().find(|s| s.carry_bel == loc.bel_index) {
                         for &lut in &slot.lut_bels {
-                            reserved.insert((loc.tile_x, loc.tile_y, lut));
+                            reserved.insert((loc.tile_x, loc.tile_y, lut), ());
                         }
                     }
                 }
@@ -815,7 +1231,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
     fn calibrate_temperature(
         &self,
         placement: &PlacementResult,
-        loc_map: &HashMap<(u32, u32, usize), CellId>,
+        loc_map: &SiteMap<CellId>,
         ctx: &MoveContext,
         cost_cache: &NetCostCache,
         netlist: &GateNetlist,
@@ -834,9 +1250,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
                 Self::undo_move(&mut cal_placement, &mut cal_loc_map, undo);
                 continue;
             }
-            let affected_nets = cost_cache.affected_nets(&affected);
             let (delta, _, _) = cost_cache.compute_delta(
-                &affected_nets,
                 &affected,
                 &cal_placement,
                 netlist,
@@ -946,7 +1360,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
         }
 
         // Reverse mapping: location -> cell_id
-        let mut location_to_cell: HashMap<(u32, u32, usize), CellId> = current
+        let mut location_to_cell: SiteMap<CellId> = current
             .placements
             .iter()
             .map(|(&cid, loc)| ((loc.tile_x, loc.tile_y, loc.bel_index), cid))
@@ -1000,9 +1414,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
                 }
 
                 // Incremental cost delta: only recompute nets connected to moved cells
-                let affected_nets = cost_cache.affected_nets(&affected);
                 let (delta, net_updates, prox_updates) = cost_cache.compute_delta(
-                    &affected_nets,
                     &affected,
                     &current,
                     netlist,
@@ -1057,7 +1469,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
                 // re-time, and restart the best-so-far from here, since
                 // costs under the old criticalities no longer compare.
                 let (_, connections) = self.compute_criticalities(netlist, &current);
-                cost_cache.retime(&current, netlist, connections, &self.delay_model);
+                cost_cache.retime(netlist, connections, &self.delay_model);
                 current_cost = cost_cache.combined_cost(self.timing_weight);
                 best = current.clone();
                 best_cost = current_cost;
@@ -1122,7 +1534,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
         }
 
         // Build reverse mapping: location -> cell_id
-        let mut location_to_cell: HashMap<(u32, u32, usize), CellId> = HashMap::new();
+        let mut location_to_cell: SiteMap<CellId> = SiteMap::new();
         for (&cell_id, loc) in &current.placements {
             location_to_cell.insert((loc.tile_x, loc.tile_y, loc.bel_index), cell_id);
         }
@@ -1186,7 +1598,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
                 let evaluated: Vec<(
                     Move,
                     PlacementResult,
-                    HashMap<(u32, u32, usize), CellId>,
+                    SiteMap<CellId>,
                     f64,
                     Vec<(usize, f64, f64)>,
                     SideUpdates,
@@ -1213,9 +1625,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
                                 SideUpdates::default(),
                             );
                         }
-                        let affected_nets = cost_cache.affected_nets(&affected);
                         let (delta, net_updates, prox_updates) = cost_cache.compute_delta(
-                            &affected_nets,
                             &affected,
                             &new_placement,
                             netlist,
@@ -1279,7 +1689,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
             }
             if self.timing_weight > 0.0 && (iteration + 1) % RETIME_INTERVAL == 0 {
                 let (_, connections) = self.compute_criticalities(netlist, &current);
-                cost_cache.retime(&current, netlist, connections, &self.delay_model);
+                cost_cache.retime(netlist, connections, &self.delay_model);
                 current_cost = cost_cache.combined_cost(self.timing_weight);
                 best = current.clone();
                 best_cost = current_cost;
@@ -1329,7 +1739,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
             cost_cache.timing_scale = scale;
             current = best;
         }
-        let mut loc_map: HashMap<(u32, u32, usize), CellId> = current
+        let mut loc_map: SiteMap<CellId> = current
             .placements
             .iter()
             .map(|(&cid, loc)| ((loc.tile_x, loc.tile_y, loc.bel_index), cid))
@@ -1337,7 +1747,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
         for pass in 0..DETAIL_PASSES {
             if self.timing_weight > 0.0 {
                 let (_, connections) = self.compute_criticalities(netlist, &current);
-                cost_cache.retime(&current, netlist, connections, &self.delay_model);
+                cost_cache.retime(netlist, connections, &self.delay_model);
             }
             let before = cost_cache.combined_cost(self.timing_weight);
             let moved =
@@ -1366,7 +1776,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
     fn refine_directed(
         &self,
         placement: &mut PlacementResult,
-        loc_map: &mut HashMap<(u32, u32, usize), CellId>,
+        loc_map: &mut SiteMap<CellId>,
         ctx: &MoveContext,
         cost_cache: &mut NetCostCache,
         netlist: &GateNetlist,
@@ -1429,7 +1839,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
         &self,
         move_op: &Move,
         placement: &mut PlacementResult,
-        loc_map: &mut HashMap<(u32, u32, usize), CellId>,
+        loc_map: &mut SiteMap<CellId>,
         ctx: &MoveContext,
         cost_cache: &NetCostCache,
         netlist: &GateNetlist,
@@ -1441,9 +1851,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
             Self::undo_move(placement, loc_map, undo);
             return None;
         }
-        let affected_nets = cost_cache.affected_nets(&affected);
         let delta = cost_cache.compute_delta(
-            &affected_nets,
             &affected,
             placement,
             netlist,
@@ -1462,7 +1870,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
         &self,
         placement: &PlacementResult,
         ctx: &MoveContext,
-        loc_map: &HashMap<(u32, u32, usize), CellId>,
+        loc_map: &SiteMap<CellId>,
         rlim: u32,
         rng: &mut R,
     ) -> Move {
@@ -1500,7 +1908,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
         &self,
         placement: &PlacementResult,
         ctx: &MoveContext,
-        loc_map: &HashMap<(u32, u32, usize), CellId>,
+        loc_map: &SiteMap<CellId>,
         cell_id: CellId,
         rlim: u32,
         rng: &mut R,
@@ -1537,7 +1945,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
         &self,
         placement: &PlacementResult,
         ctx: &MoveContext,
-        loc_map: &HashMap<(u32, u32, usize), CellId>,
+        loc_map: &SiteMap<CellId>,
         cell_id: CellId,
         x: u32,
         y: u32,
@@ -1556,11 +1964,14 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
         let tile_full = self.fill_limit < 1.0
             && (x, y) != (loc.tile_x, loc.tile_y)
             && self.tile_at_fill_cap(tile, x, y, source_bel_type, loc_map, ctx);
+        // Only a flip-flop has a control set to fit (asked once, not for
+        // every BEL of the tile)
+        let has_control_set = ctx.control_sets.contains_key(&cell_id);
         let mut bels = Vec::new();
         for (bel_idx, bel) in tile.bels().iter().enumerate() {
             if (x, y, bel_idx) == (loc.tile_x, loc.tile_y, loc.bel_index)
                 || !Self::bel_types_compatible(bel.bel_type, loc.bel_type)
-                || ctx.reserved.contains(&(x, y, bel_idx))
+                || ctx.reserved.contains_key(&(x, y, bel_idx))
             {
                 continue;
             }
@@ -1584,16 +1995,19 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
             let lookup = |x: u32, y: u32, b: usize| loc_map.get(&(x, y, b)).copied();
             let target = PlacementLoc::new(x, y, bel_idx, loc.bel_type);
             let leaving: Vec<CellId> = occupant.copied().into_iter().collect();
-            if !fits_control_group(
-                self.device,
-                &ctx.control_sets,
-                cell_id,
-                &target,
-                &leaving,
-                lookup,
-            ) || occupant.is_some_and(|&o| {
-                !fits_control_group(self.device, &ctx.control_sets, o, &loc, &[cell_id], lookup)
-            }) {
+            if (has_control_set
+                && !fits_control_group(
+                    self.device,
+                    &ctx.control_sets,
+                    cell_id,
+                    &target,
+                    &leaving,
+                    lookup,
+                ))
+                || occupant.is_some_and(|&o| {
+                    !fits_control_group(self.device, &ctx.control_sets, o, &loc, &[cell_id], lookup)
+                })
+            {
                 continue;
             }
             bels.push(bel_idx);
@@ -1609,7 +2023,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
         ctx: &MoveContext,
         affected: &[CellId],
         placement: &PlacementResult,
-        loc_map: &HashMap<(u32, u32, usize), CellId>,
+        loc_map: &SiteMap<CellId>,
     ) -> bool {
         // A move that would take or displace a fixed cell (a carry chain
         // relocated onto one, say) is never legal
@@ -1634,7 +2048,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
         x: u32,
         y: u32,
         bel_type: BelType,
-        loc_map: &HashMap<(u32, u32, usize), CellId>,
+        loc_map: &SiteMap<CellId>,
         ctx: &MoveContext,
     ) -> bool {
         let (mut total, mut held) = (0usize, 0usize);
@@ -1643,7 +2057,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
                 continue;
             }
             total += 1;
-            if loc_map.contains_key(&(x, y, i)) || ctx.reserved.contains(&(x, y, i)) {
+            if loc_map.contains_key(&(x, y, i)) || ctx.reserved.contains_key(&(x, y, i)) {
                 held += 1;
             }
         }
@@ -1655,7 +2069,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
         &self,
         move_op: &Move,
         placement: &PlacementResult,
-        loc_map: &HashMap<(u32, u32, usize), CellId>,
+        loc_map: &SiteMap<CellId>,
     ) -> Vec<CellId> {
         match move_op {
             Move::Relocate(cell_id, new_loc) => {
@@ -1697,9 +2111,9 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
     fn apply_move(
         &self,
         placement: &PlacementResult,
-        loc_map: &HashMap<(u32, u32, usize), CellId>,
+        loc_map: &SiteMap<CellId>,
         move_op: &Move,
-    ) -> (PlacementResult, HashMap<(u32, u32, usize), CellId>) {
+    ) -> (PlacementResult, SiteMap<CellId>) {
         let mut new_placement = placement.clone();
         let mut new_loc_map = loc_map.clone();
 
@@ -1789,7 +2203,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
     fn apply_move_in_place(
         &self,
         placement: &mut PlacementResult,
-        loc_map: &mut HashMap<(u32, u32, usize), CellId>,
+        loc_map: &mut SiteMap<CellId>,
         move_op: &Move,
     ) -> UndoRecord {
         let mut undo = UndoRecord {
@@ -1892,11 +2306,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
     }
 
     /// Undo a move applied by apply_move_in_place.
-    fn undo_move(
-        placement: &mut PlacementResult,
-        loc_map: &mut HashMap<(u32, u32, usize), CellId>,
-        undo: UndoRecord,
-    ) {
+    fn undo_move(placement: &mut PlacementResult, loc_map: &mut SiteMap<CellId>, undo: UndoRecord) {
         // Restore placement locations
         for (cell_id, old_loc) in undo.placement_changes {
             placement.placements.insert(cell_id, old_loc);
@@ -1999,7 +2409,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
         &self,
         placement: &PlacementResult,
         ctx: &MoveContext,
-        loc_map: &HashMap<(u32, u32, usize), CellId>,
+        loc_map: &SiteMap<CellId>,
         rlim: u32,
         rng: &mut R,
     ) -> Move {
@@ -2126,6 +2536,108 @@ mod tests {
         );
     }
 
+    /// Pricing a move from the pins that moved gives, to the bit, what a
+    /// cache built for the moved placement holds, and what a count over
+    /// every pin of every affected net gives: for single cells,
+    /// swaps and many cells at once, on nets with a cell on several pins,
+    /// across accepted and rejected moves and re-timing.
+    #[test]
+    fn moves_are_priced_exactly_as_a_full_recount_prices_them() {
+        use crate::placer::congestion::net_box;
+        const CELLS: u32 = 60;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let mut netlist = GateNetlist::new("t".to_string(), "test".to_string());
+        for i in 0..80 {
+            let n = netlist.add_net(GateNet::new(GateNetId(i), format!("n{i}")));
+            let net = &mut netlist.nets[n.0 as usize];
+            net.driver = (i % 9 != 0).then(|| CellId(rng.gen_range(0..CELLS)));
+            let loads = if i % 7 == 0 { 150 } else { rng.gen_range(1..5) };
+            net.fanout = (0..loads)
+                .map(|_| (CellId(rng.gen_range(0..CELLS)), rng.gen_range(0..4)))
+                .collect();
+        }
+        netlist.nets[3].is_clock = true;
+        let random_site = |rng: &mut rand::rngs::StdRng| {
+            PlacementLoc::new(
+                rng.gen_range(0..12),
+                rng.gen_range(0..12),
+                rng.gen_range(0..4),
+                BelType::Lut4,
+            )
+        };
+        let mut placement = PlacementResult::new();
+        // One cell stays unplaced
+        for id in 1..CELLS {
+            placement
+                .placements
+                .insert(CellId(id), random_site(&mut rng));
+        }
+        let criticalities = |rng: &mut rand::rngs::StdRng| -> Vec<Vec<f64>> {
+            netlist
+                .nets
+                .iter()
+                .map(|net| {
+                    net.fanout
+                        .iter()
+                        .map(|_| [0.0, 0.05, 0.3, 1.0][rng.gen_range(0..4)])
+                        .collect()
+                })
+                .collect()
+        };
+        let model = DelayModel::nexus();
+        let mut crit = criticalities(&mut rng);
+        let mut cache = NetCostCache::build(&placement, &netlist, crit.clone(), &model, 0.5);
+        let mut accepted = 0;
+        for step in 0..3000 {
+            let count = match step % 10 {
+                0 => 12,
+                1..=4 => 2,
+                _ => 1,
+            };
+            let mut moved_to = placement.clone();
+            let mut cells = Vec::new();
+            for _ in 0..count {
+                let cell = CellId(rng.gen_range(1..CELLS));
+                cells.push(cell);
+                // Now and then a cell named as moved stays where it is
+                if rng.gen_range(0..8) != 0 {
+                    moved_to.placements.insert(cell, random_site(&mut rng));
+                }
+            }
+            let (_, updates, side) = cache.compute_delta(&cells, &moved_to, &netlist, &model, 0.5);
+            let recount = NetCostCache::build(&moved_to, &netlist, crit.clone(), &model, 0.5);
+            for &(i, wl, timing) in &updates {
+                let net = &netlist.nets[i];
+                let all_pins = NetCostCache::compute_net_costs(net, &moved_to, &model, &crit[i]);
+                assert_eq!(wl, all_pins.0, "step {step} net {i}");
+                assert!((timing - all_pins.1).abs() < 1e-9, "step {step} net {i}");
+                assert_eq!(timing, recount.net_timing_cost[i], "step {step} net {i}");
+            }
+            for (&(i, _, _), bounds) in updates.iter().zip(&side.bounds) {
+                let net = &netlist.nets[i];
+                assert_eq!(bounds.routed_box(net), net_box(net, &moved_to));
+            }
+            if rng.gen_range(0..2) == 0 {
+                continue;
+            }
+            accepted += 1;
+            cache.apply_updates(&updates, &side);
+            placement = moved_to;
+            if step % 100 == 99 {
+                crit = criticalities(&mut rng);
+                cache.retime(&netlist, crit.clone(), &model);
+            }
+            let fresh = NetCostCache::build(&placement, &netlist, crit.clone(), &model, 0.5);
+            assert_eq!(cache.sites, fresh.sites, "step {step}");
+            assert_eq!(cache.bounds, fresh.bounds, "step {step}");
+            assert_eq!(cache.timed, fresh.timed, "step {step}");
+            assert_eq!(cache.net_wl_cost, fresh.net_wl_cost, "step {step}");
+            assert_eq!(cache.net_timing_cost, fresh.net_timing_cost, "step {step}");
+        }
+        assert!(accepted > 1000);
+        assert!(cache.total_timing_cost > 0.0);
+    }
+
     /// Re-timing prices the same placement exactly as a cache built with the
     /// new criticalities would, and keeps the timing scale it started with.
     #[test]
@@ -2144,7 +2656,7 @@ mod tests {
         let mut cache =
             NetCostCache::build(&placement, &netlist, vec![vec![1.0, 0.0]], &model, 0.5);
         let scale = cache.timing_scale;
-        cache.retime(&placement, &netlist, vec![vec![0.0, 1.0]], &model);
+        cache.retime(&netlist, vec![vec![0.0, 1.0]], &model);
         let fresh = NetCostCache::build(&placement, &netlist, vec![vec![0.0, 1.0]], &model, 0.5);
         assert!((cache.total_timing_cost - fresh.total_timing_cost).abs() < 1e-12);
         assert_eq!(cache.timing_scale, scale);
@@ -2223,7 +2735,7 @@ mod tests {
         placement
             .placements
             .insert(l, PlacementLoc::new(x0, y0 + 1, lut, BelType::Lut4));
-        let mut loc_map: HashMap<(u32, u32, usize), CellId> = HashMap::new();
+        let mut loc_map: SiteMap<CellId> = SiteMap::new();
         for (&c, loc) in &placement.placements {
             loc_map.insert((loc.tile_x, loc.tile_y, loc.bel_index), c);
         }
@@ -2252,7 +2764,7 @@ mod tests {
             let key = (target.tile_x, target.tile_y, target.bel_index);
             if mover == l {
                 assert!(
-                    !ctx.reserved.contains(&key),
+                    !ctx.reserved.contains_key(&key),
                     "a LUT moved onto a wide LUT's BELs"
                 );
             } else if placement.placements[&mover] != target {
@@ -2332,7 +2844,7 @@ mod tests {
                 BelType::DffSrE,
             ),
         );
-        let mut loc_map: HashMap<(u32, u32, usize), CellId> = placement
+        let mut loc_map: SiteMap<CellId> = placement
             .placements
             .iter()
             .map(|(&c, l)| ((l.tile_x, l.tile_y, l.bel_index), c))
