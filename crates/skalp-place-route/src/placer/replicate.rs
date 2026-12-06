@@ -255,6 +255,96 @@ impl<D: Device + Clone> Placer<D> {
         }))
     }
 
+    /// Give each placed constant (a LUT with no inputs) whose loads are many
+    /// or far apart a copy beside each group of them, so that no constant
+    /// is routed across the device. The loads are halved by where they are
+    /// placed until each group has at most [`CONSTANT_MAX_LOADS`] loads
+    /// within [`CONSTANT_MAX_SPAN`] tiles; the original keeps the group
+    /// nearest it, and each other group gets a copy on the free LUT nearest
+    /// its middle (the site `earlier` gives for the copy's path, when that
+    /// is free: a design placed again around an earlier placement keeps its
+    /// copies where they were, and so their routes). `None` when no
+    /// constant is copied.
+    ///
+    /// A constant has no inputs and never changes, so a copy costs one LUT
+    /// and no timing, and this runs for every design, self-timed ones too.
+    /// (One LUT per value drove every flip-flop with a constant data input:
+    /// on a 74,000-cell design a net of 1,003 loads over the whole device,
+    /// 4,300 wires that every routing pass had to work around.)
+    pub fn localize_constants(
+        &self,
+        netlist: &GateNetlist,
+        placement: &PlacementResult,
+        earlier: &dyn Fn(&str) -> Option<PlacementLoc>,
+    ) -> Option<Replication> {
+        let mut sites = self.site_map(netlist, placement);
+        let mut out = netlist.clone();
+        let mut placed = placement.clone();
+        let mut drivers = Vec::new();
+        for (driver, loads) in constant_loads(netlist, placement) {
+            let Some(home) = placement
+                .get(netlist.cells[driver].id)
+                .map(|loc| (loc.tile_x as f64, loc.tile_y as f64))
+            else {
+                continue;
+            };
+            let groups = split_local(self.units(&out, &placed, &loads));
+            if groups.len() < 2 {
+                continue;
+            }
+            let middles: Vec<(f64, f64)> = groups.iter().map(|g| middle(g)).collect();
+            let keep = (0..groups.len())
+                .min_by(|&a, &b| {
+                    distance(middles[a], home)
+                        .total_cmp(&distance(middles[b], home))
+                        .then(a.cmp(&b))
+                })
+                .unwrap_or(0);
+            let required = cell_bel_type(&netlist.cells[driver]);
+            let mut copies = 0;
+            for (g, &(x, y)) in middles.iter().enumerate() {
+                if g == keep {
+                    continue;
+                }
+                let path = replica_path(&out, driver, copies + 1);
+                let again = earlier(&path)
+                    .filter(|loc| bel_types_compatible(loc.bel_type, required))
+                    .map(|loc| (loc.tile_x, loc.tile_y, loc.bel_index))
+                    .filter(|&(tx, ty, bel)| sites.take(tx, ty, bel, None));
+                let site = again.or_else(|| {
+                    sites
+                        .find_nearest(x, y, required, None, &bel_types_compatible)
+                        .filter(|&(tx, ty, bel)| sites.take(tx, ty, bel, None))
+                });
+                // (No free LUT anywhere: the group stays on the original)
+                let Some((tx, ty, bel)) = site else {
+                    continue;
+                };
+                copies += 1;
+                let copy = add_replica(&mut out, driver, copies, &group_loads(&groups[g]));
+                placed
+                    .placements
+                    .insert(copy, self.replica_loc(tx, ty, bel));
+            }
+            if copies > 0 {
+                let cell = &netlist.cells[driver];
+                drivers.push(ReplicatedDriver {
+                    path: cell.path.clone(),
+                    net: netlist.nets[cell.outputs[0].0 as usize].name.clone(),
+                    loads: loads.len(),
+                    copies,
+                    slack_before_ns: 0.0,
+                    slack_after_ns: 0.0,
+                });
+            }
+        }
+        (!drivers.is_empty()).then_some(Replication {
+            netlist: out,
+            placement: placed,
+            drivers,
+        })
+    }
+
     /// The BELs `placement` takes, flip-flops with their control sets
     fn site_map(&self, netlist: &GateNetlist, placement: &PlacementResult) -> SiteMap {
         let sets = control_sets(netlist);
@@ -709,6 +799,120 @@ fn split(mut units: Vec<Unit>, max_loads: usize, levels: usize) -> Vec<Vec<Unit>
     groups
 }
 
+/// Most loads a constant's copy drives ([`Placer::localize_constants`])
+const CONSTANT_MAX_LOADS: usize = 32;
+
+/// Most tiles, along either axis, between the loads of one copy of a
+/// constant
+const CONSTANT_MAX_SPAN: f64 = 16.0;
+
+/// Each placed constant (a LUT with no inputs that nothing must keep as it
+/// is, whose output clocks nothing), by cell index, with its loads
+fn constant_loads(netlist: &GateNetlist, placement: &PlacementResult) -> Vec<(usize, Vec<Load>)> {
+    let mut by_net: HashMap<GateNetId, usize> = HashMap::new();
+    for (index, cell) in netlist.cells.iter().enumerate() {
+        let constant = cell.clock.is_none()
+            && cell.inputs.is_empty()
+            && cell.lut_init.is_some()
+            && cell_bel_type(cell) == super::BelType::Lut4
+            && cell.outputs.len() == 1
+            && !cell.is_kept()
+            && !cell.parameters.contains_key("LOC");
+        if constant && placement.is_placed(cell.id) {
+            by_net.insert(netlist.resolve_alias(cell.outputs[0]), index);
+        }
+    }
+    let mut loads: HashMap<usize, Vec<Load>> = HashMap::new();
+    let mut other: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for (index, cell) in netlist.cells.iter().enumerate() {
+        let driving = |net: GateNetId| by_net.get(&netlist.resolve_alias(net)).copied();
+        for (pin, &net) in cell.inputs.iter().enumerate() {
+            if let Some(r) = driving(net) {
+                loads.entry(r).or_default().push(Load {
+                    cell: index,
+                    pin: LoadPin::Input(pin),
+                });
+            }
+        }
+        if let Some(r) = cell.reset.and_then(driving) {
+            loads.entry(r).or_default().push(Load {
+                cell: index,
+                pin: LoadPin::Reset,
+            });
+        }
+        // A constant on a clock pin is left as it is
+        if let Some(r) = cell.clock.and_then(driving) {
+            other.insert(r);
+        }
+    }
+    let mut found: Vec<(usize, Vec<Load>)> = loads
+        .into_iter()
+        .filter(|(r, _)| !other.contains(r))
+        .collect();
+    found.sort_by_key(|(r, _)| *r);
+    found
+}
+
+/// Split `units` by where they are until each group has at most
+/// [`CONSTANT_MAX_LOADS`] loads within [`CONSTANT_MAX_SPAN`] tiles (or is
+/// one unit). A group is cut in two along the longer side of its bounding
+/// box, at the widest gap between neighbouring units in its middle half, so
+/// that units placed together stay together and neither part is a sliver.
+fn split_local(mut units: Vec<Unit>) -> Vec<Vec<Unit>> {
+    let loads: usize = units.iter().map(|u| u.loads.len()).sum();
+    let span = |f: fn(&Unit) -> f64| {
+        let (lo, hi) = units
+            .iter()
+            .map(f)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                (lo.min(v), hi.max(v))
+            });
+        hi - lo
+    };
+    let (span_x, span_y) = (span(|u| u.at.0), span(|u| u.at.1));
+    let local = span_x <= CONSTANT_MAX_SPAN && span_y <= CONSTANT_MAX_SPAN;
+    if units.len() < 2 || (loads <= CONSTANT_MAX_LOADS && local) {
+        return vec![units];
+    }
+    let along_x = span_x >= span_y;
+    let key = |u: &Unit| if along_x { u.at } else { (u.at.1, u.at.0) };
+    units.sort_by(|a, b| {
+        let (ka, kb) = (key(a), key(b));
+        ka.0.total_cmp(&kb.0)
+            .then(ka.1.total_cmp(&kb.1))
+            .then(a.loads[0].cell.cmp(&b.loads[0].cell))
+    });
+    let n = units.len();
+    let half = n / 2;
+    // Cut before unit `cut`: the widest gap from a quarter to three
+    // quarters of the way along, the one nearest the middle among equals
+    let cut = (n / 4..=n - n / 4)
+        .filter(|&i| i > 0 && i < n)
+        .max_by(|&a, &b| {
+            let gap = |i: usize| key(&units[i]).0 - key(&units[i - 1]).0;
+            gap(a)
+                .total_cmp(&gap(b))
+                .then(b.abs_diff(half).cmp(&a.abs_diff(half)))
+                .then(b.cmp(&a))
+        })
+        .unwrap_or(half.max(1));
+    let high = units.split_off(cut);
+    let mut groups = split_local(units);
+    groups.extend(split_local(high));
+    groups
+}
+
+/// The path [`add_replica`] gives copy `k` of cell `driver`
+fn replica_path(netlist: &GateNetlist, driver: usize, k: usize) -> String {
+    let original = &netlist.cells[driver];
+    let base = &netlist.nets[original.outputs[0].0 as usize].name;
+    let mut n = k;
+    while netlist.get_net_id(&format!("{base}__rep{n}")).is_some() {
+        n += 1;
+    }
+    format!("{}__rep{}", original.path, n)
+}
+
 /// The middle of a group's bounding box: where a driver is no further than
 /// it must be from its furthest load
 fn middle(group: &[Unit]) -> (f64, f64) {
@@ -1115,6 +1319,188 @@ mod tests {
                     loc.tile_y
                 );
             }
+        }
+    }
+
+    /// A constant LUT driving flip-flops in two far corners of the die and
+    /// around itself gets a copy in each corner, each copy with the loads
+    /// near it; a second run that is told where the copies went puts them
+    /// there again; a constant with a few loads close by is left alone
+    #[test]
+    fn a_constant_gets_a_copy_beside_each_group_of_its_loads() {
+        use crate::device::nexus::{NexusDevice, NexusVariant};
+        use crate::placer::{BelType, PlacerConfig};
+        use skalp_lir::tech_library::CellFunction;
+
+        let device = NexusDevice::new(NexusVariant::Lifcl40);
+        let tiles = logic_tiles(&device);
+        let mut n = GateNetlist::new("t".to_string(), "test".to_string());
+        let mut placed = PlacementResult::new();
+        let constant = |n: &mut GateNetlist, name: &str| {
+            let net = n.add_net(GateNet::new(GateNetId(0), name.to_string()));
+            let mut lut = Cell::new_comb(
+                CellId(0),
+                "LUT4".to_string(),
+                "nexus".to_string(),
+                0.0,
+                format!("{name}_driver"),
+                Vec::new(),
+                vec![net],
+            );
+            lut.function = Some(CellFunction::Lut4);
+            lut.lut_init = Some(0);
+            (n.add_cell(lut), net)
+        };
+        let clk = n.add_net(GateNet::new(GateNetId(0), "clk".to_string()));
+        let load = |n: &mut GateNetlist,
+                    placed: &mut PlacementResult,
+                    name: String,
+                    d: GateNetId,
+                    (x, y, bels): &(u32, u32, Vec<BelType>),
+                    slot: usize| {
+            let q = n.add_net(GateNet::new(GateNetId(0), format!("{name}_q")));
+            let mut ff = Cell::new_comb(
+                CellId(0),
+                "OXIDE_FF".to_string(),
+                "nexus".to_string(),
+                0.0,
+                name,
+                vec![d],
+                vec![q],
+            );
+            ff.clock = Some(clk);
+            let id = n.add_cell(ff);
+            n.nets[d.0 as usize].fanout.push((id, 0));
+            placed.placements.insert(
+                id,
+                PlacementLoc::new(*x, *y, nth_bel(bels, BelType::Dff, slot), BelType::Dff),
+            );
+            id
+        };
+
+        let middle_tile = &tiles[tiles.len() / 2];
+        let (zero, zero_net) = constant(&mut n, "zero");
+        placed.placements.insert(
+            zero,
+            PlacementLoc::new(
+                middle_tile.0,
+                middle_tile.1,
+                nth_bel(&middle_tile.2, BelType::Lut4, 0),
+                BelType::Lut4,
+            ),
+        );
+        // Four loads in each of the first and last two tiles, and beside
+        // the constant
+        let corners = [0, 1, tiles.len() - 2, tiles.len() - 1, tiles.len() / 2];
+        let mut by_tile: Vec<(usize, CellId)> = Vec::new();
+        for &t in &corners {
+            for slot in 0..4 {
+                let id = load(
+                    &mut n,
+                    &mut placed,
+                    format!("l{t}_{slot}"),
+                    zero_net,
+                    &tiles[t],
+                    slot,
+                );
+                by_tile.push((t, id));
+            }
+        }
+        // A second constant, its three loads in the tile beside it
+        let (near, near_net) = constant(&mut n, "near");
+        let near_tile = &tiles[tiles.len() / 2 + 1];
+        placed.placements.insert(
+            near,
+            PlacementLoc::new(
+                near_tile.0,
+                near_tile.1,
+                nth_bel(&near_tile.2, BelType::Lut4, 0),
+                BelType::Lut4,
+            ),
+        );
+        for slot in 0..3 {
+            load(
+                &mut n,
+                &mut placed,
+                format!("n{slot}"),
+                near_net,
+                near_tile,
+                slot,
+            );
+        }
+
+        let placer = Placer::new(PlacerConfig::default(), device.clone());
+        let found = placer
+            .localize_constants(&n, &placed, &|_| None)
+            .expect("the far constant was not copied");
+        assert_eq!(found.drivers.len(), 1, "{:?}", found.drivers);
+        assert_eq!(found.drivers[0].path, "zero_driver");
+        assert_eq!(found.drivers[0].copies, 2);
+        let copies: Vec<&Cell> = found.netlist.cells[n.cells.len()..].iter().collect();
+        assert_eq!(copies.len(), 2);
+        let tile_of = |id: CellId| {
+            let loc = found.placement.get(id).expect("placed");
+            (loc.tile_x as i64, loc.tile_y as i64)
+        };
+        for &(t, id) in &by_tile {
+            let d = found.netlist.cells[id.0 as usize].inputs[0];
+            let driver = found
+                .netlist
+                .cells
+                .iter()
+                .find(|c| c.outputs.first() == Some(&d))
+                .expect("the load has a driver");
+            assert_eq!(driver.lut_init, Some(0));
+            assert!(driver.inputs.is_empty());
+            let (a, b) = (tile_of(driver.id), tile_of(id));
+            let apart = (a.0 - b.0).abs().max((a.1 - b.1).abs());
+            assert!(
+                apart <= CONSTANT_MAX_SPAN as i64,
+                "load in tile {t} is {apart} tiles from {}",
+                driver.path
+            );
+            // The loads beside the original stay on it
+            assert_eq!(driver.path == "zero_driver", t == tiles.len() / 2);
+        }
+        for copy in &copies {
+            assert_eq!(
+                copy.parameters.get(REPLICA_OF_PARAM).map(String::as_str),
+                Some("zero_driver")
+            );
+            assert_eq!(
+                found.placement.get(copy.id).unwrap().bel_type,
+                BelType::Lut4
+            );
+        }
+        // No two cells on one BEL
+        let mut used = std::collections::HashSet::new();
+        for (_, loc) in found.placement.cells() {
+            assert!(used.insert((loc.tile_x, loc.tile_y, loc.bel_index)));
+        }
+
+        // Told where an earlier run put the copies (here: somewhere else,
+        // free), a run puts them there
+        let elsewhere = &tiles[tiles.len() / 3];
+        let moved: HashMap<String, PlacementLoc> = copies
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                (
+                    c.path.clone(),
+                    PlacementLoc::new(
+                        elsewhere.0,
+                        elsewhere.1,
+                        nth_bel(&elsewhere.2, BelType::Lut4, i),
+                        BelType::Lut4,
+                    ),
+                )
+            })
+            .collect();
+        let again = placer
+            .localize_constants(&n, &placed, &|path| moved.get(path).copied())
+            .expect("copied again");
+        for copy in &again.netlist.cells[n.cells.len()..] {
+            assert_eq!(again.placement.get(copy.id), moved.get(&copy.path));
         }
     }
 }

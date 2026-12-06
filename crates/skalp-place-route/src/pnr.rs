@@ -1536,6 +1536,26 @@ pub fn place_and_route_nexus_real_from(
         }
         None => (netlist, placement),
     };
+    // Give each constant a copy beside each group of its loads, where an
+    // earlier placement of this design had it
+    let localized;
+    let (netlist, placement) = match placer.localize_constants(netlist, &placement, &|path| {
+        start_from.and_then(|cells| cells.get(path)).copied()
+    }) {
+        Some(found) => {
+            for r in &found.drivers {
+                log::info!(
+                    "nexus pnr: the constant {} ({} loads) has {} copies beside its loads",
+                    r.net,
+                    r.loads,
+                    r.copies
+                );
+            }
+            localized = found;
+            (&localized.netlist, localized.placement.clone())
+        }
+        None => (netlist, placement),
+    };
 
     stages.mark("retiming and replication");
     let (mut routable, tied) = prepare::prepare_for_routing(netlist, &device);
