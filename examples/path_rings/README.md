@@ -151,8 +151,13 @@ first, and the rings it measures are the ones the numbers came from.
        --tables tables1.json --hold-net <net> -o pass1_net/design_gates.json \
        --manifest pass1_net/rings.json
    skalp pnr pass1_net/design_gates.json -d <device> -o PASS1 --delay-taps N --tap-shortest S \
+       --bundle-timing calibrated \
        --from-placement DESIGN_BUILD/placement.json --route-hints DESIGN_BUILD/design_routes.json
    ```
+
+   `--bundle-timing calibrated` adds the checks at the device's
+   silicon-calibrated corner to the timing report: the corner the model
+   periods are simulated at, and the one the tap tables are worked out at.
 
    `--hold-net` names a net that starts the design (an initialisation done
    flag): its loads see it ANDed with the selector's `done`. The copies carry
@@ -175,7 +180,7 @@ first, and the rings it measures are the ones the numbers came from.
    python3 tap_rom.py patch --netlist PASS1/design_routed.json --tables tables2.json \
        --out pass2_net/design_gates.json
    skalp pnr pass2_net/design_gates.json -d <device> -o PASS2 --delay-taps N --tap-shortest S \
-       --from-placement PASS1/placement.json --route-hints PASS1/design_routes.json
+       --bundle-timing calibrated --from-placement PASS1/placement.json --route-hints PASS1/design_routes.json
    ```
 
 At power-up the selector waits 4096 clocks, runs each ring for 2^dwell clocks

@@ -235,7 +235,8 @@ def tables(a):
         corners = dict(rep.get("bundles_by_corner", []))
         if a.corner not in corners:
             sys.exit(f"the timing report has no checks at corner {a.corner!r} "
-                     f"(has {', '.join(corners) or 'none'}): rebuild with a newer skalp")
+                     f"(has {', '.join(corners) or 'none'}): place and route with "
+                     f"`--bundle-timing calibrated` for the calibrated corner, or with a newer skalp")
         checks = defaultdict(list)
         for c in corners[a.corner]:
             checks[c["delay"]].append(c)
@@ -246,7 +247,9 @@ def tables(a):
                     save = dict((k, v) for k, v in c.get("tap_saves_ns", [])).get(g["tap"])
                     if save is None:
                         sys.exit(f"{delay} has no tap {g['tap']} in the timing report")
-                    if c["data_ns"] <= 0:
+                    # Checks a delay's length does not move (SKALP's report-only
+                    # ones: in-block holds, latch races, pulse returns) bound no tap
+                    if c["data_ns"] <= 0 or c["times"] in REPORT_ONLY:
                         continue
                     r = (c["control_ns"] - save) / (c["data_ns"] * (1 + a.margin))
                     worst = r if worst is None else min(worst, r)
@@ -270,6 +273,13 @@ def tables(a):
                   + (f", set at level <= {max(q for q in range(15) if bounds[q] <= t)}"
                      if first is not None else ", never set"))
     Path(a.out).write_text(json.dumps(out, indent=1))
+
+
+# The checks SKALP reports but no matched delay's length changes
+# (`ncl_bundle::is_report_only`): an in-block register hold, a latch race and a
+# pulse's return. Counted, a register hold (data 2.6 ns against 2.9 ns) kept
+# every tap of a block clear at any measured ratio.
+REPORT_ONLY = {"register hold", "latch race", "pulse return"}
 
 
 def patch(a):
