@@ -87,6 +87,12 @@ pub const MEMORY_INIT_PARAM: &str = "MEMORY_INIT";
 /// Parameter set to "1" on a flip-flop that powers up high.
 pub const FF_INIT_PARAM: &str = "INIT";
 
+/// Parameter naming another cell (by its path) that a cell is to be placed
+/// next to when it is placed around an earlier placement: a copy of a
+/// design's cell (a replica of one of its paths) then sees wires like the
+/// original's
+pub const PLACE_NEAR_PARAM: &str = "PLACE_NEAR";
+
 /// Parameter naming the clock edge a flip-flop loads on: absent for the
 /// rising edge, [`FF_CLOCK_FALLING`] for the falling edge (an `on(clk.fall)`
 /// register). Its clock pin is still wired to the clock itself.

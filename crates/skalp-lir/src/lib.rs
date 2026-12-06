@@ -49,6 +49,7 @@ pub mod ncl_optimizer;
 pub mod ncl_timing_closure;
 pub mod netlist;
 pub mod netlist_to_skalp;
+pub mod path_rings;
 pub mod pattern_detector;
 pub mod pipeline_annotations;
 pub mod pipeline_choice;

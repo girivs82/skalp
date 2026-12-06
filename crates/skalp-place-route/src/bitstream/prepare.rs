@@ -170,22 +170,44 @@ pub fn drive_constant_inputs(netlist: &GateNetlist, device: &dyn Device) -> Gate
                     }
             })
             .collect();
+        // A netlist this already ran on (an earlier build's routed netlist)
+        // has the extra inputs and the driver: they are kept, not added again
+        let extended = ram
+            .parameters
+            .contains_key(crate::device::EXTRA_INPUTS_PARAM);
+        let extra_low_inputs = if extended { 0 } else { extra_low_inputs };
+        let zero_name = format!("{}.zero", ram.path);
+        let existing = netlist
+            .cells
+            .iter()
+            .find(|c| c.path == format!("{zero_name}_driver") && c.outputs.len() == 1)
+            .map(|c| c.outputs[0]);
+        let inputs: Vec<usize> = inputs
+            .into_iter()
+            .filter(|&i| Some(ram.inputs[i]) != existing)
+            .collect();
         if inputs.is_empty() && extra_low_inputs == 0 {
             continue;
         }
-        let net = driven.add_net(GateNet::new(GateNetId(0), format!("{}.zero", ram.path)));
-        let mut zero = Cell::new_comb(
-            CellId(0),
-            "LUT4".to_string(),
-            ram.library.clone(),
-            0.0,
-            format!("{}.zero_driver", ram.path),
-            Vec::new(),
-            vec![net],
-        );
-        zero.function = Some(CellFunction::Lut4);
-        zero.lut_init = Some(0);
-        driven.add_cell(zero);
+        let net = match existing {
+            Some(net) => net,
+            None => {
+                let net = driven.add_net(GateNet::new(GateNetId(0), zero_name.clone()));
+                let mut zero = Cell::new_comb(
+                    CellId(0),
+                    "LUT4".to_string(),
+                    ram.library.clone(),
+                    0.0,
+                    format!("{zero_name}_driver"),
+                    Vec::new(),
+                    vec![net],
+                );
+                zero.function = Some(CellFunction::Lut4);
+                zero.lut_init = Some(0);
+                driven.add_cell(zero);
+                net
+            }
+        };
         let copy = driven
             .cells
             .iter_mut()
@@ -210,7 +232,15 @@ pub fn drive_constant_inputs(netlist: &GateNetlist, device: &dyn Device) -> Gate
 }
 
 /// The net of a LUT that outputs `value`, one per value and purpose: made
-/// the first time it is asked for, named after `purpose`
+/// the first time it is asked for, named after `purpose`.
+///
+/// A netlist this already ran on (an earlier build's routed netlist, to
+/// which logic was then added) has the LUT: its net is used again. A second
+/// LUT of the same name would leave two cells that place and route cannot
+/// tell apart by name, and a later run starting from this one's placement
+/// and routes moved the first to where the second was, so the net with every
+/// earlier load (a thousand flip-flops across the device) lost its route in
+/// each such run.
 fn constant_driver(
     netlist: &mut GateNetlist,
     drivers: &mut HashMap<bool, GateNetId>,
@@ -220,18 +250,30 @@ fn constant_driver(
 ) -> GateNetId {
     *drivers.entry(value).or_insert_with(|| {
         let name = format!("{purpose}_{}", u8::from(value));
+        let init = if value { 0xFFFF } else { 0 };
+        let driver_path = format!("{name}_driver");
+        let existing = netlist.cells.iter().find(|c| {
+            c.path == driver_path
+                && c.function == Some(CellFunction::Lut4)
+                && c.lut_init == Some(init)
+                && c.inputs.is_empty()
+                && c.outputs.len() == 1
+        });
+        if let Some(existing) = existing {
+            return existing.outputs[0];
+        }
         let net = netlist.add_net(GateNet::new(GateNetId(0), name.clone()));
         let mut driver = Cell::new_comb(
             CellId(0),
             "LUT4".to_string(),
             library.to_string(),
             0.0,
-            format!("{name}_driver"),
+            driver_path,
             Vec::new(),
             vec![net],
         );
         driver.function = Some(CellFunction::Lut4);
-        driver.lut_init = Some(if value { 0xFFFF } else { 0 });
+        driver.lut_init = Some(init);
         netlist.add_cell(driver);
         net
     })
@@ -627,6 +669,124 @@ mod tests {
             .expect("the pad's input has a driver");
         assert_eq!(driver.function, Some(CellFunction::Lut4));
         assert_eq!(driver.lut_init, Some(0xFFFF));
+    }
+
+    /// Run on a netlist it already ran on, to which a flip-flop with constant
+    /// data was then added: the new flip-flop reads the constant LUT that is
+    /// there, and no second LUT of that name is made
+    #[test]
+    fn a_constant_flip_flop_added_later_shares_the_driver() {
+        let mut netlist = GateNetlist::new("top".to_string(), "test".to_string());
+        let zero = netlist.add_net(GateNet::new(GateNetId(0), "zero".to_string()));
+        let clk = netlist.add_net(GateNet::new(GateNetId(0), "clk".to_string()));
+        let mut tie = Cell::new_comb(
+            CellId(0),
+            "TIE0_X1".to_string(),
+            "test".to_string(),
+            0.0,
+            "tie".to_string(),
+            Vec::new(),
+            vec![zero],
+        );
+        tie.function = Some(CellFunction::TieLow);
+        netlist.add_cell(tie);
+        let add_ff = |netlist: &mut GateNetlist, name: &str, data: GateNetId| {
+            let q = netlist.add_net(GateNet::new(GateNetId(0), format!("{name}_q")));
+            let mut ff = Cell::new_seq(
+                CellId(0),
+                "DFF_X1".to_string(),
+                "test".to_string(),
+                0.0,
+                name.to_string(),
+                vec![data],
+                vec![q],
+                clk,
+                None,
+            );
+            ff.function = Some(CellFunction::Dff);
+            netlist.add_cell(ff);
+        };
+        add_ff(&mut netlist, "first", zero);
+        let device =
+            crate::device::ice40::Ice40Device::new(crate::device::ice40::Ice40Variant::Hx1k);
+        let mut once = drive_constant_inputs(&netlist, &device);
+        let data_of = |n: &GateNetlist, path: &str| {
+            n.cells.iter().find(|c| c.path == path).unwrap().inputs[0]
+        };
+        let constant = data_of(&once, "first");
+        assert_ne!(constant, zero, "the first flip-flop reads a constant LUT");
+
+        // Logic added to the earlier build's netlist
+        let zero = once.nets.iter().find(|n| n.name == "zero").unwrap().id;
+        add_ff(&mut once, "second", zero);
+        let twice = drive_constant_inputs(&once, &device);
+        assert_eq!(data_of(&twice, "first"), constant);
+        assert_eq!(data_of(&twice, "second"), constant, "the same LUT's net");
+        let paths: std::collections::HashSet<&str> =
+            twice.cells.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths.len(), twice.cells.len(), "cell names stay unique");
+        let names: std::collections::HashSet<&str> =
+            twice.nets.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names.len(), twice.nets.len(), "net names stay unique");
+    }
+
+    /// Run again on a netlist it already ran on (an earlier build's routed
+    /// netlist), the low inputs a multiplier needs are neither driven nor
+    /// added a second time
+    #[test]
+    fn multiplier_low_inputs_are_added_once() {
+        use skalp_lir::gate_netlist::{
+            DSP_A_BITS_PARAM, DSP_B_BITS_PARAM, DSP_C_BITS, DSP_P_BITS_PARAM,
+        };
+        let mut netlist = GateNetlist::new("top".to_string(), "nexus".to_string());
+        let zero = netlist.add_net(GateNet::new(GateNetId(0), "zero".to_string()));
+        let signal = netlist.add_net(GateNet::new(GateNetId(0), "x".to_string()));
+        let product = netlist.add_net(GateNet::new(GateNetId(0), "p".to_string()));
+        let mut tie = Cell::new_comb(
+            CellId(0),
+            "TIE0_X1".to_string(),
+            "nexus".to_string(),
+            0.0,
+            "tie".to_string(),
+            Vec::new(),
+            vec![zero],
+        );
+        tie.function = Some(CellFunction::TieLow);
+        netlist.add_cell(tie);
+        // A and B, the C bits, then the two signed inputs (tied low)
+        let mut inputs = vec![signal; 36 + DSP_C_BITS];
+        inputs.extend([zero, zero]);
+        let mut mult = Cell::new_comb(
+            CellId(0),
+            "MULT18X18".to_string(),
+            "nexus".to_string(),
+            0.0,
+            "m".to_string(),
+            inputs,
+            vec![product],
+        );
+        for (name, value) in [
+            (DSP_A_BITS_PARAM, "18"),
+            (DSP_B_BITS_PARAM, "18"),
+            (DSP_P_BITS_PARAM, "36"),
+        ] {
+            mult.parameters.insert(name.to_string(), value.to_string());
+        }
+        netlist.add_cell(mult);
+        let device =
+            crate::device::nexus::NexusDevice::new(crate::device::nexus::NexusVariant::Lifcl40);
+        let once = drive_constant_inputs(&netlist, &device);
+        let twice = drive_constant_inputs(&once, &device);
+        let m = |n: &GateNetlist| n.cells.iter().find(|c| c.path == "m").unwrap().clone();
+        assert!(
+            m(&once).inputs.len() > m(&netlist).inputs.len(),
+            "low inputs added"
+        );
+        assert_eq!(twice.cells.len(), once.cells.len(), "no second driver");
+        assert_eq!(m(&twice).inputs, m(&once).inputs, "inputs as they were");
+        let paths: std::collections::HashSet<&str> =
+            twice.cells.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths.len(), twice.cells.len(), "cell names stay unique");
     }
 
     /// A bidirectional pad that always drives: its tristate control is tied

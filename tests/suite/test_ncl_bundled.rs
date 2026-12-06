@@ -323,3 +323,49 @@ fn async_blocks_reset_their_latches_and_flip_flops() {
         assert_eq!(value, start, "{}", reg.path);
     }
 }
+
+/// The bridge's synchronisers (the acknowledge read by the parent, and the
+/// idle acknowledge that ends the block's reset) take the async block's
+/// acknowledge, which has no timing relation to the parent's clock: their
+/// first flip-flops carry the `#[cdc]` timing exception, so static timing
+/// does not time into them and timed simulation reports a change in their
+/// window as a synchroniser sample, not a violation
+#[test]
+fn bridge_synchroniser_first_stages_are_cdc() {
+    use skalp_lir::gate_netlist::TimingException;
+    let path = std::path::PathBuf::from(format!(
+        "{}/tests/fixtures/ncl_bundled_handshake.sk",
+        env!("CARGO_MANIFEST_DIR")
+    ));
+    let ctx =
+        skalp_frontend::parse_and_build_compilation_context_for_top(&path, None, "HsTop").unwrap();
+    let mir = skalp_mir::MirCompiler::new()
+        .with_optimization_level(skalp_mir::OptimizationLevel::None)
+        .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
+        .unwrap();
+    let (hier, _) = skalp_lir::lower_mir_hierarchical_for_optimize_first(&mir);
+    let top = &hier.instances["top"].lir_result.lir;
+    for name in [
+        "add__ncl_ack_s1",
+        "acc__ncl_ack_s1",
+        "add__ncl_rst_ack_s1",
+        "acc__ncl_rst_ack_s1",
+    ] {
+        let signal = top
+            .get_signal(name)
+            .unwrap_or_else(|| panic!("parent has no {name}"));
+        assert_eq!(
+            signal.timing_exception,
+            Some(TimingException::UntimedTo),
+            "{name}"
+        );
+    }
+    // The second stages stay timed
+    for name in ["add__ncl_rst_ack_s2", "acc__ncl_rst_ack_s2"] {
+        assert_eq!(
+            top.get_signal(name).unwrap().timing_exception,
+            None,
+            "{name}"
+        );
+    }
+}

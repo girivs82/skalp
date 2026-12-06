@@ -524,7 +524,7 @@ impl<'a> AigBuilder<'a> {
                 self.aig.add_or(ab_or_ac, i1_and_ci)
             }
 
-            // Lattice CCU2: two LUT4 propagate / LUT2 generate halves on a carry chain
+            // Lattice CCU2: two LUT4 propagate / LUT3 generate halves on a carry chain
             CellFunction::Ccu2 => {
                 let Some((init0, init1)) = crate::carry_chain::ccu2_inits(cell) else {
                     panic!("CCU2 cell '{}' has no INIT0/INIT1 parameters", cell.path);
@@ -538,7 +538,10 @@ impl<'a> AigBuilder<'a> {
                         init as u64,
                         &[pin(base), pin(base + 1), pin(base + 2), pin(base + 3)],
                     );
-                    let g = self.lut_lit((init & 0xF) as u64, &[pin(base), pin(base + 1)]);
+                    let g = self.lut_lit(
+                        (init & 0xFF) as u64,
+                        &[pin(base), pin(base + 1), pin(base + 2)],
+                    );
                     outs.push(self.aig.add_xor(p, carry));
                     carry = self.aig.add_mux(p, carry, g);
                 }

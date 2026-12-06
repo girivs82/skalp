@@ -1,0 +1,31 @@
+// Reads of fixed elements of a 16-entry array register in continuous
+// assignments. Each element is written with its own value, so a read that
+// picks the wrong element shows up as a wrong output.
+entity ArrConstRead {
+    in clk: clock
+    in i: bit[8]
+    out r1: bit[8]
+    out r2: bit[8]
+    out r3: bit[8]
+    out r5: bit[8]
+    out r9: bit[8]
+    out r14: bit[8]
+}
+
+impl ArrConstRead {
+    signal s: bit[8][16]
+    on(clk.rise) {
+        s[1] = i + 8'h1
+        s[2] = i + 8'h2
+        s[3] = i + 8'h3
+        s[5] = i + 8'h5
+        s[9] = i + 8'h9
+        s[14] = i + 8'he
+    }
+    r1 = s[1]
+    r2 = s[2]
+    r3 = s[3]
+    r5 = s[5]
+    r9 = s[9]
+    r14 = s[14]
+}

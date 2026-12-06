@@ -16,7 +16,6 @@
 //! [`REGION_RADII`]: demand a block can't hold must leave it, and the larger
 //! the full block, the longer the detour it costs.
 
-use crate::collections::{HashMap, HashMapExt};
 use crate::device::Device;
 use crate::placer::{is_routed_net, PlacementResult};
 use skalp_lir::gate_netlist::{GateNet, GateNetlist};
@@ -61,13 +60,15 @@ thread_local! {
     static SCRATCH: RefCell<RegionScratch> = RefCell::default();
 }
 
-/// Per-block demand changes of a move being priced
+/// Per-bin and per-block demand changes of a move being priced
 #[derive(Default)]
 struct RegionScratch {
     /// Change of each block (zero for those not touched)
     delta: Vec<f64>,
-    /// Blocks with a change, in the order first touched
-    touched: Vec<usize>,
+    /// Change of each bin
+    bin_delta: Vec<f64>,
+    /// Whether each bin has a change
+    bin_changed: Vec<bool>,
 }
 
 /// Tiles `x0..=x1` × `y0..=y1` a net's pins span, and how many pins
@@ -143,25 +144,34 @@ impl CongestionMap {
         let mut region_capacity = std::mem::take(&mut map.region_capacity);
         for i in 0..map.capacity.len() {
             let c = map.capacity[i] * REGION_LOAD;
-            map.for_regions(i, |r| region_capacity[r] += c);
+            map.for_regions(i, |r, _| region_capacity[r] += c);
         }
         map.region_capacity = region_capacity;
         map
     }
 
-    /// Call `f(block)` for each block bin `i` is in: for each radius `r`,
-    /// those whose middle bins are within `r` of it
-    fn for_regions(&self, i: usize, mut f: impl FnMut(usize)) {
+    /// Call `f(block, index of its radius)` for each block bin `i` is in:
+    /// for each radius `r`, those whose middle bins are within `r` of it
+    fn for_regions(&self, i: usize, mut f: impl FnMut(usize, usize)) {
+        let w = self.bins_x as usize;
+        self.for_region_rows(i, |k, y, x0, x1| {
+            let row = k * self.capacity.len() + y * w;
+            for x in x0..=x1 {
+                f(row + x, k);
+            }
+        });
+    }
+
+    /// The blocks bin `i` is in, a row at a time: `f(index of the radius,
+    /// row, first column, last column)` of the blocks' middle bins
+    fn for_region_rows(&self, i: usize, mut f: impl FnMut(usize, usize, usize, usize)) {
         let (w, h) = (self.bins_x as usize, self.bins_y as usize);
         let (bx, by) = (i % w, i / w);
         for (k, &r) in REGION_RADII.iter().enumerate() {
             let r = r as usize;
-            let base = k * w * h;
+            let (x0, x1) = (bx.saturating_sub(r), (bx + r).min(w - 1));
             for y in by.saturating_sub(r)..=(by + r).min(h - 1) {
-                let row = base + y * w;
-                for x in bx.saturating_sub(r)..=(bx + r).min(w - 1) {
-                    f(row + x);
-                }
+                f(k, y, x0, x1);
             }
         }
     }
@@ -171,10 +181,16 @@ impl CongestionMap {
         overflow_cost(d, self.capacity[i])
     }
 
-    /// Cost of block `r` at demand `d`
-    fn region_cost(&self, r: usize, d: f64) -> f64 {
-        let k = r / self.capacity.len();
-        region_weight(REGION_RADII[k]) * overflow_cost(d, self.region_capacity[r])
+    /// Cost of block `r`, of the radius of index `k`, at demand `d`
+    fn region_cost(&self, r: usize, k: usize, d: f64) -> f64 {
+        let over = overflow_cost(d, self.region_capacity[r]);
+        // Most blocks are within capacity, and this is asked twice for
+        // every block a move touches
+        if over > 0.0 {
+            region_weight(REGION_RADII[k]) * over
+        } else {
+            0.0
+        }
     }
 
     /// Add every net of `netlist` as placed in `placement`
@@ -195,14 +211,14 @@ impl CongestionMap {
         let mut region_demand = vec![0.0; self.region_demand.len()];
         for i in 0..self.demand.len() {
             let d = self.demand[i];
-            self.for_regions(i, |r| region_demand[r] += d);
+            self.for_regions(i, |r, _| region_demand[r] += d);
         }
         self.region_demand = region_demand;
         self.total = (0..self.demand.len())
             .map(|i| self.bin_cost(i, self.demand[i]))
             .sum::<f64>()
             + (0..self.region_demand.len())
-                .map(|r| self.region_cost(r, self.region_demand[r]))
+                .map(|r| self.region_cost(r, r / self.capacity.len(), self.region_demand[r]))
                 .sum::<f64>();
     }
 
@@ -225,7 +241,7 @@ impl CongestionMap {
         let mut region_demand = vec![0.0; self.region_demand.len()];
         for i in 0..self.demand.len() {
             let d = self.demand[i];
-            self.for_regions(i, |r| region_demand[r] += d);
+            self.for_regions(i, |r, _| region_demand[r] += d);
         }
         self.region_demand = region_demand;
     }
@@ -260,71 +276,116 @@ impl CongestionMap {
     /// The change in [`Self::total`] if the nets `changes` lists had the
     /// boxes given there, and the per-bin demand changes that make it
     pub fn delta(&self, changes: &[(usize, Option<NetBox>)]) -> (f64, Vec<(usize, f64)>) {
-        let mut bins: HashMap<usize, f64> = HashMap::new();
-        for &(net, new) in changes {
-            let old = self.boxes.get(net).copied().flatten();
-            if old == new {
-                continue;
+        // This runs for every move the annealer tries: changes are gathered
+        // in dense arrays, not maps
+        let mut bins: Vec<(usize, f64)> = Vec::new();
+        SCRATCH.with_borrow_mut(|scratch| {
+            let RegionScratch {
+                bin_delta,
+                bin_changed,
+                ..
+            } = scratch;
+            if bin_delta.len() < self.demand.len() {
+                bin_delta.resize(self.demand.len(), 0.0);
+                bin_changed.resize(self.demand.len(), false);
             }
-            if let Some(b) = old {
-                self.for_bins(b, |i, d| *bins.entry(i).or_default() -= d);
+            let mut add = |i: usize, d: f64| {
+                if !std::mem::replace(&mut bin_changed[i], true) {
+                    bins.push((i, 0.0));
+                }
+                bin_delta[i] += d;
+            };
+            for &(net, new) in changes {
+                let old = self.boxes.get(net).copied().flatten();
+                if old == new {
+                    continue;
+                }
+                if let Some(b) = old {
+                    self.for_bins(b, |i, d| add(i, -d));
+                }
+                if let Some(b) = new {
+                    self.for_bins(b, &mut add);
+                }
             }
-            if let Some(b) = new {
-                self.for_bins(b, |i, d| *bins.entry(i).or_default() += d);
+            for (i, d) in &mut bins {
+                *d = std::mem::take(&mut bin_delta[*i]);
+                bin_changed[*i] = false;
             }
-        }
-        let mut changes: Vec<(usize, f64)> = bins.into_iter().collect();
-        changes.sort_unstable_by_key(|&(i, _)| i);
-        let bins_delta: f64 = changes
+        });
+        bins.sort_unstable_by_key(|&(i, _)| i);
+        (self.cost_change(&bins), bins)
+    }
+
+    /// The change in [`Self::total`] if each bin's demand changed as `bins`
+    /// (in bin order, each bin once) says
+    fn cost_change(&self, bins: &[(usize, f64)]) -> f64 {
+        let bins_delta: f64 = bins
             .iter()
             .map(|&(i, d)| self.bin_cost(i, self.demand[i] + d) - self.bin_cost(i, self.demand[i]))
             .sum();
-        // Each block's change, gathered in a dense array (this runs for
-        // every move the annealer tries), then summed in the order the
-        // blocks were first touched, which depends only on `changes`
+        // Each block's change, added a row of blocks at a time (this runs
+        // for every move the annealer tries), then the cost of those that
+        // changed, found by a look over the rows and columns the changes
+        // span at each radius
+        let (w, n) = (self.bins_x as usize, self.capacity.len());
         let regions_delta = SCRATCH.with_borrow_mut(|scratch| {
-            let RegionScratch { delta, touched } = scratch;
+            let delta = &mut scratch.delta;
             if delta.len() < self.region_demand.len() {
                 delta.resize(self.region_demand.len(), 0.0);
             }
-            for &(i, d) in &changes {
-                self.for_regions(i, |r| {
-                    if delta[r] == 0.0 {
-                        touched.push(r);
-                    }
-                    delta[r] += d;
+            // (first row, last row, first column, last column) by radius
+            let mut span = [(usize::MAX, 0, usize::MAX, 0); REGION_RADII.len()];
+            for &(i, d) in bins {
+                self.for_region_rows(i, |k, y, x0, x1| {
+                    let row = k * n + y * w;
+                    delta[row + x0..=row + x1].iter_mut().for_each(|v| *v += d);
+                    let s = &mut span[k];
+                    *s = (s.0.min(y), s.1.max(y), s.2.min(x0), s.3.max(x1));
                 });
             }
             let mut regions_delta = 0.0;
-            for &r in touched.iter() {
-                let d = std::mem::take(&mut delta[r]);
-                if d != 0.0 {
-                    regions_delta += self.region_cost(r, self.region_demand[r] + d)
-                        - self.region_cost(r, self.region_demand[r]);
+            for (k, &(y0, y1, x0, x1)) in span.iter().enumerate() {
+                if y0 > y1 {
+                    continue;
+                }
+                for y in y0..=y1 {
+                    let row = k * n + y * w;
+                    // `r` indexes the blocks' changes, demands and capacities
+                    #[allow(clippy::needless_range_loop)]
+                    for r in row + x0..=row + x1 {
+                        let d = std::mem::take(&mut delta[r]);
+                        let demand = self.region_demand[r];
+                        // Most blocks are within capacity before and after,
+                        // and cost nothing either way
+                        if d != 0.0 && demand.max(demand + d) > self.region_capacity[r] {
+                            regions_delta +=
+                                self.region_cost(r, k, demand + d) - self.region_cost(r, k, demand);
+                        }
+                    }
                 }
             }
-            touched.clear();
             regions_delta
         });
-        (bins_delta + regions_delta, changes)
+        bins_delta + regions_delta
     }
 
-    /// Record the boxes and bin changes of an accepted move
-    pub fn apply(&mut self, boxes: &[(usize, Option<NetBox>)], bins: &[(usize, f64)]) {
+    /// Record an accepted move: its boxes, and the bin changes and cost
+    /// change [`Self::delta`] gave for them. The cost was worked out there;
+    /// here only the demands move.
+    pub fn apply(&mut self, boxes: &[(usize, Option<NetBox>)], bins: &[(usize, f64)], delta: f64) {
+        let (w, n) = (self.bins_x as usize, self.capacity.len());
+        let mut region_demand = std::mem::take(&mut self.region_demand);
         for &(i, d) in bins {
-            let before = self.bin_cost(i, self.demand[i]);
             self.demand[i] += d;
-            self.total += self.bin_cost(i, self.demand[i]) - before;
-            let mut region_demand = std::mem::take(&mut self.region_demand);
-            let mut total = self.total;
-            self.for_regions(i, |r| {
-                let before = self.region_cost(r, region_demand[r]);
-                region_demand[r] += d;
-                total += self.region_cost(r, region_demand[r]) - before;
+            self.for_region_rows(i, |k, y, x0, x1| {
+                let row = k * n + y * w;
+                region_demand[row + x0..=row + x1]
+                    .iter_mut()
+                    .for_each(|v| *v += d);
             });
-            self.region_demand = region_demand;
-            self.total = total;
         }
+        self.region_demand = region_demand;
+        self.total += delta;
         for &(net, b) in boxes {
             if let Some(slot) = self.boxes.get_mut(net) {
                 *slot = b;
@@ -422,8 +483,12 @@ fn overflow_cost(demand: f64, capacity: f64) -> f64 {
     if capacity <= 0.0 {
         return 0.0;
     }
-    let over = (demand - capacity).max(0.0);
-    over * over / capacity
+    let over = demand - capacity;
+    if over > 0.0 {
+        over * over / capacity
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -500,12 +565,12 @@ mod tests {
         // A 1 x 2-tile net in bin 0 asks 1.5 tile-lengths a tile, 3 in all
         let (delta, bins) = m.delta(&[(0, Some((0, 0, 0, 1, 2)))]);
         assert_eq!(delta, 0.0);
-        m.apply(&[(0, Some((0, 0, 0, 1, 2)))], &bins);
+        m.apply(&[(0, Some((0, 0, 0, 1, 2)))], &bins, delta);
         assert!((m.demand[0] - 3.0).abs() < 1e-9);
         // A second one takes bin 0 to 6: 2 over a capacity of 4
         let (delta, bins) = m.delta(&[(1, Some((1, 0, 1, 1, 2)))]);
         assert!((delta - 1.0).abs() < 1e-9);
-        m.apply(&[(1, Some((1, 0, 1, 1, 2)))], &bins);
+        m.apply(&[(1, Some((1, 0, 1, 1, 2)))], &bins, delta);
         assert!((m.total() - 1.0).abs() < 1e-9);
         // Moving it into bin 1 clears the overflow
         let (delta, _) = m.delta(&[(1, Some((4, 0, 4, 1, 2)))]);
@@ -520,14 +585,17 @@ mod tests {
         m.region_demand.iter_mut().for_each(|d| *d = 10.0);
         let (delta, _) = m.delta(&[]);
         assert_eq!(delta, 0.0);
-        assert_eq!(m.region_cost(4, m.region_demand[4]), 0.0);
+        assert_eq!(
+            m.region_cost(4, 4 / m.capacity.len(), m.region_demand[4]),
+            0.0
+        );
         // A bin over capacity costs less with free neighbours than with full
         // ones. A 4 x 4-tile net in one bin asks 8 tile-lengths; two of
         // them take the middle bin of a 5 x 5 map to 16 of 10.
         let middle = |i: usize| (i, Some((8, 8, 11, 11, 2)));
         let second = |m: &mut CongestionMap| {
-            let (_, bins) = m.delta(&[middle(0)]);
-            m.apply(&[middle(0)], &bins);
+            let (delta, bins) = m.delta(&[middle(0)]);
+            m.apply(&[middle(0)], &bins, delta);
             m.delta(&[middle(1)]).0
         };
         let mut lone = map(5, 5, 10.0);
@@ -540,8 +608,8 @@ mod tests {
         for b in (0..25u32).filter(|&b| b != 12) {
             let (x, y) = (b % 5 * BIN, b / 5 * BIN);
             let net = (b as usize + 2, Some((x, y, x + 3, y + 3, 2)));
-            let (_, bins) = crowded.delta(&[net]);
-            crowded.apply(&[net], &bins);
+            let (delta, bins) = crowded.delta(&[net]);
+            crowded.apply(&[net], &bins, delta);
         }
         let crowded = second(&mut crowded);
         assert!(crowded > lone, "{crowded} vs {lone}");
@@ -553,19 +621,22 @@ mod tests {
             // A 1 x 4-tile net in the middle of bin i asks 5 tile-lengths;
             // two of them 10 in all, then trim to 9.5
             let (x, y) = (i % 3 * BIN, i / 3 * BIN);
-            let (_, bins) = m.delta(&[(i as usize, Some((x, y, x, y + 3, 2)))]);
-            m.apply(&[(i as usize, Some((x, y, x, y + 3, 2)))], &bins);
+            let (delta, bins) = m.delta(&[(i as usize, Some((x, y, x, y + 3, 2)))]);
+            m.apply(&[(i as usize, Some((x, y, x, y + 3, 2)))], &bins, delta);
         }
         let per_bin = m.demand[0];
         let scale = 9.5 / per_bin;
         let bins: Vec<(usize, f64)> = (0..9).map(|i| (i, m.demand[i] * (scale - 1.0))).collect();
-        m.apply(&[], &bins);
+        let delta = m.cost_change(&bins);
+        m.apply(&[], &bins, delta);
         assert!(m.demand.iter().all(|&d| (d - 9.5).abs() < 1e-9));
         // Middle 3 x 3 block: 85.5 against 0.88 of 90
         let over = 85.5 - 90.0 * REGION_LOAD;
         let expected = region_weight(1) * over * over / (90.0 * REGION_LOAD);
         assert!(m.total() >= expected - 1e-9, "{}", m.total());
-        assert!((m.region_cost(4, m.region_demand[4]) - expected).abs() < 1e-9);
+        assert!(
+            (m.region_cost(4, 4 / m.capacity.len(), m.region_demand[4]) - expected).abs() < 1e-9
+        );
     }
 
     #[test]

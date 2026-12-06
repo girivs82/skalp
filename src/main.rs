@@ -383,6 +383,33 @@ enum Commands {
         /// keep their places
         #[arg(long, value_name = "FILE")]
         from_placement: Option<PathBuf>,
+
+        /// Nexus: route from another build's routes (its
+        /// `design_routes.json`): a net named as one there keeps that
+        /// net's route as far as it reaches this net's sinks
+        #[arg(long, value_name = "FILE")]
+        route_hints: Option<PathBuf>,
+
+        /// Give each matched delay of the bundled-data async blocks this
+        /// many taps: tap `k` shortens the delay (sized as safe with no tap
+        /// set) to about `1 - k * (1 - shortest) / COUNT` of its stages. A
+        /// tap net is `<delay>_tap<k>` (the delay's AND cell's path without
+        /// `_and`), held low unless `--tap-settings` sets it; the timing
+        /// report gives what each tap saves on each check
+        #[arg(long, value_name = "COUNT", default_value_t = 0)]
+        delay_taps: usize,
+
+        /// The share of its stages a delay keeps with its last tap set (see
+        /// `--delay-taps`)
+        #[arg(long, value_name = "SHARE", default_value_t = 0.4)]
+        tap_shortest: f64,
+
+        /// A JSON object from a delay (its AND cell's path) to the tap to set
+        /// on it (1 to `--delay-taps`, 0 for none): the build holds that tap
+        /// net high. Such a build is only as safe as the measurement the
+        /// settings came from
+        #[arg(long, value_name = "FILE")]
+        tap_settings: Option<PathBuf>,
     },
 
     /// Program the FPGA device
@@ -430,6 +457,82 @@ enum Commands {
         stimulus: Stimulus,
         #[command(flatten)]
         timed: TimedOptions,
+    },
+
+    /// List the slowest data paths of each async block in a routed build
+    ///
+    /// For every matched delay, the slowest paths its "registers" and "next
+    /// state" checks cover, each to its own end register, with every cell
+    /// and pin on the way. These are the paths a path-ring build measures.
+    AsyncPaths {
+        /// Build directory of a place-and-route run
+        dir: PathBuf,
+        /// Corner to time at (as `timed-sim --corner`); the build's first if not given
+        #[arg(long)]
+        corner: Option<String>,
+        /// Paths per check
+        #[arg(long, default_value_t = 1)]
+        per_check: usize,
+        /// Also write the paths as JSON to this file
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+
+    /// Close a design's paths into ring oscillators, keeping their cells, for
+    /// measuring the paths' delay on a chip: writes a gate netlist to place
+    /// and route with `pnr --from-placement` and `--route-hints` from the
+    /// design's own build (see `skalp_lir::path_rings`)
+    PathRings {
+        /// The design's gate netlist (`design_gates.json` from synthesis)
+        #[arg(long)]
+        netlist: PathBuf,
+        /// The paths, as `async-paths --json` writes them (taken in order)
+        #[arg(long)]
+        paths: PathBuf,
+        /// The controller's gate netlist: it counts the enabled ring
+        #[arg(long)]
+        controller: PathBuf,
+        /// The controller's input the rings drive
+        #[arg(long, default_value = "ring_osc")]
+        osc: String,
+        /// The controller's output bus of ring enables
+        #[arg(long, default_value = "ring_en")]
+        enable: String,
+        /// Leave out paths through fewer cells than this
+        #[arg(long, default_value_t = 1)]
+        min_cells: usize,
+        /// Where to write the ring netlist
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Where to write the rings (JSON): enable bit, path, tap net
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Build the rings from copies of the paths' cells, placed next to
+        /// the originals, and add them and the controller to the product
+        /// (whose own cells stay as they are): for measuring a part at
+        /// power-up. Needs `--clock-net`
+        #[arg(long)]
+        replicas: bool,
+        /// With `--replicas`: the product net that clocks the controller
+        /// (its input `clk`)
+        #[arg(long, value_name = "NET")]
+        clock_net: Option<String>,
+        /// With `--replicas`: look-up tables to add beside the controller,
+        /// reading its outputs and driving its inputs or the product's tap
+        /// nets, as JSON: `[{"name", "inputs": [controller outputs, low bit
+        /// first], "init": truth table, "drives": {"controller": input} or
+        /// {"product": [tap nets]}}]` (see `skalp_lir::path_rings::RingTable`)
+        #[arg(long, value_name = "FILE")]
+        tables: Option<PathBuf>,
+        /// With `--replicas`: a product net held low until the controller's
+        /// output `done` rises (the taps are set)
+        #[arg(long, value_name = "NET")]
+        hold_net: Option<String>,
+        /// With `--replicas`: a product net whose loads read it ANDed with a
+        /// controller output (repeatable), such as a controller's own serial
+        /// line sharing the product's idle-high one
+        #[arg(long, value_name = "OUTPUT=NET")]
+        gate_net: Vec<String>,
     },
 
     /// Read a logic analyzer capture from a board running a `synth --debug` build
@@ -1067,7 +1170,19 @@ fn main() -> Result<()> {
             constraints,
             bundle_timing,
             from_placement,
+            route_hints,
+            delay_taps,
+            tap_shortest,
+            tap_settings,
         } => {
+            let settings = match &tap_settings {
+                Some(path) => serde_json::from_str(&fs::read_to_string(path)?)
+                    .with_context(|| format!("reading tap settings {}", path.display()))?,
+                None => std::collections::HashMap::new(),
+            };
+            if !settings.is_empty() && delay_taps == 0 {
+                anyhow::bail!("--tap-settings needs --delay-taps");
+            }
             run_place_and_route(
                 &netlist,
                 &device,
@@ -1077,6 +1192,12 @@ fn main() -> Result<()> {
                 constraints.as_deref(),
                 parse_bundle_timing(&bundle_timing),
                 from_placement.as_deref(),
+                route_hints.as_deref(),
+                &DelayTapPlan {
+                    count: delay_taps,
+                    shortest: tap_shortest,
+                    settings,
+                },
             )?;
         }
 
@@ -1091,6 +1212,65 @@ fn main() -> Result<()> {
             stimulus: &stimulus,
             timed: &timed,
         })?,
+        Commands::AsyncPaths {
+            dir,
+            corner,
+            per_check,
+            json,
+        } => list_async_paths(&dir, corner.as_deref(), per_check, json.as_deref())?,
+        Commands::PathRings {
+            netlist,
+            paths,
+            controller,
+            osc,
+            enable,
+            min_cells,
+            output,
+            manifest,
+            replicas,
+            clock_net,
+            tables,
+            hold_net,
+            gate_net,
+        } => {
+            let hookup = if replicas {
+                let clock =
+                    clock_net.ok_or_else(|| anyhow::anyhow!("--replicas needs --clock-net"))?;
+                let tables: Vec<skalp_lir::path_rings::RingTable> = match &tables {
+                    Some(path) => serde_json::from_str(&fs::read_to_string(path)?)
+                        .with_context(|| format!("reading {}", path.display()))?,
+                    None => Vec::new(),
+                };
+                let mut gates: Vec<(String, String)> = hold_net
+                    .into_iter()
+                    .map(|n| ("done".to_string(), n))
+                    .collect();
+                for g in &gate_net {
+                    let (output, net) = g
+                        .split_once('=')
+                        .ok_or_else(|| anyhow::anyhow!("--gate-net takes OUTPUT=NET, not {g}"))?;
+                    gates.push((output.to_string(), net.to_string()));
+                }
+                Some(skalp_lir::path_rings::ReplicaHookup {
+                    clock: ("clk".into(), clock),
+                    tables,
+                    gates,
+                })
+            } else {
+                None
+            };
+            build_path_rings(
+                &netlist,
+                &paths,
+                &controller,
+                &osc,
+                &enable,
+                min_cells,
+                &output,
+                &manifest,
+                hookup.as_ref(),
+            )?
+        }
         Commands::Debug {
             dir,
             board,
@@ -2995,6 +3175,7 @@ impl Stimulus {
             || !self.sets.is_empty()
             || !self.watch.is_empty()
             || self.watch_from.is_some()
+            || self.watch_file.is_some()
             || self.until.is_some()
             || self.uart.is_some()
     }
@@ -5324,6 +5505,8 @@ fn synthesize_design(
             constraints,
             bundle_timing,
             None,
+            None,
+            &DelayTapPlan::default(),
         )?;
     } else if full_flow {
         println!();
@@ -5346,6 +5529,8 @@ fn run_place_and_route(
     constraints: Option<&std::path::Path>,
     bundle_timing: skalp_place_route::BundleTiming,
     from_placement: Option<&std::path::Path>,
+    route_hints: Option<&std::path::Path>,
+    taps: &DelayTapPlan,
 ) -> Result<()> {
     println!("🔧 Place & Route");
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -5394,6 +5579,8 @@ fn run_place_and_route(
             constraints,
             bundle_timing,
             from_placement,
+            route_hints,
+            taps,
         )?;
     } else {
         run_pnr_on_netlist(
@@ -5507,6 +5694,8 @@ fn run_nexus_pnr_on_netlist(
     constraints: Option<&std::path::Path>,
     bundle_timing: skalp_place_route::BundleTiming,
     from_placement: Option<&std::path::Path>,
+    route_hints: Option<&std::path::Path>,
+    taps: &DelayTapPlan,
 ) -> Result<()> {
     use skalp_place_route::{PnrConfig, TimingConfig};
 
@@ -5534,6 +5723,7 @@ fn run_nexus_pnr_on_netlist(
     fs::create_dir_all(output_dir)?;
     config.save_placement = Some(output_dir.join("placement.json"));
     config.load_placement = from_placement.map(std::path::Path::to_path_buf);
+    config.route_hints = route_hints.map(std::path::Path::to_path_buf);
 
     println!("Variant: {:?}", nexus);
     println!("Preset: {}", preset);
@@ -5542,9 +5732,12 @@ fn run_nexus_pnr_on_netlist(
     let mut netlist = gate_netlist.clone();
     // Each placement after the first starts from the one before
     let mut rerun = first_nexus_run();
-    let result = fit_matched_delays_to_routing(&mut netlist, |n| {
+    // Only the last placement's bitstream and routed netlist are used
+    config.defer_outputs = true;
+    let mut result = fit_matched_delays_to_routing(&mut netlist, taps, |n| {
         place_and_route_nexus_for_cli(n, nexus, config.clone(), &mut rerun)
     })?;
+    write_nexus_outputs(&mut rerun, &mut result)?;
     let gate_netlist = &netlist;
 
     println!("Placement:");
@@ -5652,20 +5845,25 @@ fn run_nexus_pnr_on_netlist(
 /// and a self-timed block steps no faster than its matched delays allow.
 fn fit_matched_delays_to_routing(
     netlist: &mut skalp_lir::gate_netlist::GateNetlist,
+    taps: &DelayTapPlan,
     mut place_and_route: impl FnMut(
         &skalp_lir::gate_netlist::GateNetlist,
     ) -> Result<skalp_place_route::PnrResult>,
 ) -> Result<skalp_place_route::PnrResult> {
+    taps.apply(netlist)?;
     let mut result = place_and_route(netlist)?;
     let mut changed = true;
     // Lengthen what is short; once nothing is, shorten what is long (at
-    // most three times), and lengthen again what that left short
+    // most three times), and lengthen again what that left short. Tapped
+    // delays are not shortened here: their taps shorten them on the die,
+    // where the die's own speed is known, and each shortening costs a
+    // placement and routing that moves the routes of other delays.
     let mut shortened = 0;
     for _ in 0..16 {
         let timing = result.timing.as_ref();
         changed = if lengthen_short_matched_delays(netlist, timing) {
             true
-        } else if shortened < 3 && shorten_long_matched_delays(netlist, timing) {
+        } else if taps.count == 0 && shortened < 3 && shorten_long_matched_delays(netlist, timing) {
             shortened += 1;
             true
         } else {
@@ -5674,12 +5872,42 @@ fn fit_matched_delays_to_routing(
         if !changed {
             break;
         }
+        // The chains changed length: their taps move with them
+        taps.apply(netlist)?;
         result = place_and_route(netlist)?;
     }
     if changed {
         println!("NCL: matched delays still changing after 16 placements; reporting the last");
     }
     Ok(result)
+}
+
+/// Taps to give the matched delays (`pnr --delay-taps`), and which to set
+#[derive(Debug, Clone, Default)]
+struct DelayTapPlan {
+    /// Taps per delay (none: the delays are left as they are)
+    count: usize,
+    /// Share of its stages a delay keeps with its last tap set
+    shortest: f64,
+    /// The tap to set on a delay, by its AND cell's path
+    settings: std::collections::HashMap<String, usize>,
+}
+
+impl DelayTapPlan {
+    /// Tap the delays (again, after their chains changed) and set the taps
+    fn apply(&self, netlist: &mut skalp_lir::gate_netlist::GateNetlist) -> Result<()> {
+        if self.count == 0 {
+            return Ok(());
+        }
+        let tapped = skalp_lir::ncl_bundle::tap_matched_delays(netlist, self.count, self.shortest);
+        let set = skalp_lir::ncl_bundle::set_delay_taps(netlist, &self.settings)
+            .map_err(|e| anyhow::anyhow!("tap settings: {e}"))?;
+        println!(
+            "NCL: {} tapped stage(s) on the matched delays, {} tap(s) set",
+            tapped, set
+        );
+        Ok(())
+    }
 }
 
 /// Slack a matched delay keeps after [`shorten_long_matched_delays`], as a
@@ -5774,8 +6002,12 @@ fn shorten_long_matched_delays(
 }
 
 /// Lengthen each matched delay that routed timing found too short, by its
-/// shortfall (from the delay its chain has per buffer) plus a margin.
-/// Returns whether any changed.
+/// worst shortfall over its checks (from the delay its chain has per
+/// buffer) plus the slack [`shorten_long_matched_delays`] leaves
+/// ([`MATCHED_DELAY_KEEP_PERCENT`] of the data). Lengthening to only just
+/// enough left the next routing, which moves other routes a little, short
+/// again: on a dense design each placement and routing takes an hour, and
+/// rounds of top-ups did not converge. Returns whether any changed.
 fn lengthen_short_matched_delays(
     netlist: &mut skalp_lir::gate_netlist::GateNetlist,
     timing: Option<&skalp_place_route::timing::TimingReport>,
@@ -5784,7 +6016,9 @@ fn lengthen_short_matched_delays(
         return false;
     };
     let matched = skalp_lir::ncl_bundle::find_matched_delays(netlist);
-    let mut changed = false;
+    // The buffers each short delay needs, the most over its checks (a delay
+    // timing a channel and registers is short by the same amount in both)
+    let mut needs: Vec<(usize, usize, String, String, f64)> = Vec::new();
     // A longer delay cannot fix an in-block hold or a latch race: those are
     // reported only
     for b in timing
@@ -5792,23 +6026,31 @@ fn lengthen_short_matched_delays(
         .iter()
         .filter(|b| b.slack_ns < 0.0 && !skalp_lir::ncl_bundle::is_report_only(&b.times))
     {
-        let Some(md) = matched
+        let Some(index) = matched
             .iter()
-            .find(|m| netlist.cells[m.and_cell.0 as usize].path == b.delay)
+            .position(|m| netlist.cells[m.and_cell.0 as usize].path == b.delay)
         else {
             continue;
         };
+        let md = &matched[index];
         // The control arrives after the chain plus the AND; spread that over
         // the cells to get the delay one more buffer adds
         let per_buffer_ns = (b.control_ns / (md.chain.len() + 1) as f64).max(0.1);
-        let shortfall_ns = -b.slack_ns * 1.25;
-        let count = (shortfall_ns / per_buffer_ns).ceil() as usize + 1;
+        let needed_ns = -b.slack_ns + b.data_ns.abs() * MATCHED_DELAY_KEEP_PERCENT / 100.0;
+        let count = (needed_ns / per_buffer_ns).ceil() as usize + 1;
+        match needs.iter_mut().find(|n| n.0 == index) {
+            Some(n) if n.1 >= count => {}
+            Some(n) => *n = (index, count, b.block.clone(), b.times.clone(), -b.slack_ns),
+            None => needs.push((index, count, b.block.clone(), b.times.clone(), -b.slack_ns)),
+        }
+    }
+    let changed = !needs.is_empty();
+    for (index, count, block, times, short_ns) in needs {
         println!(
             "NCL: matched delay {} ({}) is {:.2} ns short after routing; adding {} buffer(s) and placing again",
-            b.block, b.times, -b.slack_ns, count
+            block, times, short_ns, count
         );
-        skalp_lir::ncl_bundle::extend_matched_delay(netlist, md, count);
-        changed = true;
+        skalp_lir::ncl_bundle::extend_matched_delay(netlist, &matched[index], count);
     }
     changed
 }
@@ -5863,6 +6105,27 @@ fn first_nexus_run() -> NexusRerun {
 #[cfg(not(feature = "nexus-real"))]
 fn first_nexus_run() -> NexusRerun {
     NexusRerun
+}
+
+/// Give the last place and route's result the bitstream and routed
+/// netlist it left to be written once (`PnrConfig::defer_outputs`)
+#[cfg(feature = "nexus-real")]
+fn write_nexus_outputs(
+    rerun: &mut NexusRerun,
+    result: &mut skalp_place_route::PnrResult,
+) -> Result<()> {
+    if let Some(rerun) = rerun {
+        rerun.write_outputs(result)?;
+    }
+    Ok(())
+}
+/// Without real device data every run writes its own outputs
+#[cfg(not(feature = "nexus-real"))]
+fn write_nexus_outputs(
+    _rerun: &mut NexusRerun,
+    _result: &mut skalp_place_route::PnrResult,
+) -> Result<()> {
+    Ok(())
 }
 
 /// Use the real device data when this build and machine have it. `rerun`
@@ -5970,7 +6233,7 @@ fn run_pnr_on_netlist(
     println!();
     println!("Running placement and routing...");
     let mut netlist = gate_netlist.clone();
-    let result = fit_matched_delays_to_routing(&mut netlist, |n| {
+    let result = fit_matched_delays_to_routing(&mut netlist, &DelayTapPlan::default(), |n| {
         Ok(place_and_route(n, ice40_variant, config.clone())?)
     })?;
     let gate_netlist = &netlist;
@@ -9710,6 +9973,10 @@ struct Stimulus {
     /// this time on (such as 655us)
     #[arg(long, value_name = "TIME")]
     watch_from: Option<String>,
+    /// Also write every change of the watched signals to this CSV file
+    /// (signal, time in ns, value): the report lists only the first ones
+    #[arg(long, value_name = "FILE")]
+    watch_file: Option<PathBuf>,
     /// Stop once a signal has a value, as NET=VALUE
     #[arg(long, value_name = "NET=VALUE")]
     until: Option<String>,
@@ -10019,47 +10286,31 @@ fn parse_corner_mix(
     Ok(mix)
 }
 
-/// Simulate a routed design in time with its routed delays
-fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
-    use skalp_lir::timed_sim::{
-        DelayAnnotation, Logic, Metastability, PowerUp, TimedSim, ViolationKind,
-    };
-
-    let netlist_path = args.dir.join(ROUTED_NETLIST_FILE);
-    let delays_path = args.dir.join(ROUTED_DELAYS_FILE);
-    let read = |path: &std::path::Path| -> Result<std::io::BufReader<fs::File>> {
-        Ok(std::io::BufReader::new(fs::File::open(path).with_context(
-            || {
-                format!(
-                    "{} not found: build with place and route on a real device first",
-                    path.display()
-                )
-            },
-        )?))
-    };
-    let started = std::time::Instant::now();
-    let netlist: skalp_lir::gate_netlist::GateNetlist =
-        serde_json::from_reader(read(&netlist_path)?).context("reading the routed netlist")?;
-    let corners: Vec<DelayAnnotation> =
-        serde_json::from_reader(read(&delays_path)?).context("reading the routed delays")?;
-    let mixed;
-    let delays = match args.timed.corner.as_deref() {
+/// The delays of a routed build at `corner` (as `timed-sim --corner`; the
+/// build's first corner when `None`), for `netlist`
+fn routed_delays_at(
+    dir: &std::path::Path,
+    corners: &[skalp_lir::timed_sim::DelayAnnotation],
+    corner: Option<&str>,
+    netlist: &skalp_lir::gate_netlist::GateNetlist,
+) -> Result<skalp_lir::timed_sim::DelayAnnotation> {
+    use skalp_lir::timed_sim::DelayAnnotation;
+    let delays = match corner {
         Some(corner) if corner.starts_with("between:") => {
-            let mix = parse_corner_mix(&corner["between:".len()..], &netlist)?;
+            let mix = parse_corner_mix(&corner["between:".len()..], netlist)?;
             let named = |name: &str| {
                 corners
                     .iter()
                     .find(|d| d.corner == name)
                     .with_context(|| format!("--corner between:K needs a '{name}' corner"))
             };
-            mixed = DelayAnnotation::mixed(named("fast")?, named("slow")?, &mix)
-                .map_err(anyhow::Error::msg)?;
-            &mixed
+            DelayAnnotation::mixed(named("fast")?, named("slow")?, &mix)
+                .map_err(anyhow::Error::msg)?
         }
         Some(corner) if corner == "calibrated" || corner.starts_with("calibrated:") => {
             let path = match corner.strip_prefix("calibrated:") {
                 Some(file) => std::path::PathBuf::from(file),
-                None => args.dir.join(ROUTED_CALIBRATION_FILE),
+                None => dir.join(ROUTED_CALIBRATION_FILE),
             };
             let path_text = path.display().to_string();
             let path = path_text.as_str();
@@ -10095,7 +10346,7 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
                 );
             }
             let (delays, report) =
-                DelayAnnotation::calibrated(base, named(&calibration.from), &calibration, &netlist)
+                DelayAnnotation::calibrated(base, named(&calibration.from), &calibration, netlist)
                     .map_err(|e| anyhow::anyhow!("delay calibration {path}: {e}"))?;
             if !report.unmatched_classes.is_empty() {
                 eprintln!(
@@ -10111,8 +10362,7 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
                     report.unmatched_cells.join(", ")
                 );
             }
-            mixed = delays;
-            &mixed
+            delays
         }
         Some(corner) => corners
             .iter()
@@ -10120,9 +10370,236 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
             .with_context(|| {
                 let names: Vec<&str> = corners.iter().map(|d| d.corner.as_str()).collect();
                 format!("no '{}' corner (have {})", corner, names.join(", "))
-            })?,
-        None => corners.first().context("the build has no delays")?,
+            })?
+            .clone(),
+        None => corners.first().context("the build has no delays")?.clone(),
     };
+    Ok(delays)
+}
+
+/// A data path for `async-paths --json`: cells named by path
+#[derive(serde::Serialize, serde::Deserialize)]
+struct NamedDataPath {
+    block: String,
+    delay: String,
+    times: String,
+    arrival_ps: i64,
+    start_net: String,
+    /// (cell path, cell type, input pin, output pin)
+    hops: Vec<(String, String, usize, usize)>,
+    end_cell: String,
+    end_input: usize,
+}
+
+/// `skalp async-paths`: each async block's slowest data paths in a routed build
+fn list_async_paths(
+    dir: &std::path::Path,
+    corner: Option<&str>,
+    per_check: usize,
+    json: Option<&std::path::Path>,
+) -> Result<()> {
+    let read = |path: std::path::PathBuf| -> Result<std::io::BufReader<fs::File>> {
+        Ok(std::io::BufReader::new(
+            fs::File::open(&path).with_context(|| {
+                format!("{} not found: give a place-and-route build", path.display())
+            })?,
+        ))
+    };
+    let netlist: skalp_lir::gate_netlist::GateNetlist =
+        serde_json::from_reader(read(dir.join(ROUTED_NETLIST_FILE))?)
+            .context("reading the routed netlist")?;
+    let corners: Vec<skalp_lir::timed_sim::DelayAnnotation> =
+        serde_json::from_reader(read(dir.join(ROUTED_DELAYS_FILE))?)
+            .context("reading the routed delays")?;
+    let delays = routed_delays_at(dir, &corners, corner, &netlist)?;
+    let paths = skalp_lir::ncl_bundle::slowest_data_paths(&netlist, &delays, per_check);
+    let named: Vec<NamedDataPath> = paths
+        .iter()
+        .map(|p| NamedDataPath {
+            block: p.prefix.trim_end_matches('.').to_string(),
+            delay: p.delay_path.clone(),
+            times: p.times.clone(),
+            arrival_ps: p.arrival_ps,
+            start_net: netlist.nets[p.start.0 as usize].name.clone(),
+            hops: p
+                .hops
+                .iter()
+                .map(|h| {
+                    let c = &netlist.cells[h.cell.0 as usize];
+                    (c.path.clone(), c.cell_type.clone(), h.input, h.output)
+                })
+                .collect(),
+            end_cell: netlist.cells[p.end_cell.0 as usize].path.clone(),
+            end_input: p.end_input,
+        })
+        .collect();
+    println!(
+        "{} paths at the {} corner",
+        named.len(),
+        corner.unwrap_or(delays.corner.as_str())
+    );
+    for p in &named {
+        let types: Vec<&str> = p.hops.iter().map(|h| h.1.as_str()).collect();
+        println!(
+            "  {} [{}] {:.3} ns: {} -> {} cells ({}) -> {}",
+            p.delay,
+            p.times,
+            p.arrival_ps as f64 / 1e3,
+            p.start_net,
+            p.hops.len(),
+            types.join(" "),
+            p.end_cell
+        );
+    }
+    if let Some(json) = json {
+        fs::write(json, serde_json::to_string_pretty(&named)?)
+            .with_context(|| format!("writing {}", json.display()))?;
+        println!("Wrote {}", json.display());
+    }
+    Ok(())
+}
+
+/// The `times` of a path list entry that rings its matched delay (`delay`)
+/// in place rather than a path (`skalp path-rings --replicas`)
+const IN_PLACE_CHAIN: &str = "chain_in_place";
+
+/// `skalp path-rings`: close paths into ring oscillators
+#[allow(clippy::too_many_arguments)]
+fn build_path_rings(
+    netlist: &std::path::Path,
+    paths: &std::path::Path,
+    controller: &std::path::Path,
+    osc: &str,
+    enable: &str,
+    min_cells: usize,
+    output: &std::path::Path,
+    manifest: &std::path::Path,
+    replicas: Option<&skalp_lir::path_rings::ReplicaHookup>,
+) -> Result<()> {
+    use skalp_lir::path_rings::{RingController, RingHop, RingPath};
+    let read_netlist = |path: &std::path::Path| -> Result<skalp_lir::gate_netlist::GateNetlist> {
+        let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut netlist: skalp_lir::gate_netlist::GateNetlist =
+            serde_json::from_reader(std::io::BufReader::new(file))
+                .with_context(|| format!("reading {}", path.display()))?;
+        netlist.rebuild_cache();
+        Ok(netlist)
+    };
+    let product = read_netlist(netlist)?;
+    let control = read_netlist(controller)?;
+    let named: Vec<NamedDataPath> = serde_json::from_str(
+        &fs::read_to_string(paths).with_context(|| format!("reading {}", paths.display()))?,
+    )
+    .with_context(|| format!("reading the paths in {}", paths.display()))?;
+    // (a delay rung in place has no hops of its own)
+    let (short, named): (Vec<_>, Vec<_>) = named
+        .into_iter()
+        .partition(|p| p.hops.len() < min_cells && p.times != IN_PLACE_CHAIN);
+    let rings: Vec<RingPath> = named
+        .iter()
+        .map(|p| RingPath {
+            name: format!("{} [{}] {}", p.block, p.times, p.delay),
+            start_net: p.start_net.clone(),
+            hops: p
+                .hops
+                .iter()
+                .map(|h| RingHop {
+                    cell: h.0.clone(),
+                    input: h.2,
+                    output: h.3,
+                })
+                .collect(),
+            in_place_delay: (p.times == IN_PLACE_CHAIN).then(|| p.delay.clone()),
+        })
+        .collect();
+    let ports = RingController {
+        osc_input: osc.to_string(),
+        enable_output: enable.to_string(),
+    };
+    let built = match replicas {
+        Some(hookup) => {
+            skalp_lir::path_rings::build_replica_rings(&product, &rings, &control, &ports, hookup)
+        }
+        None => skalp_lir::path_rings::build_path_rings(&product, &rings, &control, &ports),
+    }
+    .map_err(|e| anyhow::anyhow!(e))?;
+    println!(
+        "{} rings ({} paths left out, {} through fewer than {min_cells} cells)",
+        built.rings.len(),
+        built.skipped.len(),
+        short.len()
+    );
+    for r in &built.rings {
+        println!(
+            "  ring {:2}: {} cells, {} inverting, closed by {}: {}",
+            r.index, r.hops, r.inverting_hops, r.closing, r.name
+        );
+    }
+    for s in &built.skipped {
+        println!("  left out: {}: {}", s.name, s.reason);
+    }
+    if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(output, serde_json::to_string(&built.netlist)?)
+        .with_context(|| format!("writing {}", output.display()))?;
+    let arrival: std::collections::HashMap<String, i64> = named
+        .iter()
+        .map(|p| {
+            (
+                format!("{} [{}] {}", p.block, p.times, p.delay),
+                p.arrival_ps,
+            )
+        })
+        .collect();
+    let rings_json: Vec<serde_json::Value> = built
+        .rings
+        .iter()
+        .map(|r| {
+            let mut v = serde_json::to_value(r).expect("a ring serialises");
+            v["arrival_ps"] = serde_json::json!(arrival.get(&r.name));
+            v
+        })
+        .collect();
+    fs::write(
+        manifest,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "netlist": netlist,
+            "paths": paths,
+            "rings": rings_json,
+            "skipped": built.skipped,
+        }))?,
+    )
+    .with_context(|| format!("writing {}", manifest.display()))?;
+    println!("Wrote {} and {}", output.display(), manifest.display());
+    Ok(())
+}
+
+/// Simulate a routed design in time with its routed delays
+fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
+    use skalp_lir::timed_sim::{
+        DelayAnnotation, Logic, Metastability, PowerUp, TimedSim, ViolationKind,
+    };
+
+    let netlist_path = args.dir.join(ROUTED_NETLIST_FILE);
+    let delays_path = args.dir.join(ROUTED_DELAYS_FILE);
+    let read = |path: &std::path::Path| -> Result<std::io::BufReader<fs::File>> {
+        Ok(std::io::BufReader::new(fs::File::open(path).with_context(
+            || {
+                format!(
+                    "{} not found: build with place and route on a real device first",
+                    path.display()
+                )
+            },
+        )?))
+    };
+    let started = std::time::Instant::now();
+    let netlist: skalp_lir::gate_netlist::GateNetlist =
+        serde_json::from_reader(read(&netlist_path)?).context("reading the routed netlist")?;
+    let corners: Vec<DelayAnnotation> =
+        serde_json::from_reader(read(&delays_path)?).context("reading the routed delays")?;
+    let chosen = routed_delays_at(args.dir, &corners, args.timed.corner.as_deref(), &netlist)?;
+    let delays = &chosen;
     let derated;
     let delays = match args.timed.derate {
         Some(factor) if !(factor.is_finite() && factor > 0.0) => {
@@ -10442,6 +10919,17 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
 
     // Watched changes
     const MAX_CHANGES_SHOWN: usize = 50;
+    if let Some(path) = &args.stimulus.watch_file {
+        let mut csv = String::from("signal,time_ns,value\n");
+        for (name, bits) in &watched {
+            for (t, v) in sim.bus_changes(bits) {
+                let value = v.map_or_else(|| "X".to_string(), |v| format!("0x{v:x}"));
+                csv.push_str(&format!("{name},{:.3},{value}\n", t as f64 / 1e3));
+            }
+        }
+        fs::write(path, csv).with_context(|| format!("writing {}", path.display()))?;
+        println!("Wrote every watched change to {}", path.display());
+    }
     for (name, bits) in &watched {
         let changes = sim.bus_changes(bits);
         println!("{} ({} changes):", name, changes.len());
@@ -10585,6 +11073,49 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
                 data_net(first),
                 *worst as f64 / 1e3,
                 first.time_ps as f64 / 1e3
+            );
+        }
+    }
+
+    // Synchronisers' first flip-flops sampling a change inside their
+    // window: expected (their inputs have no timing relation to their
+    // clocks), so not violations, but worth knowing about, by flip-flop
+    let samples = sim.synchroniser_sample_count();
+    if samples > 0 {
+        let settled = match sim.metastability() {
+            skalp_lir::timed_sim::Metastability::Unknown => "taken as unknown",
+            skalp_lir::timed_sim::Metastability::Resolve(_) => "settled at random",
+        };
+        let mut by_cell: Vec<(skalp_lir::gate_netlist::CellId, usize, i64)> = Vec::new();
+        let mut index: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for v in sim.synchroniser_samples() {
+            match index.get(&v.cell.0) {
+                Some(&g) => by_cell[g].1 += 1,
+                None => {
+                    index.insert(v.cell.0, by_cell.len());
+                    by_cell.push((v.cell, 1, v.time_ps));
+                }
+            }
+        }
+        by_cell.sort_by_key(|g| std::cmp::Reverse(g.1));
+        println!(
+            "Synchronisers: {samples} samples inside the window at {} first-stage flip-flops (#[cdc]; expected, {settled})",
+            by_cell.len()
+        );
+        const DEFAULT_SHOWN: usize = 20;
+        let shown = args.timed.violations.unwrap_or(DEFAULT_SHOWN);
+        for (cell, n, first) in by_cell.iter().take(shown) {
+            let data = netlist.cells[cell.0 as usize]
+                .inputs
+                .first()
+                .map(|&net| format!(" ({})", netlist.nets[net.0 as usize].name))
+                .unwrap_or_default();
+            println!(
+                "    {:>6} x at {}{}, first at {:.3} ns",
+                n,
+                sim.cell_path(*cell),
+                data,
+                *first as f64 / 1e3
             );
         }
     }

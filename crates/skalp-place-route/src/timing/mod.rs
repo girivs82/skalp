@@ -169,6 +169,11 @@ pub struct TimingReport {
     /// delays (worst corner)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bundles: Vec<BundleReport>,
+    /// The same checks at each corner they were made at, by corner name
+    /// (`bundles` keeps the worst of them): for choosing matched-delay taps
+    /// for a part measured against one corner
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundles_by_corner: Vec<(String, Vec<BundleReport>)>,
     /// Failing endpoints counted by the instance they are in, worst first:
     /// where the design misses its target, beyond the few paths listed
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -267,6 +272,11 @@ pub struct BundleReport {
     /// the wait is generous but not signed off
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unmeasured_settle: bool,
+    /// For each tap of the delay, its number `k` (`<delay>_tap<k>`) and how
+    /// much earlier the control arrives with that tap set, in ns, at that
+    /// corner
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tap_saves_ns: Vec<(usize, f64)>,
 }
 
 /// Hold check: whether data launched by a clock edge reaches each register
@@ -296,6 +306,7 @@ impl Default for TimingReport {
             critical_paths: Vec::new(),
             hold: None,
             bundles: Vec::new(),
+            bundles_by_corner: Vec::new(),
             failing_by_instance: Vec::new(),
             untimed_switches: Vec::new(),
         }

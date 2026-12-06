@@ -869,7 +869,7 @@ pub enum CellFunction {
     ///
     /// Inputs: A0, B0, C0, D0, A1, B1, C1, D1, CIN; outputs: S0, S1, COUT.
     /// Each half `i` has a LUT4 `P_i = INITi(Ai, Bi, Ci, Di)` (propagate) and a
-    /// LUT2 `G_i = INITi[3:0](Ai, Bi)` (generate). With `INJECT = "NO"`:
+    /// LUT3 `G_i = INITi[7:0](Ai, Bi, Ci)` (generate). With `INJECT = "NO"`:
     /// `S_i = P_i ^ c_i`, `c_{i+1} = P_i ? c_i : G_i`, `c_0 = CIN`, `COUT = c_2`.
     /// The truth tables live in the cell's `INIT0` / `INIT1` parameters.
     Ccu2,

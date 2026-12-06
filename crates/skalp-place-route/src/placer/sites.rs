@@ -191,7 +191,6 @@ impl SiteMap {
     }
 
     /// Whether a BEL is taken (a missing BEL counts as taken).
-    #[cfg(test)]
     pub fn is_taken(&self, x: u32, y: u32, bel_index: usize) -> bool {
         if x >= self.width || y >= self.height {
             return true;
@@ -314,6 +313,41 @@ impl SiteMap {
         compatible: &impl Fn(BelType, BelType) -> bool,
     ) -> Option<(u32, u32, usize)> {
         self.find_nearest_within(x, y, required, set, compatible, None)
+    }
+
+    /// As [`take_nearest`](Self::take_nearest), but first only in tiles
+    /// within `radius` of (x, y) that hold under `fill_limit` of their BELs
+    /// of the type: cells added to a placed design go to the emptier tiles
+    /// near where they belong rather than filling the nearest full ones
+    #[allow(clippy::too_many_arguments)]
+    pub fn take_nearest_spread(
+        &mut self,
+        x: f64,
+        y: f64,
+        required: BelType,
+        set: Option<ControlSet>,
+        compatible: impl Fn(BelType, BelType) -> bool,
+        fill_limit: f64,
+        radius: u32,
+    ) -> Option<(u32, u32, usize)> {
+        let limit = self.fill_limit;
+        self.fill_limit = fill_limit.min(limit);
+        let (cx, cy) = (x.max(0.0) as u32, y.max(0.0) as u32);
+        let region = (
+            cx.saturating_sub(radius),
+            cy.saturating_sub(radius),
+            cx + radius,
+            cy + radius,
+        );
+        let spread =
+            self.find_nearest_within(x, y, required, set.as_ref(), &compatible, Some(region));
+        self.fill_limit = limit;
+        let found = match spread {
+            Some(found) => found,
+            None => self.find_nearest(x, y, required, set.as_ref(), &compatible)?,
+        };
+        self.take(found.0, found.1, found.2, set);
+        Some(found)
     }
 
     /// As [`take_nearest`](Self::take_nearest), only in the tiles of

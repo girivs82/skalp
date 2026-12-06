@@ -580,6 +580,61 @@ pub struct NexusTiming<'a> {
     pub device: &'a NexusDevice,
     /// Delay tables for the device
     pub db: &'a TimingDb,
+    /// The delay of each switch of the routing being timed
+    /// ([`Self::for_routing`]); a switch not in it is worked out when asked
+    routed_ps: HashMap<PipId, i64>,
+}
+
+impl<'a> NexusTiming<'a> {
+    /// The timing of `device` by the tables `db`
+    pub fn new(device: &'a NexusDevice, db: &'a TimingDb) -> Self {
+        Self {
+            device,
+            db,
+            routed_ps: HashMap::default(),
+        }
+    }
+
+    /// The same, with the delay of every switch `routing` uses worked out
+    /// once. A switch's delay comes from its class, and its class from
+    /// taking the names of its two wires apart; timing analysis asks for
+    /// the switches of a route once for every load it follows back to the
+    /// driver, at each corner and for each kind of check, and working the
+    /// class out each time was most of the time of timing a routed design.
+    pub fn for_routing(
+        device: &'a NexusDevice,
+        db: &'a TimingDb,
+        routing: &crate::router::RoutingResult,
+    ) -> Self {
+        use rayon::prelude::*;
+        let mut pips: Vec<PipId> = routing
+            .routes
+            .values()
+            .flat_map(|route| route.pips.iter().copied())
+            .collect();
+        pips.par_sort_unstable_by_key(|p| p.0);
+        pips.dedup();
+        let model = Self::new(device, db);
+        let delays: Vec<i64> = pips.par_iter().map(|&p| model.switch_ps(p)).collect();
+        Self {
+            routed_ps: pips.into_iter().zip(delays).collect(),
+            ..model
+        }
+    }
+
+    /// Delay of switch `pip` from the tables (0 where they have none)
+    fn switch_ps(&self, pip: PipId) -> i64 {
+        let Some(info) = self.device.pip(pip) else {
+            return 0;
+        };
+        let (Some(src), Some(dst)) = (
+            self.device.wire(info.src_wire),
+            self.device.wire(info.dst_wire),
+        ) else {
+            return 0;
+        };
+        self.db.pip_delay_ps(&src.name, &dst.name)
+    }
 }
 
 impl NexusTiming<'_> {
@@ -687,16 +742,10 @@ impl TimingModel for NexusTiming<'_> {
     }
 
     fn interconnect_ps(&self, pip: PipId) -> i64 {
-        let Some(info) = self.device.pip(pip) else {
-            return 0;
-        };
-        let (Some(src), Some(dst)) = (
-            self.device.wire(info.src_wire),
-            self.device.wire(info.dst_wire),
-        ) else {
-            return 0;
-        };
-        self.db.pip_delay_ps(&src.name, &dst.name)
+        match self.routed_ps.get(&pip) {
+            Some(&ps) => ps,
+            None => self.switch_ps(pip),
+        }
     }
 
     fn untimed_pip(&self, pip: PipId) -> Option<String> {
@@ -985,10 +1034,7 @@ mod tests {
         let timing = TimingDb::load(&db, variant).unwrap();
         let mut device = NexusDevice::from_prjoxide_bbox(variant, &db, (20, 20, 28, 28)).unwrap();
         device.set_pip_delays(&timing);
-        let model = NexusTiming {
-            device: &device,
-            db: &timing,
-        };
+        let model = NexusTiming::new(&device, &timing);
         let mut distinct = std::collections::BTreeSet::new();
         let pips: Vec<PipId> = (0..device.wire_count())
             .flat_map(|w| {
@@ -1005,6 +1051,53 @@ mod tests {
         }
         // Neighbour, span-2, span-6 and in-tile PIPs differ
         assert!(distinct.len() > 5, "{distinct:?}");
+    }
+
+    /// A model made for a routing gives every switch the delay a plain
+    /// model works out from its wires' names, for the switches the routing
+    /// uses (two nets may share one in the list) and for the others
+    #[test]
+    fn switch_delays_worked_out_once_are_the_same() {
+        let Some(db) = super::super::prjoxide_load::find_database() else {
+            eprintln!("PRJOXIDE_DB not found — skipping");
+            return;
+        };
+        let variant = NexusVariant::Lfcpnx100;
+        let timing = TimingDb::load(&db, variant).unwrap();
+        let device = NexusDevice::from_prjoxide_bbox(variant, &db, (20, 20, 24, 24)).unwrap();
+        let pips: Vec<PipId> = (0..device.wire_count())
+            .flat_map(|w| {
+                device
+                    .wire_src_pips(crate::device::WireId(w as u32))
+                    .to_vec()
+            })
+            .collect();
+        assert!(pips.len() > 100);
+        let mut routing = crate::router::RoutingResult::default();
+        for (net, half) in [(0, 0), (1, 1), (2, 1)] {
+            let id = skalp_lir::gate_netlist::GateNetId(net);
+            let mut route = crate::router::Route::new(id);
+            // Every third switch stays out of the routing
+            route.pips = pips
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 3 == half)
+                .map(|(_, &p)| p)
+                .collect();
+            routing.routes.insert(id, route);
+        }
+        let plain = NexusTiming::new(&device, &timing);
+        let routed = NexusTiming::for_routing(&device, &timing, &routing);
+        assert_eq!(
+            routed.routed_ps.len(),
+            pips.len().div_ceil(3) + (pips.len() + 1) / 3
+        );
+        let mut timed = 0;
+        for &pip in &pips {
+            assert_eq!(routed.interconnect_ps(pip), plain.interconnect_ps(pip));
+            timed += usize::from(plain.interconnect_ps(pip) > 0);
+        }
+        assert!(timed > 100);
     }
 
     /// Every table entry the family's DDR primitives refer to exists, so
@@ -1083,10 +1176,7 @@ mod tests {
             return;
         }
         let timing = TimingDb::load(&db, variant).unwrap();
-        let model = NexusTiming {
-            device: &device,
-            db: &timing,
-        };
+        let model = NexusTiming::new(&device, &timing);
         let blackbox = |kind: &str, inputs: &[&str], outputs: &[&str]| {
             let mut cell = Cell::new_comb(
                 skalp_lir::gate_netlist::CellId(0),

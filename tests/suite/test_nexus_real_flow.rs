@@ -1293,3 +1293,164 @@ fn a_rerun_of_the_same_netlist_keeps_everything() {
     let (a, b) = (first.timing.unwrap(), second.timing.unwrap());
     assert_eq!(a.design_frequency, b.design_frequency);
 }
+
+/// A run told to leave its bitstream and routed netlist for later returns
+/// its timing without them, and writing them afterwards gives what a run
+/// that writes them itself gives
+#[test]
+fn outputs_left_for_later_are_the_outputs_of_the_run() {
+    let Some(db) = find_database() else {
+        eprintln!("prjoxide database not found; skipping");
+        return;
+    };
+    let netlist = ncl_hold_netlist();
+    let (whole, _) = skalp_place_route::pnr::place_and_route_nexus_real_from(
+        &netlist,
+        NexusVariant::Lfcpnx100,
+        PnrConfig::default(),
+        &db,
+        None,
+    )
+    .expect("the design should place and route");
+    let config = PnrConfig {
+        defer_outputs: true,
+        ..PnrConfig::default()
+    };
+    let (mut later, mut rerun) = skalp_place_route::pnr::place_and_route_nexus_real_from(
+        &netlist,
+        NexusVariant::Lfcpnx100,
+        config,
+        &db,
+        None,
+    )
+    .expect("the design should place and route");
+    assert!(later.routing.success);
+    assert!(later.bitstream.data.is_empty() && later.routed.is_none());
+    let (a, b) = (
+        whole.timing.as_ref().unwrap(),
+        later.timing.as_ref().unwrap(),
+    );
+    assert_eq!(a.design_frequency, b.design_frequency);
+    assert_eq!(a.bundles.len(), b.bundles.len());
+
+    rerun.write_outputs(&mut later).expect("the outputs");
+    assert!(!later.bitstream.data.is_empty());
+    assert_eq!(whole.bitstream.data, later.bitstream.data);
+    let (a, b) = (whole.routed.unwrap(), later.routed.take().unwrap());
+    assert_eq!(a.netlist.cells.len(), b.netlist.cells.len());
+    assert_eq!(
+        serde_json::to_string(&a.delays).unwrap(),
+        serde_json::to_string(&b.delays).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_string(&a.routes).unwrap(),
+        serde_json::to_string(&b.routes).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_string(&a.placements).unwrap(),
+        serde_json::to_string(&b.placements).unwrap()
+    );
+    // Written once: a second call leaves the result as it is
+    rerun
+        .write_outputs(&mut later)
+        .expect("nothing left to write");
+    assert!(later.routed.is_none());
+    assert_eq!(whole.bitstream.data, later.bitstream.data);
+}
+
+/// The placement a run saves names every cell it placed, the copies of a
+/// constant's driver it made after placing among them, so a run that starts
+/// from this one's routed netlist and placement puts nothing anywhere new
+#[test]
+fn a_saved_placement_names_the_copies_made_after_placing() {
+    use skalp_lir::gate_netlist::{Cell, CellId, GateNet, GateNetId};
+    let Some(db) = find_database() else {
+        eprintln!("prjoxide database not found; skipping");
+        return;
+    };
+    // The blinker, and 80 more of its flip-flops with constant data: more
+    // loads than one copy of the constant's driver serves
+    let mut netlist = netlist_with_pads("nexus_blinker.sk", "Blinker");
+    let flip_flop = netlist
+        .cells
+        .iter()
+        .find(|c| c.clock.is_some() && c.inputs.len() == 1)
+        .expect("the blinker has a plain flip-flop")
+        .clone();
+    let zero = netlist.add_net(GateNet::new(GateNetId(0), "zero".to_string()));
+    let mut tie = Cell::new_comb(
+        CellId(0),
+        "TIE0_X1".to_string(),
+        flip_flop.library.clone(),
+        0.0,
+        "top.tie".to_string(),
+        Vec::new(),
+        vec![zero],
+    );
+    tie.function = Some(skalp_lir::CellFunction::TieLow);
+    netlist.add_cell(tie);
+    for i in 0..80 {
+        let q = netlist.add_net(GateNet::new(GateNetId(0), format!("held_{i}")));
+        let mut cell = flip_flop.clone();
+        cell.path = format!("top.held_{i}");
+        cell.inputs = vec![zero];
+        cell.outputs = vec![q];
+        netlist.add_cell(cell);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let saved = dir.path().join("placement.json");
+    let config = PnrConfig {
+        save_placement: Some(saved.clone()),
+        ..PnrConfig::default()
+    };
+    let first = skalp_place_route::pnr::place_and_route_nexus_real(
+        &netlist,
+        NexusVariant::Lfcpnx100,
+        config,
+        &db,
+    )
+    .expect("the design should place and route");
+    let routed = first
+        .routed
+        .expect("a real-device run keeps its netlist")
+        .netlist;
+    let placed_paths: std::collections::BTreeSet<&str> = first
+        .placement
+        .placements
+        .keys()
+        .filter_map(|&id| Some(routed.get_cell(id)?.path.as_str()))
+        .collect();
+    let copies = placed_paths.iter().filter(|p| p.contains("__rep")).count();
+    assert!(copies >= 2, "the constant's driver got {copies} copies");
+    let text = std::fs::read_to_string(&saved).unwrap();
+    let cells: Vec<(String, serde_json::Value)> = serde_json::from_str(&text).unwrap();
+    let saved_paths: std::collections::BTreeSet<&str> =
+        cells.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(saved_paths, placed_paths);
+
+    // From the routed netlist and that file, every cell is where it was
+    let config = PnrConfig {
+        load_placement: Some(saved),
+        ..PnrConfig::default()
+    };
+    let second = skalp_place_route::pnr::place_and_route_nexus_real(
+        &routed,
+        NexusVariant::Lfcpnx100,
+        config,
+        &db,
+    )
+    .expect("the routed netlist should place and route");
+    let again = second.routed.expect("its netlist").netlist;
+    let by_path = |netlist: &GateNetlist, result: &skalp_place_route::PlacementResult| {
+        result
+            .placements
+            .iter()
+            .filter_map(|(&id, &loc)| Some((netlist.get_cell(id)?.path.clone(), loc)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_eq!(
+        by_path(&routed, &first.placement),
+        by_path(&again, &second.placement)
+    );
+}

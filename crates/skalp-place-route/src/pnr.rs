@@ -36,6 +36,18 @@ pub struct PnrConfig {
     /// Nexus: a placement written by `save_placement` to start from: the
     /// cells it names keep their places and only the rest are placed
     pub load_placement: Option<std::path::PathBuf>,
+    /// Nexus: another build's routed switches (`design_routes.json`) to
+    /// route from: a net named as one there starts from that net's route,
+    /// as far as it reaches this net's sinks, and only the rest of the net
+    /// is routed (a build that must reproduce some of another build's
+    /// routes, such as a ring build that measures them)
+    pub route_hints: Option<std::path::PathBuf>,
+    /// Nexus: leave the bitstream and the routed netlist of a run that
+    /// carries its state on ([`place_and_route_nexus_real_from`]) to
+    /// [`NexusRerun::write_outputs`]. A caller that places and routes
+    /// again whenever the timing asks for a change reads only the timing
+    /// of every run but its last, and writes the outputs of that one.
+    pub defer_outputs: bool,
 }
 
 /// How place and route checks (and so sizes) the matched delays of
@@ -65,6 +77,8 @@ impl Default for PnrConfig {
             bundle_timing: BundleTiming::default(),
             save_placement: None,
             load_placement: None,
+            route_hints: None,
+            defer_outputs: false,
         }
     }
 }
@@ -88,6 +102,8 @@ impl PnrConfig {
             bundle_timing: BundleTiming::default(),
             save_placement: None,
             load_placement: None,
+            route_hints: None,
+            defer_outputs: false,
         }
     }
 
@@ -114,6 +130,8 @@ impl PnrConfig {
             bundle_timing: BundleTiming::default(),
             save_placement: None,
             load_placement: None,
+            route_hints: None,
+            defer_outputs: false,
         }
     }
 
@@ -700,6 +718,114 @@ pub struct NexusRerun {
     graph: Option<std::sync::Arc<crate::router::RoutingGraph>>,
     /// The clock routes, kept while no clock net's ends move
     clocks: Option<KeptClocks>,
+    /// The fewest cells placed anew in an earlier run whose routing around
+    /// the routes it kept failed. A later run placing as many routes every
+    /// net at once rather than spend as long again on the same failure; one
+    /// placing fewer (a top-up of a few matched delays after a run that
+    /// placed a thousand new cells) still starts from its kept routes.
+    kept_routes_failed: Option<usize>,
+    /// What the run's bitstream and routed netlist are made from, where
+    /// the run left them to [`Self::write_outputs`]
+    /// ([`PnrConfig::defer_outputs`])
+    outputs: Option<std::sync::Arc<DeferredOutputs>>,
+}
+
+/// What a finished Nexus run's bitstream and routed netlist are made from,
+/// besides the device and the result's placement and routing
+#[cfg(feature = "nexus-bitstream")]
+struct DeferredOutputs {
+    db_root: std::path::PathBuf,
+    variant: crate::device::nexus::NexusVariant,
+    format: crate::bitstream::BitstreamFormat,
+    /// The netlist as it was routed
+    netlist: GateNetlist,
+    tied: crate::bitstream::prepare::TiedInputs,
+    /// Its delays at each corner
+    delays: Vec<skalp_lir::timed_sim::DelayAnnotation>,
+    calibration: Option<skalp_lir::delay_calibration::DelayCalibration>,
+}
+
+#[cfg(feature = "nexus-bitstream")]
+impl DeferredOutputs {
+    /// The bitstream and the routed netlist of this run, placed and routed
+    /// on `device` as `placement` and `routing` say
+    fn write(
+        &self,
+        device: &crate::device::nexus::NexusDevice,
+        timing_db: &crate::device::nexus::timing::TimingDb,
+        placement: &crate::placer::PlacementResult,
+        routing: &crate::router::RoutingResult,
+    ) -> Result<(Bitstream, RoutedNetlist)> {
+        use crate::bitstream::config::{
+            generate_bitstream, ConfigTextWriter, FormatWriter, PlacedDesign,
+        };
+        use crate::bitstream::BitstreamFormat;
+        use crate::device::nexus::emit::NexusConfig;
+        use crate::device::nexus::prjoxide_pack::NexusBitWriter;
+
+        let netlist = &self.netlist;
+        let generator = NexusConfig {
+            device,
+            variant: self.variant,
+            db_root: &self.db_root,
+        };
+        let design = PlacedDesign {
+            netlist,
+            placement,
+            routing,
+            tied: &self.tied,
+        };
+        let bit_writer = NexusBitWriter {
+            db_root: &self.db_root,
+            idcode: self.variant.idcode(),
+        };
+        let writer: &dyn FormatWriter = match self.format {
+            BitstreamFormat::ConfigBitsText => &ConfigTextWriter,
+            _ => &bit_writer,
+        };
+        let bitstream = generate_bitstream(&generator, writer, &design)?;
+        let timing_model =
+            crate::device::nexus::timing::NexusTiming::for_routing(device, timing_db, routing);
+        // The switches each routed net uses, for timed simulation
+        let (placements, routes) =
+            crate::timing::sta::routed_switches(device, &timing_model, netlist, placement, routing);
+        let routed = RoutedNetlist {
+            netlist: netlist.clone(),
+            delays: self.delays.clone(),
+            loads: crate::timing::sta::net_loads(&timing_model, netlist, routing, "slow"),
+            placements,
+            routes,
+            calibration: self.calibration.clone(),
+        };
+        Ok((bitstream, routed))
+    }
+}
+
+#[cfg(feature = "nexus-bitstream")]
+impl NexusRerun {
+    /// Give `result`, the result of the run that left this state, the
+    /// bitstream and the routed netlist the run left to be written here
+    /// ([`PnrConfig::defer_outputs`]). Does nothing where the run wrote
+    /// them itself, or they were written here before.
+    pub fn write_outputs(&mut self, result: &mut PnrResult) -> Result<()> {
+        let Some(outputs) = self.outputs.take() else {
+            return Ok(());
+        };
+        let device = self.device.as_ref().ok_or_else(|| {
+            crate::PlaceRouteError::BitstreamFailed(
+                "the outputs of a place and route are written before the next run takes its \
+                 device"
+                    .to_string(),
+            )
+        })?;
+        let timing_db =
+            crate::device::nexus::timing::TimingDb::load(&outputs.db_root, outputs.variant)?;
+        let (bitstream, routed) =
+            outputs.write(device, &timing_db, &result.placement, &result.routing)?;
+        result.bitstream = bitstream;
+        result.routed = Some(routed);
+        Ok(())
+    }
 }
 
 /// A net's driver and then each load, by (path, router pin, placement),
@@ -889,6 +1015,83 @@ impl StageTimes {
     }
 }
 
+/// The routed switches file (`design_routes.json`) as a source of route
+/// hints ([`PnrConfig::route_hints`])
+#[cfg(feature = "nexus-bitstream")]
+#[derive(serde::Deserialize)]
+struct RouteHints {
+    nets: Vec<crate::timing::RoutedNetSwitches>,
+}
+
+/// `hint`'s switches as a route of net `net` on `device`: its tree from the
+/// wire no switch drives, with every wire no switch leaves as a sink.
+/// `None` if a wire or switch is not on the device, or the switches are not
+/// one tree.
+#[cfg(feature = "nexus-bitstream")]
+fn hinted_route<D: crate::device::Device + ?Sized>(
+    device: &D,
+    net: GateNetId,
+    hint: &crate::timing::RoutedNetSwitches,
+) -> Option<crate::router::Route> {
+    let mut route = crate::router::Route::new(net);
+    let mut driven: crate::collections::HashSet<crate::device::WireId> = Default::default();
+    let mut drives: crate::collections::HashSet<crate::device::WireId> = Default::default();
+    let mut wires: Vec<crate::device::WireId> = Vec::new();
+    for switch in &hint.switches {
+        let from = device.wire_by_name(&switch.from)?;
+        let to = device.wire_by_name(&switch.to)?;
+        // The PIPs that drive `to` (a wire has far fewer drivers than loads)
+        let pip = device
+            .wire_pips(to)
+            .into_iter()
+            .find(|&p| device.pip(p).is_some_and(|p| p.src_wire == from))?;
+        if !driven.insert(to) {
+            return None;
+        }
+        drives.insert(from);
+        for w in [from, to] {
+            if !wires.contains(&w) {
+                wires.push(w);
+            }
+        }
+        route.pips.push(pip);
+        route.delay += device.pip(pip).map_or(0, |p| p.delay);
+    }
+    let mut roots = wires.iter().filter(|w| !driven.contains(w));
+    let root = *roots.next()?;
+    if roots.next().is_some() {
+        return None;
+    }
+    route.source = root;
+    route.sinks = wires
+        .iter()
+        .copied()
+        .filter(|w| !drives.contains(w))
+        .collect();
+    // Parents before children, as a route's PIPs are kept
+    let mut order = vec![root];
+    let mut pips = Vec::with_capacity(route.pips.len());
+    let mut i = 0;
+    while i < order.len() {
+        let w = order[i];
+        i += 1;
+        for &p in &route.pips {
+            if let Some(info) = device.pip(p) {
+                if info.src_wire == w {
+                    order.push(info.dst_wire);
+                    pips.push(p);
+                }
+            }
+        }
+    }
+    if pips.len() != route.pips.len() {
+        return None;
+    }
+    route.pips = pips;
+    route.wires = order;
+    Some(route)
+}
+
 /// [`place_and_route_nexus_real`], starting from an earlier run's result
 /// (`previous`) when there is one: on the same device region, every cell
 /// the earlier run placed keeps its BEL and each new cell goes beside the
@@ -909,14 +1112,9 @@ pub fn place_and_route_nexus_real_from(
     db_root: &std::path::Path,
     mut previous: Option<NexusRerun>,
 ) -> Result<(PnrResult, NexusRerun)> {
-    use crate::bitstream::config::{
-        generate_bitstream, ConfigTextWriter, FormatWriter, PlacedDesign,
-    };
+    use crate::bitstream::config::PlacedDesign;
     use crate::bitstream::prepare;
-    use crate::bitstream::BitstreamFormat;
-    use crate::device::nexus::emit::NexusConfig;
     use crate::device::nexus::prjoxide_load::load_tilegrid;
-    use crate::device::nexus::prjoxide_pack::NexusBitWriter;
     use crate::device::nexus::sites;
     use crate::device::nexus::NexusDevice;
     use crate::error::PlaceRouteError;
@@ -1126,6 +1324,23 @@ pub fn place_and_route_nexus_real_from(
         .iter()
         .filter(|c| c.dsp_ports().is_some())
         .count();
+    let loaded: Option<crate::collections::HashMap<String, crate::placer::PlacementLoc>> =
+        match &config.load_placement {
+            Some(path) if previous.is_none() => {
+                let text = std::fs::read_to_string(path).map_err(|e| {
+                    PlaceRouteError::PlacementFailed(format!("Cannot read {}: {e}", path.display()))
+                })?;
+                let cells: Vec<(String, crate::placer::PlacementLoc)> = serde_json::from_str(&text)
+                    .map_err(|e| {
+                        PlaceRouteError::PlacementFailed(format!(
+                            "Cannot read the placement in {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                Some(cells.into_iter().collect())
+            }
+            _ => None,
+        };
     let region = match &previous {
         Some(previous) => previous.region,
         None => sites::design_region(
@@ -1143,6 +1358,13 @@ pub fn place_and_route_nexus_real_from(
                 .io_constraints
                 .regions()
                 .flat_map(|r| [(r.x_min, r.y_min), (r.x_max, r.y_max)])
+                // A loaded placement's cells keep their tiles, so the region
+                // must take them in
+                .chain(
+                    loaded
+                        .iter()
+                        .flat_map(|cells| cells.values().map(|l| (l.tile_x, l.tile_y))),
+                )
                 .collect::<Vec<_>>(),
         ),
     };
@@ -1173,10 +1395,7 @@ pub fn place_and_route_nexus_real_from(
     // Delays for retiming the `#[pipeline]` and `#[retime]` regions: the
     // cells' own from the timing database, and before placement a
     // connection between cells a couple of tiles apart for every connection
-    let retime_model = crate::device::nexus::timing::NexusTiming {
-        device: &device,
-        db: &timing_db,
-    };
+    let retime_model = crate::device::nexus::timing::NexusTiming::new(&device, &timing_db);
     let retime_delays = (!netlist.retime_regions.is_empty()).then(|| {
         let (clk_to_q, setup) = timing_db.register_ps();
         let connection_ps = crate::timing::RouteDelayTable::measure(&device)
@@ -1223,29 +1442,16 @@ pub fn place_and_route_nexus_real_from(
     stages.mark("placer setup");
     // Retiming after placement makes registers the earlier run's paths do
     // not name: such a design is placed from scratch
-    let loaded: Option<crate::collections::HashMap<String, crate::placer::PlacementLoc>> =
-        match &config.load_placement {
-            Some(path) if previous.is_none() => {
-                let text = std::fs::read_to_string(path).map_err(|e| {
-                    PlaceRouteError::PlacementFailed(format!("Cannot read {}: {e}", path.display()))
-                })?;
-                let cells: Vec<(String, crate::placer::PlacementLoc)> = serde_json::from_str(&text)
-                    .map_err(|e| {
-                        PlaceRouteError::PlacementFailed(format!(
-                            "Cannot read the placement in {}: {e}",
-                            path.display()
-                        ))
-                    })?;
-                Some(cells.into_iter().collect())
-            }
-            _ => None,
-        };
     let start_from = previous.as_ref().map(|p| &p.cells).or(loaded.as_ref());
     let around = start_from
         .filter(|_| retime_delays.is_none())
-        .and_then(|cells| placer.place_around(&logic, cells));
+        .and_then(|cells| placer.place_around_with_chains(&logic, cells, &packing.carry_chains));
+    // The cells placed anew around the earlier placement (all of them when
+    // placed from scratch)
+    let mut added_cells = usize::MAX;
     let mut placement = match around {
         Some(around) => {
+            added_cells = around.added;
             log::info!(
                 "nexus pnr: placed around the earlier placement: {} cells kept their place, {} placed beside them",
                 around.kept,
@@ -1327,19 +1533,6 @@ pub fn place_and_route_nexus_real_from(
     }
     log::info!("placement took {:.1} s", t_place.elapsed().as_secs_f64());
     Placer::<NexusDevice>::log_placement_stats(&placement, netlist);
-    if let Some(path) = &config.save_placement {
-        let mut cells: Vec<(&str, crate::placer::PlacementLoc)> = placement
-            .placements
-            .iter()
-            .filter_map(|(&id, &loc)| Some((netlist.get_cell(id)?.path.as_str(), loc)))
-            .collect();
-        cells.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        let text = serde_json::to_string(&cells)
-            .map_err(|e| PlaceRouteError::PlacementFailed(format!("placement: {e}")))?;
-        std::fs::write(path, text).map_err(|e| {
-            PlaceRouteError::PlacementFailed(format!("Cannot write {}: {e}", path.display()))
-        })?;
-    }
 
     stages.mark("placement");
     // Each clock is timed at the frequency its source runs at: a board
@@ -1433,6 +1626,44 @@ pub fn place_and_route_nexus_real_from(
         }
         None => (netlist, placement),
     };
+    // Give each constant a copy beside each group of its loads, where an
+    // earlier placement of this design had it
+    let localized;
+    let (netlist, placement) = match placer.localize_constants(netlist, &placement, &|path| {
+        start_from.and_then(|cells| cells.get(path)).copied()
+    }) {
+        Some(found) => {
+            for r in &found.drivers {
+                log::info!(
+                    "nexus pnr: the constant {} ({} loads) has {} copies beside its loads",
+                    r.net,
+                    r.loads,
+                    r.copies
+                );
+            }
+            localized = found;
+            (&localized.netlist, localized.placement.clone())
+        }
+        None => (netlist, placement),
+    };
+    // The placement a later run starts from holds the cells added since
+    // placing (copies of drivers and constants, registers retiming made):
+    // a run that starts from this one's routed netlist has them, and one
+    // that starts from the netlist as it was puts each constant's copies
+    // back where they are
+    if let Some(path) = &config.save_placement {
+        let mut cells: Vec<(&str, crate::placer::PlacementLoc)> = placement
+            .placements
+            .iter()
+            .filter_map(|(&id, &loc)| Some((netlist.get_cell(id)?.path.as_str(), loc)))
+            .collect();
+        cells.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let text = serde_json::to_string(&cells)
+            .map_err(|e| PlaceRouteError::PlacementFailed(format!("placement: {e}")))?;
+        std::fs::write(path, text).map_err(|e| {
+            PlaceRouteError::PlacementFailed(format!("Cannot write {}: {e}", path.display()))
+        })?;
+    }
 
     stages.mark("retiming and replication");
     let (mut routable, tied) = prepare::prepare_for_routing(netlist, &device);
@@ -1444,10 +1675,7 @@ pub fn place_and_route_nexus_real_from(
     }
     // Clocks made in the fabric enter the clock network where the timing
     // data times every switch, when such an entry exists
-    let clock_timing = crate::device::nexus::timing::NexusTiming {
-        device: &device,
-        db: &timing_db,
-    };
+    let clock_timing = crate::device::nexus::timing::NexusTiming::new(&device, &timing_db);
     let is_untimed = |pip| {
         use crate::timing::sta::TimingModel;
         clock_timing.untimed_pip(pip).is_some()
@@ -1521,8 +1749,17 @@ pub fn place_and_route_nexus_real_from(
     };
     // The earlier run's route of each net whose ends all kept their
     // places (and whose wires the clocks did not take this time)
+    let failed_with = previous.as_ref().and_then(|p| p.kept_routes_failed);
+    let kept_routes_failed = failed_with.is_some_and(|n| added_cells >= n);
+    if kept_routes_failed {
+        log::info!(
+            "nexus pnr: an earlier run placing as many new cells could not route around its \
+             kept routes; routing every net"
+        );
+    }
     let kept_routes: crate::collections::HashMap<GateNetId, crate::router::Route> = previous
         .as_ref()
+        .filter(|_| !kept_routes_failed)
         .map(|previous| {
             routable
                 .nets
@@ -1544,6 +1781,93 @@ pub fn place_and_route_nexus_real_from(
                 .collect()
         })
         .unwrap_or_default();
+    let mut kept_routes = kept_routes;
+    // The nets whose route to start from may not fit the others: the
+    // router cuts each back to what does
+    let mut unchecked: crate::collections::HashSet<GateNetId> = Default::default();
+    // A net whose driver is where it was but whose loads changed (a load
+    // added or taken away, as when a delay chain grows) starts from its
+    // earlier route too, for the loads it still has
+    if let Some(previous) = previous.as_ref().filter(|_| !kept_routes_failed) {
+        let by_driver: crate::collections::HashMap<
+            &(String, usize, crate::placer::PlacementLoc),
+            &crate::router::Route,
+        > = previous
+            .routes
+            .iter()
+            .map(|((driver, _), route)| (driver, route))
+            .collect();
+        let mut changed = 0usize;
+        for net in &routable.nets {
+            if kept_routes.contains_key(&net.id) || net.fanout.is_empty() {
+                continue;
+            }
+            let Some((driver, _)) = net_ends(&routable, &placement, net) else {
+                continue;
+            };
+            let Some(route) = by_driver.get(&driver) else {
+                continue;
+            };
+            if route.wires.iter().any(|w| clock_routes.claimed.contains(w)) {
+                continue;
+            }
+            let mut route = (*route).clone();
+            route.net_id = net.id;
+            kept_routes.insert(net.id, route);
+            unchecked.insert(net.id);
+            changed += 1;
+        }
+        if changed > 0 {
+            log::info!(
+                "nexus pnr: {changed} nets whose loads changed start from their earlier routes"
+            );
+        }
+    }
+    // Routes another build gives as hints, for the nets named as there that
+    // kept no route of their own
+    let mut failed_with = failed_with;
+    if let Some(path) = config.route_hints.as_ref().filter(|_| !kept_routes_failed) {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            PlaceRouteError::RoutingFailed(format!("Cannot read {}: {e}", path.display()))
+        })?;
+        let hints: RouteHints = serde_json::from_str(&text).map_err(|e| {
+            PlaceRouteError::RoutingFailed(format!(
+                "Cannot read the routes in {}: {e}",
+                path.display()
+            ))
+        })?;
+        let by_name: crate::collections::HashMap<&str, &crate::timing::RoutedNetSwitches> =
+            hints.nets.iter().map(|n| (n.net.as_str(), n)).collect();
+        let (mut hinted, mut unusable) = (0usize, 0usize);
+        for net in &routable.nets {
+            if kept_routes.contains_key(&net.id) || net.driver.is_none() || net.fanout.is_empty() {
+                continue;
+            }
+            let Some(hint) = by_name.get(net.name.as_str()) else {
+                continue;
+            };
+            match hinted_route(&device, net.id, hint) {
+                Some(route) => {
+                    let clear = route
+                        .wires
+                        .iter()
+                        .all(|w| !clock_routes.claimed.contains(w));
+                    if clear {
+                        kept_routes.insert(net.id, route);
+                        unchecked.insert(net.id);
+                        hinted += 1;
+                    } else {
+                        unusable += 1;
+                    }
+                }
+                None => unusable += 1,
+            }
+        }
+        log::info!(
+            "nexus pnr: {hinted} nets start from the routes in {} ({unusable} hints not usable)",
+            path.display()
+        );
+    }
     // The general router starts from the kept routes: it routes the other
     // nets against them, and reroutes a kept one only where it then
     // shares a wire
@@ -1566,6 +1890,7 @@ pub fn place_and_route_nexus_real_from(
     let excluded = Some(std::sync::Arc::new(excluded));
     let mut routing = Router::new(router_config.clone(), general_device.clone())
         .with_initial_routes(kept_routes)
+        .with_unchecked_routes(unchecked)
         .with_graph((graph.clone(), excluded.clone()))
         .route(&routable, &placement)?;
     if kept > 0 {
@@ -1577,6 +1902,7 @@ pub fn place_and_route_nexus_real_from(
         // they were: then every net is routed again
         if !routing.success {
             log::info!("nexus pnr: the kept routes left nets unroutable; routing every net again");
+            failed_with = Some(failed_with.map_or(added_cells, |n| n.min(added_cells)));
             routing = Router::new(router_config, general_device)
                 .with_graph((graph.clone(), excluded))
                 .route(&routable, &placement)?;
@@ -1643,21 +1969,14 @@ pub fn place_and_route_nexus_real_from(
     check_routes_disjoint(netlist, &device, &routing)?;
 
     stages.mark("route checks");
-    let generator = NexusConfig {
-        device: &device,
-        variant,
-        db_root,
-    };
     let design = PlacedDesign {
         netlist,
         placement: &placement,
         routing: &routing,
         tied: &tied,
     };
-    let timing_model = crate::device::nexus::timing::NexusTiming {
-        device: &device,
-        db: &timing_db,
-    };
+    let timing_model =
+        crate::device::nexus::timing::NexusTiming::for_routing(&device, &timing_db, &routing);
     let mut timing = crate::timing::sta::analyze(&device, &timing_model, &design, &clock_targets);
     stages.mark("setup timing");
     // Hold, with the fastest delays: the fast corner's tables
@@ -1666,10 +1985,8 @@ pub fn place_and_route_nexus_real_from(
         variant,
         crate::device::nexus::timing::Corner::Fast,
     )?;
-    let fast_model = crate::device::nexus::timing::NexusTiming {
-        device: &device,
-        db: &fast_db,
-    };
+    let fast_model =
+        crate::device::nexus::timing::NexusTiming::for_routing(&device, &fast_db, &routing);
     let hold = crate::timing::sta::analyze_hold(&device, &fast_model, &design, &clock_targets);
     // The other end of the range: what the design would reach on the
     // fastest silicon, for comparing against a part on the bench
@@ -1738,6 +2055,15 @@ pub fn place_and_route_nexus_real_from(
     }
     stages.mark("matched delay checks");
     timing.bundles = crate::timing::sta::summarize_bundles(&corners);
+    timing.bundles_by_corner = corners
+        .iter()
+        .map(|(name, checks)| {
+            (
+                name.to_string(),
+                crate::timing::sta::summarize_bundles(&[(*name, checks.clone())]),
+            )
+        })
+        .collect();
     for b in &timing.bundles {
         log::info!(
             "nexus pnr: matched delay {} ({}) slack {:.2} ns, data {:.2} ns, delay {:.2} ns",
@@ -1764,35 +2090,30 @@ pub fn place_and_route_nexus_real_from(
     }
 
     stages.mark("untimed switches");
-    let bit_writer = NexusBitWriter {
-        db_root,
-        idcode: variant.idcode(),
-    };
-    let writer: &dyn FormatWriter = match config.bitstream.format {
-        BitstreamFormat::ConfigBitsText => &ConfigTextWriter,
-        _ => &bit_writer,
-    };
-    let bitstream = generate_bitstream(&generator, writer, &design)?;
-
-    stages.mark("bitstream");
     let wire_delays: IndexMap<GateNetId, f64> = routing
         .routes
         .iter()
         .map(|(&net_id, route)| (net_id, route.delay as f64))
         .collect();
-    // The switches each routed net uses, for timed simulation
-    let (placements, routes) =
-        crate::timing::sta::routed_switches(&device, &timing_model, netlist, &placement, &routing);
-    let routed = RoutedNetlist {
+    let format = config.bitstream.format;
+    let outputs = DeferredOutputs {
+        db_root: db_root.to_path_buf(),
+        variant,
+        format: format.clone(),
         netlist: netlist.clone(),
+        tied,
         delays: vec![slow_delays, fast_delays],
-        loads: crate::timing::sta::net_loads(&timing_model, netlist, &routing, "slow"),
-        placements,
-        routes,
         calibration,
     };
-
-    stages.mark("routed netlist");
+    // The outputs now, or when the caller knows this run to be its last
+    let (bitstream, routed, outputs) = if config.defer_outputs {
+        let unwritten = Bitstream::new(variant.name().to_string(), format);
+        (unwritten, None, Some(std::sync::Arc::new(outputs)))
+    } else {
+        let (bitstream, routed) = outputs.write(&device, &timing_db, &placement, &routing)?;
+        (bitstream, Some(routed), None)
+    };
+    stages.mark("bitstream and routed netlist");
     let result = PnrResult {
         placement,
         routing,
@@ -1800,7 +2121,7 @@ pub fn place_and_route_nexus_real_from(
         timing: Some(timing),
         variant: Ice40Variant::Hx1k, // placeholder — PnrResult needs refactoring for multi-family
         wire_delays,
-        routed: Some(routed),
+        routed,
     };
     let rerun = NexusRerun {
         region,
@@ -1813,6 +2134,8 @@ pub fn place_and_route_nexus_real_from(
         routes: rerun_routes,
         graph: Some(graph),
         clocks: Some(clocks),
+        kept_routes_failed: failed_with,
+        outputs,
     };
     stages.mark("rerun state");
     stages.log("nexus pnr: time by stage");
@@ -2458,6 +2781,76 @@ fn adc_site(
 
 #[cfg(test)]
 mod tests {
+
+    /// A routes file's switches, named as the device names its wires, give
+    /// back the same tree: its source, its sinks and its PIPs parents first.
+    #[cfg(feature = "nexus-bitstream")]
+    #[test]
+    fn a_route_hint_rebuilds_the_tree_it_names() {
+        use crate::device::nexus::{NexusDevice, NexusVariant};
+        use crate::device::Device;
+        use crate::timing::{RoutedNetSwitches, RoutedSwitch};
+        let device = NexusDevice::new(NexusVariant::Lifcl40);
+        // A wire driving two others, one of which drives a third
+        let (root, a, b, c) = (0..device.wire_count() as u32)
+            .map(crate::device::WireId)
+            .find_map(|w| {
+                let out: Vec<_> = device
+                    .wire_src_pips(w)
+                    .iter()
+                    .filter_map(|&p| device.pip(p).map(|p| p.dst_wire))
+                    .filter(|&d| d != w)
+                    .collect();
+                let (&a, &b) = (out.first()?, out.get(1)?);
+                let c = device
+                    .wire_src_pips(a)
+                    .iter()
+                    .filter_map(|&p| device.pip(p).map(|p| p.dst_wire))
+                    .find(|&d| d != w && d != a && d != b)?;
+                Some((w, a, b, c))
+            })
+            .expect("a wire with a fork");
+        let name = |w| device.wire(w).unwrap().name.clone();
+        let switch = |from, to| RoutedSwitch {
+            from: name(from),
+            to: name(to),
+            class: None,
+            ps: 0,
+        };
+        // Children listed before their parent, as a file may list them
+        let hint = RoutedNetSwitches {
+            net: "n".into(),
+            switches: vec![switch(a, c), switch(root, b), switch(root, a)],
+        };
+        let route = hinted_route(&device, GateNetId(7), &hint).expect("a tree");
+        assert_eq!(route.net_id, GateNetId(7));
+        assert_eq!(route.source, root);
+        let mut sinks = route.sinks.clone();
+        sinks.sort_by_key(|w| w.0);
+        let mut want = vec![b, c];
+        want.sort_by_key(|w| w.0);
+        assert_eq!(sinks, want);
+        assert_eq!(route.wires[0], root);
+        let ends: Vec<_> = route
+            .pips
+            .iter()
+            .map(|&p| device.pip(p).map(|p| (p.src_wire, p.dst_wire)).unwrap())
+            .collect();
+        let at = |w| ends.iter().position(|e| e.1 == w).unwrap();
+        assert!(at(a) < at(c), "a parent's PIP comes before its child's");
+        assert_eq!(ends.len(), 3);
+
+        // Two switches into one wire: not a tree
+        let looped = RoutedNetSwitches {
+            net: "n".into(),
+            switches: vec![switch(root, a), switch(b, a)],
+        };
+        assert!(hinted_route(&device, GateNetId(7), &looped).is_none());
+        // A wire the device does not have
+        let mut unknown = hint.clone();
+        unknown.switches[0].to = "NO_SUCH_WIRE".into();
+        assert!(hinted_route(&device, GateNetId(7), &unknown).is_none());
+    }
 
     /// A pad's reference level, or a reference primitive, on a device
     /// without input reference generators is refused, naming the cell.
