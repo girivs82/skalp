@@ -1427,19 +1427,6 @@ pub fn place_and_route_nexus_real_from(
     }
     log::info!("placement took {:.1} s", t_place.elapsed().as_secs_f64());
     Placer::<NexusDevice>::log_placement_stats(&placement, netlist);
-    if let Some(path) = &config.save_placement {
-        let mut cells: Vec<(&str, crate::placer::PlacementLoc)> = placement
-            .placements
-            .iter()
-            .filter_map(|(&id, &loc)| Some((netlist.get_cell(id)?.path.as_str(), loc)))
-            .collect();
-        cells.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        let text = serde_json::to_string(&cells)
-            .map_err(|e| PlaceRouteError::PlacementFailed(format!("placement: {e}")))?;
-        std::fs::write(path, text).map_err(|e| {
-            PlaceRouteError::PlacementFailed(format!("Cannot write {}: {e}", path.display()))
-        })?;
-    }
 
     stages.mark("placement");
     // Each clock is timed at the frequency its source runs at: a board
@@ -1553,6 +1540,24 @@ pub fn place_and_route_nexus_real_from(
         }
         None => (netlist, placement),
     };
+    // The placement a later run starts from holds the cells added since
+    // placing (copies of drivers and constants, registers retiming made):
+    // a run that starts from this one's routed netlist has them, and one
+    // that starts from the netlist as it was puts each constant's copies
+    // back where they are
+    if let Some(path) = &config.save_placement {
+        let mut cells: Vec<(&str, crate::placer::PlacementLoc)> = placement
+            .placements
+            .iter()
+            .filter_map(|(&id, &loc)| Some((netlist.get_cell(id)?.path.as_str(), loc)))
+            .collect();
+        cells.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let text = serde_json::to_string(&cells)
+            .map_err(|e| PlaceRouteError::PlacementFailed(format!("placement: {e}")))?;
+        std::fs::write(path, text).map_err(|e| {
+            PlaceRouteError::PlacementFailed(format!("Cannot write {}: {e}", path.display()))
+        })?;
+    }
 
     stages.mark("retiming and replication");
     let (mut routable, tied) = prepare::prepare_for_routing(netlist, &device);
