@@ -16,6 +16,7 @@ mod incremental;
 mod legalization;
 mod replicate;
 mod retime;
+mod site_map;
 mod sites;
 mod spreading;
 pub(crate) mod timing_estimate;

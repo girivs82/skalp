@@ -538,7 +538,17 @@ mod tests {
             a.tile_x.abs_diff(b.tile_x) + a.tile_y.abs_diff(b.tile_y)
         };
         assert!(distance(again["top.copy"], previous["top.c0"]) <= 1);
-        assert!(distance(again["top.island0"], again["top.extra"]) <= 2);
+        // The island goes beside the middle of the new cells placed before
+        // it, wherever the first placement left their neighbours
+        let (extra, copy) = (again["top.extra"], again["top.copy"]);
+        let middle = (
+            (extra.tile_x + copy.tile_x) as f64 / 2.0,
+            (extra.tile_y + copy.tile_y) as f64 / 2.0,
+        );
+        let island = again["top.island0"];
+        let from_middle =
+            (island.tile_x as f64 - middle.0).abs() + (island.tile_y as f64 - middle.1).abs();
+        assert!(from_middle <= 2.0, "{island:?} from {middle:?}");
         assert!(distance(again["top.island1"], again["top.island0"]) <= 2);
     }
 
