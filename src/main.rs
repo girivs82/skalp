@@ -5732,9 +5732,12 @@ fn run_nexus_pnr_on_netlist(
     let mut netlist = gate_netlist.clone();
     // Each placement after the first starts from the one before
     let mut rerun = first_nexus_run();
-    let result = fit_matched_delays_to_routing(&mut netlist, taps, |n| {
+    // Only the last placement's bitstream and routed netlist are used
+    config.defer_outputs = true;
+    let mut result = fit_matched_delays_to_routing(&mut netlist, taps, |n| {
         place_and_route_nexus_for_cli(n, nexus, config.clone(), &mut rerun)
     })?;
+    write_nexus_outputs(&mut rerun, &mut result)?;
     let gate_netlist = &netlist;
 
     println!("Placement:");
@@ -6102,6 +6105,27 @@ fn first_nexus_run() -> NexusRerun {
 #[cfg(not(feature = "nexus-real"))]
 fn first_nexus_run() -> NexusRerun {
     NexusRerun
+}
+
+/// Give the last place and route's result the bitstream and routed
+/// netlist it left to be written once (`PnrConfig::defer_outputs`)
+#[cfg(feature = "nexus-real")]
+fn write_nexus_outputs(
+    rerun: &mut NexusRerun,
+    result: &mut skalp_place_route::PnrResult,
+) -> Result<()> {
+    if let Some(rerun) = rerun {
+        rerun.write_outputs(result)?;
+    }
+    Ok(())
+}
+/// Without real device data every run writes its own outputs
+#[cfg(not(feature = "nexus-real"))]
+fn write_nexus_outputs(
+    _rerun: &mut NexusRerun,
+    _result: &mut skalp_place_route::PnrResult,
+) -> Result<()> {
+    Ok(())
 }
 
 /// Use the real device data when this build and machine have it. `rerun`

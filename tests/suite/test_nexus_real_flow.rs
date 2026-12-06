@@ -1294,6 +1294,70 @@ fn a_rerun_of_the_same_netlist_keeps_everything() {
     assert_eq!(a.design_frequency, b.design_frequency);
 }
 
+/// A run told to leave its bitstream and routed netlist for later returns
+/// its timing without them, and writing them afterwards gives what a run
+/// that writes them itself gives
+#[test]
+fn outputs_left_for_later_are_the_outputs_of_the_run() {
+    let Some(db) = find_database() else {
+        eprintln!("prjoxide database not found; skipping");
+        return;
+    };
+    let netlist = ncl_hold_netlist();
+    let (whole, _) = skalp_place_route::pnr::place_and_route_nexus_real_from(
+        &netlist,
+        NexusVariant::Lfcpnx100,
+        PnrConfig::default(),
+        &db,
+        None,
+    )
+    .expect("the design should place and route");
+    let config = PnrConfig {
+        defer_outputs: true,
+        ..PnrConfig::default()
+    };
+    let (mut later, mut rerun) = skalp_place_route::pnr::place_and_route_nexus_real_from(
+        &netlist,
+        NexusVariant::Lfcpnx100,
+        config,
+        &db,
+        None,
+    )
+    .expect("the design should place and route");
+    assert!(later.routing.success);
+    assert!(later.bitstream.data.is_empty() && later.routed.is_none());
+    let (a, b) = (
+        whole.timing.as_ref().unwrap(),
+        later.timing.as_ref().unwrap(),
+    );
+    assert_eq!(a.design_frequency, b.design_frequency);
+    assert_eq!(a.bundles.len(), b.bundles.len());
+
+    rerun.write_outputs(&mut later).expect("the outputs");
+    assert!(!later.bitstream.data.is_empty());
+    assert_eq!(whole.bitstream.data, later.bitstream.data);
+    let (a, b) = (whole.routed.unwrap(), later.routed.take().unwrap());
+    assert_eq!(a.netlist.cells.len(), b.netlist.cells.len());
+    assert_eq!(
+        serde_json::to_string(&a.delays).unwrap(),
+        serde_json::to_string(&b.delays).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_string(&a.routes).unwrap(),
+        serde_json::to_string(&b.routes).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_string(&a.placements).unwrap(),
+        serde_json::to_string(&b.placements).unwrap()
+    );
+    // Written once: a second call leaves the result as it is
+    rerun
+        .write_outputs(&mut later)
+        .expect("nothing left to write");
+    assert!(later.routed.is_none());
+    assert_eq!(whole.bitstream.data, later.bitstream.data);
+}
+
 /// The placement a run saves names every cell it placed, the copies of a
 /// constant's driver it made after placing among them, so a run that starts
 /// from this one's routed netlist and placement puts nothing anywhere new
