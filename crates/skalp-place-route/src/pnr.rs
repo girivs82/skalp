@@ -42,6 +42,12 @@ pub struct PnrConfig {
     /// is routed (a build that must reproduce some of another build's
     /// routes, such as a ring build that measures them)
     pub route_hints: Option<std::path::PathBuf>,
+    /// Nexus: leave the bitstream and the routed netlist of a run that
+    /// carries its state on ([`place_and_route_nexus_real_from`]) to
+    /// [`NexusRerun::write_outputs`]. A caller that places and routes
+    /// again whenever the timing asks for a change reads only the timing
+    /// of every run but its last, and writes the outputs of that one.
+    pub defer_outputs: bool,
 }
 
 /// How place and route checks (and so sizes) the matched delays of
@@ -72,6 +78,7 @@ impl Default for PnrConfig {
             save_placement: None,
             load_placement: None,
             route_hints: None,
+            defer_outputs: false,
         }
     }
 }
@@ -96,6 +103,7 @@ impl PnrConfig {
             save_placement: None,
             load_placement: None,
             route_hints: None,
+            defer_outputs: false,
         }
     }
 
@@ -123,6 +131,7 @@ impl PnrConfig {
             save_placement: None,
             load_placement: None,
             route_hints: None,
+            defer_outputs: false,
         }
     }
 
@@ -715,6 +724,108 @@ pub struct NexusRerun {
     /// placing fewer (a top-up of a few matched delays after a run that
     /// placed a thousand new cells) still starts from its kept routes.
     kept_routes_failed: Option<usize>,
+    /// What the run's bitstream and routed netlist are made from, where
+    /// the run left them to [`Self::write_outputs`]
+    /// ([`PnrConfig::defer_outputs`])
+    outputs: Option<std::sync::Arc<DeferredOutputs>>,
+}
+
+/// What a finished Nexus run's bitstream and routed netlist are made from,
+/// besides the device and the result's placement and routing
+#[cfg(feature = "nexus-bitstream")]
+struct DeferredOutputs {
+    db_root: std::path::PathBuf,
+    variant: crate::device::nexus::NexusVariant,
+    format: crate::bitstream::BitstreamFormat,
+    /// The netlist as it was routed
+    netlist: GateNetlist,
+    tied: crate::bitstream::prepare::TiedInputs,
+    /// Its delays at each corner
+    delays: Vec<skalp_lir::timed_sim::DelayAnnotation>,
+    calibration: Option<skalp_lir::delay_calibration::DelayCalibration>,
+}
+
+#[cfg(feature = "nexus-bitstream")]
+impl DeferredOutputs {
+    /// The bitstream and the routed netlist of this run, placed and routed
+    /// on `device` as `placement` and `routing` say
+    fn write(
+        &self,
+        device: &crate::device::nexus::NexusDevice,
+        timing_db: &crate::device::nexus::timing::TimingDb,
+        placement: &crate::placer::PlacementResult,
+        routing: &crate::router::RoutingResult,
+    ) -> Result<(Bitstream, RoutedNetlist)> {
+        use crate::bitstream::config::{
+            generate_bitstream, ConfigTextWriter, FormatWriter, PlacedDesign,
+        };
+        use crate::bitstream::BitstreamFormat;
+        use crate::device::nexus::emit::NexusConfig;
+        use crate::device::nexus::prjoxide_pack::NexusBitWriter;
+
+        let netlist = &self.netlist;
+        let generator = NexusConfig {
+            device,
+            variant: self.variant,
+            db_root: &self.db_root,
+        };
+        let design = PlacedDesign {
+            netlist,
+            placement,
+            routing,
+            tied: &self.tied,
+        };
+        let bit_writer = NexusBitWriter {
+            db_root: &self.db_root,
+            idcode: self.variant.idcode(),
+        };
+        let writer: &dyn FormatWriter = match self.format {
+            BitstreamFormat::ConfigBitsText => &ConfigTextWriter,
+            _ => &bit_writer,
+        };
+        let bitstream = generate_bitstream(&generator, writer, &design)?;
+        let timing_model =
+            crate::device::nexus::timing::NexusTiming::for_routing(device, timing_db, routing);
+        // The switches each routed net uses, for timed simulation
+        let (placements, routes) =
+            crate::timing::sta::routed_switches(device, &timing_model, netlist, placement, routing);
+        let routed = RoutedNetlist {
+            netlist: netlist.clone(),
+            delays: self.delays.clone(),
+            loads: crate::timing::sta::net_loads(&timing_model, netlist, routing, "slow"),
+            placements,
+            routes,
+            calibration: self.calibration.clone(),
+        };
+        Ok((bitstream, routed))
+    }
+}
+
+#[cfg(feature = "nexus-bitstream")]
+impl NexusRerun {
+    /// Give `result`, the result of the run that left this state, the
+    /// bitstream and the routed netlist the run left to be written here
+    /// ([`PnrConfig::defer_outputs`]). Does nothing where the run wrote
+    /// them itself, or they were written here before.
+    pub fn write_outputs(&mut self, result: &mut PnrResult) -> Result<()> {
+        let Some(outputs) = self.outputs.take() else {
+            return Ok(());
+        };
+        let device = self.device.as_ref().ok_or_else(|| {
+            crate::PlaceRouteError::BitstreamFailed(
+                "the outputs of a place and route are written before the next run takes its \
+                 device"
+                    .to_string(),
+            )
+        })?;
+        let timing_db =
+            crate::device::nexus::timing::TimingDb::load(&outputs.db_root, outputs.variant)?;
+        let (bitstream, routed) =
+            outputs.write(device, &timing_db, &result.placement, &result.routing)?;
+        result.bitstream = bitstream;
+        result.routed = Some(routed);
+        Ok(())
+    }
 }
 
 /// A net's driver and then each load, by (path, router pin, placement),
@@ -1001,14 +1112,9 @@ pub fn place_and_route_nexus_real_from(
     db_root: &std::path::Path,
     mut previous: Option<NexusRerun>,
 ) -> Result<(PnrResult, NexusRerun)> {
-    use crate::bitstream::config::{
-        generate_bitstream, ConfigTextWriter, FormatWriter, PlacedDesign,
-    };
+    use crate::bitstream::config::PlacedDesign;
     use crate::bitstream::prepare;
-    use crate::bitstream::BitstreamFormat;
-    use crate::device::nexus::emit::NexusConfig;
     use crate::device::nexus::prjoxide_load::load_tilegrid;
-    use crate::device::nexus::prjoxide_pack::NexusBitWriter;
     use crate::device::nexus::sites;
     use crate::device::nexus::NexusDevice;
     use crate::error::PlaceRouteError;
@@ -1863,11 +1969,6 @@ pub fn place_and_route_nexus_real_from(
     check_routes_disjoint(netlist, &device, &routing)?;
 
     stages.mark("route checks");
-    let generator = NexusConfig {
-        device: &device,
-        variant,
-        db_root,
-    };
     let design = PlacedDesign {
         netlist,
         placement: &placement,
@@ -1989,35 +2090,30 @@ pub fn place_and_route_nexus_real_from(
     }
 
     stages.mark("untimed switches");
-    let bit_writer = NexusBitWriter {
-        db_root,
-        idcode: variant.idcode(),
-    };
-    let writer: &dyn FormatWriter = match config.bitstream.format {
-        BitstreamFormat::ConfigBitsText => &ConfigTextWriter,
-        _ => &bit_writer,
-    };
-    let bitstream = generate_bitstream(&generator, writer, &design)?;
-
-    stages.mark("bitstream");
     let wire_delays: IndexMap<GateNetId, f64> = routing
         .routes
         .iter()
         .map(|(&net_id, route)| (net_id, route.delay as f64))
         .collect();
-    // The switches each routed net uses, for timed simulation
-    let (placements, routes) =
-        crate::timing::sta::routed_switches(&device, &timing_model, netlist, &placement, &routing);
-    let routed = RoutedNetlist {
+    let format = config.bitstream.format;
+    let outputs = DeferredOutputs {
+        db_root: db_root.to_path_buf(),
+        variant,
+        format: format.clone(),
         netlist: netlist.clone(),
+        tied,
         delays: vec![slow_delays, fast_delays],
-        loads: crate::timing::sta::net_loads(&timing_model, netlist, &routing, "slow"),
-        placements,
-        routes,
         calibration,
     };
-
-    stages.mark("routed netlist");
+    // The outputs now, or when the caller knows this run to be its last
+    let (bitstream, routed, outputs) = if config.defer_outputs {
+        let unwritten = Bitstream::new(variant.name().to_string(), format);
+        (unwritten, None, Some(std::sync::Arc::new(outputs)))
+    } else {
+        let (bitstream, routed) = outputs.write(&device, &timing_db, &placement, &routing)?;
+        (bitstream, Some(routed), None)
+    };
+    stages.mark("bitstream and routed netlist");
     let result = PnrResult {
         placement,
         routing,
@@ -2025,7 +2121,7 @@ pub fn place_and_route_nexus_real_from(
         timing: Some(timing),
         variant: Ice40Variant::Hx1k, // placeholder — PnrResult needs refactoring for multi-family
         wire_delays,
-        routed: Some(routed),
+        routed,
     };
     let rerun = NexusRerun {
         region,
@@ -2039,6 +2135,7 @@ pub fn place_and_route_nexus_real_from(
         graph: Some(graph),
         clocks: Some(clocks),
         kept_routes_failed: failed_with,
+        outputs,
     };
     stages.mark("rerun state");
     stages.log("nexus pnr: time by stage");
