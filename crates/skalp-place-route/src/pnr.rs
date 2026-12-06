@@ -1289,10 +1289,7 @@ pub fn place_and_route_nexus_real_from(
     // Delays for retiming the `#[pipeline]` and `#[retime]` regions: the
     // cells' own from the timing database, and before placement a
     // connection between cells a couple of tiles apart for every connection
-    let retime_model = crate::device::nexus::timing::NexusTiming {
-        device: &device,
-        db: &timing_db,
-    };
+    let retime_model = crate::device::nexus::timing::NexusTiming::new(&device, &timing_db);
     let retime_delays = (!netlist.retime_regions.is_empty()).then(|| {
         let (clk_to_q, setup) = timing_db.register_ps();
         let connection_ps = crate::timing::RouteDelayTable::measure(&device)
@@ -1567,10 +1564,7 @@ pub fn place_and_route_nexus_real_from(
     }
     // Clocks made in the fabric enter the clock network where the timing
     // data times every switch, when such an entry exists
-    let clock_timing = crate::device::nexus::timing::NexusTiming {
-        device: &device,
-        db: &timing_db,
-    };
+    let clock_timing = crate::device::nexus::timing::NexusTiming::new(&device, &timing_db);
     let is_untimed = |pip| {
         use crate::timing::sta::TimingModel;
         clock_timing.untimed_pip(pip).is_some()
@@ -1875,10 +1869,8 @@ pub fn place_and_route_nexus_real_from(
         routing: &routing,
         tied: &tied,
     };
-    let timing_model = crate::device::nexus::timing::NexusTiming {
-        device: &device,
-        db: &timing_db,
-    };
+    let timing_model =
+        crate::device::nexus::timing::NexusTiming::for_routing(&device, &timing_db, &routing);
     let mut timing = crate::timing::sta::analyze(&device, &timing_model, &design, &clock_targets);
     stages.mark("setup timing");
     // Hold, with the fastest delays: the fast corner's tables
@@ -1887,10 +1879,8 @@ pub fn place_and_route_nexus_real_from(
         variant,
         crate::device::nexus::timing::Corner::Fast,
     )?;
-    let fast_model = crate::device::nexus::timing::NexusTiming {
-        device: &device,
-        db: &fast_db,
-    };
+    let fast_model =
+        crate::device::nexus::timing::NexusTiming::for_routing(&device, &fast_db, &routing);
     let hold = crate::timing::sta::analyze_hold(&device, &fast_model, &design, &clock_targets);
     // The other end of the range: what the design would reach on the
     // fastest silicon, for comparing against a part on the bench
