@@ -63,6 +63,10 @@ pub struct RingPath {
     pub start_net: String,
     /// The cells it passes, in order
     pub hops: Vec<RingHop>,
+    /// Instead of a path: the matched delay (its AND cell's path) to ring
+    /// in place, in a replica build (see [`build_replica_rings`])
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_place_delay: Option<String>,
 }
 
 /// Where the controller connects
@@ -114,7 +118,29 @@ pub struct PathRings {
     pub rings: Vec<BuiltRing>,
     /// The paths left out
     pub skipped: Vec<SkippedPath>,
+    /// The matched delays to ring in place (a replica build joins them)
+    pub in_place: Vec<InPlaceRing>,
 }
+
+/// A matched delay rung in place, as [`build`] leaves it for
+/// [`build_replica_rings`] to join
+#[derive(Debug, Clone)]
+pub struct InPlaceRing {
+    /// Its enable bit
+    pub index: usize,
+    /// The delay's AND cell's path
+    pub delay: String,
+    /// The controller's enable net for it
+    pub enable: GateNetId,
+    /// The net the counting OR reads for it, joined to the delay's first
+    /// stage
+    pub osc: GateNetId,
+}
+
+/// The controller output that rings the delays rung in place: high some
+/// time after a ring's enable rises (the enable parks the delay's block),
+/// low with it
+pub const RING_ON_OUTPUT: &str = "ring_on";
 
 /// What the controller's cell paths and net names start with in the ring
 /// netlist (`ring_ctl.top.clk`)
@@ -585,9 +611,140 @@ pub fn build_replica_rings(
         out.add_cell(and);
     }
     out.rebuild_net_connectivity();
+    if !rings.in_place.is_empty() {
+        let ring_on = map[port(RING_ON_OUTPUT)?.0 as usize];
+        join_in_place_rings(
+            &mut out,
+            &mut rings,
+            &map,
+            ring_on,
+            (&lut_type, &lut_library),
+        )?;
+    }
+    out.rebuild_net_connectivity();
     out.rebuild_cache();
     rings.netlist = out;
     Ok(rings)
+}
+
+/// Ring the matched delays of `rings.in_place` in place
+/// ([`crate::ncl_bundle::ring_matched_delay`]), each only while its block
+/// is stopped:
+///
+/// - the block's run request (`ncl_req`, read by its own cells) is ANDed
+///   with the inverse of every in-place ring enable of the block, so a ring's
+///   enable stops the block between steps (a step that has begun runs to
+///   its end);
+/// - the delay's ring net is `enable & ring_on & !ncl_ack`: the block's
+///   acknowledge is low once it has stopped, and the controller raises
+///   `ring_on` some clocks after the enable, so the step decision the falling
+///   request may have caught has settled and the acknowledge stays low.
+///
+/// Only a self-timed block's `go` delay rings: its source, the step request,
+/// is low while the acknowledge is, which holds `go` low while it rings.
+/// When the enable falls the ring stops with it, and the block's step guard
+/// holds its next step until every stage has cleared.
+fn join_in_place_rings(
+    out: &mut GateNetlist,
+    rings: &mut PathRings,
+    map: &[GateNetId],
+    ring_on: GateNetId,
+    lut: (&str, &str),
+) -> Result<(), String> {
+    use crate::ncl_bundle::{find_matched_delays, ring_matched_delay, DELAY_RING_SUFFIX};
+    let net_named = |out: &GateNetlist, name: &str| {
+        out.nets
+            .iter()
+            .position(|n| n.name == name)
+            .map(|i| GateNetId(i as u32))
+            .ok_or_else(|| format!("the product has no net {name}"))
+    };
+    let lut_cell = |path: String, inputs: Vec<GateNetId>, output: GateNetId, init: u64| {
+        let n = inputs.len();
+        let mut cell = Cell::new_comb(
+            CellId(0),
+            lut.0.into(),
+            lut.1.into(),
+            0.0,
+            path,
+            inputs,
+            vec![output],
+        );
+        cell.function = Some(CellFunction::Lut4);
+        cell.lut_init = Some(table_init(init, n));
+        cell
+    };
+    // Each block's run request and the enables that stop it
+    let mut stops: Vec<(String, Vec<GateNetId>)> = Vec::new();
+    for ring in rings.in_place.clone() {
+        let md = find_matched_delays(out)
+            .into_iter()
+            .find(|m| out.cells[m.and_cell.0 as usize].path == ring.delay)
+            .ok_or_else(|| format!("{} is not a matched delay of the product", ring.delay))?;
+        let source = &out.nets[md.source.0 as usize].name;
+        if !source.ends_with("__ncl_step_req") {
+            return Err(format!(
+                "{} is not the go delay of a self-timed block (it delays {source}): only those ring in place",
+                ring.delay
+            ));
+        }
+        let ack = net_named(out, &format!("{}ncl_ack", md.prefix))?;
+        let base = ring.delay.strip_suffix("_and").unwrap_or(&ring.delay);
+        let name = format!("{base}{DELAY_RING_SUFFIX}");
+        if out.nets.iter().any(|n| n.name == name) {
+            return Err(format!("{} is rung already", ring.delay));
+        }
+        let ring_net = out.add_net(GateNet::new(GateNetId(0), name));
+        let enable = map[ring.enable.0 as usize];
+        // enable & ring_on & !ack over [enable, ring_on, ack]
+        out.add_cell(lut_cell(
+            format!("{CONTROLLER_PREFIX}in_place{}.ring", ring.index),
+            vec![enable, ring_on, ack],
+            ring_net,
+            0x08,
+        ));
+        ring_matched_delay(out, &md, ring_net)?;
+        // The count reads the first stage
+        let first = out.cells[md.chain[0].0 as usize].outputs[0];
+        let osc = map[ring.osc.0 as usize];
+        for cell in out.cells.iter_mut() {
+            for input in cell.inputs.iter_mut().filter(|i| **i == osc) {
+                *input = first;
+            }
+        }
+        let built = &mut rings.rings[ring.index];
+        built.tap_net = out.nets[first.0 as usize].name.clone();
+        built.hops = md.chain.len();
+        match stops.iter_mut().find(|(p, _)| *p == md.prefix) {
+            Some((_, enables)) => enables.push(enable),
+            None => stops.push((md.prefix.clone(), vec![enable])),
+        }
+    }
+    for (j, (prefix, enables)) in stops.into_iter().enumerate() {
+        if enables.len() > 3 {
+            return Err(format!("{prefix} has more than 3 delays rung in place"));
+        }
+        let req = net_named(out, &format!("{prefix}ncl_req"))?;
+        let gated = out.add_net(GateNet::new(
+            GateNetId(0),
+            format!("{CONTROLLER_PREFIX}parked.{prefix}ncl_req"),
+        ));
+        for cell in out.cells.iter_mut().filter(|c| c.path.starts_with(&prefix)) {
+            for input in cell.inputs.iter_mut().filter(|i| **i == req) {
+                *input = gated;
+            }
+        }
+        // req & !(enables) over [req, enables..]: only the index with req alone
+        let mut inputs = vec![req];
+        inputs.extend(enables);
+        out.add_cell(lut_cell(
+            format!("{CONTROLLER_PREFIX}park{j}"),
+            inputs,
+            gated,
+            0x02,
+        ));
+    }
+    Ok(())
 }
 
 /// [`build_path_rings`], or with `replica` the rings of copies of the
@@ -766,6 +923,7 @@ fn build(
     let mut used_nets: HashSet<String> = out.nets.iter().map(|n| n.name.clone()).collect();
     let mut rings = Vec::new();
     let mut skipped = Vec::new();
+    let mut in_place = Vec::new();
     let mut taps: Vec<(GateNetId, GateNetId)> = Vec::new();
     'paths: for path in paths {
         let skip = |reason: String| SkippedPath {
@@ -777,6 +935,37 @@ fn build(
                 "the controller has {} enables",
                 enable_ports.len()
             )));
+            continue;
+        }
+        // A matched delay rung in place: the replica build joins it
+        if let Some(delay) = &path.in_place_delay {
+            if !replica {
+                skipped.push(skip("a delay is rung in place in a replica build".into()));
+                continue;
+            }
+            let k = rings.len();
+            let enable = enable_ports[k];
+            let osc = out.add_net(GateNet::new(
+                GateNetId(0),
+                format!("path_rings.in_place{k}.osc"),
+            ));
+            taps.push((osc, enable));
+            in_place.push(InPlaceRing {
+                index: k,
+                delay: delay.clone(),
+                enable,
+                osc,
+            });
+            rings.push(BuiltRing {
+                index: k,
+                name: path.name.clone(),
+                tap_net: String::new(),
+                hops: 0,
+                inverting_hops: 0,
+                closing: "in place".into(),
+                retabled: 0,
+                ties: Vec::new(),
+            });
             continue;
         }
         if path.hops.is_empty() {
@@ -1057,6 +1246,7 @@ fn build(
             netlist: out,
             rings,
             skipped,
+            in_place,
         },
         port_nets,
     ))
@@ -1167,6 +1357,157 @@ mod tests {
         assert_eq!(ones, vec![18 + 7]);
     }
 
+    /// A self-timed block's `go` delay rung in place: its block's own cells
+    /// read the run request stopped by the ring's enable, the delay's ring
+    /// net is the enable, `ring_on` and the stopped acknowledge, and the
+    /// counting OR reads the delay's first stage. Any other delay is refused.
+    #[test]
+    fn a_go_delay_rings_in_place_while_its_block_is_stopped() {
+        use crate::gate_netlist::{MATCHED_DELAY_OP, STEP_CONTROL_OP};
+        use crate::ncl_bundle::find_matched_delays;
+        let lut = |path: &str, inputs: Vec<GateNetId>, out: GateNetId, op: Option<&str>| {
+            let mut c = Cell::new_comb(
+                CellId(0),
+                "LUT4".into(),
+                "lib".into(),
+                0.0,
+                path.into(),
+                inputs,
+                vec![out],
+            );
+            c.function = Some(CellFunction::Lut4);
+            c.lut_init = Some(0x8888);
+            c.source_op = op.map(str::to_string);
+            c
+        };
+        let net =
+            |n: &mut GateNetlist, name: &str| n.add_net(GateNet::new(GateNetId(0), name.into()));
+        let product = |delay_of: &str| {
+            let mut p = GateNetlist::new("p".into(), "lib".into());
+            let clk = net(&mut p, "top.clk");
+            let req = net(&mut p, "top.u.ncl_req");
+            let ack = net(&mut p, "top.u.ncl_ack");
+            let step = net(&mut p, "top.u.__ncl_step_req");
+            let go = net(&mut p, "top.u.__ncl_go");
+            let done = net(&mut p, "top.u.__ncl_done");
+            p.add_cell(lut(
+                "top.u.st",
+                vec![req, done],
+                step,
+                Some(STEP_CONTROL_OP),
+            ));
+            p.add_cell(lut("top.u.ack_or", vec![req, step, go], ack, None));
+            p.add_cell(lut("top.parent", vec![clk, ack], req, None));
+            let source = if delay_of == "go" { step } else { go };
+            let control = if delay_of == "go" { go } else { done };
+            let base = format!("top.u.ncl_bundle.{delay_of}.mdly0");
+            let mut prev = source;
+            for k in 0..3 {
+                let out = net(&mut p, &format!("{base}_n{k}"));
+                let inputs = if k == 0 {
+                    vec![source]
+                } else {
+                    vec![source, prev]
+                };
+                p.add_cell(lut(
+                    &format!("{base}_{k}"),
+                    inputs,
+                    out,
+                    Some(MATCHED_DELAY_OP),
+                ));
+                prev = out;
+            }
+            p.add_cell(lut(
+                &format!("{base}_and"),
+                vec![source, prev],
+                control,
+                Some(MATCHED_DELAY_OP),
+            ));
+            if delay_of != "go" {
+                p.add_cell(lut("top.u.go_src", vec![step], go, None));
+            } else {
+                p.add_cell(lut("top.u.done_src", vec![go], done, None));
+            }
+            p.rebuild_net_connectivity();
+            p.rebuild_cache();
+            p
+        };
+        let mut ctl = GateNetlist::new("c".into(), "lib".into());
+        let cclk = ctl.add_input("top.clk".into());
+        let osc = ctl.add_input("top.ring_osc".into());
+        let seen = net(&mut ctl, "top.seen");
+        ctl.add_cell(lut("top.aig.n1", vec![osc, cclk], seen, None));
+        for name in ["top.ring_en[0]", "top.ring_on"] {
+            let o = ctl.add_output(name.into());
+            ctl.add_cell(lut(&format!("{name}_drv"), vec![seen], o, None));
+        }
+        ctl.rebuild_cache();
+        let ports = RingController {
+            osc_input: "ring_osc".into(),
+            enable_output: "ring_en".into(),
+        };
+        let hookup = ReplicaHookup {
+            clock: ("clk".into(), "top.clk".into()),
+            tables: Vec::new(),
+            gates: Vec::new(),
+        };
+        let path = |delay_of: &str| RingPath {
+            name: "chain".into(),
+            start_net: String::new(),
+            hops: Vec::new(),
+            in_place_delay: Some(format!("top.u.ncl_bundle.{delay_of}.mdly0_and")),
+        };
+        let built = build_replica_rings(&product("go"), &[path("go")], &ctl, &ports, &hookup)
+            .expect("rung in place");
+        let n = &built.netlist;
+        let name = |id: GateNetId| n.nets[id.0 as usize].name.as_str();
+        let cell = |path: &str| n.cells.iter().find(|c| c.path == path).expect(path);
+        let md = find_matched_delays(n)
+            .into_iter()
+            .find(|m| name(m.control) == "top.u.__ncl_go")
+            .unwrap();
+        let ring = md.ring.expect("a ring net");
+        assert_eq!(name(ring), "top.u.ncl_bundle.go.mdly0_ring");
+        let driver = &n.cells[n.nets[ring.0 as usize].driver.unwrap().0 as usize];
+        let ins: Vec<&str> = driver.inputs.iter().map(|&i| name(i)).collect();
+        assert_eq!(
+            ins,
+            [
+                "ring_ctl.top.ring_en[0]",
+                "ring_ctl.top.ring_on",
+                "top.u.ncl_ack"
+            ]
+        );
+        let first = n.cells[md.chain[0].0 as usize].outputs[0];
+        assert_eq!(built.rings[0].tap_net, name(first));
+        assert_eq!(built.rings[0].hops, 3);
+        // The block's cells read the stopped request; its parent drives the request
+        let parked = "ring_ctl.parked.top.u.ncl_req";
+        for c in ["top.u.st", "top.u.ack_or"] {
+            assert_eq!(name(cell(c).inputs[0]), parked, "{c}");
+        }
+        let park = &n.cells[n
+            .nets
+            .iter()
+            .position(|x| x.name == parked)
+            .map(|i| n.nets[i].driver.unwrap())
+            .unwrap()
+            .0 as usize];
+        let ins: Vec<&str> = park.inputs.iter().map(|&i| name(i)).collect();
+        assert_eq!(ins, ["top.u.ncl_req", "ring_ctl.top.ring_en[0]"]);
+        assert_eq!(park.lut_init, Some(0x2222));
+        // The counting OR reads the first stage
+        assert!(n
+            .cells
+            .iter()
+            .any(|c| c.path.starts_with("path_rings.or") && c.inputs.contains(&first)));
+
+        // A delay whose source is not the step request may not ring
+        let err = build_replica_rings(&product("done"), &[path("done")], &ctl, &ports, &hookup)
+            .unwrap_err();
+        assert!(err.contains("not the go delay"), "{err}");
+    }
+
     /// Two look-up tables of a product closed into a ring with a
     /// controller: the cells and nets keep their names, the tables copy the
     /// path, the controller's ports lose their pads and the rings drive its
@@ -1274,6 +1615,7 @@ mod tests {
                 input: 0,
                 output: 0,
             }],
+            in_place_delay: None,
         };
         let built = build_replica_rings(
             &product,
@@ -1444,6 +1786,7 @@ mod tests {
                     output: 0,
                 },
             ],
+            in_place_delay: None,
         };
         let built = build_path_rings(
             &product,
