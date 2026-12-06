@@ -132,7 +132,7 @@ first, and the rings it measures are the ones the numbers came from.
    ```
    skalp async-paths DESIGN_BUILD --corner calibrated --per-check 2 --json paths.json
    python3 tap_rom.py select --paths paths.json --netlist DESIGN_BUILD/design_routed.json \
-       --out sel [--avoid <multiplier cell type>] [--chains 4] [--dwell 13]
+       --out sel [--avoid <multiplier cell type>] [--chains 4] [--in-place] [--dwell 13]
    ```
 
    It keeps each block's slowest path it can copy (look-up tables, buffers and
@@ -162,6 +162,25 @@ first, and the rings it measures are the ones the numbers came from.
    `--hold-net` names a net that starts the design (an initialisation done
    flag): its loads see it ANDed with the selector's `done`. The copies carry
    `PLACE_NEAR`, so the placer puts each next to the cell it copies.
+
+   With `select --in-place`, the chain rings are not copies: each is the
+   whole `go` delay of a self-timed block, rung where it is. `path-rings`
+   gives every stage of the delay a ring input (`<delay>_ring`;
+   `(source | ring) & previous`, the first stage `source | (ring & !last)`)
+   and makes the ring net `ring_en[k] & ring_on & !ncl_ack`. The ring's
+   enable also stops the block: the block's own cells read its run request
+   (`ncl_req`) ANDed with the enable's inverse, so a step that has begun
+   runs to its end and the block then waits. The selector raises `ring_on`
+   64 clocks into the ring's turn, once the step decision the falling request
+   may have caught has settled, and only then, with the acknowledge low,
+   does the delay ring. Its source, the step request, is low all that time,
+   so the delay's AND holds `go` low: no step runs and no state changes.
+   When the enable falls the ring stops, and the block's step guard holds
+   its next step until every stage has cleared. Only a delay whose stages
+   feed nothing but the chain, its AND and the step guard may ring (anything
+   else is refused), and later place-and-route rounds keep the ring input on
+   every stage, new ones too. The ring costs no cells beyond one look-up
+   table for the ring net and one for the block's request.
 
 3. **Model periods**, from the first build's timed simulation, and the real
    tables:

@@ -10435,6 +10435,10 @@ fn list_async_paths(
     Ok(())
 }
 
+/// The `times` of a path list entry that rings its matched delay (`delay`)
+/// in place rather than a path (`skalp path-rings --replicas`)
+const IN_PLACE_CHAIN: &str = "chain_in_place";
+
 /// `skalp path-rings`: close paths into ring oscillators
 #[allow(clippy::too_many_arguments)]
 fn build_path_rings(
@@ -10463,8 +10467,10 @@ fn build_path_rings(
         &fs::read_to_string(paths).with_context(|| format!("reading {}", paths.display()))?,
     )
     .with_context(|| format!("reading the paths in {}", paths.display()))?;
-    let (short, named): (Vec<_>, Vec<_>) =
-        named.into_iter().partition(|p| p.hops.len() < min_cells);
+    // (a delay rung in place has no hops of its own)
+    let (short, named): (Vec<_>, Vec<_>) = named
+        .into_iter()
+        .partition(|p| p.hops.len() < min_cells && p.times != IN_PLACE_CHAIN);
     let rings: Vec<RingPath> = named
         .iter()
         .map(|p| RingPath {
@@ -10479,6 +10485,7 @@ fn build_path_rings(
                     output: h.3,
                 })
                 .collect(),
+            in_place_delay: (p.times == IN_PLACE_CHAIN).then(|| p.delay.clone()),
         })
         .collect();
     let ports = RingController {

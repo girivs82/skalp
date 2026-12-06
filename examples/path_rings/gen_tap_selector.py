@@ -52,6 +52,9 @@ import json
 from pathlib import Path
 
 SETTLE = 256
+# clocks into a ring's turn before `ring_on` rises: the block of a delay rung in place has stopped
+# (its enable dropped the block's run request) and the step decision that may have caught settled
+RING_ON = 64
 LEVELS = 15
 
 
@@ -91,6 +94,9 @@ def main():
     w("    in ex: bit[16]")
     w("    out sel: bit[4]")
     w(f"    out ring_en: bit[{n}]")
+    w("    // a while after a ring's enable rises, until it falls: rings a delay rung in place, whose")
+    w("    // enable first stops its block")
+    w("    out ring_on: bit")
     w("    out level: bit[4]")
     w("    // each ring's level, from its own ratio against the fastest chain's (4 bits a ring;")
     w("    // a chain ring, or a ring left out, has the die's level)")
@@ -152,6 +158,7 @@ def main():
         w(f"        {k} => 32'h{b:08x},")
     w("        _ => 32'hFFFFFFFF\n    }")
     w("    ring_en = en\n    sel = sl\n    level = lv\n    done = dn")
+    w(f"    ring_on = st == 1 && en != 0 && dw >= {d}'h{RING_ON:x}")
     w("    levels = {" + ", ".join(f"l{k}" if rings[k] == "path" else "lv" for k in range(n - 1, -1, -1)) + "}")
     msg = []
     if report:

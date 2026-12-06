@@ -108,6 +108,10 @@ pub struct MatchedDelay {
     /// tap)`: with the tap high it passes the source on at once, so the chain
     /// runs from there (see [`tap_matched_delays`])
     pub taps: Vec<(usize, GateNetId)>,
+    /// The net that rings the delay in place, if it has one (see
+    /// [`ring_matched_delay`]): every stage reads it, and the first stage
+    /// also reads the chain's last
+    pub ring: Option<GateNetId>,
 }
 
 /// Delays a bundle check needs, in picoseconds
@@ -308,6 +312,13 @@ pub fn find_matched_delays(netlist: &GateNetlist) -> Vec<MatchedDelay> {
         // Walk the chain back from the AND's second input to the source
         let mut chain = Vec::new();
         let mut taps = Vec::new();
+        let mut ring = None;
+        let is_ring = |id: GateNetId| {
+            netlist
+                .nets
+                .get(id.0 as usize)
+                .is_some_and(|n| n.name.ends_with(DELAY_RING_SUFFIX))
+        };
         let mut net = cell.inputs[1];
         let mut ok = false;
         for _ in 0..=netlist.cells.len() {
@@ -328,9 +339,24 @@ pub fn find_matched_delays(netlist: &GateNetlist) -> Vec<MatchedDelay> {
             // previous stage
             net = match stage.inputs.as_slice() {
                 [prev] => *prev,
+                // The first stage of a delay rung in place (see
+                // `ring_matched_delay`): the source, the ring, the chain's end
+                [s, r, _] if *s == source && is_ring(*r) => {
+                    ring = Some(*r);
+                    *s
+                }
                 [s, prev] if *s == source => *prev,
+                [s, prev, r] if *s == source && is_ring(*r) => {
+                    ring = Some(*r);
+                    *prev
+                }
                 // A tapped stage (see `tap_matched_delays`)
                 [s, prev, tap] if *s == source => {
+                    taps.push((chain.len(), *tap));
+                    *prev
+                }
+                [s, prev, tap, r] if *s == source && is_ring(*r) => {
+                    ring = Some(*r);
                     taps.push((chain.len(), *tap));
                     *prev
                 }
@@ -355,6 +381,7 @@ pub fn find_matched_delays(netlist: &GateNetlist) -> Vec<MatchedDelay> {
             source,
             control: cell.outputs[0],
             taps,
+            ring,
         });
     }
     result
@@ -1095,11 +1122,13 @@ impl<'a> Arrivals<'a> {
                         let mut best: Option<i64> = None;
                         // A tap of a matched delay (its third input) is held
                         // while the block runs: no arrival comes through it
+                        // (nor through a ring input, or the chain's end
+                        // that a rung delay's first stage reads)
                         let tapped = cell.source_op.as_deref() == Some(MATCHED_DELAY_OP);
                         for (i, &input) in cell.inputs.iter().enumerate() {
                             if ((!timing_cell || step_control) && self.controls.contains(&input))
                                 || (guard && i != 0)
-                                || (tapped && i >= 2)
+                                || (tapped && !delay_input_times(netlist, cell, i))
                             {
                                 continue;
                             }
@@ -2741,6 +2770,7 @@ pub fn extend_matched_delay(netlist: &mut GateNetlist, md: &MatchedDelay, count:
     };
     let and_idx = md.and_cell.0 as usize;
     let template = netlist.cells[and_idx].clone();
+    let ring_lut = lut4_kind(netlist);
     let mut net = template.inputs[1];
     let last_path = &netlist.cells[last.0 as usize].path;
     let base = last_path
@@ -2778,11 +2808,23 @@ pub fn extend_matched_delay(netlist: &mut GateNetlist, md: &MatchedDelay, count:
         stage.id = CellId(0);
         stage.path = format!("{}_{}", base, first + k);
         stage.inputs = vec![md.source, net];
+        // A rung delay's new stages read its ring too
+        if let Some(ring) = md.ring {
+            stage.inputs.push(ring);
+            stage.lut_init = Some(RING_STAGE_INIT);
+            stage.cell_type = ring_lut.0.clone();
+            stage.library = ring_lut.1.clone();
+            stage.function = Some(CellFunction::Lut4);
+        }
         stage.outputs = vec![out];
         netlist.add_cell(stage);
         net = out;
     }
     netlist.cells[and_idx].inputs[1] = net;
+    // and its first stage reads the new end
+    if md.ring.is_some() {
+        netlist.cells[md.chain[0].0 as usize].inputs[2] = net;
+    }
     netlist.rebuild_net_connectivity();
     // A `go` delay's new stages join the block's step guard, if it has one
     if !fed_by_step(netlist, md) {
@@ -2809,6 +2851,10 @@ pub fn shorten_matched_delay(netlist: &mut GateNetlist, md: &MatchedDelay, count
     let last_kept = md.chain[keep - 1];
     let input = netlist.cells[last_kept.0 as usize].outputs[0];
     netlist.cells[md.and_cell.0 as usize].inputs[1] = input;
+    // A rung delay's first stage reads the new end
+    if md.ring.is_some() {
+        netlist.cells[md.chain[0].0 as usize].inputs[2] = input;
+    }
     let dropped: HashSet<CellId> = md.chain[keep..].iter().copied().collect();
     // A step guard reading a dropped stage reads the last kept one instead
     // (it is in the guard already, and an OR does not mind it twice)
@@ -3070,6 +3116,125 @@ const TAPPED_STAGE_INIT: u64 = 0xA8A8;
 /// Truth table of an untapped stage, `source & previous`
 const STAGE_INIT: u64 = 0x8888;
 
+/// Suffix of the net that rings a matched delay in place, after the delay's
+/// name (`<block>ncl_bundle.go.mdly0_ring`; see [`ring_matched_delay`])
+pub const DELAY_RING_SUFFIX: &str = "_ring";
+/// Truth table of a rung delay's first stage, `source | (ring & !last)`
+/// over the inputs `[source, ring, last]` (`last`: the chain's last stage)
+const RING_FIRST_STAGE_INIT: u64 = 0xAEAE;
+/// Truth table of a rung stage, `(source | ring) & previous` over the
+/// inputs `[source, previous, ring]`
+const RING_STAGE_INIT: u64 = 0xC8C8;
+/// Truth table of a rung tapped stage, `(source | ring) & (previous | tap)`
+/// over the inputs `[source, previous, tap, ring]`
+const RING_TAPPED_STAGE_INIT: u64 = 0xFCA8;
+
+/// Whether an arrival at input `i` of a matched delay's cell times its
+/// output: the source and the previous stage do; a tap, a ring input and
+/// the chain's end that a rung delay's first stage reads are held while
+/// the block runs (see [`ring_matched_delay`])
+fn delay_input_times(netlist: &GateNetlist, cell: &Cell, i: usize) -> bool {
+    match i {
+        0 => true,
+        1 => {
+            !(cell.inputs.len() == 3
+                && netlist.nets[cell.inputs[1].0 as usize]
+                    .name
+                    .ends_with(DELAY_RING_SUFFIX))
+        }
+        _ => false,
+    }
+}
+
+/// The look-up table cell type of `netlist` (its first LUT4 with a truth
+/// table), for stages given more inputs
+fn lut4_kind(netlist: &GateNetlist) -> (String, String) {
+    netlist
+        .cells
+        .iter()
+        .find(|c| c.function == Some(CellFunction::Lut4) && c.lut_init.is_some())
+        .map(|c| (c.cell_type.clone(), c.library.clone()))
+        .unwrap_or_else(|| ("LUT4".to_string(), netlist.library_name.clone()))
+}
+
+/// Ring the matched delay `md` in place, on the net `ring`: its chain
+/// becomes a ring oscillator while `ring` is high and the delay's source is
+/// low, through the very cells and wires that time the block.
+///
+/// Every stage reads `ring` beside the source, `(source | ring) & previous`
+/// (a tapped stage `(source | ring) & (previous | tap)`), and the first
+/// stage, a buffer of the source, becomes `source | (ring & !last)`, where
+/// `last` is the chain's last stage. With `ring` low each stage is what it
+/// was. With `ring` high and the source low the chain passes the inverse of
+/// its own end round and round, while the delay's AND, `source & last`,
+/// stays low: the control it times never rises. Every tap must be clear
+/// while it rings (a set tap holds its stage high).
+///
+/// Only the source being low keeps the control low, so the caller rings a
+/// delay only while its block is stopped (see `path_rings`). The stages
+/// may feed nothing but the next stage, the delay's AND, the first stage
+/// and the block's step guard, which only holds back a request that is low
+/// too: anything else is an error, as is a delay already rung.
+pub fn ring_matched_delay(
+    netlist: &mut GateNetlist,
+    md: &MatchedDelay,
+    ring: GateNetId,
+) -> Result<(), String> {
+    let and_path = netlist.cells[md.and_cell.0 as usize].path.clone();
+    if md.ring.is_some() {
+        return Err(format!("{and_path} is rung already"));
+    }
+    if !netlist.nets[ring.0 as usize]
+        .name
+        .ends_with(DELAY_RING_SUFFIX)
+    {
+        return Err(format!(
+            "the ring net of {and_path} must end with {DELAY_RING_SUFFIX}"
+        ));
+    }
+    let Some(&first) = md.chain.first() else {
+        return Err(format!("{and_path} has no stages"));
+    };
+    let guard_prefix = format!("{}{}", md.prefix, STEP_GUARD_PATH);
+    let stages: HashSet<CellId> = md.chain.iter().copied().collect();
+    for &id in &md.chain {
+        let out = netlist.cells[id.0 as usize].outputs[0];
+        for &(load, _) in &netlist.nets[out.0 as usize].fanout {
+            let cell = &netlist.cells[load.0 as usize];
+            if !(stages.contains(&load)
+                || load == md.and_cell
+                || cell.path.starts_with(&guard_prefix))
+            {
+                return Err(format!(
+                    "stage {} of {and_path} also feeds {}",
+                    netlist.cells[id.0 as usize].path, cell.path
+                ));
+            }
+        }
+    }
+    let last = netlist.cells[md.and_cell.0 as usize].inputs[1];
+    let (ty, lib) = lut4_kind(netlist);
+    for &id in &md.chain {
+        let cell = &mut netlist.cells[id.0 as usize];
+        let (inputs, init) = if id == first {
+            (vec![md.source, ring, last], RING_FIRST_STAGE_INIT)
+        } else {
+            match cell.inputs.as_slice() {
+                [s, prev] => (vec![*s, *prev, ring], RING_STAGE_INIT),
+                [s, prev, tap] => (vec![*s, *prev, *tap, ring], RING_TAPPED_STAGE_INIT),
+                _ => return Err(format!("{} is not a delay stage", cell.path)),
+            }
+        };
+        cell.inputs = inputs;
+        cell.lut_init = Some(init);
+        cell.cell_type = ty.clone();
+        cell.library = lib.clone();
+        cell.function = Some(CellFunction::Lut4);
+    }
+    netlist.rebuild_net_connectivity();
+    Ok(())
+}
+
 /// Give every matched delay of `netlist` `count` taps (see
 /// [`MatchedDelay::taps`]), tap `k` (from 1) leaving about `1 - k * step`
 /// of the chain's stages to run (`step` = `(1 - shortest) / count`): with no
@@ -3085,12 +3250,7 @@ pub fn tap_matched_delays(netlist: &mut GateNetlist, count: usize, shortest: f64
     if count == 0 {
         return 0;
     }
-    let lut = netlist
-        .cells
-        .iter()
-        .find(|c| c.function == Some(CellFunction::Lut4) && c.lut_init.is_some())
-        .map(|c| (c.cell_type.clone(), c.library.clone()))
-        .unwrap_or_else(|| ("LUT4".to_string(), netlist.library_name.clone()));
+    let lut = lut4_kind(netlist);
     let and2 = netlist
         .cells
         .iter()
@@ -3119,11 +3279,16 @@ pub fn tap_matched_delays(netlist: &mut GateNetlist, count: usize, shortest: f64
             .strip_suffix("_and")
             .unwrap_or(&and_path)
             .to_string();
-        // Untap every stage first
+        // Untap every stage first (a rung one keeps its ring input)
         for &(i, _) in &md.taps {
             let id = md.chain[i];
             let cell = &mut netlist.cells[id.0 as usize];
             cell.inputs.truncate(2);
+            if let Some(ring) = md.ring {
+                cell.inputs.push(ring);
+                cell.lut_init = Some(RING_STAGE_INIT);
+                continue;
+            }
             cell.lut_init = Some(STAGE_INIT);
             if let Some((ty, lib)) = &and2 {
                 cell.cell_type = ty.clone();
@@ -3172,10 +3337,14 @@ pub fn tap_matched_delays(netlist: &mut GateNetlist, count: usize, shortest: f64
             let cell = &mut netlist.cells[md.chain[s].0 as usize];
             cell.inputs.truncate(2);
             cell.inputs.push(net);
+            cell.lut_init = Some(TAPPED_STAGE_INIT);
+            if let Some(ring) = md.ring {
+                cell.inputs.push(ring);
+                cell.lut_init = Some(RING_TAPPED_STAGE_INIT);
+            }
             cell.cell_type = lut.0.clone();
             cell.library = lut.1.clone();
             cell.function = Some(CellFunction::Lut4);
-            cell.lut_init = Some(TAPPED_STAGE_INIT);
             tapped += 1;
         }
     }
@@ -4167,6 +4336,150 @@ mod tests {
             .map(|m| m.taps.len())
             .sum();
         assert_eq!(tapped, all_taps);
+    }
+
+    /// Settle the cells of `chain` (in order, `rounds` times) and the
+    /// delay's AND from the given net values: a zero-delay evaluation of
+    /// a chain that may be a loop
+    fn settle_chain(
+        netlist: &GateNetlist,
+        md: &MatchedDelay,
+        values: &mut HashMap<GateNetId, bool>,
+        rounds: usize,
+    ) -> Vec<bool> {
+        let eval = |cell: &Cell, values: &HashMap<GateNetId, bool>| {
+            let index = cell
+                .inputs
+                .iter()
+                .enumerate()
+                .map(|(i, n)| usize::from(*values.get(n).unwrap_or(&false)) << i)
+                .sum::<usize>();
+            match cell.lut_init {
+                Some(init) => (init >> index) & 1 == 1,
+                // a buffer or an AND of the source and the stage before
+                None => cell.inputs.iter().all(|n| *values.get(n).unwrap_or(&false)),
+            }
+        };
+        let mut firsts = Vec::new();
+        for _ in 0..rounds {
+            for &id in &md.chain {
+                let cell = &netlist.cells[id.0 as usize];
+                let v = eval(cell, values);
+                values.insert(cell.outputs[0], v);
+            }
+            firsts.push(values[&netlist.cells[md.chain[0].0 as usize].outputs[0]]);
+            let and = &netlist.cells[md.and_cell.0 as usize];
+            let v = eval(and, values);
+            values.insert(and.outputs[0], v);
+        }
+        firsts
+    }
+
+    /// A delay rung in place keeps its timing, its taps and its length
+    /// changes; it oscillates while the ring input is high and the source
+    /// low, with its control held low, and is the plain delay otherwise
+    #[test]
+    fn rung_delays_oscillate_only_while_rung() {
+        let mut netlist = self_timed_block(false);
+        let find_go = |netlist: &GateNetlist| {
+            find_matched_delays(netlist)
+                .into_iter()
+                .find(|md| netlist.cells[md.and_cell.0 as usize].path.contains(".go_"))
+                .unwrap()
+        };
+        let go = find_go(&netlist);
+        extend_matched_delay(&mut netlist, &go, 6);
+        let go = find_go(&netlist);
+        let before = check_matched_delays(&netlist, &UnitDelays);
+        let bad = netlist.add_net(GateNet::new(GateNetId(0), "top.u.go_ring_x".into()));
+        assert!(
+            ring_matched_delay(&mut netlist, &go, bad).is_err(),
+            "named ring"
+        );
+        let ring = netlist.add_net(GateNet::new(
+            GateNetId(0),
+            format!("top.u.ncl_bundle.go{DELAY_RING_SUFFIX}"),
+        ));
+        ring_matched_delay(&mut netlist, &go, ring).unwrap();
+        let go = find_go(&netlist);
+        assert_eq!(go.ring, Some(ring));
+        assert_eq!(go.chain.len(), 7);
+        assert!(
+            ring_matched_delay(&mut netlist, &go, ring).is_err(),
+            "rung twice"
+        );
+        // The checks see the delay as it was
+        let after = check_matched_delays(&netlist, &UnitDelays);
+        let times = |c: &[BundleCheck]| {
+            c.iter()
+                .map(|c| (c.times, c.control_ps, c.data_ps))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(times(&after), times(&before));
+        // Taps, lengthening and shortening keep the ring on every stage and
+        // the first stage reading the chain's end
+        tap_matched_delays(&mut netlist, 3, 0.2);
+        let go = find_go(&netlist);
+        assert_eq!(go.ring, Some(ring));
+        assert_eq!(go.taps.len(), 3);
+        extend_matched_delay(&mut netlist, &go, 2);
+        let go = find_go(&netlist);
+        shorten_matched_delay(&mut netlist, &go, 3);
+        tap_matched_delays(&mut netlist, 3, 0.2);
+        let go = find_go(&netlist);
+        assert_eq!((go.ring, go.chain.len(), go.taps.len()), (Some(ring), 6, 3));
+        let end = netlist.cells[go.and_cell.0 as usize].inputs[1];
+        assert_eq!(netlist.cells[go.chain[0].0 as usize].inputs[2], end);
+        for &id in &go.chain {
+            assert!(netlist.cells[id.0 as usize].inputs.contains(&ring));
+        }
+        // (one stage fewer than before: 100 ps less)
+        let now = times(&check_matched_delays(&netlist, &UnitDelays));
+        let was = times(&before);
+        assert_eq!(now.len(), was.len());
+        for (n, w) in now.iter().zip(&was) {
+            assert_eq!((n.1 + 100, n.2), (w.1, w.2), "{n:?} {w:?}");
+        }
+
+        // Rung (source low, taps clear): the first stage turns over each
+        // pass round the chain, and `go` stays low
+        let mut values: HashMap<GateNetId, bool> = HashMap::new();
+        values.insert(go.source, false);
+        values.insert(ring, true);
+        let firsts = settle_chain(&netlist, &go, &mut values, 6);
+        assert_eq!(firsts, vec![true, false, true, false, true, false]);
+        assert!(!values[&go.control]);
+        // Not rung: the plain delay, all low, then all high with the source
+        values.insert(ring, false);
+        settle_chain(&netlist, &go, &mut values, 2);
+        assert!(go
+            .chain
+            .iter()
+            .all(|&id| !values[&netlist.cells[id.0 as usize].outputs[0]]));
+        assert!(!values[&go.control]);
+        values.insert(go.source, true);
+        settle_chain(&netlist, &go, &mut values, 1);
+        assert!(values[&go.control]);
+
+        // A stage feeding anything else may not ring
+        let mut netlist = self_timed_block(false);
+        let go = find_go(&netlist);
+        let stage_out = netlist.cells[go.chain[0].0 as usize].outputs[0];
+        let other = netlist.add_net(GateNet::new(GateNetId(0), "top.u.other".into()));
+        comb(
+            &mut netlist,
+            "top.u.other_gate",
+            vec![stage_out],
+            other,
+            false,
+        );
+        netlist.rebuild_net_connectivity();
+        let ring = netlist.add_net(GateNet::new(
+            GateNetId(0),
+            format!("top.u.ncl_bundle.go{DELAY_RING_SUFFIX}"),
+        ));
+        let err = ring_matched_delay(&mut netlist, &go, ring).unwrap_err();
+        assert!(err.contains("also feeds top.u.other_gate"), "{err}");
     }
 
     /// A self-timed block whose step request comes through an arbiter

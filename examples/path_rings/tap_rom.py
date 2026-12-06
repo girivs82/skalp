@@ -4,12 +4,14 @@ matched-delay taps (`skalp pnr --delay-taps N`), around two builds. See README.m
 taps at power-up").
 
   python3 tap_rom.py select --paths paths.json --netlist BUILD/design_routed.json --out sel \
-      [--avoid MULT18X18] [--chains 4] [--chain-stages 24] [--dwell 13] [--low 0.8] [--step 1.03] [--report CLOCKS]
+      [--avoid MULT18X18] [--chains 4] [--chain-stages 24] [--in-place] [--dwell 13] [--low 0.8] [--step 1.03] [--report CLOCKS]
 
 picks the rings: each async block's slowest path from `skalp async-paths --json paths.json`
 (leaving out paths through cells of the --avoid types, which replica rings cannot copy), and
 --chains samples of matched-delay chains (their first --chain-stages stages, from the longest
-delays in different blocks). Writes sel/paths.json (for `skalp path-rings --paths`),
+delays in different blocks), or with --in-place the whole `go` delays of --chains self-timed
+blocks, rung where they are (`path-rings` stops the block while its delay rings, so no copy is
+needed and the ring is the delay itself). Writes sel/paths.json (for `skalp path-rings --paths`),
 sel/selector.json (gen_tap_selector.py's config) and sel/groups.json: one tap group per block
 and tap number, setting that tap of every delay of the block.
 
@@ -132,14 +134,24 @@ def select(a):
     for block, ds in delays.items():
         for delay in ds:
             c = chain_of(d, cells, delay)
-            if c and len(c[1]) > a.chain_stages:
+            if c and (a.in_place or len(c[1]) > a.chain_stages):
                 lengths.append((len(c[1]), block, delay, c))
     lengths.sort(reverse=True)
+    net_names = {n["name"] for n in d["nets"]} if a.in_place else set()
     used = set()
     for n, block, delay, (start, stages) in lengths:
         if len(used) >= a.chains:
             break
         if block in used:
+            continue
+        if a.in_place:
+            # the block's own `go` delay, rung where it is: only a self-timed block's
+            if ".ncl_bundle.go." not in delay or f"{block}.__ncl_step_req" not in net_names:
+                continue
+            used.add(block)
+            chosen.append({"block": block, "delay": delay, "times": "chain_in_place",
+                           "arrival_ps": 0, "start_net": "", "hops": [], "end_cell": delay,
+                           "end_input": 1})
             continue
         used.add(block)
         hops = []
@@ -163,7 +175,7 @@ def select(a):
     (out / "groups.json").write_text(json.dumps(groups, indent=1))
     (out / "selector.json").write_text(json.dumps({
         "dwell": a.dwell, "low": a.low, "step": a.step, "report": a.report,
-        "rings": ["chain" if p["times"] == "chain" else "path" for p in chosen]}, indent=1))
+        "rings": ["chain" if p["times"].startswith("chain") else "path" for p in chosen]}, indent=1))
     print(f"{len(chosen) - len(used)} path rings ({', '.join(sorted(best))}), "
           f"{len(used)} chain samples ({', '.join(sorted(used))}); "
           f"{len(groups)} tap groups over {sum(len(g['nets']) for g in groups)} tap nets")
@@ -213,7 +225,7 @@ def tables(a):
         sys.exit("tables --periods needs the build's --manifest")
     man = json.loads(Path(a.manifest).read_text()) if a.manifest else {"rings": []}
     rings = sorted(man["rings"], key=lambda r: r["index"])
-    kinds = ["chain" if "[chain]" in r["name"] else "path" for r in rings]
+    kinds = ["chain" if "[chain" in r["name"] else "path" for r in rings]
     if a.manifest and kinds != cfg["rings"]:
         sys.exit(f"the build's rings ({kinds}) are not the selector's ({cfg['rings']}): "
                  "path-rings left a path out; select again without it")
@@ -321,6 +333,9 @@ def main():
     s.add_argument("--avoid", nargs="*", default=[])
     s.add_argument("--min-cells", type=int, default=1)
     s.add_argument("--chains", type=int, default=4)
+    s.add_argument("--in-place", action="store_true",
+                   help="ring --chains blocks' own go delays in place (self-timed blocks) instead of "
+                        "copying chain samples")
     s.add_argument("--chain-stages", type=int, default=24)
     s.add_argument("--dwell", type=int, default=13)
     s.add_argument("--low", type=float, default=0.8)
