@@ -32,10 +32,6 @@ const MAX_BATCH: usize = 256;
 /// Least nets in a batch, however often its routes clash
 const MIN_BATCH: usize = 8;
 
-/// How many times a net is rerouted keeping its uncongested branches before
-/// it is rerouted whole
-const PARTIAL_REROUTES: u32 = 2;
-
 /// Factor by which the present-congestion cost grows each rip-up iteration
 const PRESENT_FACTOR_GROWTH: f64 = 1.3;
 
@@ -853,27 +849,10 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             let jobs: Vec<NetJob> = reroute_list
                 .iter()
                 .map(|&net_id| {
-                    // A net still congested gets a wider search region each
-                    // time. Its first reroutes keep the branches clear of
-                    // other nets; one that stays congested is rerouted whole,
-                    // since the branches it keeps may be what blocks the
-                    // others.
                     let reroutes = reroute_counts.entry(net_id).or_insert(0);
                     *reroutes += 1;
-                    let margin = SEARCH_MARGIN.saturating_mul(1 << (*reroutes).min(16));
-                    // A net whose search ran out of budget gets four times
-                    // the budget the next time (reaching the most within the
-                    // stall check's window), so the last congested nets of a
-                    // design that routes still find their way
                     let fails = budget_fails.get(&net_id).copied().unwrap_or(0);
-                    NetJob {
-                        net_id,
-                        margin,
-                        keep: *reroutes <= PARTIAL_REROUTES && !tail_ripup,
-                        budget: Some(
-                            REROUTE_SEARCH_BUDGET << (2 * fails).min(MAX_BUDGET_DOUBLINGS),
-                        ),
-                    }
+                    reroute_job(net_id, *reroutes, fails, tail_ripup)
                 })
                 .collect();
             let gave_up = self.route_in_batches(
@@ -2502,6 +2481,33 @@ struct NetJob {
     budget: Option<usize>,
 }
 
+/// How a net on a shared wire is rerouted, the `reroutes`th time, after
+/// `fails` searches of its that ran out of budget; `tail_ripup` when the
+/// routing has stalled on its last shared wires.
+///
+/// A net still congested gets a wider search region each time, and keeps
+/// the branches clear of other nets every time. (A net that stayed
+/// congested used to be rerouted whole from its third reroute on. A net
+/// with a thousand loads then moved thousands of wires to clear a few, took
+/// wires its neighbours held, and a handful of shared wires grew into
+/// hundreds: a build of 74,000 cells took 60% longer to route, and a few
+/// added cells could not be routed onto its kept routes at all. Over eight
+/// seeds of a small design the fastest clock was no lower without it.) Only
+/// a tail rip-up reroutes whole: there the routes around the last shared
+/// wires are what is in the way.
+///
+/// A net whose search ran out of budget gets four times the budget the next
+/// time (reaching the most within the stall check's window), so the last
+/// congested nets of a design that routes still find their way.
+fn reroute_job(net_id: GateNetId, reroutes: u32, fails: u32, tail_ripup: bool) -> NetJob {
+    NetJob {
+        net_id,
+        margin: SEARCH_MARGIN.saturating_mul(1 << reroutes.min(16)),
+        keep: !tail_ripup,
+        budget: Some(REROUTE_SEARCH_BUDGET << (2 * fails).min(MAX_BUDGET_DOUBLINGS)),
+    }
+}
+
 /// Which routes of a batch, in order, to record. Each was found against
 /// the routes as they stood before the batch, less its own old route
 /// (`old`); it is recorded if it takes no wire that a route recorded before
@@ -2805,6 +2811,28 @@ mod tests {
     /// A route to start from that is not known to fit the others is used
     /// as far as it is clear of them: whole when it is, not at all when a
     /// wire on the way to its only sink is another net's
+    #[test]
+    fn a_net_still_on_shared_wires_keeps_its_clear_branches_every_time() {
+        // However often it has been rerouted: rerouting it whole moved
+        // every wire of a large net to clear a few
+        for reroutes in [1, 2, 3, 10, 40] {
+            let job = reroute_job(GateNetId(7), reroutes, 0, false);
+            assert!(job.keep, "reroute {reroutes} keeps the clear branches");
+        }
+        // The search region still widens with each reroute, and the budget
+        // with each search that ran out
+        assert!(
+            reroute_job(GateNetId(7), 3, 0, false).margin
+                > reroute_job(GateNetId(7), 2, 0, false).margin
+        );
+        assert!(
+            reroute_job(GateNetId(7), 3, 1, false).budget
+                > reroute_job(GateNetId(7), 3, 0, false).budget
+        );
+        // A tail rip-up is the one whole reroute left
+        assert!(!reroute_job(GateNetId(7), 1, 0, true).keep);
+    }
+
     #[test]
     fn an_unchecked_route_is_used_only_where_it_is_clear() {
         let device = NexusDevice::new(NexusVariant::Lifcl40);
