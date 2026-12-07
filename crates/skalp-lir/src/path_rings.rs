@@ -351,6 +351,12 @@ pub struct ReplicaHookup {
     /// share the product's (its report goes out while the product's line
     /// is idle).
     pub gates: Vec<(String, String)>,
+    /// Gated nets whose gate is a register on the controller's clock rather
+    /// than a bare AND: the loads read the AND a clock later, so the gate
+    /// adds no logic level to the paths through the net (for a net already
+    /// near the clock's limit; only for a net of the controller's clock
+    /// domain, as the register samples it on that clock)
+    pub registered: Vec<String>,
 }
 
 /// A look-up table of a replica build, reading controller outputs.
@@ -493,8 +499,22 @@ pub fn build_replica_rings(
     let gates = hookup
         .gates
         .iter()
-        .map(|(output, net)| Ok((port(output)?, product_net(net)?)))
+        .map(|(output, net)| {
+            Ok((
+                port(output)?,
+                product_net(net)?,
+                hookup.registered.contains(net),
+            ))
+        })
         .collect::<Result<Vec<_>, String>>()?;
+    if let Some(net) = hookup
+        .registered
+        .iter()
+        .find(|net| !hookup.gates.iter().any(|(_, gated)| gated == *net))
+    {
+        return Err(format!("{net} is to be registered but is not gated"));
+    }
+    let product_clock = product_net(&hookup.clock.1)?;
 
     let mut out = product.clone();
     out.cells.retain(|c| !untied.contains(&c.id));
@@ -570,8 +590,14 @@ pub fn build_replica_rings(
         out.add_cell(cell);
     }
     // Gate the product's nets: its loads read each one ANDed with the
-    // controller's output
-    for (k, (output, held)) in gates.into_iter().enumerate() {
+    // controller's output (or that AND a clock later, from a register of the
+    // kind the controller's own registers are)
+    let register_kind = extra
+        .cells
+        .iter()
+        .find(|c| c.clock.is_some() && c.function == Some(CellFunction::Dff))
+        .map(|c| (c.cell_type.clone(), c.library.clone(), c.fit));
+    for (k, (output, held, registered)) in gates.into_iter().enumerate() {
         let output = map[output.0 as usize];
         let gated = out.add_net(GateNet::new(
             GateNetId(0),
@@ -597,18 +623,47 @@ pub fn build_replica_rings(
         } else {
             format!("{CONTROLLER_PREFIX}held_and{k}")
         };
+        let and_out = if registered {
+            out.add_net(GateNet::new(
+                GateNetId(0),
+                format!(
+                    "{CONTROLLER_PREFIX}held_d.{}",
+                    product.nets[held.0 as usize].name
+                ),
+            ))
+        } else {
+            gated
+        };
         let mut and = Cell::new_comb(
             CellId(0),
             lut_type.clone(),
             lut_library.clone(),
             0.0,
-            name,
+            name.clone(),
             vec![held, output],
-            vec![gated],
+            vec![and_out],
         );
         and.function = Some(CellFunction::Lut4);
         and.lut_init = Some(0x8888);
         out.add_cell(and);
+        if registered {
+            let (cell_type, library, fit) = register_kind
+                .clone()
+                .ok_or("the controller has no register to copy for a registered gate")?;
+            let mut reg = Cell::new_seq(
+                CellId(0),
+                cell_type,
+                library,
+                fit,
+                format!("{name}_q"),
+                vec![and_out],
+                vec![gated],
+                product_clock,
+                None,
+            );
+            reg.function = Some(CellFunction::Dff);
+            out.add_cell(reg);
+        }
     }
     out.rebuild_net_connectivity();
     if !rings.in_place.is_empty() {
@@ -1457,6 +1512,7 @@ mod tests {
             clock: ("clk".into(), "top.clk".into()),
             tables: Vec::new(),
             gates: Vec::new(),
+            registered: Vec::new(),
         };
         let path = |delay_of: &str| RingPath {
             name: "chain".into(),
@@ -1550,6 +1606,9 @@ mod tests {
         );
         product.add_cell(lut("top.l0", vec![a, x], n1, 0x8888));
         product.add_cell(lut("top.l1", vec![n1, clk], n2, 0x6666));
+        // A net whose gate is a register
+        let (y, n3) = (net(&mut product, "top.y"), net(&mut product, "top.n3"));
+        product.add_cell(lut("top.l2", vec![y, a], n3, 0x8888));
         // Two delays' first taps, held low by tie cells, which one tap bit sets
         for d in ["d", "e"] {
             let tap = net(&mut product, &format!("top.{d}_tap1"));
@@ -1612,6 +1671,20 @@ mod tests {
         output(&mut ctl, "ring_en[0]", seen);
         output(&mut ctl, "level[0]", uses_ex);
         output(&mut ctl, "done", seen);
+        let seen_q = net(&mut ctl, "top.seen_q");
+        let mut ff = Cell::new_seq(
+            CellId(0),
+            "FF".into(),
+            "lib".into(),
+            0.1,
+            "top.aig.latch1".into(),
+            vec![seen],
+            vec![seen_q],
+            cclk,
+            None,
+        );
+        ff.function = Some(CellFunction::Dff);
+        ctl.add_cell(ff);
         ctl.rebuild_cache();
 
         let path = RingPath {
@@ -1648,7 +1721,11 @@ mod tests {
                         drives: TableDrive::Product(vec!["top.d_tap1".into(), "top.e_tap1".into()]),
                     },
                 ],
-                gates: vec![("done".into(), "top.x".into())],
+                gates: vec![
+                    ("done".into(), "top.x".into()),
+                    ("done".into(), "top.y".into()),
+                ],
+                registered: vec!["top.y".into()],
             },
         )
         .expect("built");
@@ -1670,6 +1747,20 @@ mod tests {
         let held = cell("ring_ctl.held_and");
         assert_eq!(name(held.inputs[0]), "top.x");
         assert_eq!(name(held.inputs[1]), "ring_ctl.top.done_o");
+        // A registered gate: the AND, then a register of the controller's
+        // kind on its clock
+        assert_eq!(name(cell("top.l2").inputs[0]), "ring_ctl.held.top.y");
+        let and = cell("ring_ctl.held_and1");
+        assert_eq!(name(and.inputs[0]), "top.y");
+        assert_eq!(name(and.outputs[0]), "ring_ctl.held_d.top.y");
+        let reg = cell("ring_ctl.held_and1_q");
+        assert_eq!(
+            (reg.cell_type.as_str(), reg.function.clone()),
+            ("FF", Some(CellFunction::Dff))
+        );
+        assert_eq!(name(reg.inputs[0]), "ring_ctl.held_d.top.y");
+        assert_eq!(name(reg.outputs[0]), "ring_ctl.held.top.y");
+        assert_eq!(reg.clock.map(name), Some("top.clk"));
         // Its copy, next to it
         let copy = cell("path_rings.replica0.top.l0");
         assert_eq!(copy.lut_init, Some(0xAAAA));
