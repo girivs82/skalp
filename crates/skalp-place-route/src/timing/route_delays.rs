@@ -87,27 +87,46 @@ impl RouteDelayTable {
         let (w, h) = (width as usize, height as usize);
         let mut sum = vec![0.0f64; w * h];
         let mut count = vec![0u32; w * h];
-        let mut any_delay = false;
-        let mut dist = vec![u32::MAX; device.wire_count()];
-        for &(sx, sy) in &samples {
-            let sources: Vec<WireId> = lut_pins(1, |lc, _| device.lut_output_wire(sx, sy, lc))
-                .into_iter()
-                .collect();
-            any_delay |= shortest_delays(device, &sources, &mut dist);
-            for &(x, y) in &logic {
-                // A connection lands on any input of any LUT of the tile;
-                // their mean is what a typical one takes.
-                let reached: Vec<u32> = lut_pins(4, |lc, pin| device.lut_input_wire(x, y, lc, pin))
+        // One search per sample, side by side (each is seconds on a large
+        // device); their means are added in sample order, so the sums do
+        // not depend on which search ends first
+        use rayon::prelude::*;
+        let searched: Vec<(bool, Vec<(usize, f64)>)> = samples
+            .par_iter()
+            .map(|&(sx, sy)| {
+                let mut dist = vec![u32::MAX; device.wire_count()];
+                let sources: Vec<WireId> = lut_pins(1, |lc, _| device.lut_output_wire(sx, sy, lc))
                     .into_iter()
-                    .map(|wire| dist[wire.0 as usize])
-                    .filter(|&d| d != u32::MAX)
                     .collect();
-                if reached.is_empty() {
-                    continue;
-                }
-                let mean = reached.iter().map(|&d| d as f64).sum::<f64>() / reached.len() as f64;
-                let i = (y.abs_diff(sy) as usize) * w + x.abs_diff(sx) as usize;
-                sum[i] += mean / 1000.0;
+                let any_delay = shortest_delays(device, &sources, &mut dist);
+                let means = logic
+                    .iter()
+                    .filter_map(|&(x, y)| {
+                        // A connection lands on any input of any LUT of the
+                        // tile; their mean is what a typical one takes.
+                        let reached: Vec<u32> =
+                            lut_pins(4, |lc, pin| device.lut_input_wire(x, y, lc, pin))
+                                .into_iter()
+                                .map(|wire| dist[wire.0 as usize])
+                                .filter(|&d| d != u32::MAX)
+                                .collect();
+                        if reached.is_empty() {
+                            return None;
+                        }
+                        let mean =
+                            reached.iter().map(|&d| d as f64).sum::<f64>() / reached.len() as f64;
+                        let i = (y.abs_diff(sy) as usize) * w + x.abs_diff(sx) as usize;
+                        Some((i, mean / 1000.0))
+                    })
+                    .collect();
+                (any_delay, means)
+            })
+            .collect();
+        let mut any_delay = false;
+        for (delayed, means) in searched {
+            any_delay |= delayed;
+            for (i, mean) in means {
+                sum[i] += mean;
                 count[i] += 1;
             }
         }
