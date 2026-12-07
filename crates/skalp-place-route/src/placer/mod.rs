@@ -8,6 +8,7 @@
 
 mod analytical;
 mod annealing;
+mod clock_regions;
 mod congestion;
 mod constraints;
 pub mod control_sets;

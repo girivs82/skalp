@@ -1656,6 +1656,16 @@ pub fn place_and_route_nexus_real_from(
         }
         None => (netlist, placement),
     };
+    // Each stretch of the device has only so many clock lines: flip-flops
+    // of the clocks beyond them move to where there is one
+    let mut placement = placement;
+    let refit = placer.fit_clock_regions(netlist, &mut placement)?;
+    if refit > 0 {
+        log::info!(
+            "nexus pnr: moved {refit} flip-flops out of stretches of the device with more \
+             clocks than clock lines"
+        );
+    }
     // The placement a later run starts from holds the cells added since
     // placing (copies of drivers and constants, registers retiming made):
     // a run that starts from this one's routed netlist has them, and one
