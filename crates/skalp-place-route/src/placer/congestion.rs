@@ -130,6 +130,15 @@ impl CongestionMap {
         any.then(|| Self::with_capacity(bins_x, bins_y, capacity))
     }
 
+    /// A map of `device` with the same routing supply, `capacity`, in
+    /// every bin
+    #[cfg(test)]
+    pub(crate) fn uniform<D: Device + ?Sized>(device: &D, capacity: f64) -> Self {
+        let (width, height) = device.grid_size();
+        let (bins_x, bins_y) = (width.div_ceil(BIN), height.div_ceil(BIN));
+        Self::with_capacity(bins_x, bins_y, vec![capacity; (bins_x * bins_y) as usize])
+    }
+
     fn with_capacity(bins_x: u32, bins_y: u32, capacity: Vec<f64>) -> Self {
         let mut map = Self {
             bins_x,
