@@ -45,6 +45,47 @@ fn clock_pin_wire<D: Device + ?Sized>(
     device.bel_pin_wire(loc.tile_x, loc.tile_y, loc.bel_index, pin)
 }
 
+/// The dedicated wires a clock must come down one of to reach clock pin
+/// wire `pin`: the lowest choice of wires above the pin, each followed up
+/// to where it has a choice of drivers itself (sorted; empty when no
+/// dedicated wire drives the pin).
+///
+/// Clock pins with the same lines share them, and each line carries one
+/// clock: no more clocks than there are lines can be used among those pins,
+/// wherever the clocks enter the network. (On a Nexus device the pins of a
+/// stretch of a row, some 24 tiles, share 8 lines.)
+pub fn clock_pin_lines<D: Device + ?Sized>(device: &D, pin: WireId) -> Vec<WireId> {
+    let drivers = |wire: WireId| -> Vec<WireId> {
+        let mut from: Vec<WireId> = device
+            .wire_pips(wire)
+            .into_iter()
+            .filter_map(|pip| device.pip(pip))
+            .map(|pip| pip.src_wire)
+            .filter(|&w| !device.is_general_routing_wire(w))
+            .collect();
+        from.sort_unstable_by_key(|w| w.0);
+        from.dedup();
+        from
+    };
+    // (No clock network is deeper than this: a guard against a loop)
+    const MAX_DEPTH: usize = 64;
+    let top = |mut wire: WireId| -> (WireId, Vec<WireId>) {
+        for _ in 0..MAX_DEPTH {
+            let from = drivers(wire);
+            match from[..] {
+                [only] => wire = only,
+                _ => return (wire, from),
+            }
+        }
+        (wire, Vec::new())
+    };
+    let (_, choice) = top(pin);
+    let mut lines: Vec<WireId> = choice.into_iter().map(|line| top(line).0).collect();
+    lines.sort_unstable_by_key(|w| w.0);
+    lines.dedup();
+    lines
+}
+
 /// Every wire `source` reaches on dedicated wires (never entering the general
 /// fabric or a wire another clock net holds), each with the PIP that first
 /// reached it in a breadth-first search: following those PIPs back from any
@@ -1115,6 +1156,33 @@ mod tests {
             Err(NoEntry::Unreachable(sink)) => assert!(sinks.contains(&sink)),
             other => panic!("expected an unreachable sink, got {:?}", other.map(|r| r.1)),
         }
+    }
+
+    /// The clock pins of a tile take their clocks from the same eight
+    /// lines, the tiles along a stretch of the row share them, and the next
+    /// row has its own
+    #[test]
+    fn clock_pins_along_a_stretch_of_a_row_share_their_lines() {
+        let Some(db) = find_database() else {
+            eprintln!("PRJOXIDE_DB not found — skipping");
+            return;
+        };
+        let device = NexusDevice::from_prjoxide_bbox(NexusVariant::Lfcpnx100, &db, (0, 0, 80, 60))
+            .expect("build device");
+        let lines = |x, y, name: &str| {
+            let wire = device
+                .wire_by_name(&node_name(&resolve_wire(x, y, name).unwrap()))
+                .unwrap();
+            clock_pin_lines(&device, wire)
+        };
+        let here = lines(40, 20, "JCLK_SLICEA");
+        assert_eq!(here.len(), 8, "{here:?}");
+        for w in &here {
+            assert!(!device.is_general_routing_wire(*w));
+        }
+        assert_eq!(lines(40, 20, "JCLK_SLICED"), here);
+        assert_eq!(lines(41, 20, "JCLK_SLICEA"), here);
+        assert_ne!(lines(40, 21, "JCLK_SLICEA"), here);
     }
 
     fn is_general(device: &NexusDevice, name: &str) -> bool {

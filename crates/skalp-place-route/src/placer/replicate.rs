@@ -346,7 +346,7 @@ impl<D: Device + Clone> Placer<D> {
     }
 
     /// The BELs `placement` takes, flip-flops with their control sets
-    fn site_map(&self, netlist: &GateNetlist, placement: &PlacementResult) -> SiteMap {
+    pub(super) fn site_map(&self, netlist: &GateNetlist, placement: &PlacementResult) -> SiteMap {
         let sets = control_sets(netlist);
         let mut sites = SiteMap::new(&self.device).with_fill_limit(self.fill_limit(netlist));
         // A carry cell also uses its slot's LUTs, which the site map does
@@ -566,7 +566,7 @@ impl<D: Device + Clone> Placer<D> {
         units
     }
 
-    fn replica_loc(&self, x: u32, y: u32, bel: usize) -> PlacementLoc {
+    pub(super) fn replica_loc(&self, x: u32, y: u32, bel: usize) -> PlacementLoc {
         let bel_type = self
             .device
             .tile_at(x, y)
