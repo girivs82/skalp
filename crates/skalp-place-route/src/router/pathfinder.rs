@@ -96,6 +96,36 @@ const TAIL_RIPUPS: usize = 6;
 /// with nothing left to clear them, and its hour of routing was lost.
 const TAIL_MORE_RIPUPS: usize = 6;
 
+/// A routing that starts from earlier routes for all but one in
+/// [`CONTINUED_NETS_PER_NEW`] of its nets ([`continues`]) continues their
+/// negotiation rather than beginning one: its costs of sharing a wire start
+/// [`CONTINUED_START`] iterations ahead, where a routing that has settled
+/// has them, so a new net goes round the routes that are there and a net it
+/// does share with moves to a free wire. At the costs of a first iteration
+/// sharing is cheap: each net moved off a shared wire took the nearest wire
+/// of another net, and a design of 64,000 nets whose routing was continued
+/// with 5 new nets went from 2 shared wires to 330 in 15 iterations (its
+/// rounds took up to 30 minutes each and lost a quarter of its clock rate;
+/// continued this way they take seconds and keep it).
+///
+/// Such a routing also waits [`CONTINUED_RIPUP_WAIT`] iterations before a
+/// stall rips up the routes around the wires still shared, and as long
+/// between rip-ups: its passes reroute a handful of nets and usually clear
+/// the last wires within a few more, where a rip-up moves hundreds of the
+/// routes it set out to keep (the same design at 5 shared wires after 9
+/// iterations: a rip-up of the 734 nets around them left 63, and it cleared
+/// in 3 more iterations without one).
+///
+/// With more new nets than that the routes there have to make room, which
+/// they do at a first iteration's costs and not at these: 2,800 new nets
+/// among 75,000 (one in 27) in the densest part of a design settled in 34
+/// iterations from the start, and were still at 150 shared wires after 12
+/// begun ahead. (800 among 64,000, one in 80, left 2 shared wires after
+/// their first pass.)
+const CONTINUED_START: usize = 16;
+const CONTINUED_NETS_PER_NEW: usize = 50;
+const CONTINUED_RIPUP_WAIT: usize = 40;
+
 /// A net whose route has more wires than this starts each sink's search
 /// only from the route wires near the sink ([`TreeIndex::seeds_near`]).
 /// Starting from the whole route made a net's routing time grow with the
@@ -603,6 +633,12 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
                 nets_to_route.len() - started
             );
         }
+        // A routing that continues from the routes of nearly all its nets
+        // starts its costs where a routing that has settled has them
+        let continued = continues(started, nets_to_route.len());
+        let ahead = if continued { CONTINUED_START } else { 0 };
+        let base_present_factor = self.present_factor;
+        let base_history_factor = self.history_factor;
         let initial: Vec<NetJob> = nets_to_route
             .iter()
             .filter(|net_id| !result.routes.contains_key(net_id) || partial.contains(net_id))
@@ -621,7 +657,10 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             &astar,
             &criticality_map,
             &matched_delay_lookup,
-            (self.present_factor, self.history_factor),
+            (
+                base_present_factor * PRESENT_FACTOR_GROWTH.powi(ahead as i32),
+                base_history_factor * (1.0 + ahead as f64 * 0.2),
+            ),
             &mut result,
         )?;
 
@@ -633,8 +672,6 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
         let mut reroute_counts: HashMap<GateNetId, u32> = HashMap::new();
         // Times each net's search has run out of budget
         let mut budget_fails: HashMap<GateNetId, u32> = HashMap::new();
-        let base_present_factor = self.present_factor;
-        let base_history_factor = self.history_factor;
         // When each iteration began (seconds since routing began)
         let mut iteration_starts: Vec<f64> = Vec::new();
         // Rip-ups of the routes around the shared wires so far, and the
@@ -753,6 +790,7 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             let quick_stall = congestion_history.len() >= STALL_MIN_ITERATIONS
                 && stalled(&congestion_history, QUICK_STALL_WINDOW, QUICK_STALL_GAIN);
             let tail_ripup = (is_stalled || quick_stall)
+                && (!continued || iteration >= last_tail_ripup + CONTINUED_RIPUP_WAIT)
                 && overused_now <= tail_max
                 && ripups_left(tail_ripups, best_since_ripup, ripup_overused)
                 && (tail_ripups == 0 || iteration >= last_tail_ripup + STALL_WINDOW);
@@ -795,8 +833,9 @@ impl<'a, D: Device + Clone> PathFinder<'a, D> {
             // dense region that only resolves through long detours still
             // converges; the history term grows linearly.
             let iter_present_factor =
-                base_present_factor * PRESENT_FACTOR_GROWTH.powi(iteration as i32);
-            let iter_history_factor = base_history_factor * (1.0 + iteration as f64 * 0.2);
+                base_present_factor * PRESENT_FACTOR_GROWTH.powi((iteration + ahead) as i32);
+            let iter_history_factor =
+                base_history_factor * (1.0 + (iteration + ahead) as f64 * 0.2);
 
             // Update history costs BEFORE rip-up so we capture the actual congestion
             congestion.update_history();
@@ -2528,6 +2567,13 @@ fn settle_batch(new: &[Vec<WireId>], old: &[HashSet<WireId>]) -> Vec<bool> {
         .collect()
 }
 
+/// Whether a routing of `nets` nets that starts from earlier routes for
+/// `started` of them continues those routes' negotiation (see
+/// [`CONTINUED_START`])
+fn continues(started: usize, nets: usize) -> bool {
+    started > 0 && (nets - started) * CONTINUED_NETS_PER_NEW <= nets
+}
+
 /// Whether a stall may rip up the routes around the wires still shared,
 /// after `done` rip-ups, the last with `last` shared wires and the fewest
 /// since then `overused`: the first [`TAIL_RIPUPS`] always, then up to
@@ -2643,6 +2689,19 @@ mod tests {
         assert!(!ripups_left(7, 5, 5));
         assert!(!ripups_left(6, 40, 33));
         assert!(!ripups_left(TAIL_RIPUPS + TAIL_MORE_RIPUPS, 1, 2));
+    }
+
+    #[test]
+    fn a_routing_continues_when_nearly_all_its_nets_have_routes() {
+        // Nothing to start from: a routing of its own
+        assert!(!continues(0, 1000));
+        assert!(!continues(0, 0));
+        // One net in fifty new, and no more
+        assert!(continues(1000, 1000));
+        assert!(continues(980, 1000));
+        assert!(!continues(979, 1000));
+        assert!(!continues(1, 2));
+        assert!(continues(1, 1));
     }
 
     #[test]

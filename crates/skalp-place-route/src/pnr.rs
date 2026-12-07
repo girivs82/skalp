@@ -842,14 +842,29 @@ impl NexusRerun {
 #[cfg(feature = "nexus-bitstream")]
 type PlacedEnds = Vec<(String, usize, Option<crate::placer::PlacementLoc>)>;
 
-/// A clock net's route (`None`: left to general routing) and the inputs
-/// other than clock pins it reaches, by path
+/// A clock net's ends: its driver and the loads on clock pins (`clocked`),
+/// and its other loads
 #[cfg(feature = "nexus-bitstream")]
-type KeptClockNet = (Option<crate::router::Route>, Vec<(String, usize)>);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClockEnds {
+    clocked: PlacedEnds,
+    others: PlacedEnds,
+}
+
+/// A clock net's route (`None`: left to general routing), the inputs other
+/// than clock pins it reaches, by path, and all its loads other than clock
+/// pins
+#[cfg(feature = "nexus-bitstream")]
+type KeptClockNet = (
+    Option<crate::router::Route>,
+    Vec<(String, usize)>,
+    PlacedEnds,
+);
 
 /// Each clock net's routing by its placed ends, with the inputs it reaches
-/// by path: a later run routes again only the clock nets whose ends moved
-/// ([`crate::clock_routing::route_clock_nets_keeping`])
+/// by path: a later run routes again only the clock nets whose driver or
+/// clock pins moved ([`crate::clock_routing::route_clock_nets_keeping`]).
+/// A net whose other loads changed keeps its route to the clock pins
 #[cfg(feature = "nexus-bitstream")]
 #[derive(Clone)]
 struct KeptClocks {
@@ -864,7 +879,7 @@ impl KeptClocks {
     fn clock_nets(
         netlist: &GateNetlist,
         placement: &crate::placer::PlacementResult,
-    ) -> crate::collections::HashMap<GateNetId, PlacedEnds> {
+    ) -> crate::collections::HashMap<GateNetId, ClockEnds> {
         let end = |cell: skalp_lir::gate_netlist::CellId, pin: usize| {
             let path = netlist.get_cell(cell).map_or("", |c| c.path.as_str());
             (path.to_string(), pin, placement.get(cell).copied())
@@ -878,22 +893,36 @@ impl KeptClocks {
                     .any(|&(_, pin)| crate::device::is_clock_pin(pin))
             })
             .map(|net| {
-                let mut loads: PlacedEnds = net.fanout.iter().map(|&(c, p)| end(c, p)).collect();
-                loads.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-                let mut ends: PlacedEnds = net
+                let loads = |clocked: bool| {
+                    let mut loads: PlacedEnds = net
+                        .fanout
+                        .iter()
+                        .filter(|&&(_, p)| crate::device::is_clock_pin(p) == clocked)
+                        .map(|&(c, p)| end(c, p))
+                        .collect();
+                    loads.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+                    loads
+                };
+                let mut clocked: PlacedEnds = net
                     .driver
                     .map(|d| end(d, net.driver_pin.unwrap_or(0)))
                     .into_iter()
                     .collect();
-                ends.extend(loads);
-                (net.id, ends)
+                clocked.extend(loads(true));
+                (
+                    net.id,
+                    ClockEnds {
+                        clocked,
+                        others: loads(false),
+                    },
+                )
             })
             .collect()
     }
 
     fn keep(
         netlist: &GateNetlist,
-        mut nets: crate::collections::HashMap<GateNetId, PlacedEnds>,
+        mut nets: crate::collections::HashMap<GateNetId, ClockEnds>,
         routing: &crate::clock_routing::ClockRouting,
     ) -> Self {
         // The clock net each input on a clock tree reads
@@ -921,12 +950,12 @@ impl KeptClocks {
         for route in &routing.routes {
             if let Some(ends) = nets.remove(&route.net_id) {
                 let inputs = inputs.remove(&route.net_id).unwrap_or_default();
-                kept.insert(ends, (Some(route.clone()), inputs));
+                kept.insert(ends.clocked, (Some(route.clone()), inputs, ends.others));
             }
         }
         for id in &routing.general {
             if let Some(ends) = nets.remove(id) {
-                kept.insert(ends, (None, Vec::new()));
+                kept.insert(ends.clocked, (None, Vec::new(), ends.others));
             }
         }
         Self {
@@ -940,21 +969,33 @@ impl KeptClocks {
     fn get(
         &self,
         id: GateNetId,
-        ends: &PlacedEnds,
+        ends: &ClockEnds,
         cells: &crate::collections::HashMap<&str, Option<skalp_lir::gate_netlist::CellId>>,
     ) -> Option<crate::clock_routing::KeptClockNet> {
-        let (route, inputs) = self.nets.get(ends)?;
+        let (route, inputs, others) = self.nets.get(&ends.clocked)?;
         let mut route = route.clone();
         if let Some(route) = &mut route {
             route.net_id = id;
         }
+        let inputs_changed = *others != ends.others;
+        // An input the route reaches still counts when it is where it was
+        // (and the only one of its name)
+        let still = |path: &str, pin: usize| {
+            let mut was = others.iter().filter(|o| o.0 == path && o.1 == pin);
+            match (was.next(), was.next()) {
+                (Some(end), None) => ends.others.contains(end),
+                _ => false,
+            }
+        };
         let dedicated_inputs = inputs
             .iter()
+            .filter(|(path, pin)| !inputs_changed || still(path, *pin))
             .map(|(path, pin)| Some(((*cells.get(path.as_str())?)?, *pin)))
             .collect::<Option<_>>()?;
         Some(crate::clock_routing::KeptClockNet {
             route,
             dedicated_inputs,
+            inputs_changed,
         })
     }
 }
