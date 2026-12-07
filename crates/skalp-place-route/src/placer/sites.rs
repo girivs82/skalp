@@ -368,6 +368,31 @@ impl SiteMap {
         Some(found)
     }
 
+    /// As [`take_nearest_spread`](Self::take_nearest_spread), but in the
+    /// nearest tile under `fill_limit` that `allowed(x, y)` holds for,
+    /// however far; `None` (and nothing taken) when there is none
+    #[allow(clippy::too_many_arguments)]
+    pub fn take_nearest_where(
+        &mut self,
+        x: f64,
+        y: f64,
+        required: BelType,
+        set: Option<ControlSet>,
+        compatible: impl Fn(BelType, BelType) -> bool,
+        fill_limit: f64,
+        allowed: impl Fn(u32, u32) -> bool,
+    ) -> Option<(u32, u32, usize)> {
+        let limit = self.fill_limit;
+        self.fill_limit = fill_limit.min(limit);
+        let found = self.find_nearest_where(x, y, required, set.as_ref(), &compatible, |tx, ty| {
+            allowed(tx as u32, ty as u32)
+        });
+        self.fill_limit = limit;
+        let found = found?;
+        self.take(found.0, found.1, found.2, set);
+        Some(found)
+    }
+
     /// The free BEL nearest to (x, y) that can hold `required`, inside
     /// `region` (x_min, y_min, x_max, y_max, corners included) when given,
     /// without taking it.
@@ -380,14 +405,28 @@ impl SiteMap {
         compatible: &impl Fn(BelType, BelType) -> bool,
         region: Option<(u32, u32, u32, u32)>,
     ) -> Option<(u32, u32, usize)> {
-        if self.width == 0 || self.height == 0 {
-            return None;
-        }
-        let inside = |tx: i64, ty: i64| {
+        self.find_nearest_where(x, y, required, set, compatible, |tx, ty| {
             region.is_none_or(|(x0, y0, x1, y1)| {
                 tx >= x0 as i64 && tx <= x1 as i64 && ty >= y0 as i64 && ty <= y1 as i64
             })
-        };
+        })
+    }
+
+    /// The free BEL nearest to (x, y) that can hold `required`, among the
+    /// tiles `inside` holds for (asked only of tiles on the device),
+    /// without taking it.
+    fn find_nearest_where(
+        &self,
+        x: f64,
+        y: f64,
+        required: BelType,
+        set: Option<&ControlSet>,
+        compatible: &impl Fn(BelType, BelType) -> bool,
+        inside: impl Fn(i64, i64) -> bool,
+    ) -> Option<(u32, u32, usize)> {
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
         let cx = (x.max(0.0) as u32).min(self.width - 1) as i64;
         let cy = (y.max(0.0) as u32).min(self.height - 1) as i64;
         let max_radius = self.width.max(self.height) as i64;
@@ -482,6 +521,59 @@ mod tests {
             taken += 1;
         }
         assert_eq!(taken, total_luts, "every LUT is handed out exactly once");
+    }
+
+    #[test]
+    fn the_nearest_allowed_tile_is_taken_however_far() {
+        let device = Ice40Device::new(Ice40Variant::Hx1k);
+        let mut sites = SiteMap::new(&device);
+        let (w, h) = device.grid_size();
+        let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+        // Only the columns well to the right of the middle are allowed
+        let from = w / 2 + 3;
+        let near = sites
+            .take_nearest_where(
+                cx,
+                cy,
+                BelType::Lut4,
+                None,
+                bel_types_compatible,
+                1.0,
+                |x, _| x >= from,
+            )
+            .expect("a free LUT in an allowed column");
+        let has_lut = |x: u32, y: u32| {
+            device
+                .tile_at(x, y)
+                .is_some_and(|t| t.bels().iter().any(|b| b.bel_type == BelType::Lut4))
+        };
+        let nearest = (from..w)
+            .find(|&x| has_lut(x, near.1))
+            .expect("a logic column");
+        assert_eq!(near.0, nearest, "the nearest allowed column with LUTs");
+        assert!(sites.is_taken(near.0, near.1, near.2));
+
+        // Nothing allowed: nothing found, nothing taken
+        let mut none = SiteMap::new(&device);
+        assert!(none
+            .take_nearest_where(
+                cx,
+                cy,
+                BelType::Lut4,
+                None,
+                bel_types_compatible,
+                1.0,
+                |_, _| false
+            )
+            .is_none());
+        let unrestricted = none
+            .take_nearest(cx, cy, BelType::Lut4, None, bel_types_compatible)
+            .expect("a free LUT");
+        let mut fresh = SiteMap::new(&device);
+        assert_eq!(
+            fresh.take_nearest(cx, cy, BelType::Lut4, None, bel_types_compatible),
+            Some(unrestricted)
+        );
     }
 
     #[test]

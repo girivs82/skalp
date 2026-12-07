@@ -1452,9 +1452,10 @@ pub fn place_and_route_nexus_real_from(
     // Retiming after placement makes registers the earlier run's paths do
     // not name: such a design is placed from scratch
     let start_from = previous.as_ref().map(|p| &p.cells).or(loaded.as_ref());
-    let around = start_from
-        .filter(|_| retime_delays.is_none())
-        .and_then(|cells| placer.place_around_with_chains(&logic, cells, &packing.carry_chains));
+    let around = match start_from.filter(|_| retime_delays.is_none()) {
+        Some(cells) => placer.place_around_with_room(&logic, cells, &packing.carry_chains)?,
+        None => None,
+    };
     // The cells placed anew around the earlier placement (all of them when
     // placed from scratch)
     let mut added_cells = usize::MAX;

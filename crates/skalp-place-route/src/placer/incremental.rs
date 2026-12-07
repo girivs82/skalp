@@ -8,6 +8,7 @@
 //! by its path) keeps its BEL, and each new cell goes to the free BEL
 //! nearest the cells it connects to.
 
+use super::congestion::CongestionMap;
 use super::control_sets::control_sets;
 use super::sites::{bel_types_compatible, SiteMap};
 use super::{cell_bel_type, is_constant_cell, PlacementLoc, PlacementResult, Placer};
@@ -25,6 +26,8 @@ pub struct PlacedAround {
     pub kept: usize,
     /// Cells placed beside the cells they connect to
     pub added: usize,
+    /// Those cells
+    pub added_cells: Vec<CellId>,
 }
 
 /// A new cell goes to the nearest tile within [`NEW_CELL_RADIUS`] tiles of
@@ -35,6 +38,22 @@ pub struct PlacedAround {
 /// there
 const NEW_CELL_FILL: f64 = 0.75;
 const NEW_CELL_RADIUS: u32 = 6;
+
+/// Added cells are moved again when they raise the placement's routing
+/// overflow by more than this share of what the kept cells alone have. A
+/// matched delay's few buffers beside their chain add next to nothing and
+/// stay where they are; a 2,000-cell block grown out of its few
+/// connections into the free BELs of the busiest part of a 72K-cell
+/// design took the overflow from 1,100 to 4,300, and routing stalled at
+/// 260 shared wires there.
+const ADDED_OVERFLOW_GROWTH: f64 = 0.1;
+
+/// Whether cells that took the routing overflow from `kept` to `with_added`
+/// are to be moved to where routing has room
+/// ([`ADDED_OVERFLOW_GROWTH`])
+fn crowds(kept: f64, with_added: f64) -> bool {
+    with_added > kept * (1.0 + ADDED_OVERFLOW_GROWTH)
+}
 
 impl<D: Device + Clone> Placer<D> {
     /// Place `netlist` keeping the BEL each of its cells had in `previous`
@@ -52,6 +71,23 @@ impl<D: Device + Clone> Placer<D> {
         self.place_around_with_chains(netlist, previous, &[])
     }
 
+    /// [`place_around_with_chains`](Self::place_around_with_chains), and
+    /// when the cells it adds crowd the routing where their neighbours are
+    /// ([`ADDED_OVERFLOW_GROWTH`]), [`spread_added`](Self::spread_added)
+    pub fn place_around_with_room(
+        &self,
+        netlist: &GateNetlist,
+        previous: &HashMap<String, PlacementLoc>,
+        chains: &[CarryChain],
+    ) -> crate::error::Result<Option<PlacedAround>> {
+        match self.place_around_avoiding(netlist, previous, chains, None) {
+            Some(around) => self
+                .spread_added(netlist, previous, around, chains)
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// [`place_around`](Self::place_around), where `chains` are the
     /// netlist's carry chains: a chain all of whose cells are new is placed
     /// whole, on the nearest free run of carry positions to the placed cells
@@ -63,6 +99,24 @@ impl<D: Device + Clone> Placer<D> {
         previous: &HashMap<String, PlacementLoc>,
         chains: &[CarryChain],
     ) -> Option<PlacedAround> {
+        self.place_around_avoiding(netlist, previous, chains, None)
+    }
+
+    /// [`place_around_with_chains`](Self::place_around_with_chains), with
+    /// each new LUT or flip-flop in the nearest tile where `busy` (the
+    /// routing demand of the kept cells) has room, however far that is
+    /// from the cells it connects to
+    fn place_around_avoiding(
+        &self,
+        netlist: &GateNetlist,
+        previous: &HashMap<String, PlacementLoc>,
+        chains: &[CarryChain],
+        busy: Option<&CongestionMap>,
+    ) -> Option<PlacedAround> {
+        // Cells placed again for routing room are many and are annealed
+        // only locally afterwards, so each starts where its wires are
+        // shortest
+        let among_all = busy.is_some();
         let sets = control_sets(netlist);
         let fill_limit = self.fill_limit(netlist);
         let mut sites = SiteMap::new(&self.device).with_fill_limit(fill_limit);
@@ -183,7 +237,7 @@ impl<D: Device + Clone> Placer<D> {
                     let centres: Vec<(f64, f64)> = chain
                         .cells
                         .iter()
-                        .filter_map(|&c| self.neighbours_centre(netlist, &placement, c))
+                        .filter_map(|&c| self.neighbours_centre(netlist, &placement, c, among_all))
                         .collect();
                     let centres = match (centres.is_empty(), fallback) {
                         (false, _) => centres,
@@ -229,21 +283,37 @@ impl<D: Device + Clone> Placer<D> {
                     );
                     return None;
                 }
-                let Some((x, y)) = self.neighbours_centre(netlist, &placement, id).or(fallback)
+                let Some((x, y)) = self
+                    .neighbours_centre(netlist, &placement, id, among_all)
+                    .or(fallback)
                 else {
                     still.push(id);
                     continue;
                 };
                 let set = sets.get(&id).copied();
-                let (tx, ty, bel) = sites.take_nearest_spread(
-                    x,
-                    y,
-                    required,
-                    set,
-                    bel_types_compatible,
-                    NEW_CELL_FILL,
-                    NEW_CELL_RADIUS,
-                )?;
+                let with_room = busy.and_then(|busy| {
+                    sites.take_nearest_where(
+                        x,
+                        y,
+                        required,
+                        set,
+                        bel_types_compatible,
+                        NEW_CELL_FILL,
+                        |tx, ty| busy.pressure(tx as f64, ty as f64) < 1.0,
+                    )
+                });
+                let (tx, ty, bel) = match with_room {
+                    Some(found) => found,
+                    None => sites.take_nearest_spread(
+                        x,
+                        y,
+                        required,
+                        set,
+                        bel_types_compatible,
+                        NEW_CELL_FILL,
+                        NEW_CELL_RADIUS,
+                    )?,
+                };
                 let bel_type = self
                     .device
                     .tile_at(tx, ty)
@@ -289,6 +359,13 @@ impl<D: Device + Clone> Placer<D> {
             pending = still;
         }
         let added = placement.placements.len() - kept;
+        let mut added_cells: Vec<CellId> = placement
+            .placements
+            .keys()
+            .copied()
+            .filter(|c| new_set.contains(c))
+            .collect();
+        added_cells.sort_unstable_by_key(|c| c.0);
         Self::check_control_sets(&self.device, &placement, netlist).ok()?;
         placement.wirelength = self.calculate_wirelength(&placement, netlist);
         placement.utilization = self.calculate_utilization(&placement);
@@ -297,7 +374,112 @@ impl<D: Device + Clone> Placer<D> {
             placement,
             kept,
             added,
+            added_cells,
         })
+    }
+
+    /// Move the cells [`place_around`](Self::place_around) added to where
+    /// the routing has room for them, when beside their neighbours it has
+    /// not: when they raise the placement's routing overflow
+    /// ([`CongestionMap::total`]) by more than [`ADDED_OVERFLOW_GROWTH`].
+    /// They are placed again, each in the nearest tile where the kept
+    /// cells leave the routing room, and then annealed as a full placement
+    /// is, by wirelength, timing and routing demand, with every kept cell
+    /// where it was. A few cells added where there is room are left as
+    /// placed.
+    pub fn spread_added(
+        &self,
+        netlist: &GateNetlist,
+        previous: &HashMap<String, PlacementLoc>,
+        mut around: PlacedAround,
+        chains: &[CarryChain],
+    ) -> crate::error::Result<PlacedAround> {
+        if around.added_cells.is_empty() {
+            return Ok(around);
+        }
+        let Some(overflow) = self.added_overflow(netlist, &around) else {
+            return Ok(around);
+        };
+        let (kept, with_added) = overflow;
+        if !crowds(kept, with_added) {
+            return Ok(around);
+        }
+        if let Some(again) = self
+            .kept_demand(netlist, &around)
+            .and_then(|busy| self.place_around_avoiding(netlist, previous, chains, Some(&busy)))
+        {
+            around = again;
+        }
+        let added: HashSet<CellId> = around.added_cells.iter().copied().collect();
+        // Carry chains move whole or not at all, and a cell held to a
+        // region stays in it: neither is moved here
+        let mut fixed: HashSet<CellId> = around
+            .placement
+            .placements
+            .keys()
+            .copied()
+            .filter(|c| !added.contains(c))
+            .collect();
+        fixed.extend(self.cell_regions(netlist)?.into_keys());
+        let timing_weight = if matches!(
+            self.config.algorithm,
+            super::PlacementAlgorithm::AnalyticalTimingDriven
+        ) {
+            self.config.timing_weight
+        } else {
+            0.0
+        };
+        let annealer = super::annealing::SimulatedAnnealing::new_timing_driven(
+            &self.device,
+            self.config.initial_temperature * 0.5,
+            self.config.cooling_rate,
+            self.config.max_iterations / 2,
+            timing_weight,
+        )
+        .with_refinement(true)
+        .with_quick_cooling(self.config.quick_annealing)
+        .with_seed(self.config.seed)
+        .with_fill_limit(self.fill_limit(netlist))
+        .with_delay_model(self.delay_model())
+        .with_carry_chains(chains.to_vec())
+        .with_fixed_cells(fixed);
+        let start = std::time::Instant::now();
+        around.placement = annealer.optimize(around.placement, netlist)?;
+        Self::check_control_sets(&self.device, &around.placement, netlist)?;
+        let after = self
+            .added_overflow(netlist, &around)
+            .map_or(f64::NAN, |(_, with_added)| with_added);
+        log::info!(
+            "placer: the {} added cells raised the routing overflow from {kept:.0} to \
+             {with_added:.0} beside their neighbours; moved to where routing has room in \
+             {:.1} s, it is {after:.0}",
+            around.added,
+            start.elapsed().as_secs_f64()
+        );
+        around.placement.wirelength = self.calculate_wirelength(&around.placement, netlist);
+        around.placement.utilization = self.calculate_utilization(&around.placement);
+        around.placement.cost = self.calculate_cost(&around.placement, netlist);
+        Ok(around)
+    }
+
+    /// The routing overflow of the kept cells alone, and with the added
+    /// cells (`None` on a device with no routing capacities)
+    fn added_overflow(&self, netlist: &GateNetlist, around: &PlacedAround) -> Option<(f64, f64)> {
+        let mut map = CongestionMap::new(&self.device)?;
+        map.build(netlist, &around.placement);
+        let with_added = map.total();
+        Some((self.kept_demand(netlist, around)?.total(), with_added))
+    }
+
+    /// The routing demand of the kept cells alone
+    fn kept_demand(&self, netlist: &GateNetlist, around: &PlacedAround) -> Option<CongestionMap> {
+        let mut kept = around.placement.clone();
+        for cell in &around.added_cells {
+            kept.placements.remove(cell);
+        }
+        let mut map = CongestionMap::new(&self.device)?;
+        map.build(netlist, &kept);
+        Some(map)
     }
 
     /// The free run of `n` carry positions (in chain order, tile by tile
@@ -373,12 +555,14 @@ impl<D: Device + Clone> Placer<D> {
     }
 
     /// The mean tile of the placed cells cell `id` connects to (its
-    /// inputs' drivers first; its outputs' loads when no driver is placed)
+    /// inputs' drivers first; its outputs' loads when no driver is placed),
+    /// or with `among_all` the middle tile of its drivers and loads together
     fn neighbours_centre(
         &self,
         netlist: &GateNetlist,
         placement: &PlacementResult,
         id: CellId,
+        among_all: bool,
     ) -> Option<(f64, f64)> {
         let cell = &netlist.cells[id.0 as usize];
         let mean = |locs: Vec<(u32, u32)>| {
@@ -413,16 +597,40 @@ impl<D: Device + Clone> Placer<D> {
             .filter_map(|&net| netlist.nets.get(netlist.resolve_alias(net).0 as usize))
             .filter_map(|net| net.driver.and_then(placed_cell))
             .collect();
-        mean(drivers).or_else(|| {
-            let loads: Vec<(u32, u32)> = cell
-                .outputs
+        let loads = || -> Vec<(u32, u32)> {
+            cell.outputs
                 .iter()
                 .filter_map(|&net| netlist.nets.get(net.0 as usize))
                 .flat_map(|net| net.fanout.iter().filter_map(|&(c, _)| placed_cell(c)))
-                .collect();
-            mean(loads)
-        })
+                .collect()
+        };
+        if among_all {
+            // The tile that leaves the least wire to every placed cell it
+            // connects to: the middle one along each axis. One far driver
+            // does not pull a cell away from its many loads
+            let mut all = drivers;
+            all.extend(loads());
+            return middle(all);
+        }
+        mean(drivers).or_else(|| mean(loads()))
     }
+}
+
+/// The middle tile of `tiles` along each axis (the mean of the two middle
+/// ones of an even number), which leaves the least wire to all of them
+fn middle(tiles: Vec<(u32, u32)>) -> Option<(f64, f64)> {
+    if tiles.is_empty() {
+        return None;
+    }
+    let along = |mut v: Vec<u32>| {
+        v.sort_unstable();
+        let n = v.len();
+        (v[(n - 1) / 2] as f64 + v[n / 2] as f64) / 2.0
+    };
+    Some((
+        along(tiles.iter().map(|t| t.0).collect()),
+        along(tiles.iter().map(|t| t.1).collect()),
+    ))
 }
 
 #[cfg(test)]
@@ -432,6 +640,16 @@ mod tests {
     use crate::device::ice40::{Ice40Device, Ice40Variant};
     use crate::placer::PlacerConfig;
     use skalp_lir::gate_netlist::{Cell, GateNet, GateNetId};
+
+    #[test]
+    fn the_middle_of_many_loads_is_not_pulled_by_one_far_driver() {
+        assert_eq!(middle(vec![]), None);
+        assert_eq!(middle(vec![(4, 9)]), Some((4.0, 9.0)));
+        assert_eq!(middle(vec![(2, 2), (4, 8)]), Some((3.0, 5.0)));
+        let mut tiles = vec![(100, 50)];
+        tiles.extend((0..5).map(|i| (10 + i, 20)));
+        assert_eq!(middle(tiles), Some((12.5, 20.0)));
+    }
 
     /// A chain of `n` LUTs from net `a`, named `top.c<i>`
     fn chain(n: usize) -> GateNetlist {
@@ -500,6 +718,69 @@ mod tests {
             again.values().filter(|l| **l == extra).count() == 1,
             "new cell shares a BEL"
         );
+    }
+
+    /// Added cells are moved again only when they add to the routing
+    /// overflow by more than a little
+    #[test]
+    fn only_cells_that_add_overflow_are_moved_again() {
+        assert!(crowds(1100.0, 4300.0));
+        assert!(crowds(0.0, 5.0));
+        assert!(!crowds(1100.0, 1150.0));
+        assert!(!crowds(0.0, 0.0));
+        assert!(!crowds(1100.0, 1000.0));
+    }
+
+    /// A cell added where the routing has room stays where it was placed
+    #[test]
+    fn an_added_cell_with_room_stays_beside_its_driver() {
+        let device = Ice40Device::new(Ice40Variant::Hx1k);
+        let mut netlist = chain(40);
+        let mut placer = Placer::new(PlacerConfig::default(), device.clone());
+        let first = placer.place(&netlist).expect("place");
+        let previous = by_path(&netlist, &first);
+        let last = netlist.cells.last().unwrap().outputs[0];
+        add_lut(&mut netlist, "top.extra", last);
+        let around = placer
+            .place_around(&netlist, &previous)
+            .expect("place around");
+        assert_eq!(around.added_cells.len(), 1);
+        let placed = by_path(&netlist, &around.placement);
+        let spread = placer
+            .spread_added(&netlist, &previous, around, &[])
+            .expect("spread the added cell");
+        assert_eq!(by_path(&netlist, &spread.placement), placed);
+    }
+
+    /// A cell placed again for routing room goes to the nearest tile whose
+    /// routing the kept cells leave room in, not beside its driver
+    #[test]
+    fn a_cell_added_where_routing_is_full_goes_where_it_has_room() {
+        let device = Ice40Device::new(Ice40Variant::Hx8k);
+        let mut netlist = chain(40);
+        let mut placer = Placer::new(PlacerConfig::default(), device.clone());
+        let first = placer.place(&netlist).expect("place");
+        let previous = by_path(&netlist, &first);
+        let last = netlist.cells.last().unwrap().outputs[0];
+        add_lut(&mut netlist, "top.extra", last);
+        // Hardly any routing anywhere: every bin a kept net crosses is
+        // full, and so are the blocks of bins around it
+        let mut busy = CongestionMap::uniform(&device, 1e-9);
+        busy.build(&netlist, &first);
+        let driver = previous["top.c39"];
+        assert!(busy.pressure(driver.tile_x as f64, driver.tile_y as f64) >= 1.0);
+
+        let around = placer
+            .place_around_avoiding(&netlist, &previous, &[], Some(&busy))
+            .expect("place around");
+        assert_eq!(around.kept, 40);
+        assert_eq!(around.added_cells.len(), 1);
+        let extra = by_path(&netlist, &around.placement)["top.extra"];
+        assert!(busy.pressure(extra.tile_x as f64, extra.tile_y as f64) < 1.0);
+        // The kept cells are where they were
+        for (path, loc) in &previous {
+            assert_eq!(by_path(&netlist, &around.placement)[path], *loc);
+        }
     }
 
     /// A new cell connected to no placed cell (only to other new ones, or
