@@ -883,6 +883,51 @@ pub fn build_routing_graph(
 /// Tiles whose edges [`build_routing_graph_with_clocks`] works out at a time
 const EDGE_BATCH_TILES: usize = 256;
 
+/// One tile's edges with each of their wires named once
+#[derive(Default)]
+struct TileEdges {
+    /// The wires, in the order the edges first name them (each edge's
+    /// source before its destination): the order they are numbered in
+    nodes: Vec<NodeKey>,
+    edges: Vec<IndexedEdge>,
+}
+
+/// A [`ResolvedEdge`] between two of its tile's [`TileEdges::nodes`]
+struct IndexedEdge {
+    src: u32,
+    dst: u32,
+    configurable: bool,
+    bits: Vec<GlobalBit>,
+}
+
+impl TileEdges {
+    fn of(resolved: Vec<ResolvedEdge>) -> Self {
+        let mut index: crate::collections::HashMap<NodeKey, u32> =
+            crate::collections::HashMap::default();
+        let mut edges = Vec::with_capacity(resolved.len());
+        for edge in resolved {
+            let mut number = |node: NodeKey| {
+                let next = index.len() as u32;
+                *index.entry(node).or_insert(next)
+            };
+            let src = number(edge.src);
+            let dst = number(edge.dst);
+            edges.push(IndexedEdge {
+                src,
+                dst,
+                configurable: edge.configurable,
+                bits: edge.bits,
+            });
+        }
+        let mut nodes: Vec<(u32, NodeKey)> = index.into_iter().map(|(n, i)| (i, n)).collect();
+        nodes.sort_unstable_by_key(|&(i, _)| i);
+        Self {
+            nodes: nodes.into_iter().map(|(_, n)| n).collect(),
+            edges,
+        }
+    }
+}
+
 /// [`build_routing_graph`] with the clock network connected across regions.
 pub fn build_routing_graph_with_clocks(
     db_root: &Path,
@@ -919,22 +964,34 @@ pub fn build_routing_graph_with_clocks(
     // added in tile order, so wires and PIPs get the numbers they would get
     // one tile after another. (One after another, with the tile type's data
     // copied for each tile, the graph of a 100k-LUT device took 28 s.)
+    //
+    // Adding is the part that cannot be shared out, so it is kept small:
+    // each tile names every wire of its edges once, and only those names
+    // are looked up among the graph's wires (a tenth of the lookups two
+    // per edge would be, on a device with 28 million PIPs); the PIPs at
+    // each wire are gathered by wire number and put in their maps at the
+    // end.
     use rayon::prelude::*;
+    let mut pips_into: Vec<Vec<PipId>> = Vec::new();
+    let mut pips_from: Vec<Vec<PipId>> = Vec::new();
     for batch in placed.chunks(EDGE_BATCH_TILES) {
-        let edges: Vec<Vec<ResolvedEdge>> = batch
+        let edges: Vec<TileEdges> = batch
             .par_iter()
             .map(|(tile, routing_type)| {
                 cache
                     .get(routing_type)
                     .and_then(Option::as_ref)
-                    .map(|db| tile_edges_with_clocks(tile, db, clocks))
+                    .map(|db| TileEdges::of(tile_edges_with_clocks(tile, db, clocks)))
                     .unwrap_or_default()
             })
             .collect();
         for ((tile, _), edges) in batch.iter().zip(edges) {
-            for edge in edges {
-                let src = g.intern(edge.src);
-                let dst = g.intern(edge.dst);
+            let wires: Vec<WireId> = edges.nodes.into_iter().map(|n| g.intern(n)).collect();
+            pips_into.resize_with(g.wires.len(), Vec::new);
+            pips_from.resize_with(g.wires.len(), Vec::new);
+            for edge in edges.edges {
+                let src = wires[edge.src as usize];
+                let dst = wires[edge.dst as usize];
                 let pid = PipId(g.pips.len() as u32);
                 g.pips.push(Pip {
                     id: pid,
@@ -946,11 +1003,19 @@ pub fn build_routing_graph_with_clocks(
                     tile_y: tile.y,
                 });
                 g.pip_bits.push(edge.bits);
-                g.wire_to_pips.entry(dst).or_default().push(pid);
-                g.wire_src_pips.entry(src).or_default().push(pid);
+                pips_into[dst.0 as usize].push(pid);
+                pips_from[src.0 as usize].push(pid);
             }
         }
     }
+    let by_wire = |pips: Vec<Vec<PipId>>| {
+        pips.into_iter()
+            .enumerate()
+            .filter(|(_, pips)| !pips.is_empty())
+            .map(|(wire, pips)| (WireId(wire as u32), pips))
+            .collect()
+    };
+    (g.wire_to_pips, g.wire_src_pips) = rayon::join(|| by_wire(pips_into), || by_wire(pips_from));
     Ok(g)
 }
 
@@ -1029,6 +1094,34 @@ impl TileBitsDb {
 #[cfg(test)]
 mod tests {
 
+    /// A tile's edges name each wire once, in the order the edges first use
+    /// them (source before destination): the order the graph numbers them in
+    #[test]
+    fn a_tiles_edges_name_each_wire_once_in_order_of_use() {
+        let node = |name: &str| NodeKey::Local {
+            x: 1,
+            y: 2,
+            name: name.to_string(),
+        };
+        let edge = |src: &str, dst: &str, configurable: bool| ResolvedEdge {
+            src: node(src),
+            dst: node(dst),
+            configurable,
+            bits: Vec::new(),
+        };
+        let edges = TileEdges::of(vec![
+            edge("b", "a", true),
+            edge("a", "c", false),
+            edge("b", "c", true),
+        ]);
+        assert_eq!(edges.nodes, vec![node("b"), node("a"), node("c")]);
+        let indexed: Vec<_> = edges
+            .edges
+            .iter()
+            .map(|e| (e.src, e.dst, e.configurable))
+            .collect();
+        assert_eq!(indexed, vec![(0, 1, true), (1, 2, false), (0, 2, true)]);
+    }
     #[test]
     fn tile_clock_lines_take_clock_network_branches_only() {
         assert!(is_usable_pip("JCLK0", "BRANCH:HPBX0000"));
