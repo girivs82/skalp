@@ -160,7 +160,10 @@ first, and the rings it measures are the ones the numbers came from.
    periods are simulated at, and the one the tap tables are worked out at.
 
    `--hold-net` names a net that starts the design (an initialisation done
-   flag): its loads see it ANDed with the selector's `done`. The copies carry
+   flag): its loads see it ANDed with the selector's `done`. If that net is
+   already on one of the design's slowest paths, `--hold-registered` puts
+   the AND before a register on the selector's clock, so the loads see it a
+   clock later and the hold adds no logic level. The copies carry
    `PLACE_NEAR`, so the placer puts each next to the cell it copies.
 
    With `select --in-place`, the chain rings are not copies: each is the
@@ -191,6 +194,12 @@ first, and the rings it measures are the ones the numbers came from.
    python3 tap_rom.py tables --sel sel --manifest pass1_net/rings.json --periods periods.json \
        --timing PASS1/timing_report.json --clk-ns <period> [--margin 0.15] --out tables2.json
    ```
+
+   The selector counts each ring divided by 2^prescale (`select --prescale`,
+   4 by default) on the clock, so a divided ring must be slower than half the
+   clock: `tables` stops on a ring shorter than 2.5 clocks over that divider
+   (a short path placed tightly can ring at 1-2 ns). Select again with a
+   larger `--prescale`, and `--dwell` one more for each step to keep the counts.
 
 4. **Second build**: the first build's netlist with the new truth tables,
    placed and routed as the first:

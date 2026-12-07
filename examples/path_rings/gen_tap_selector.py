@@ -11,6 +11,7 @@ to the design: `clk` to the design's clock net, `ring_osc` / `ring_en` to the re
 selector.json:
 
   {"dwell": 13,                                  log2 clocks per ring turn
+   "prescale": 4,                                optional: log2 of the ring's divider
    "rings": ["path" | "chain", ...],             each ring's kind, in ring (enable bit) order
    "low": 0.8, "step": 1.03,                     the ratio levels (below)
    "report": 75,                                 optional: clocks a bit of a report line
@@ -25,7 +26,7 @@ and keeps every cell and route of the first (`tap_rom.py`). The tables:
 - each tap net (or group of them), from `level[0..3]`: set at the levels where the tap is safe.
 
 The selector, after 2^por clocks at power-up, runs each ring for 2^dwell clocks (one at a time),
-counts its oscillation divided by 16 from 256 clocks into its turn, and computes the ring's
+counts its oscillation divided by 2^prescale from 256 clocks into its turn, and computes the ring's
 period on this part against the model, as ex / count (16.16). It runs the chain rings first and
 keeps the smallest of their ratios (how much faster the matched delays' own stages are, at best).
 It then runs the path rings; each path ring's ratio over that smallest chain ratio gives the
@@ -71,6 +72,11 @@ def main():
     cfg = json.loads(Path(a.config).read_text())
     rings = [r if isinstance(r, str) else r["kind"] for r in cfg["rings"]]
     d = int(cfg.get("dwell", 13))
+    # The divided ring is sampled on the clock, so it must stay slower than
+    # half the clock (tap_rom.py tables checks each ring's period)
+    ps = int(cfg.get("prescale", 4))
+    if not 1 <= ps <= 8:
+        raise SystemExit("prescale: 1 to 8 (log2 of the ring's divider)")
     report = int(cfg.get("report", 0))
     pb = int(cfg.get("por", 12))
     if not 4 <= pb <= 24:
@@ -134,9 +140,12 @@ def main():
     w("    num = if gl == 1 { sp } else { q }")
     w("    signal lv: bit[4] = 4'hF")
     w("    signal dn: bit = 0")
-    w("    // the enabled ring, divided by 16 where it runs")
-    w("    signal pre: bit[4] = 0")
-    w("    on(ring_osc.rise) {\n        pre = pre + 4'h1\n    }")
+    w("    // the expected count, a clock after the table: the table sits by the design, away from here,")
+    w("    // and sel holds for a whole turn")
+    w("    signal exr: bit[16] = 0\n    signal exz: bit = 1")
+    w(f"    // the enabled ring, divided by {1 << ps} where it runs")
+    w(f"    signal pre: bit[{ps}] = 0")
+    w(f"    on(ring_osc.rise) {{\n        pre = pre + {ps}'h1\n    }}")
     w("    #[cdc]\n    signal os1: bit = 0\n    signal os2: bit = 0\n    signal os3: bit = 0")
     w("    // the divider: 48-bit dividend, 32-bit divisor, one quotient bit a clock")
     w("    signal dvn: bit[48] = 0\n    signal dvr: bit[33] = 0\n    signal dvq: bit[48] = 0")
@@ -158,7 +167,11 @@ def main():
         w(f"        {k} => 32'h{b:08x},")
     w("        _ => 32'hFFFFFFFF\n    }")
     w("    ring_en = en\n    sel = sl\n    level = lv\n    done = dn")
-    w(f"    ring_on = st == 1 && en != 0 && dw >= {d}'h{RING_ON:x}")
+    # ring_on from a register: an in-place ring keeps every pulse it is
+    # given, so a glitch of a compare here (dw counting past a power of two)
+    # would set a second pulse running round the delay for the rest of the turn
+    w("    signal ron: bit = 0")
+    w("    ring_on = ron")
     w("    levels = {" + ", ".join(f"l{k}" if rings[k] == "path" else "lv" for k in range(n - 1, -1, -1)) + "}")
     msg = []
     if report:
@@ -216,7 +229,9 @@ def main():
         w("        rch = if risl == 1 { rlit } else { hexc(rnib) }")
         w("    }")
     w("    on(clk.rise) {")
-    w("        os1 = pre[3]\n        os2 = os1\n        os3 = os2")
+    w(f"        ron = st == 1 && en != 0 && dw >= {d}'h{RING_ON:x}")
+    w(f"        os1 = pre[{ps - 1}]\n        os2 = os1\n        os3 = os2")
+    w("        exr = ex\n        exz = ex == 0")
     w("        if dvi != 0 {")
     w("            if dvge == 1 {\n                dvr = dvt - {1'b0, dvd}\n                dvq = {dvq[46:0], 1'b1}")
     w("            } else {\n                dvr = dvt\n                dvq = {dvq[46:0], 1'b0}\n            }")
@@ -236,11 +251,11 @@ def main():
     w(f"                if dw >= {d}'h{SETTLE:x} && os2 == 1 && os3 == 0 {{\n                    cnt = cnt + 16'h1\n                }}")
     w(f"                if dw == {d}'h{(1 << d) - 1:x} {{")
     w(f"                    en = {n}'h0")
-    w("                    if ex == 0 {")
+    w("                    if exz == 1 {")
     w("                        st = 2")
     w("                    } else {")
     w("                        if cnt == 0 {\n                            bad = 1\n                        }")
-    w("                        dvn = {16'h0000, ex, 16'h0000}\n                        dvd = {16'h0000, cnt}")
+    w("                        dvn = {16'h0000, exr, 16'h0000}\n                        dvd = {16'h0000, cnt}")
     w("                        dvr = 0\n                        dvq = 0\n                        dvi = 6'h30\n                        st = 2")
     w("                    }")
     w("                }")
@@ -252,7 +267,7 @@ def main():
         for k in range(n):
             w(f"            if sl == {k} {{\n                c{k} = cnt\n            }}")
     w("            q = 0")
-    w("            if ex != 0 && cnt != 0 {")
+    w("            if exz == 0 && cnt != 0 {")
     w("                if chain == 1 {\n                    if dvq[31:0] < sc {\n                        sc = dvq[31:0]\n                    }")
     w("                } else {\n                    q = dvq[31:0]\n                    if dvq[31:0] > sp {\n                        sp = dvq[31:0]\n                    }\n                }")
     w("            }")

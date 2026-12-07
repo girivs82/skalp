@@ -528,6 +528,12 @@ enum Commands {
         /// output `done` rises (the taps are set)
         #[arg(long, value_name = "NET")]
         hold_net: Option<String>,
+        /// With `--hold-net`: hold it through a register on the controller's
+        /// clock rather than a bare AND, so the hold adds no logic level to
+        /// the net's paths (the loads see it a clock later; the net must be
+        /// of the controller's clock domain)
+        #[arg(long, requires = "hold_net")]
+        hold_registered: bool,
         /// With `--replicas`: a product net whose loads read it ANDed with a
         /// controller output (repeatable), such as a controller's own serial
         /// line sharing the product's idle-high one
@@ -1231,6 +1237,7 @@ fn main() -> Result<()> {
             clock_net,
             tables,
             hold_net,
+            hold_registered,
             gate_net,
         } => {
             let hookup = if replicas {
@@ -1241,6 +1248,11 @@ fn main() -> Result<()> {
                         .with_context(|| format!("reading {}", path.display()))?,
                     None => Vec::new(),
                 };
+                let registered: Vec<String> = hold_net
+                    .iter()
+                    .filter(|_| hold_registered)
+                    .cloned()
+                    .collect();
                 let mut gates: Vec<(String, String)> = hold_net
                     .into_iter()
                     .map(|n| ("done".to_string(), n))
@@ -1255,6 +1267,7 @@ fn main() -> Result<()> {
                     clock: ("clk".into(), clock),
                     tables,
                     gates,
+                    registered,
                 })
             } else {
                 None
