@@ -195,6 +195,12 @@ first, and the rings it measures are the ones the numbers came from.
        --timing PASS1/timing_report.json --clk-ns <period> [--margin 0.15] --out tables2.json
    ```
 
+   The selector counts each ring divided by 2^prescale (`select --prescale`,
+   4 by default) on the clock, so a divided ring must be slower than half the
+   clock: `tables` stops on a ring shorter than 2.5 clocks over that divider
+   (a short path placed tightly can ring at 1-2 ns). Select again with a
+   larger `--prescale`, and `--dwell` one more for each step to keep the counts.
+
 4. **Second build**: the first build's netlist with the new truth tables,
    placed and routed as the first:
 

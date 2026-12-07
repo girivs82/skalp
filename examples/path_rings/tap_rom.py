@@ -4,7 +4,7 @@ matched-delay taps (`skalp pnr --delay-taps N`), around two builds. See README.m
 taps at power-up").
 
   python3 tap_rom.py select --paths paths.json --netlist BUILD/design_routed.json --out sel \
-      [--avoid MULT18X18] [--chains 4] [--chain-stages 24] [--in-place] [--dwell 13] [--low 0.8] [--step 1.03] [--report CLOCKS]
+      [--avoid MULT18X18] [--chains 4] [--chain-stages 24] [--in-place] [--dwell 13] [--prescale 4] [--low 0.8] [--step 1.03] [--report CLOCKS]
 
 picks the rings: each async block's slowest path from `skalp async-paths --json paths.json`
 (leaving out paths through cells of the --avoid types, which replica rings cannot copy), and
@@ -57,7 +57,10 @@ from collections import defaultdict
 from pathlib import Path
 
 SETTLE = 256  # as gen_tap_selector.py
-PRESCALE = 16
+# A ring's divided output is sampled on the clock: its period must be this
+# many clock periods at least (more than 2, with room for the ring running
+# faster than the model)
+MIN_DIVIDED_CLOCKS = 2.5
 TAP = re.compile(r"^(.*)_tap(\d+)$")
 
 
@@ -174,7 +177,7 @@ def select(a):
     (out / "paths.json").write_text(json.dumps(chosen, indent=1))
     (out / "groups.json").write_text(json.dumps(groups, indent=1))
     (out / "selector.json").write_text(json.dumps({
-        "dwell": a.dwell, "low": a.low, "step": a.step, "report": a.report,
+        "dwell": a.dwell, "prescale": a.prescale, "low": a.low, "step": a.step, "report": a.report,
         "rings": ["chain" if p["times"].startswith("chain") else "path" for p in chosen]}, indent=1))
     print(f"{len(chosen) - len(used)} path rings ({', '.join(sorted(best))}), "
           f"{len(used)} chain samples ({', '.join(sorted(used))}); "
@@ -236,13 +239,18 @@ def tables(a):
         if kind == "path":
             ring_of.setdefault(p["block"], i)
     window = (1 << cfg["dwell"]) - SETTLE
+    prescale = 1 << cfg.get("prescale", 4)
     expected = [0] * 16
     th = [None] * len(groups)
     if a.periods:
         per = {int(k): v for k, v in json.loads(Path(a.periods).read_text())["periods_ns"].items()}
         for r in rings:
             p = per.get(r["index"])
-            e = 0 if not p else round(window * a.clk_ns / (PRESCALE * p))
+            if p and prescale * p < MIN_DIVIDED_CLOCKS * a.clk_ns:
+                sys.exit(f"ring {r['index']} ({r['name']}) runs at {p:.2f} ns: divided by {prescale} "
+                         f"it is too fast to count on a {a.clk_ns} ns clock; select with a larger "
+                         f"--prescale (and --dwell one more per step, to keep the counts)")
+            e = 0 if not p else round(window * a.clk_ns / (prescale * p))
             if e >= 1 << 16:
                 sys.exit(f"ring {r['index']} would count {e}: lower the dwell")
             if e and e < 200:
@@ -338,6 +346,9 @@ def main():
                         "copying chain samples")
     s.add_argument("--chain-stages", type=int, default=24)
     s.add_argument("--dwell", type=int, default=13)
+    s.add_argument("--prescale", type=int, default=4,
+                   help="log2 of the divider before each ring is counted (a ring divided by it must "
+                        "stay slower than half the clock)")
     s.add_argument("--low", type=float, default=0.8)
     s.add_argument("--step", type=float, default=1.03)
     s.add_argument("--report", type=int, default=0, metavar="CLOCKS",
