@@ -135,6 +135,15 @@ impl PnrConfig {
         }
     }
 
+    /// The high quality settings with quick annealing
+    /// ([`PlacerConfig::quick_annealing`]): on a large design that routes
+    /// with room to spare, close to the high quality result in less time
+    pub fn balanced() -> Self {
+        let mut config = Self::high_quality();
+        config.placer.quick_annealing = true;
+        config
+    }
+
     /// Create config with ice40 technology library loaded
     pub fn with_ice40_library(mut self) -> Self {
         self.tech_library = skalp_lir::tech_library::get_stdlib_library("ice40").ok();
@@ -3307,6 +3316,20 @@ mod tests {
             )
             .unwrap()
         });
+    }
+
+    /// The balanced preset is the high quality one with quick annealing,
+    /// which no other preset uses
+    #[test]
+    fn only_the_balanced_preset_anneals_quickly() {
+        let (balanced, high) = (PnrConfig::balanced(), PnrConfig::high_quality());
+        assert!(balanced.placer.quick_annealing);
+        assert_eq!(balanced.placer.cooling_rate, high.placer.cooling_rate);
+        assert_eq!(balanced.placer.max_iterations, high.placer.max_iterations);
+        assert_eq!(balanced.router.max_iterations, high.router.max_iterations);
+        assert!(!high.placer.quick_annealing);
+        assert!(!PnrConfig::default().placer.quick_annealing);
+        assert!(!PnrConfig::fast().placer.quick_annealing);
     }
 
     #[test]

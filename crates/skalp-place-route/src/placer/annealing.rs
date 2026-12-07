@@ -958,6 +958,9 @@ pub struct SimulatedAnnealing<'a, D: Device> {
     parallel: bool,
     /// Number of parallel moves to evaluate per batch
     parallel_batch_size: usize,
+    /// Cool by the accepted moves that change the cost rather than by all
+    /// of them ([`super::PlacerConfig::quick_annealing`])
+    quick_cooling: bool,
     /// Carry chain membership: cell_id → chain_id
     carry_chain_membership: HashMap<CellId, usize>,
     /// Carry chains for chain-aware moves
@@ -1117,6 +1120,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
             delay_model: DelayModel::ice40_default(),
             parallel: false,
             parallel_batch_size: 64,
+            quick_cooling: false,
             carry_chain_membership: HashMap::new(),
             carry_chains: Vec::new(),
             refine: false,
@@ -1143,6 +1147,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
             delay_model: DelayModel::ice40_default(),
             parallel: false,
             parallel_batch_size: 64,
+            quick_cooling: false,
             carry_chain_membership: HashMap::new(),
             carry_chains: Vec::new(),
             refine: false,
@@ -1201,6 +1206,13 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
     /// Enable parallel move evaluation
     pub fn with_parallel(mut self, parallel: bool) -> Self {
         self.parallel = parallel;
+        self
+    }
+
+    /// Cool by the accepted moves that change the cost rather than by all
+    /// of them ([`super::PlacerConfig::quick_annealing`])
+    pub fn with_quick_cooling(mut self, quick: bool) -> Self {
+        self.quick_cooling = quick;
         self
     }
 
@@ -1312,6 +1324,18 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
         temperature * alpha
     }
 
+    /// The acceptance rate the temperature follows, of `moves` tried at one
+    /// temperature: of all `accepted`, or only of those `changing` the cost
+    /// ([`super::PlacerConfig::quick_annealing`])
+    fn cooling_acceptance(&self, accepted: u32, changing: u32, moves: usize) -> f64 {
+        let counted = if self.quick_cooling {
+            changing
+        } else {
+            accepted
+        };
+        counted as f64 / moves as f64
+    }
+
     /// VPR exit criterion: the temperature is a small fraction of the average
     /// cost per net, so no uphill move of consequence would still be taken.
     fn is_frozen(temperature: f64, cost: f64, netlist: &GateNetlist) -> bool {
@@ -1386,6 +1410,8 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
 
         for iteration in 0..effectiveiterations {
             let mut accepted_moves = 0u32;
+            // Those of them that changed the cost
+            let mut changing_moves = 0u32;
             let window = rlim.round() as u32;
 
             for _ in 0..moves_per_temp {
@@ -1425,6 +1451,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
                 let accept = delta <= 0.0 || rng.gen::<f64>() < (-delta / temperature).exp();
                 if accept {
                     accepted_moves += 1;
+                    changing_moves += u32::from(delta != 0.0);
                     cost_cache.apply_updates(&net_updates, &prox_updates);
                     current_cost = cost_cache.combined_cost(self.timing_weight);
                 } else {
@@ -1443,11 +1470,12 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
             let acceptance_rate = accepted_moves as f64 / moves_per_temp as f64;
             if iteration % 10 == 0 {
                 log::debug!(
-                    "anneal step {}: T={:.4} window {} accepted {:.1}% cost {:.1} (best {:.1})",
+                    "anneal step {}: T={:.4} window {} accepted {:.1}% ({:.1}% changing the cost) cost {:.1} (best {:.1})",
                     iteration,
                     temperature,
                     window,
                     100.0 * acceptance_rate,
+                    100.0 * changing_moves as f64 / moves_per_temp as f64,
                     current_cost,
                     best_cost
                 );
@@ -1461,7 +1489,18 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
                 );
                 break;
             }
-            temperature = self.next_temperature(temperature, acceptance_rate);
+            // A move between places that cost the same is always taken,
+            // whatever the temperature: a quarter of all moves late in a
+            // large placement, which holds the rate above the band that
+            // cools fast for hundreds of steps after the moves that change
+            // the cost have all but stopped being taken. Those steps buy a
+            // few percent of cost; quick cooling gives them up. The window
+            // follows every accepted move either way: one that costs
+            // nothing still shows that cells find places at that distance.
+            temperature = self.next_temperature(
+                temperature,
+                self.cooling_acceptance(accepted_moves, changing_moves, moves_per_temp),
+            );
             rlim = self.next_rlim(rlim, acceptance_rate);
 
             if self.timing_weight > 0.0 && (iteration + 1) % RETIME_INTERVAL == 0 {
@@ -2501,6 +2540,24 @@ mod tests {
     use crate::device::nexus::{NexusDevice, NexusVariant};
     use rand::SeedableRng;
     use skalp_lir::gate_netlist::{Cell, GateNet};
+
+    /// Moves between places that cost the same are accepted at any
+    /// temperature: they keep the rate in the slow band unless quick
+    /// cooling counts only the moves that change the cost
+    #[test]
+    fn quick_cooling_counts_only_moves_that_change_the_cost() {
+        let device = crate::Ice40Device::new(crate::Ice40Variant::Hx1k);
+        let annealer = SimulatedAnnealing::new(&device, 1.0, 0.99, 10);
+        // 28% of moves accepted, 3% changing the cost
+        let (accepted, changing, moves) = (280, 30, 1000);
+        let every = annealer.cooling_acceptance(accepted, changing, moves);
+        assert_eq!(every, 0.28);
+        assert_eq!(annealer.next_temperature(1.0, every), 0.99);
+        let annealer = annealer.with_quick_cooling(true);
+        let quick = annealer.cooling_acceptance(accepted, changing, moves);
+        assert_eq!(quick, 0.03);
+        assert_eq!(annealer.next_temperature(1.0, quick), 0.8);
+    }
 
     /// A net's timing cost follows each connection's own criticality: moving
     /// its non-critical sink away costs nothing, moving the critical one away

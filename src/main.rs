@@ -268,7 +268,7 @@ enum Commands {
         #[arg(long, default_value = "compress2")]
         optimize: String,
 
-        /// P&R quality preset (fast, default, high_quality)
+        /// P&R quality preset (fast, default, balanced, high_quality)
         #[arg(long, default_value = "default")]
         pnr_preset: String,
 
@@ -356,7 +356,7 @@ enum Commands {
         #[arg(short, long, default_value = "build")]
         output: PathBuf,
 
-        /// P&R quality preset (fast, default, high_quality)
+        /// P&R quality preset (fast, default, balanced, high_quality)
         #[arg(long, default_value = "default")]
         preset: String,
 
@@ -5703,6 +5703,7 @@ fn run_nexus_pnr_on_netlist(
     let mut config = match preset.to_lowercase().as_str() {
         "fast" => PnrConfig::fast(),
         "default" => PnrConfig::default(),
+        "balanced" => PnrConfig::balanced(),
         "high_quality" | "high-quality" => PnrConfig::high_quality(),
         _ => {
             println!("⚠️  Unknown preset '{}', using default", preset);
@@ -6205,6 +6206,7 @@ fn run_pnr_on_netlist(
     let mut config = match preset.to_lowercase().as_str() {
         "fast" => PnrConfig::fast(),
         "default" => PnrConfig::default(),
+        "balanced" => PnrConfig::balanced(),
         "high_quality" | "high-quality" => PnrConfig::high_quality(),
         _ => {
             println!("⚠️  Unknown preset '{}', using default", preset);

@@ -384,7 +384,7 @@ skalp synth [OPTIONS] --device <DEVICE> <SOURCE>
 - `-f, --full-flow` - Full flow (place, route, bitstream)
 - `-o, --output <OUTPUT>` - Output directory (default: `build`)
 - `--optimize <PRESET>` - Synthesis optimization preset
-- `--pnr-preset <PRESET>` - P&R quality preset (`fast`, `default`, `high_quality`)
+- `--pnr-preset <PRESET>` - P&R quality preset (`fast`, `default`, `balanced`, `high_quality`; `balanced` is `high_quality` with a shorter end to annealing: faster on large designs that route with room to spare, at a slightly higher placement cost)
 - `--settle-wait <TIME>` - For measuring a device family's settle time on a
   board only: size every arbiter and step-decision wait of self-timed blocks
   to this length instead of from the family's figure (see
