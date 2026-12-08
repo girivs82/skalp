@@ -195,6 +195,14 @@ impl TileBitsDb {
             .map(|(name, e)| (name.as_str(), &e.options))
     }
 
+    /// The tile's fixed connections, as (destination wire, source wire).
+    pub fn conns(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.conns.iter().flat_map(|(dst, srcs)| {
+            srcs.iter()
+                .map(move |c| (dst.as_str(), c.from_wire.as_str()))
+        })
+    }
+
     /// Bits that enable the pip from `src` to `dst`.
     pub fn pip(&self, dst: &str, src: &str) -> Option<&[ConfigBit]> {
         self.pips
