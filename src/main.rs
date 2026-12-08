@@ -1996,6 +1996,28 @@ fn build_design(
                     .context("Failed to load default technology library")?
             };
 
+            // The clock frequency, from the flag or the top entity's one
+            // clock domain: the mapper sizes the logic for it, and it goes
+            // into the SDC file
+            let clock_hz: Option<f64> = {
+                let domain_hz: Vec<u64> = find_top_level_module(&mir)
+                    .map(|top| {
+                        top.clock_domains
+                            .iter()
+                            .filter_map(|d| d.frequency_hz)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match (library_frequency_mhz, domain_hz.as_slice()) {
+                    (Some(mhz), _) => Some(mhz * 1e6),
+                    (None, [hz]) => Some(*hz as f64),
+                    (None, _) => None,
+                }
+                .filter(|hz| *hz > 0.0)
+            };
+            let mut library = library;
+            library.mapping_clock_period_ps = clock_hz.map(|hz| 1e12 / hz);
+
             // Check if design has multiple modules/instances for hierarchical synthesis
             let has_hierarchy =
                 mir.modules.len() > 1 || mir.modules.iter().any(|m| !m.instances.is_empty());
@@ -2261,20 +2283,7 @@ fn build_design(
 
             // Timing constraints for the tools that read the netlist
             if is_liberty && !optimized_netlist.clocks.is_empty() {
-                let domain_hz: Vec<u64> = find_top_level_module(&mir)
-                    .map(|top| {
-                        top.clock_domains
-                            .iter()
-                            .filter_map(|d| d.frequency_hz)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let hz = match (library_frequency_mhz, domain_hz.as_slice()) {
-                    (Some(mhz), _) => Some(mhz * 1e6),
-                    (None, [hz]) => Some(*hz as f64),
-                    (None, _) => None,
-                };
-                match hz.filter(|hz| *hz > 0.0) {
+                match clock_hz {
                     Some(hz) => {
                         let period_ps = (1e12 / hz).round() as u64;
                         if let Some(sdc) =
@@ -2284,8 +2293,9 @@ fn build_design(
                         }
                     }
                     None => eprintln!(
-                        "⚠️  No design.sdc written: the clock frequency is not known. Give the \
-                         clock a frequency (`'clk: 100MHz`) or pass --library-frequency"
+                        "⚠️  No design.sdc written, and the logic is mapped for area alone: the \
+                         clock frequency is not known. Give the clock a frequency \
+                         (`'clk: 100MHz`) or pass --library-frequency"
                     ),
                 }
             }

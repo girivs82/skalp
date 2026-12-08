@@ -638,3 +638,70 @@ fn a_netlist_with_compound_cells_is_proven_equivalent() {
         assert!(result.equivalent, "{preset:?}: the netlist differs");
     }
 }
+
+/// With the library's own delays, the clock period decides how fast the
+/// logic has to be: without one the mapper builds the smallest netlist, and
+/// a period too short to meet gets the fastest, which is no smaller. Both
+/// compute the same function.
+#[test]
+fn the_clock_period_trades_area_for_speed() {
+    use skalp_formal::{check_sequential_equivalence_sat, GateNetlistToAig, LirToAig};
+
+    let source = r#"
+        entity Sum {
+            in clk: clock
+            in a: bit[8]
+            in b: bit[8]
+            in c: bit[8]
+            out y: bit[8]
+        }
+        impl Sum {
+            signal r: bit[8]
+            on(clk.rise) {
+                r = a + b + c
+            }
+            y = r
+        }
+    "#;
+    let liberty = parse_liberty(LIBERTY).expect("the fixture library parses");
+    let (mut library, _) = import_liberty(&liberty, &[]).expect("the fixture library imports");
+    let hir = parse_and_build_hir(source).expect("the design parses");
+    let mir = MirCompiler::new()
+        .compile(&hir)
+        .expect("the design compiles");
+    let lir = lower_mir_module_to_lir(mir.modules.first().expect("a module"));
+    let lir_aig = LirToAig::new().convert_sequential(&lir.lir);
+
+    let mut area_at = |period_ps: Option<f64>| {
+        library.mapping_clock_period_ps = period_ps;
+        let netlist = synthesize(&lir.lir, &library, SynthPreset::Balanced).netlist;
+        let gate_aig = GateNetlistToAig::new().convert_sequential(&netlist);
+        let result =
+            check_sequential_equivalence_sat(&lir_aig, &gate_aig, false).expect("the check runs");
+        assert!(
+            result.equivalent,
+            "period {period_ps:?}: the netlist differs"
+        );
+        netlist
+            .cells
+            .iter()
+            .map(|cell| {
+                library
+                    .get_cell(&cell.cell_type)
+                    .and_then(|c| c.area)
+                    .unwrap_or_else(|| panic!("{} has no area", cell.cell_type))
+            })
+            .sum::<f64>()
+    };
+    let smallest = area_at(None);
+    let relaxed = area_at(Some(1e9));
+    let fastest = area_at(Some(1.0));
+    assert_eq!(
+        smallest, relaxed,
+        "a period any logic meets asks for nothing"
+    );
+    assert!(
+        smallest <= fastest,
+        "area alone gave {smallest}, the fastest mapping {fastest}"
+    );
+}

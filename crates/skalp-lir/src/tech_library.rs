@@ -1832,6 +1832,12 @@ pub struct TechLibrary {
     /// When set, the synthesis engine uses this for cut enumeration.
     /// For ASIC libraries, this should be None.
     pub lut_size: Option<u32>,
+    /// Clock period (ps) of the design being mapped onto this library, when
+    /// the build knows it. With real cell delays the mapper then builds the
+    /// smallest logic that fits the period, instead of the fastest it can.
+    /// A constraint of the run, not a property of the cells: never saved.
+    #[serde(skip)]
+    pub mapping_clock_period_ps: Option<f64>,
     /// All library cells indexed by name
     cells: IndexMap<String, LibraryCell>,
     /// Cells indexed by function
@@ -1850,6 +1856,7 @@ impl TechLibrary {
             reference_temperature: None,
             reference_voltage: None,
             lut_size: None,
+            mapping_clock_period_ps: None,
             cells: IndexMap::new(),
             cells_by_function: IndexMap::new(),
             decomposition_rules: Vec::new(),

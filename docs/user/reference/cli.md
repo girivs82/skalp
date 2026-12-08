@@ -234,7 +234,7 @@ skalp build design.sk -t gates -o build/gates \
 |--------|---------|
 | `--library <file.lib>` | The PDK's Liberty file for the corner to map at |
 | `--library-exclude <file>` | Cells not to use: one name per line, `*` matches any text, `#` starts a comment. Repeatable. A flow's own lists (cells kept for clock trees, cells that fail DRC) go here |
-| `--library-frequency <MHz>` | Clock frequency for the SDC file, when the top entity's clock does not carry one (`'clk: 100MHz`) |
+| `--library-frequency <MHz>` | Clock frequency, when the top entity's clock does not carry one (`'clk: 100MHz`). The logic is mapped to fit it and it goes into the SDC file |
 
 It writes:
 
@@ -247,7 +247,12 @@ It writes:
 Every combinational cell with one output and at most six inputs is used:
 the simple gates, and compound cells such as `a21o`, `o211ai`, `nand2b` and
 `mux2i`, matched by their Liberty `function` under any order of their pins.
-The mapper weighs cells by the `area` the library gives.
+The mapper weighs cells by the `area` and the delays the library gives.
+With a clock frequency it builds the smallest logic whose cells fit in 70%
+of the period (the rest is left for wires, setup and I/O delays), or the
+fastest it can where that is not enough. Without one it maps for area
+alone. It uses the smallest drive strength of each gate; sizing is left to
+the place and route flow, which knows the loads.
 
 Things a standard-cell library cannot build are reported as errors, not
 approximated: a register that loads on the falling clock edge is one today.

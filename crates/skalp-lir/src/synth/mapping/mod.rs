@@ -198,6 +198,8 @@ pub struct CellMatcher {
     /// Area and delay of the library's smallest inverter: what a cell
     /// matched on the complement of a cut's function costs on top
     inverter: Option<(f64, f64)>,
+    /// Whether the delays are the library's own (ps), not level counts
+    real_delays: bool,
 }
 
 /// Every order of `0..n`
@@ -255,6 +257,7 @@ impl CellMatcher {
             tt_to_cell: IndexMap::new(),
             universal_luts: Vec::new(),
             inverter: None,
+            real_delays: false,
         };
         matcher.init_basic_cells();
         matcher
@@ -272,6 +275,7 @@ impl CellMatcher {
             tt_to_cell: IndexMap::new(),
             universal_luts: Vec::new(),
             inverter: None,
+            real_delays: false,
         };
 
         // Real areas where every cell logic can map onto has one
@@ -282,8 +286,62 @@ impl CellMatcher {
                         && !matches!(cell.function, CellFunction::Table { .. }))
             });
 
+        // Real delays likewise, where every such cell has timing arcs: the
+        // slowest arc into a typical load of three inverter inputs. Without
+        // them a slow cell and a fast one look alike, and with real areas
+        // the mapper would build a carry chain from the smallest cell
+        // whatever its speed.
+        let mappable = |cell: &crate::tech_library::LibraryCell| {
+            Self::function_to_truth_tables(&cell.function).is_some()
+                || matches!(cell.function, CellFunction::Table { .. })
+        };
+        let arc_delay = |cell: &crate::tech_library::LibraryCell, load_ff: f64| {
+            cell.timing
+                .as_ref()?
+                .arcs
+                .values()
+                .map(|arc| arc.avg_delay_ps(load_ff))
+                .reduce(f64::max)
+        };
+        let load_ff = 3.0
+            * library
+                .iter_cells()
+                .filter(|(_, cell)| matches!(cell.function, CellFunction::Inv))
+                .filter_map(|(_, cell)| cell.input_capacitance_ff)
+                .min()
+                .map_or(3.0, f64::from);
+        let real_delay = real_area
+            && library
+                .iter_cells()
+                .filter(|(_, cell)| mappable(cell) || matches!(cell.function, CellFunction::Inv))
+                .all(|(_, cell)| arc_delay(cell, load_ff).is_some());
+
+        matcher.real_delays = real_delay;
+
+        // Of the drive strengths of one gate, the mapper uses the smallest.
+        // The stronger ones are faster into the same load, so with real
+        // delays every cell on a long path would be the largest of its
+        // kind; sizing belongs after placement, when the loads are known.
+        let mut smallest: std::collections::HashMap<&CellFunction, (&str, f64)> =
+            std::collections::HashMap::new();
+        if real_area {
+            for (name, cell) in library.iter_cells().filter(|(_, cell)| mappable(cell)) {
+                let area = cell.area.unwrap_or(f64::MAX);
+                let entry = smallest.entry(&cell.function).or_insert((name, area));
+                if area < entry.1 {
+                    *entry = (name, area);
+                }
+            }
+        }
+
         // Add cells from the library based on their function
         for (name, cell) in library.iter_cells() {
+            if smallest
+                .get(&cell.function)
+                .is_some_and(|&(kept, _)| kept != name)
+            {
+                continue;
+            }
             // Universal LUT cells for FPGA targets. A LUT5 built from two
             // LUT4s and a mux takes the area of two LUT4s.
             let lut_inputs = match &cell.function {
@@ -310,7 +368,10 @@ impl CellMatcher {
                 Some(area) if real_area => area,
                 _ => 1.0 + cell.fit * 15.0,
             };
-            let delay = 15.0 + cell.fit * 50.0;
+            let delay = match arc_delay(cell, load_ff) {
+                Some(delay) if real_delay => delay,
+                _ => 15.0 + cell.fit * 50.0,
+            };
             if matches!(cell.function, CellFunction::Inv) {
                 let inverter = matcher.inverter.get_or_insert((area, delay));
                 if area < inverter.0 {
@@ -673,6 +734,11 @@ impl CellMatcher {
         }
 
         matches
+    }
+
+    /// Whether cell delays are the library's own, in picoseconds
+    pub fn has_real_delays(&self) -> bool {
+        self.real_delays
     }
 
     /// Whether the library has a LUT cell, which computes any function

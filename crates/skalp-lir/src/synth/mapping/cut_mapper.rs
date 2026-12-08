@@ -31,6 +31,23 @@ pub struct CutMapperConfig {
     pub recovery_iterations: usize,
     /// Whether to use choice nodes for exploration
     pub use_choices: bool,
+    /// Delay (ps) the logic between registers may take, on a library whose
+    /// cells give real delays: the mapper takes the smallest cover that
+    /// meets it, or its fastest cover where that is slower still. `None`
+    /// there asks for the smallest cover at any speed. Unused on libraries
+    /// without real delays, which are mapped as fast as they go.
+    pub target_delay: Option<f64>,
+}
+
+/// Share of the clock period the mapper gives to the cells of a path. The
+/// rest is left for what it cannot see: wires, the capturing register's
+/// setup time, clock skew and delays at the design's inputs and outputs.
+const CELL_SHARE_OF_PERIOD: f64 = 0.7;
+
+fn target_delay_for(library: &crate::tech_library::TechLibrary) -> Option<f64> {
+    library
+        .mapping_clock_period_ps
+        .map(|period| period * CELL_SHARE_OF_PERIOD)
 }
 
 impl Default for CutMapperConfig {
@@ -42,6 +59,7 @@ impl Default for CutMapperConfig {
             area_recovery: true,
             recovery_iterations: 4,
             use_choices: false,
+            target_delay: None,
         }
     }
 }
@@ -56,6 +74,7 @@ impl CutMapperConfig {
             area_recovery: false,
             recovery_iterations: 0,
             use_choices: false,
+            target_delay: None,
         }
     }
 
@@ -68,6 +87,7 @@ impl CutMapperConfig {
             area_recovery: true,
             recovery_iterations: 3,
             use_choices: true,
+            target_delay: None,
         }
     }
 
@@ -90,6 +110,7 @@ impl CutMapperConfig {
             area_recovery: true,
             recovery_iterations: 5,
             use_choices: false,
+            target_delay: target_delay_for(library),
         }
     }
 
@@ -102,6 +123,7 @@ impl CutMapperConfig {
             area_recovery: false,
             recovery_iterations: 0,
             use_choices: false,
+            target_delay: target_delay_for(library),
         }
     }
 
@@ -115,6 +137,7 @@ impl CutMapperConfig {
             area_recovery: true,
             recovery_iterations: 8,
             use_choices: true,
+            target_delay: target_delay_for(library),
         }
     }
 }
@@ -279,7 +302,7 @@ impl CutMapper {
         if self.config.area_recovery && self.config.recovery_iterations > 0 {
             // Area is recovered at the delay-optimal depth: a slower
             // mapping is a lower Fmax, which area cannot buy back.
-            let delay_bound = initial_delay + 1e-6;
+            let delay_bound = self.required_delay(initial_delay) + 1e-6;
 
             for _ in 0..self.config.recovery_iterations {
                 params.priority = CutPriority::AreaWithDelayBound;
@@ -445,11 +468,12 @@ impl CutMapper {
         // area flow that still arrives by the node's required time. A node's
         // previous cut always still meets it, so recovery never makes the
         // mapping deeper than the delay-optimal one.
-        let target = roots
+        let fastest = roots
             .iter()
             .filter_map(|n| node_delay.get(n))
             .copied()
             .fold(0.0f64, f64::max);
+        let target = self.required_delay(fastest);
         let recovery_iters = self.config.recovery_iterations.min(8);
         const EPS: f64 = 1e-6;
 
@@ -669,6 +693,19 @@ impl CutMapper {
             .fold(0.0, f64::max);
 
         result
+    }
+
+    /// The delay the cover may take, given the fastest cover's: that delay,
+    /// or with real cell delays the target where it is slower (any delay
+    /// without a target)
+    fn required_delay(&self, fastest: f64) -> f64 {
+        if !self.matcher.has_real_delays() {
+            return fastest;
+        }
+        match self.config.target_delay {
+            Some(target) => fastest.max(target),
+            None => f64::INFINITY,
+        }
     }
 
     /// Give a node that is only ever read inverted the cell of its
