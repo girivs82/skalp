@@ -41,6 +41,22 @@ use serde::{Deserialize, Serialize};
 use skalp_lir::gate_netlist::{CellId, GateNet, GateNetlist};
 use skalp_lir::tech_library::CellFunction;
 
+/// Routing overflow ([`congestion::CongestionMap::total`]) past which a
+/// placement is annealed again with congestion weighing more. Calibrated
+/// on Nexus (LFCPNX-100): a 60,000-cell design that annealing left at
+/// 2,081 (busiest bins 1.19 of their capacity, a block of them where one
+/// part of the design had nets of 150 to 720 loads) stayed at 150 to 400
+/// shared wires however long it routed; at 144 (busiest 1.06) it routes in
+/// 15 passes. A 48,800-cell design at 123 (busiest 1.05) routes in 20.
+const CONGESTED_OVERFLOW: f64 = 500.0;
+
+/// Factor by which congestion's weight against wirelength grows each time
+/// a placement over [`CONGESTED_OVERFLOW`] is annealed again, and the most
+/// times it is. (Four times the weight took that design's overflow from
+/// 2,081 to 144 for 0.5% more wire.)
+const CONGESTION_WEIGHT_STEP: f64 = 4.0;
+const CONGESTION_PASSES: usize = 2;
+
 /// Whether a net is wired through the routing fabric, so placement should
 /// count its wire. A net driven by a constant cell is not: the constant cell
 /// is never placed, and the inputs it feeds are tied in the device's
@@ -451,34 +467,56 @@ impl<D: Device + Clone> Placer<D> {
                     0.0
                 };
 
-                let annealer = if timing_weight > 0.0 {
-                    SimulatedAnnealing::new_timing_driven(
-                        &self.device,
-                        self.config.initial_temperature * 0.5,
-                        self.config.cooling_rate,
-                        self.config.max_iterations / 2,
-                        timing_weight,
-                    )
-                } else {
-                    SimulatedAnnealing::new(
-                        &self.device,
-                        self.config.initial_temperature * 0.5,
-                        self.config.cooling_rate,
-                        self.config.max_iterations / 2,
-                    )
-                }
-                .with_parallel(self.config.parallel)
-                .with_refinement(true)
-                .with_batch_size(self.config.parallel_batch_size)
-                .with_quick_cooling(self.config.quick_annealing)
-                .with_seed(self.config.seed)
-                .with_fill_limit(fill_limit)
-                .with_delay_model(self.delay_model())
-                .with_carry_chains(carry_chains.to_vec())
-                .with_fixed_cells(regions.keys().copied().collect());
+                let annealer = |congestion_weight: f64| {
+                    if timing_weight > 0.0 {
+                        SimulatedAnnealing::new_timing_driven(
+                            &self.device,
+                            self.config.initial_temperature * 0.5,
+                            self.config.cooling_rate,
+                            self.config.max_iterations / 2,
+                            timing_weight,
+                        )
+                    } else {
+                        SimulatedAnnealing::new(
+                            &self.device,
+                            self.config.initial_temperature * 0.5,
+                            self.config.cooling_rate,
+                            self.config.max_iterations / 2,
+                        )
+                    }
+                    .with_parallel(self.config.parallel)
+                    .with_refinement(true)
+                    .with_batch_size(self.config.parallel_batch_size)
+                    .with_quick_cooling(self.config.quick_annealing)
+                    .with_congestion_weight(congestion_weight)
+                    .with_seed(self.config.seed)
+                    .with_fill_limit(fill_limit)
+                    .with_delay_model(self.delay_model())
+                    .with_carry_chains(carry_chains.to_vec())
+                    .with_fixed_cells(regions.keys().copied().collect())
+                };
 
                 let t_stage = std::time::Instant::now();
-                let annealed = annealer.optimize(legalized, netlist)?;
+                let mut congestion_weight = annealing::CONGESTION_WEIGHT;
+                let mut annealed = annealer(congestion_weight).optimize(legalized, netlist)?;
+                // A placement left asking more routing of parts of the
+                // device than they have is annealed again, with congestion
+                // weighing more against wirelength each time
+                for _ in 0..CONGESTION_PASSES {
+                    let Some(overflow) = self.congestion_overflow(&annealed, netlist) else {
+                        break;
+                    };
+                    if overflow <= CONGESTED_OVERFLOW {
+                        break;
+                    }
+                    congestion_weight *= CONGESTION_WEIGHT_STEP;
+                    log::info!(
+                        "placer: annealing left a routing overflow of {overflow:.0} (over \
+                         {CONGESTED_OVERFLOW:.0} the router struggles); annealing again with \
+                         congestion weighed {congestion_weight:.0}"
+                    );
+                    annealed = annealer(congestion_weight).optimize(annealed, netlist)?;
+                }
                 log::info!(
                     "placer: annealing took {:.1} s",
                     t_stage.elapsed().as_secs_f64()
@@ -1270,6 +1308,15 @@ impl<D: Device + Clone> Placer<D> {
             ));
         }
         log::debug!("placer: {stage}: hard blocks: {}", lines.join("; "));
+    }
+
+    /// The routing overflow of a placement ([`congestion::CongestionMap::total`]):
+    /// none for a device that does not say which of its wires are general
+    /// routing
+    fn congestion_overflow(&self, result: &PlacementResult, netlist: &GateNetlist) -> Option<f64> {
+        let mut map = congestion::CongestionMap::new(&self.device)?;
+        map.build(netlist, result);
+        Some(map.total())
     }
 
     fn log_congestion(&self, stage: &str, result: &PlacementResult, netlist: &GateNetlist) {

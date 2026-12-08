@@ -47,7 +47,7 @@ struct SideUpdates {
 /// wirelength. Within capacity congestion costs nothing; past it, a move
 /// that adds wire but lowers the overflow cost by more than half as much
 /// is taken, so nets detour around hot spots rather than through them.
-const CONGESTION_WEIGHT: f64 = 2.0;
+pub(crate) const CONGESTION_WEIGHT: f64 = 2.0;
 
 /// Probability of accepting an average uphill move at the start of an anneal
 /// from a random placement (VPR).
@@ -517,6 +517,8 @@ struct NetCostCache {
     proximity: ProximityCostTracker,
     /// Routing demand against supply, on devices that report their routing
     congestion: Option<CongestionMap>,
+    /// Weight of the congestion term ([`CONGESTION_WEIGHT`] unless set)
+    congestion_weight: f64,
 }
 
 impl NetCostCache {
@@ -602,6 +604,7 @@ impl NetCostCache {
             timed,
             proximity,
             congestion: None,
+            congestion_weight: CONGESTION_WEIGHT,
         }
     }
 
@@ -630,14 +633,17 @@ impl NetCostCache {
         self.total_timing_cost = self.net_timing_cost.iter().sum();
     }
 
-    /// Add a routing congestion term for `device`, if it reports which of
-    /// its wires are general routing
+    /// Add a routing congestion term for `device`, weighed `weight`
+    /// against wirelength, if it reports which of its wires are general
+    /// routing
     fn with_congestion<D: Device + ?Sized>(
         mut self,
         device: &D,
         netlist: &GateNetlist,
         placement: &PlacementResult,
+        weight: f64,
     ) -> Self {
+        self.congestion_weight = weight;
         self.congestion = CongestionMap::new(device).map(|mut map| {
             map.build(netlist, placement);
             map
@@ -661,7 +667,7 @@ impl NetCostCache {
             + self
                 .congestion
                 .as_ref()
-                .map_or(0.0, |c| CONGESTION_WEIGHT * c.total())
+                .map_or(0.0, |c| self.congestion_weight * c.total())
     }
 
     /// Compute the cost delta of the move that took the cache's placement to
@@ -761,7 +767,7 @@ impl NetCostCache {
                 .map(|(&(i, _, _), b)| (i, b.routed_box(&netlist.nets[i])))
                 .collect();
             let (congestion_delta, bins) = map.delta(&boxes);
-            delta += CONGESTION_WEIGHT * congestion_delta;
+            delta += self.congestion_weight * congestion_delta;
             congestion = congestion_delta;
             (net_boxes, bin_demand) = (boxes, bins);
         }
@@ -968,6 +974,8 @@ pub struct SimulatedAnnealing<'a, D: Device> {
     /// The initial placement is already good (analytical + legalized):
     /// refine it locally instead of re-annealing from a hot, global start
     refine: bool,
+    /// Weight of routing congestion against wirelength
+    congestion_weight: f64,
     /// Seed of every random stream the annealer draws from, so a placement
     /// is reproducible for a given seed
     seed: u64,
@@ -1124,6 +1132,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
             carry_chain_membership: HashMap::new(),
             carry_chains: Vec::new(),
             refine: false,
+            congestion_weight: CONGESTION_WEIGHT,
             seed: DEFAULT_SEED,
             fill_limit: 1.0,
             fixed: HashSet::new(),
@@ -1151,6 +1160,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
             carry_chain_membership: HashMap::new(),
             carry_chains: Vec::new(),
             refine: false,
+            congestion_weight: CONGESTION_WEIGHT,
             seed: DEFAULT_SEED,
             fill_limit: 1.0,
             fixed: HashSet::new(),
@@ -1206,6 +1216,13 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
     /// Enable parallel move evaluation
     pub fn with_parallel(mut self, parallel: bool) -> Self {
         self.parallel = parallel;
+        self
+    }
+
+    /// Weigh routing congestion `weight` against wirelength, in place of
+    /// [`CONGESTION_WEIGHT`]
+    pub fn with_congestion_weight(mut self, weight: f64) -> Self {
+        self.congestion_weight = weight;
         self
     }
 
@@ -1366,7 +1383,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
             &self.delay_model,
             self.timing_weight,
         )
-        .with_congestion(self.device, netlist, &current);
+        .with_congestion(self.device, netlist, &current, self.congestion_weight);
         let mut current_cost = cost_cache.combined_cost(self.timing_weight);
         let carry_layout = self.device.carry_chain_layout();
         let move_ctx = MoveContext::build(
@@ -1552,7 +1569,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
             &self.delay_model,
             self.timing_weight,
         )
-        .with_congestion(self.device, netlist, &current);
+        .with_congestion(self.device, netlist, &current, self.congestion_weight);
         let mut current_cost = cost_cache.combined_cost(self.timing_weight);
         let mut best = current.clone();
         let mut best_cost = current_cost;
@@ -1774,7 +1791,7 @@ impl<'a, D: Device> SimulatedAnnealing<'a, D> {
                 &self.delay_model,
                 self.timing_weight,
             )
-            .with_congestion(self.device, netlist, &best);
+            .with_congestion(self.device, netlist, &best, self.congestion_weight);
             cost_cache.timing_scale = scale;
             current = best;
         }
@@ -2693,6 +2710,87 @@ mod tests {
         }
         assert!(accepted > 1000);
         assert!(cache.total_timing_cost > 0.0);
+    }
+
+    /// The weight given to congestion scales what overflow costs, in the
+    /// whole cost and in the price of a move, and nothing else
+    #[test]
+    fn congestion_is_priced_at_the_weight_given() {
+        use crate::device::ice40::{Ice40Device, Ice40Variant};
+        let device = Ice40Device::new(Ice40Variant::Hx8k);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        // Many nets through a few tiles of a device with little routing
+        const CELLS: u32 = 200;
+        let mut netlist = GateNetlist::new("t".to_string(), "test".to_string());
+        for i in 0..400 {
+            let n = netlist.add_net(GateNet::new(GateNetId(i), format!("n{i}")));
+            let net = &mut netlist.nets[n.0 as usize];
+            net.driver = Some(CellId(rng.gen_range(0..CELLS)));
+            net.fanout = (0..rng.gen_range(1..6))
+                .map(|_| (CellId(rng.gen_range(0..CELLS)), rng.gen_range(0..4)))
+                .collect();
+        }
+        let site = |rng: &mut rand::rngs::StdRng| {
+            PlacementLoc::new(
+                rng.gen_range(8..14),
+                rng.gen_range(8..14),
+                rng.gen_range(0..8),
+                BelType::Lut4,
+            )
+        };
+        let mut placement = PlacementResult::new();
+        for id in 0..CELLS {
+            placement.placements.insert(CellId(id), site(&mut rng));
+        }
+        let model = DelayModel::nexus();
+        let crit: Vec<Vec<f64>> = netlist
+            .nets
+            .iter()
+            .map(|n| vec![0.0; n.fanout.len()])
+            .collect();
+        let cache = |weight: Option<f64>| {
+            let mut cache = NetCostCache::build(&placement, &netlist, crit.clone(), &model, 0.0);
+            if let Some(weight) = weight {
+                let mut map = CongestionMap::uniform(&device, 4.0);
+                map.build(&netlist, &placement);
+                assert!(map.total() > 0.0, "the placement overflows nothing");
+                cache.congestion = Some(map);
+                cache.congestion_weight = weight;
+            }
+            cache
+        };
+        let (none, light, heavy) = (cache(None), cache(Some(2.0)), cache(Some(8.0)));
+        let overflow = light.congestion.as_ref().unwrap().total();
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0);
+        let base = none.combined_cost(0.0);
+        assert!(near(light.combined_cost(0.0), base + 2.0 * overflow));
+        assert!(near(heavy.combined_cost(0.0), base + 8.0 * overflow));
+
+        // A cell moved out of the crowd changes the overflow and the wire
+        let mut changed = 0;
+        for id in 0..CELLS {
+            let cell = CellId(id);
+            let mut moved_to = placement.clone();
+            moved_to
+                .placements
+                .insert(cell, PlacementLoc::new(25, 25, 0, BelType::Lut4));
+            let price = |cache: &NetCostCache| {
+                let (delta, _, side) =
+                    cache.compute_delta(&[cell], &moved_to, &netlist, &model, 0.0);
+                (delta, side.congestion_delta)
+            };
+            let (plain, _) = price(&none);
+            let (at_2, congestion) = price(&light);
+            let (at_8, same) = price(&heavy);
+            assert_eq!(congestion, same);
+            assert!(near(at_2, plain + 2.0 * congestion), "cell {id}");
+            assert!(near(at_8, plain + 8.0 * congestion), "cell {id}");
+            changed += usize::from(congestion != 0.0);
+        }
+        assert!(
+            changed > CELLS as usize / 2,
+            "{changed} moves changed the overflow"
+        );
     }
 
     /// Re-timing prices the same placement exactly as a cache built with the
