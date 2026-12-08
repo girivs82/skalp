@@ -214,6 +214,42 @@ skalp build design.sk -o output/
 skalp -v build design.sk
 ```
 
+### Mapping onto an Open PDK's Cells
+
+`-t gates` maps onto Skalp's generic cell library unless `--library` names
+another. Give it a PDK's Liberty file (`.lib`) and the design is mapped onto
+that PDK's standard cells and written out with their real names and pins,
+as the open ASIC tools (OpenROAD, OpenSTA, Yosys, LibreLane) read them:
+
+```bash
+PDK=~/.ciel/ciel/sky130/versions/<version>/sky130A
+skalp build design.sk -t gates -o build/gates \
+    --library $PDK/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib \
+    --library-exclude $PDK/libs.tech/openlane/sky130_fd_sc_hd/no_synth.cells \
+    --library-exclude $PDK/libs.tech/openlane/sky130_fd_sc_hd/drc_exclude.cells \
+    --library-frequency 100
+```
+
+| Option | Meaning |
+|--------|---------|
+| `--library <file.lib>` | The PDK's Liberty file for the corner to map at |
+| `--library-exclude <file>` | Cells not to use: one name per line, `*` matches any text, `#` starts a comment. Repeatable. A flow's own lists (cells kept for clock trees, cells that fail DRC) go here |
+| `--library-frequency <MHz>` | Clock frequency for the SDC file, when the top entity's clock does not carry one (`'clk: 100MHz`) |
+
+It writes:
+
+| File | Contents |
+|------|----------|
+| `design_gates.v` | Structural Verilog on the PDK's cells |
+| `design.sdc` | A `create_clock` for each clock port |
+| `liberty_cells_left_out.txt` | Each library cell not used for mapping, with the reason (a scan flip-flop, a tristate buffer, an excluded cell) |
+
+Things a standard-cell library cannot build are reported as errors, not
+approximated: a register that loads on the falling clock edge is one today.
+A standard cell powers up holding an unknown value, so a register's start
+value (`signal r: bit[4] = 0`) holds on the chip only once the register has
+been reset; registers that start at 1 are counted in a warning.
+
 ### Compiler Phases
 
 When you run `skalp build`, you'll see:

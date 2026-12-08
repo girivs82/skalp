@@ -174,6 +174,12 @@ enum Commands {
         #[arg(long, value_name = "PATH")]
         library_exclude: Vec<PathBuf>,
 
+        /// Clock frequency in MHz for the timing constraints (SDC) written
+        /// beside a netlist on a Liberty library, overriding the frequency
+        /// of the top entity's clock domain (`'clk: 100MHz`)
+        #[arg(long, value_name = "MHZ")]
+        library_frequency: Option<f64>,
+
         // === Gate-Level Optimization ===
         /// Gate optimization level (0=none, 1=basic, 2=full). Default: 1
         /// -O0 skips gate optimization (useful for debugging)
@@ -993,6 +999,7 @@ fn main() -> Result<()> {
             collect_training_data,
             library,
             library_exclude,
+            library_frequency,
             gate_opt_level,
             architecture,
             emit,
@@ -1068,6 +1075,7 @@ fn main() -> Result<()> {
                 optimization_options,
                 library.as_ref(),
                 &library_exclude,
+                library_frequency,
                 no_async_sta,
                 architecture.as_deref(),
                 emit.as_deref(),
@@ -1740,6 +1748,7 @@ fn build_design(
     optimization_options: OptimizationOptions,
     library_path: Option<&PathBuf>,
     library_exclude: &[PathBuf],
+    library_frequency_mhz: Option<f64>,
     skip_async_sta: bool,
     architecture: Option<&str>,
     emit: Option<&str>,
@@ -2249,6 +2258,37 @@ fn build_design(
             };
             let verilog_path = output_dir.join("design_gates.v");
             fs::write(&verilog_path, &verilog)?;
+
+            // Timing constraints for the tools that read the netlist
+            if is_liberty && !optimized_netlist.clocks.is_empty() {
+                let domain_hz: Vec<u64> = find_top_level_module(&mir)
+                    .map(|top| {
+                        top.clock_domains
+                            .iter()
+                            .filter_map(|d| d.frequency_hz)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let hz = match (library_frequency_mhz, domain_hz.as_slice()) {
+                    (Some(mhz), _) => Some(mhz * 1e6),
+                    (None, [hz]) => Some(*hz as f64),
+                    (None, _) => None,
+                };
+                match hz.filter(|hz| *hz > 0.0) {
+                    Some(hz) => {
+                        let period_ps = (1e12 / hz).round() as u64;
+                        if let Some(sdc) =
+                            skalp_lir::pdk_netlist::write_sdc(&optimized_netlist, period_ps)
+                        {
+                            fs::write(output_dir.join("design.sdc"), sdc)?;
+                        }
+                    }
+                    None => eprintln!(
+                        "⚠️  No design.sdc written: the clock frequency is not known. Give the \
+                         clock a frequency (`'clk: 100MHz`) or pass --library-frequency"
+                    ),
+                }
+            }
 
             check_net_drivers(&optimized_netlist)?;
 
