@@ -508,7 +508,15 @@ impl ModuleResolver {
             .filter(|(_, paths)| paths.len() > 1)
             .map(|(name, _)| *name)
             .collect();
-        if shared.is_empty() {
+        // Renamed imports (`use lib::Adder as Add`): the file's name for an
+        // entity differs from the entity's own
+        let renames = files.values().any(|f| {
+            f.imports.iter().any(|(_, imported)| {
+                matches!(imported, ImportedNames::Named(pairs)
+                    if pairs.iter().any(|(original, local)| original != local))
+            })
+        });
+        if shared.is_empty() && !renames {
             return Ok(());
         }
 
@@ -538,12 +546,25 @@ impl ModuleResolver {
                 .collect();
             for (_, imported) in &file.imports {
                 match imported {
-                    ImportedNames::Named(pairs) => local.extend(
-                        pairs
-                            .iter()
-                            .filter(|(name, _)| shared.contains(name.as_str()))
-                            .map(|(_, local)| local.clone()),
-                    ),
+                    ImportedNames::Named(pairs) => {
+                        for (original, alias) in pairs {
+                            if original != alias && file.defined.contains(alias) {
+                                bail!(
+                                    "`{alias}` in {} is both defined there and imported \
+                                     (`{original} as {alias}`). Import it under another name",
+                                    path.display()
+                                );
+                            }
+                        }
+                        local.extend(
+                            pairs
+                                .iter()
+                                .filter(|(name, alias)| {
+                                    shared.contains(name.as_str()) || name != alias
+                                })
+                                .map(|(_, local)| local.clone()),
+                        )
+                    }
                     ImportedNames::Glob => local.extend(shared.iter().map(|n| n.to_string())),
                 }
             }
