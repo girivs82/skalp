@@ -36,6 +36,7 @@
 mod aig;
 mod aig_builder;
 mod aig_writer;
+pub mod arith_share;
 pub mod cuts;
 pub mod datapath;
 pub mod dff_decompose;

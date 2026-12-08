@@ -63,7 +63,11 @@ impl<'a> AigWriter<'a> {
         let mut required_unmapped = HashSet::new();
         if let Some(mapping) = self.mapping_result {
             // Collect all cut leaves from mapped nodes
-            for mapped in mapping.mapped_nodes.values() {
+            for mapped in mapping
+                .mapped_nodes
+                .values()
+                .chain(mapping.complements.values())
+            {
                 for &(leaf_id, _inverted) in &mapped.inputs {
                     if matches!(aig.get_node(leaf_id), Some(AigNode::And { .. }))
                         && !mapping.mapped_nodes.contains_key(&leaf_id)
@@ -434,7 +438,13 @@ impl AigWriterState<'_> {
 
         let fanins = |id: AigNodeId| -> Vec<AigNodeId> {
             if let Some(mapped) = mapping.and_then(|m| m.mapped_nodes.get(&id)) {
-                return mapped.inputs.iter().map(|&(leaf, _)| leaf).collect();
+                let second = mapping.and_then(|m| m.complements.get(&id));
+                return mapped
+                    .inputs
+                    .iter()
+                    .chain(second.iter().flat_map(|s| s.inputs.iter()))
+                    .map(|&(leaf, _)| leaf)
+                    .collect();
             }
             aig.get_node(id)
                 .map(|node| node.fanins().iter().map(|f| f.node).collect())
@@ -515,7 +525,10 @@ impl AigWriterState<'_> {
         // Check if we have a technology-mapped cell for this node
         if let Some(mapping) = self.mapping_result {
             if let Some(mapped) = mapping.mapped_nodes.get(&id) {
-                self.emit_mapped_cell(aig, id, mapped);
+                self.emit_mapped_cell(aig, id, mapped, false);
+                if let Some(second) = mapping.complements.get(&id) {
+                    self.emit_mapped_cell(aig, id, second, true);
+                }
                 return;
             }
             // Unmapped AND node — might be interior to a cut, or might be needed
@@ -574,11 +587,17 @@ impl AigWriterState<'_> {
     }
 
     /// Emit a technology-mapped cell (NAND2, XOR2, MUX2, etc.)
-    fn emit_mapped_cell(&mut self, aig: &Aig, id: AigNodeId, mapped: &MappedNode) {
+    ///
+    /// `second` is for a node's second cell, which computes the polarity its
+    /// first does not (`MappingResult::complements`).
+    fn emit_mapped_cell(&mut self, aig: &Aig, id: AigNodeId, mapped: &MappedNode, second: bool) {
         // Create output net
-        let output_net = self
-            .netlist
-            .add_net(GateNet::new(GateNetId(0), format!("n{}", id.0)));
+        let (net_name, path) = if second {
+            (format!("n{}_c", id.0), format!("aig.c{}", id.0))
+        } else {
+            (format!("n{}", id.0), format!("aig.n{}", id.0))
+        };
+        let output_net = self.netlist.add_net(GateNet::new(GateNetId(0), net_name));
 
         // Get safety info
         let safety = aig
@@ -688,7 +707,7 @@ impl AigWriterState<'_> {
                     mapped.cell_type.clone(),
                     self.library.name.clone(),
                     mapped.area,
-                    format!("aig.n{}", id.0),
+                    path.clone(),
                     padded_inputs,
                     vec![output_net],
                     lut_init,
@@ -700,7 +719,7 @@ impl AigWriterState<'_> {
                     mapped.cell_type.clone(),
                     self.library.name.clone(),
                     mapped.area,
-                    format!("aig.n{}", id.0),
+                    path.clone(),
                     input_nets,
                     vec![output_net],
                 )
@@ -712,7 +731,7 @@ impl AigWriterState<'_> {
                 mapped.cell_type.clone(),
                 self.library.name.clone(),
                 mapped.area,
-                format!("aig.n{}", id.0),
+                path.clone(),
                 input_nets,
                 vec![output_net],
             )
@@ -730,7 +749,10 @@ impl AigWriterState<'_> {
         self.netlist.add_cell(cell);
 
         // Store mapping based on output polarity
-        if is_fpga_lut {
+        if second {
+            self.lit_to_net
+                .insert((id, mapped.output_inverted), output_net);
+        } else if is_fpga_lut {
             // For FPGA LUTs, output inversion was absorbed into the truth table
             self.node_to_net.insert(id, output_net);
             self.lit_to_net.insert((id, false), output_net);

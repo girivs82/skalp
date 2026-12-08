@@ -145,7 +145,7 @@ impl CutMapperConfig {
 /// Cut-based technology mapper
 pub struct CutMapper {
     /// Cell matcher
-    matcher: CellMatcher,
+    pub(super) matcher: CellMatcher,
     /// Cut parameters
     cut_params: CutParams,
     /// Mapping objective
@@ -155,7 +155,7 @@ pub struct CutMapper {
     /// Delay weight (for balanced objective)
     delay_weight: f64,
     /// Mapper configuration
-    config: CutMapperConfig,
+    pub(super) config: CutMapperConfig,
 }
 
 impl CutMapper {
@@ -366,6 +366,9 @@ impl CutMapper {
     /// Reference: Mishchenko, Chatterjee, Brayton. "Combinational and sequential
     /// mapping with priority cuts." DAC 2007.
     fn map_internal(&self, aig: &Aig, cuts: &CutEnumeration) -> MappingResult {
+        if self.matcher.maps_phases() {
+            return self.map_phased(aig, cuts);
+        }
         let topo_order = self.topological_sort(aig);
 
         // ──────────────────────────────────────────────────────────────
@@ -698,7 +701,7 @@ impl CutMapper {
     /// The delay the cover may take, given the fastest cover's: that delay,
     /// or with real cell delays the target where it is slower (any delay
     /// without a target)
-    fn required_delay(&self, fastest: f64) -> f64 {
+    pub(super) fn required_delay(&self, fastest: f64) -> f64 {
         if !self.matcher.has_real_delays() {
             return fastest;
         }
@@ -1063,7 +1066,7 @@ impl CutMapper {
     }
 
     /// Topological sort of AIG nodes
-    fn topological_sort(&self, aig: &Aig) -> Vec<AigNodeId> {
+    pub(super) fn topological_sort(&self, aig: &Aig) -> Vec<AigNodeId> {
         // A node's chosen cut may read its alternatives' nodes, which are
         // newer than it: order by choices too
         if self.config.use_choices && aig.choice_node_count() > 0 {
@@ -1108,6 +1111,10 @@ impl CutMapper {
 pub struct MappingResult {
     /// Mapped nodes
     pub mapped_nodes: IndexMap<AigNodeId, MappedNode>,
+    /// A second cell for a node, computing the polarity its cell in
+    /// `mapped_nodes` does not: where both polarities are read and an
+    /// inverter after the one cell would be too slow
+    pub complements: IndexMap<AigNodeId, MappedNode>,
     /// Mapping statistics
     pub stats: MappingStats,
 }
@@ -1117,6 +1124,7 @@ impl MappingResult {
     pub fn new() -> Self {
         Self {
             mapped_nodes: IndexMap::new(),
+            complements: IndexMap::new(),
             stats: MappingStats::new(),
         }
     }

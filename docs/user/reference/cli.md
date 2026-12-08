@@ -254,6 +254,18 @@ fastest it can where that is not enough. Without one it maps for area
 alone. It uses the smallest drive strength of each gate; sizing is left to
 the place and route flow, which knows the loads.
 
+Each signal is built in the polarity its readers take: a cell may compute a
+function or its complement and read each input plain or complemented, so a
+value read only inverted comes from a NAND, not an AND and an inverter, and
+a chain of multiplexers is one `mux2` a stage. A value read both ways is
+one cell and an inverter (two cells where the inverter would miss the
+clock period).
+
+An addition and a subtraction of the same operands, of which a select
+picks one (`if sub { a - b } else { a + b }`, or two arms of a `match`),
+are built as one adder. An unsigned comparison of the same operands that
+is read only on the subtraction's side is that adder's carry out.
+
 Things a standard-cell library cannot build are reported as errors, not
 approximated: a register that loads on the falling clock edge is one today.
 A standard cell powers up holding an unknown value, so a register's start

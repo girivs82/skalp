@@ -994,6 +994,7 @@ impl SynthEngine {
                 let delay_result = mapper.map(aig);
                 MappingResult {
                     mapped_nodes: delay_result.mapped_nodes,
+                    complements: Default::default(),
                     stats: delay_result.stats,
                 }
             }

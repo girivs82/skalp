@@ -18,6 +18,7 @@
 mod cell_sizer;
 mod cut_mapper;
 mod delay_mapper;
+mod phase_mapper;
 
 pub use cell_sizer::{
     size_cells, size_cells_for_area, size_cells_for_timing, CellSizer, CellSizingConfig,
@@ -176,6 +177,38 @@ pub struct CutMatch {
     pub output_inverted: bool,
 }
 
+/// A library cell that computes a cut's function or its complement, from
+/// the cut's leaves or their complements
+#[derive(Debug, Clone)]
+pub struct PhasedMatch {
+    /// Matched cell type
+    pub cell_type: String,
+    /// Cell area
+    pub area: f64,
+    /// Cell delay
+    pub delay: f64,
+    /// Input pin mapping (cut leaf index -> cell pin name)
+    pub pin_mapping: Vec<String>,
+    /// Per leaf, whether the cell reads its complement
+    pub leaf_inverted: Vec<bool>,
+    /// Whether the cell's output is the complement of the cut's function
+    pub output_inverted: bool,
+}
+
+/// `table` over `inputs` variables, with variable `input` complemented
+fn table_with_input_negated(table: u64, input: usize) -> u64 {
+    const HIGH: [u64; 6] = [
+        0xAAAA_AAAA_AAAA_AAAA,
+        0xCCCC_CCCC_CCCC_CCCC,
+        0xF0F0_F0F0_F0F0_F0F0,
+        0xFF00_FF00_FF00_FF00,
+        0xFFFF_0000_FFFF_0000,
+        0xFFFF_FFFF_0000_0000,
+    ];
+    let shift = 1u32 << input;
+    ((table & HIGH[input]) >> shift) | ((table << shift) & HIGH[input])
+}
+
 /// Delay of a LUT5 made of two LUT4s and a mux, relative to one LUT4. A
 /// mapping level stands for a LUT and the route into it: on Nexus 276 ps
 /// against 213 ps through the cell, plus ~700 ps of routing either way, so
@@ -200,6 +233,8 @@ pub struct CellMatcher {
     inverter: Option<(f64, f64)>,
     /// Whether the delays are the library's own (ps), not level counts
     real_delays: bool,
+    /// Whether the areas are the library's own
+    real_areas: bool,
 }
 
 /// Every order of `0..n`
@@ -258,6 +293,7 @@ impl CellMatcher {
             universal_luts: Vec::new(),
             inverter: None,
             real_delays: false,
+            real_areas: false,
         };
         matcher.init_basic_cells();
         matcher
@@ -276,6 +312,7 @@ impl CellMatcher {
             universal_luts: Vec::new(),
             inverter: None,
             real_delays: false,
+            real_areas: false,
         };
 
         // Real areas where every cell logic can map onto has one
@@ -317,6 +354,7 @@ impl CellMatcher {
                 .all(|(_, cell)| arc_delay(cell, load_ff).is_some());
 
         matcher.real_delays = real_delay;
+        matcher.real_areas = real_area;
 
         // Of the drive strengths of one gate, the mapper uses the smallest.
         // The stronger ones are faster into the same load, so with real
@@ -741,6 +779,65 @@ impl CellMatcher {
         self.real_delays
     }
 
+    /// Whether signals are mapped in both polarities: a standard-cell
+    /// library, whose cells compute fixed functions and whose areas say
+    /// what an inverter costs next to them. A LUT computes either polarity
+    /// of any function, so there the question does not arise.
+    pub fn maps_phases(&self) -> bool {
+        self.real_areas && self.inverter.is_some() && self.universal_luts.is_empty()
+    }
+
+    /// Area and delay of the library's smallest inverter
+    pub fn inverter(&self) -> (f64, f64) {
+        self.inverter.unwrap_or((0.0, 0.0))
+    }
+
+    /// Every way a library cell computes `truth_table` over `num_inputs`
+    /// leaves or its complement, reading each leaf plain or complemented.
+    ///
+    /// A cell with table `g` wired to leaves complemented as in `mask`
+    /// computes `g(x ^ mask)`: it matches when that is the cut's function
+    /// (or the complement), so `g` is that function with the masked
+    /// variables complemented.
+    pub fn find_phased_matches(&self, truth_table: u64, num_inputs: usize) -> Vec<PhasedMatch> {
+        let mut matches = Vec::new();
+        if num_inputs == 0 || num_inputs > 6 {
+            return matches;
+        }
+        let bits = if num_inputs >= 6 {
+            u64::MAX
+        } else {
+            (1u64 << (1 << num_inputs)) - 1
+        };
+        for output_inverted in [false, true] {
+            let wanted = if output_inverted {
+                !truth_table & bits
+            } else {
+                truth_table & bits
+            };
+            for mask in 0..(1usize << num_inputs) {
+                let mut table = wanted;
+                for input in (0..num_inputs).filter(|i| mask >> i & 1 == 1) {
+                    table = table_with_input_negated(table, input) & bits;
+                }
+                let Some(cells) = self.tt_to_cell.get(&table) else {
+                    continue;
+                };
+                for cell in cells.iter().filter(|c| c.input_pins.len() == num_inputs) {
+                    matches.push(PhasedMatch {
+                        cell_type: cell.cell_type.clone(),
+                        area: cell.area,
+                        delay: cell.delay,
+                        pin_mapping: cell.input_pins.clone(),
+                        leaf_inverted: (0..num_inputs).map(|i| mask >> i & 1 == 1).collect(),
+                        output_inverted,
+                    });
+                }
+            }
+        }
+        matches
+    }
+
     /// Whether the library has a LUT cell, which computes any function
     pub fn has_universal_lut(&self) -> bool {
         !self.universal_luts.is_empty()
@@ -803,6 +900,54 @@ impl Default for CellMatcher {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn negating_a_table_input_swaps_its_halves() {
+        // a & b over (a = input 0, b = input 1)
+        assert_eq!(table_with_input_negated(0x8, 0) & 0xF, 0x4); // !a & b
+        assert_eq!(table_with_input_negated(0x8, 1) & 0xF, 0x2); // a & !b
+                                                                 // Twice is the table itself, for every input of a six-input table
+        let table = 0x0123_4567_89AB_CDEFu64;
+        for input in 0..6 {
+            let once = table_with_input_negated(table, input);
+            assert_ne!(once, table);
+            assert_eq!(table_with_input_negated(once, input), table);
+        }
+    }
+
+    #[test]
+    fn phased_matches_read_leaves_and_give_outputs_in_either_polarity() {
+        let mut matcher = CellMatcher::new();
+        matcher.tt_to_cell.clear();
+        matcher.add_cell_match(0x7, "NAND2", 3.0, 10.0, vec!["A", "B"]);
+        matcher.add_cell_match(0x1, "NOR2", 3.0, 12.0, vec!["A", "B"]);
+
+        // a & b: a NAND with its output complemented, or a NOR of the
+        // complemented leaves
+        let matches = matcher.find_phased_matches(0x8, 2);
+        let found = |cell: &str, leaves: [bool; 2], output: bool| {
+            matches.iter().any(|m| {
+                m.cell_type == cell && m.leaf_inverted == leaves && m.output_inverted == output
+            })
+        };
+        assert!(found("NAND2", [false, false], true));
+        assert!(found("NOR2", [true, true], false));
+        assert_eq!(matches.len(), 2);
+
+        // a & !b: the NOR reads a complemented, the NAND b
+        let matches = matcher.find_phased_matches(0x2, 2);
+        let found = |cell: &str, leaves: [bool; 2], output: bool| {
+            matches.iter().any(|m| {
+                m.cell_type == cell && m.leaf_inverted == leaves && m.output_inverted == output
+            })
+        };
+        assert!(found("NOR2", [true, false], false));
+        assert!(found("NAND2", [false, true], true));
+        assert_eq!(matches.len(), 2);
+
+        // Nothing computes an XOR
+        assert!(matcher.find_phased_matches(0x6, 2).is_empty());
+    }
     use super::*;
 
     /// A six-input cut fills the whole truth-table word (a 6-LUT library

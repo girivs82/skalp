@@ -629,7 +629,11 @@ fn a_netlist_with_compound_cells_is_proven_equivalent() {
             .iter()
             .filter(|c| matches!(c.function, Some(CellFunction::Table { .. })))
             .count();
-        assert!(tables > 0, "{preset:?}: no truth-table cell was used");
+        // The quick preset maps for speed alone, which simple gates in
+        // either polarity give; with area recovery the compound cells win
+        if matches!(preset, SynthPreset::Balanced) {
+            assert!(tables > 0, "{preset:?}: no truth-table cell was used");
+        }
 
         let lir_aig = LirToAig::new().convert_sequential(&lir.lir);
         let gate_aig = GateNetlistToAig::new().convert_sequential(&netlist);
@@ -704,4 +708,240 @@ fn the_clock_period_trades_area_for_speed() {
         smallest <= fastest,
         "area alone gave {smallest}, the fastest mapping {fastest}"
     );
+}
+
+/// A multiplexer in the logic graph is an AND node whose value is the
+/// complement of the selected input, so each stage of a chain reads the
+/// complement of the one before. The mapper builds each signal in the
+/// polarity its readers take: the chain is one multiplexer cell a stage,
+/// with no inverters and no AND-OR gates in between.
+#[test]
+fn a_chain_of_multiplexers_is_one_cell_a_stage() {
+    let source = r#"
+        entity Pick {
+            in a: bit[4]
+            in b: bit[4]
+            in c: bit[4]
+            in s: bit[2]
+            out y: bit[4]
+        }
+        impl Pick {
+            signal q: bit[4]
+            q = if s[0] { a } else { b }
+            y = if s[1] { q } else { c }
+        }
+    "#;
+    for preset in [SynthPreset::Balanced, SynthPreset::Area] {
+        let verilog = build(source, preset);
+        let mut sim = LibertySim::new(&verilog);
+        assert_eq!(sim.count("demo_sc__mux2_1"), 8, "{preset:?}\n{verilog}");
+        assert_eq!(sim.instances.len(), 8, "{preset:?}\n{verilog}");
+
+        for row in 0..(1u64 << 8) {
+            let (s, a) = (row & 3, (row >> 2) & 0xF);
+            let (b, c) = (a ^ ((row >> 4) & 0xF), !a & 0xF);
+            sim.set_bus("s", 2, s);
+            sim.set_bus("a", 4, a);
+            sim.set_bus("b", 4, b);
+            sim.set_bus("c", 4, c);
+            sim.settle();
+            let expected = match s {
+                3 => a,
+                2 => b,
+                _ => c,
+            };
+            assert_eq!(sim.get_bus("y", 4), expected, "{preset:?} row {row}");
+        }
+    }
+}
+
+/// A signal read only complemented is built complemented: the NAND of a
+/// library that has one, not an AND and an inverter. A signal read both
+/// ways is one cell and one inverter.
+#[test]
+fn a_signal_is_built_in_the_polarity_its_readers_take() {
+    let source = r#"
+        entity Polarity {
+            in a: bit
+            in b: bit
+            in c: bit
+            out both: bit
+            out either: bit
+        }
+        impl Polarity {
+            signal n: bit
+            n = a & b
+            both = ~n | c
+            either = n ^ c
+        }
+    "#;
+    let verilog = build(source, SynthPreset::Balanced);
+    let mut sim = LibertySim::new(&verilog);
+    // n as a NAND (which `both` reads through an AND-OR-invert or NAND
+    // cell) or as an AND, and at most one inverter for its other polarity
+    assert!(sim.count("demo_sc__inv_1") <= 1, "{verilog}");
+    assert!(sim.instances.len() <= 4, "{verilog}");
+    for row in 0..8u64 {
+        let (a, b, c) = (row & 1 == 1, row & 2 == 2, row & 4 == 4);
+        sim.set("a", a);
+        sim.set("b", b);
+        sim.set("c", c);
+        sim.settle();
+        assert_eq!(sim.get("both"), !(a && b) || c, "row {row}");
+        assert_eq!(sim.get("either"), (a && b) ^ c, "row {row}");
+    }
+}
+
+/// Compile `source` to LIR, synthesize it on the demo library and prove the
+/// netlist equal to the design. Returns the number of adders shared between
+/// an addition and a subtraction (with the comparisons that ride along),
+/// and the netlist's area.
+fn shared_adders_and_area(source: &str) -> (Vec<usize>, f64) {
+    use skalp_formal::{check_sequential_equivalence_sat, GateNetlistToAig, LirToAig};
+    use skalp_lir::synth::arith_share::find_shared_add_sub;
+
+    let liberty = parse_liberty(LIBERTY).expect("the fixture library parses");
+    let (library, _) = import_liberty(&liberty, &[]).expect("the fixture library imports");
+    let hir = parse_and_build_hir(source).expect("the design parses");
+    let mir = MirCompiler::new()
+        .compile(&hir)
+        .expect("the design compiles");
+    let lir = lower_mir_module_to_lir(mir.modules.first().expect("a module"));
+    let shared: Vec<usize> = find_shared_add_sub(&lir.lir, |_| true)
+        .iter()
+        .map(|adder| adder.compares.len())
+        .collect();
+
+    let netlist = synthesize(&lir.lir, &library, SynthPreset::Balanced).netlist;
+    // The reference is the formal crate's own reading of the LIR, which
+    // builds every addition, subtraction and comparison on its own
+    let lir_aig = LirToAig::new().convert_sequential(&lir.lir);
+    let gate_aig = GateNetlistToAig::new().convert_sequential(&netlist);
+    let result =
+        check_sequential_equivalence_sat(&lir_aig, &gate_aig, false).expect("the check runs");
+    assert!(result.equivalent, "the netlist differs:\n{source}");
+    let area = netlist
+        .cells
+        .iter()
+        .map(|cell| {
+            library
+                .get_cell(&cell.cell_type)
+                .and_then(|c| c.area)
+                .unwrap_or_else(|| panic!("{} has no area", cell.cell_type))
+        })
+        .sum::<f64>();
+    (shared, area)
+}
+
+/// `if sub { a - b } else { a + b }` is one adder: the subtraction is the
+/// addition of the complement with a carry in, and only one result is used
+/// at a time. A comparison of the same operands that is read only while
+/// subtracting is that adder's carry out.
+#[test]
+fn an_addition_and_a_subtraction_behind_one_select_share_an_adder() {
+    let design = |body: &str| {
+        format!(
+            r#"
+        entity AddSub {{
+            in clk: clock
+            in a: bit[8]
+            in b: bit[8]
+            in sub: bit
+            out y: bit[8]
+            out flag: bit
+        }}
+        impl AddSub {{
+            signal r: bit[8]
+            signal f: bit
+            on(clk.rise) {{
+                {body}
+            }}
+            y = r
+            flag = f
+        }}
+    "#
+        )
+    };
+
+    let (add_only, add_area) = shared_adders_and_area(&design("r = a + b\n f = 0"));
+    assert!(add_only.is_empty());
+
+    // Either way round, with and without a comparison riding along
+    let (shared, area) =
+        shared_adders_and_area(&design("r = if sub { a - b } else { a + b }\n f = 0"));
+    assert_eq!(shared, [0]);
+    // One adder, the XORs that complement b, and no multiplexer: well
+    // under the two adders it replaces
+    assert!(
+        area < 1.6 * add_area,
+        "shared {area} against one adder {add_area}"
+    );
+
+    let (shared, _) =
+        shared_adders_and_area(&design("r = if sub { a + b } else { a - b }\n f = 0"));
+    assert_eq!(shared, [0]);
+
+    for compare in ["a < b", "b > a", "a >= b", "b <= a"] {
+        let (shared, compare_area) = shared_adders_and_area(&design(&format!(
+            "r = if sub {{ a - b }} else {{ a + b }}\n f = if sub {{ if {compare} {{ 1 }} else {{ 0 }} }} else {{ 0 }}"
+        )));
+        assert_eq!(shared, [1], "{compare}");
+        assert!(
+            compare_area < area + 0.4 * add_area,
+            "{compare}: {compare_area} against {area} without it"
+        );
+    }
+}
+
+/// Results that can be seen at the same time each get their own logic: a
+/// subtraction that is also an output, selects that differ, or a
+/// comparison read while adding.
+#[test]
+fn results_seen_together_are_not_shared() {
+    let design = |body: &str| {
+        format!(
+            r#"
+        entity Apart {{
+            in clk: clock
+            in a: bit[8]
+            in b: bit[8]
+            in sub: bit
+            in other: bit
+            out y: bit[8]
+            out z: bit[8]
+            out flag: bit
+        }}
+        impl Apart {{
+            signal r: bit[8]
+            signal d: bit[8]
+            signal f: bit
+            on(clk.rise) {{
+                {body}
+            }}
+            y = r
+            z = d
+            flag = f
+        }}
+    "#
+        )
+    };
+
+    // The difference is registered whatever `sub` is
+    let (shared, _) = shared_adders_and_area(&design(
+        "r = if sub { a - b } else { a + b }\n d = a - b\n f = 0",
+    ));
+    assert!(shared.is_empty());
+
+    // Two selects: both results can be in use
+    let (shared, _) = shared_adders_and_area(&design(
+        "r = if sub { 0 } else { a + b }\n d = if other { a - b } else { 0 }\n f = 0",
+    ));
+    assert!(shared.is_empty());
+
+    // The comparison is read while adding: the adder is shared, the
+    // comparison keeps its own borrow chain
+    let (shared, _) = shared_adders_and_area(&design(
+        "r = if sub { a - b } else { a + b }\n d = 0\n f = if a < b { 1 } else { 0 }",
+    ));
+    assert_eq!(shared, [0]);
 }
