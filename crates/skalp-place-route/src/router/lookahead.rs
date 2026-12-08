@@ -32,7 +32,6 @@
 
 use super::graph::RoutingGraph;
 use crate::device::WireId;
-use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -127,18 +126,41 @@ impl Lookahead {
         };
         let mut tables = empty();
         let mut delays = if timed { empty() } else { Vec::new() };
-        let regions: Vec<Region> = samples
-            .par_iter()
-            .map(|&sample| Region::around(graph, sample))
-            .collect();
-        for region in &regions {
-            let (cost, delay) = rayon::join(
-                || region.measure(Measure::Cost),
-                || timed.then(|| region.measure(Measure::Delay)),
-            );
-            region.lower(&cost, class, &mut tables);
+        // The searches run on threads of their own, not the rayon pool. The
+        // lookahead is built on first use, from inside the router's parallel
+        // net searches; a rayon worker waiting here for a part of the build
+        // that another worker took would run other searches meanwhile, and a
+        // search that asks for a lookahead still being built (this one, or
+        // another router's whose builder is waiting in the same way) blocks
+        // that worker for good.
+        let measured: Vec<(Region, Vec<f32>, Option<Vec<f32>>)> = std::thread::scope(|scope| {
+            let searches: Vec<_> = samples
+                .iter()
+                .map(|&sample| {
+                    scope.spawn(move || {
+                        let region = Region::around(graph, sample);
+                        let (cost, delay) = std::thread::scope(|inner| {
+                            let delay =
+                                timed.then(|| inner.spawn(|| region.measure(Measure::Delay)));
+                            let cost = region.measure(Measure::Cost);
+                            (
+                                cost,
+                                delay.map(|d| d.join().expect("lookahead search panicked")),
+                            )
+                        });
+                        (region, cost, delay)
+                    })
+                })
+                .collect();
+            searches
+                .into_iter()
+                .map(|search| search.join().expect("lookahead search panicked"))
+                .collect()
+        });
+        for (region, cost, delay) in &measured {
+            region.lower(cost, class, &mut tables);
             if let Some(delay) = delay {
-                region.lower(&delay, class, &mut delays);
+                region.lower(delay, class, &mut delays);
             }
         }
         let measured = tables.iter().filter(|t| t.is_some()).count();
@@ -341,6 +363,7 @@ fn is_tile_coordinate(part: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rayon::prelude::*;
 
     #[test]
     fn class_key_drops_tile_and_track() {
@@ -381,5 +404,58 @@ mod tests {
         assert!(far > 0, "no class reaches another tile");
         let again = RoutingGraph::build(&device, None);
         assert_eq!(again.lookahead().tables, lookahead.tables);
+    }
+
+    /// Routers on several threads (the tests of a test binary) share the
+    /// rayon pool, and each asks for its graph's lookahead from many net
+    /// searches at once while it is still unbuilt. The build must not wait
+    /// on the pool: a worker waiting there for its own part of a build
+    /// steals another search, which asks for a lookahead still being built
+    /// (its own, or another router's whose builder waits in turn), and the
+    /// workers wait on each other forever.
+    #[test]
+    fn lookaheads_build_while_parallel_searches_ask_for_them() {
+        use crate::device::ice40::{Ice40Device, Ice40Variant};
+        use std::sync::Arc;
+        let device = Arc::new(Ice40Device::new(Ice40Variant::Hx1k));
+        let expected = Arc::new(
+            RoutingGraph::build(&*device, None)
+                .lookahead()
+                .tables
+                .clone(),
+        );
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap(),
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        for _ in 0..4 {
+            let (device, expected, pool, done_tx) = (
+                device.clone(),
+                expected.clone(),
+                pool.clone(),
+                done_tx.clone(),
+            );
+            std::thread::spawn(move || {
+                for _ in 0..40 {
+                    let graph = RoutingGraph::build(&*device, None);
+                    pool.install(|| {
+                        // Fewer searches than workers leaves workers idle,
+                        // free to steal part of a build
+                        (0..3).into_par_iter().for_each(|_| {
+                            assert_eq!(graph.lookahead().tables, *expected);
+                        });
+                    });
+                }
+                done_tx.send(()).unwrap();
+            });
+        }
+        for _ in 0..4 {
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(120))
+                .expect("the lookahead builds deadlocked under parallel searches");
+        }
     }
 }
