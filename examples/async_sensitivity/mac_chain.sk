@@ -1,0 +1,90 @@
+// Sensitivity fixture: a self-timed chain whose middle block has a deep
+// datapath (a 16x16 multiply-accumulate), so its matched delay is long.
+//
+//   source ──stream──> mac ──stream──> check
+//
+// The source sends pseudo-random operand pairs, the mac block sends its
+// running sum of their products, and the checker recomputes the sum on its
+// own and counts every value that differs. `steps` counts the values the
+// checker has taken; `errs` the wrong ones. See README.md for the sweep.
+
+fn lfsr16(x: bit[16]) -> bit[16] {
+    return if x[0] == 1 { (x >> 1) ^ 16'hB400 } else { x >> 1 }
+}
+
+async entity SensSource {
+    out o: stream<bit[32]>
+}
+
+impl SensSource {
+    signal a: bit[16] = 16'h1D0F
+    signal b: bit[16] = 16'hACE1
+    on() {
+        o.send({a, b})
+        a = lfsr16(a)
+        b = lfsr16(lfsr16(b))
+    }
+}
+
+async entity SensMac {
+    in i: stream<bit[32]>
+    out o: stream<bit[32]>
+}
+
+impl SensMac {
+    signal acc: bit[32] = 0
+    on() {
+        let v: bit[32] = i.recv()
+        let p: bit[32] = {16'h0, v[31:16]} * {16'h0, v[15:0]}
+        let s: bit[32] = acc + p
+        o.send(s)
+        acc = s
+    }
+}
+
+async entity SensCheck {
+    in i: stream<bit[32]>
+    out steps: bit[32]
+    out errs: bit[32]
+}
+
+impl SensCheck {
+    signal a: bit[16] = 16'h1D0F
+    signal b: bit[16] = 16'hACE1
+    signal e: bit[32] = 0
+    signal n: bit[32] = 0
+    signal c: bit[32] = 0
+    on() {
+        let v: bit[32] = i.recv()
+        let p: bit[32] = {16'h0, a} * {16'h0, b}
+        let s: bit[32] = e + p
+        if v != s {
+            c = c + 1
+        }
+        e = s
+        a = lfsr16(a)
+        b = lfsr16(lfsr16(b))
+        n = n + 1
+    }
+    steps = n
+    errs = c
+}
+
+entity SensMacChain {
+    in clk: clock
+    in run: bit
+    out steps: bit[32]
+    out errs: bit[32]
+}
+
+impl SensMacChain {
+    signal req: bit = 0
+    inst src = SensSource { ncl_req: req }
+    inst mac = SensMac { i: src.o, ncl_req: req }
+    inst chk = SensCheck { i: mac.o, ncl_req: req }
+    on(clk.rise) {
+        req = run
+    }
+    steps = chk.steps
+    errs = chk.errs
+}
