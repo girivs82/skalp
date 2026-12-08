@@ -422,3 +422,115 @@ fn a_register_that_resets_to_ones_reads_back_ones() {
         assert_eq!(sim.get_bus("q", 2), d);
     }
 }
+
+/// The register's data already holds the synchronous reset (`!rst & next`),
+/// so no reset multiplexer follows it: one flop per bit, and no multiplexer
+/// or tie cell at all in a free-running counter.
+#[test]
+fn a_synchronous_reset_is_applied_once() {
+    let source = r#"
+        entity Counter {
+            in clk: clock
+            in rst: reset
+            out count: bit[8]
+        }
+        impl Counter {
+            signal c: bit[8] = 0
+            on(clk.rise) {
+                if (rst) {
+                    c = 0
+                } else {
+                    c = c + 1
+                }
+            }
+            count = c
+        }
+    "#;
+    for preset in [SynthPreset::Quick, SynthPreset::Balanced] {
+        let mut sim = LibertySim::new(&build(source, preset));
+        assert_eq!(sim.count("demo_sc__dfxtp_1"), 8, "{preset:?}");
+        assert_eq!(sim.count("demo_sc__mux2_1"), 0, "{preset:?}");
+        assert_eq!(sim.count("demo_sc__conb_1"), 0, "{preset:?}");
+
+        sim.set("rst", true);
+        sim.rising_edge("clk");
+        assert_eq!(sim.get_bus("count", 8), 0, "{preset:?}");
+        sim.set("rst", false);
+        for want in 1..=300u64 {
+            sim.rising_edge("clk");
+            assert_eq!(sim.get_bus("count", 8), want & 255, "{preset:?}");
+        }
+        // The reset wins from any count
+        sim.set("rst", true);
+        sim.rising_edge("clk");
+        assert_eq!(sim.get_bus("count", 8), 0, "{preset:?}");
+    }
+}
+
+/// The reset pin of the flop overrides its data, so the data is not gated
+/// with the reset as well: the reset reaches the reset pins and nothing else.
+#[test]
+fn an_asynchronous_reset_reaches_only_the_reset_pins() {
+    let source = r#"
+        entity Counter {
+            in clk: clock
+            in rst_n: reset(active_low)
+            in load: bit
+            in d: bit[8]
+            out count: bit[8]
+        }
+        impl Counter {
+            signal c: bit[8]
+            on(clk.rise, rst_n.active) {
+                if (!rst_n) {
+                    c = 0
+                } else if (load) {
+                    c = d
+                } else {
+                    c = c + 1
+                }
+            }
+            count = c
+        }
+    "#;
+    for preset in [SynthPreset::Quick, SynthPreset::Balanced] {
+        let verilog = build(source, preset);
+        assert_eq!(
+            verilog.matches(".RESET_B(rst_n)").count(),
+            8,
+            "{preset:?}\n{verilog}"
+        );
+        assert_eq!(
+            verilog.matches("(rst_n)").count(),
+            8,
+            "{preset:?}: the reset feeds logic\n{verilog}"
+        );
+
+        let mut sim = LibertySim::new(&verilog);
+        sim.set("load", false);
+        sim.set_bus("d", 8, 0);
+        sim.set("rst_n", false);
+        sim.settle();
+        assert_eq!(sim.get_bus("count", 8), 0, "{preset:?}");
+        // A clock edge in reset loads nothing
+        sim.set("load", true);
+        sim.set_bus("d", 8, 0xa5);
+        sim.rising_edge("clk");
+        assert_eq!(sim.get_bus("count", 8), 0, "{preset:?}");
+
+        sim.set("rst_n", true);
+        sim.rising_edge("clk");
+        assert_eq!(sim.get_bus("count", 8), 0xa5, "{preset:?}");
+        sim.set("load", false);
+        let mut want = 0xa5u64;
+        for _ in 0..300 {
+            sim.rising_edge("clk");
+            want = (want + 1) & 255;
+            assert_eq!(sim.get_bus("count", 8), want, "{preset:?}");
+        }
+        // The reset clears it without a clock
+        sim.set("rst_n", false);
+        sim.settle();
+        assert_eq!(sim.get_bus("count", 8), 0, "{preset:?}");
+    }
+}

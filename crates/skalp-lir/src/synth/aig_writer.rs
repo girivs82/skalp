@@ -791,7 +791,12 @@ impl AigWriterState<'_> {
         // The reset pin takes the literal with its polarity: an active-low
         // reset reaches it through an inverter (or the inverting cell the
         // mapper chose)
-        let reset_net = reset.map(|r| self.get_or_create_lit_net(aig, r));
+        // (made on use for a synchronous reset, which may need no net: an
+        // enable or the data itself can carry it)
+        let sync_reset = reset.is_some() && aig.is_latch_sync_reset(id);
+        let reset_net = reset
+            .filter(|_| !sync_reset)
+            .map(|r| self.get_or_create_lit_net(aig, r));
 
         // Get safety info
         let safety = aig
@@ -823,8 +828,7 @@ impl AigWriterState<'_> {
 
         // dff_decompose folds a synchronous reset into the enable and data;
         // an asynchronous one stays on the reset pin of a DffRE
-        let sync_reset = reset_net.is_some() && aig.is_latch_sync_reset(id);
-        let async_reset = reset_net.filter(|_| !sync_reset);
+        let async_reset = reset_net;
         let enable_pattern = enable_pattern.and_then(|pattern| {
             let cell = match async_reset {
                 Some(_) => self.find_dffre_cell()?,
@@ -878,10 +882,31 @@ impl AigWriterState<'_> {
                 self.add_output_inverter(id, q_net, output_net);
             }
         } else {
+            // With an asynchronous reset pin, the data dff_decompose freed
+            // of the reset (when its node got a cell or a net)
+            let data = self
+                .latch_decomps
+                .get(&id)
+                .filter(|decomp| decomp.enable.is_none() && reset_net.is_some())
+                .map(|decomp| decomp.data)
+                .filter(|released| {
+                    released.is_const() || self.node_to_net.contains_key(&released.node)
+                })
+                .unwrap_or(data);
             let data_net = self.get_or_create_lit_net(aig, data);
-            let reset_to_one = reset_net.is_some() && !sync_reset && _init == Some(true);
+            let reset_to_one = reset_net.is_some() && _init == Some(true);
+            // The data of a register built from RTL already carries its
+            // synchronous reset (`!rst & d`): a reset multiplexer after it
+            // would apply the reset a second time. Only for a reset to 0:
+            // the multiplexer of a reset to 1 is also how the simulator and
+            // the equivalence checker learn the reset value.
+            let reset_in_data = sync_reset
+                && _init != Some(true)
+                && reset.is_some_and(|rst| {
+                    super::dff_decompose::value_while(aig, rst, data) == Some(false)
+                });
 
-            if sync_reset {
+            if sync_reset && !reset_in_data {
                 // AUDIT-2 #4: SYNC reset — plain DFF with the reset folded
                 // into the D input: D_eff = reset ? reset_value : data.
                 // Using DFFR here would reset ASYNCHRONOUSLY — different
@@ -892,6 +917,10 @@ impl AigWriterState<'_> {
                     AigLit::false_lit()
                 };
                 let init_net = self.get_or_create_lit_net(aig, init_lit);
+                let sync_reset_net = self.get_or_create_lit_net(
+                    aig,
+                    reset.expect("a synchronous reset has a reset literal"),
+                );
                 let mux_out = self
                     .netlist
                     .add_net(GateNet::new(GateNetId(0), format!("latch{}_rstmux", id.0)));
@@ -906,9 +935,9 @@ impl AigWriterState<'_> {
                     // A generic MUX2 takes [sel, d0, d1]; an FPGA MUX2 is a LUT
                     // whose truth table reads [d0, d1, sel].
                     if library_init.is_some() {
-                        vec![data_net, init_net, reset_net.unwrap()]
+                        vec![data_net, init_net, sync_reset_net]
                     } else {
-                        vec![reset_net.unwrap(), data_net, init_net]
+                        vec![sync_reset_net, data_net, init_net]
                     },
                     vec![mux_out],
                 );
@@ -987,7 +1016,8 @@ impl AigWriterState<'_> {
 
                 self.add_output_inverter(id, q_int, output_net);
             } else {
-                // Async reset to 0 (or no reset): DFFR/DFF directly.
+                // Async reset to 0, a synchronous reset the data carries,
+                // or no reset: DFFR/DFF directly.
                 let (cell_type, cell_fit) = if reset_net.is_some() {
                     self.find_dffr_cell()
                 } else {

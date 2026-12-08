@@ -356,7 +356,7 @@ mod async_reset_pipeline_tests {
     }
 
     #[test]
-    fn test_sync_reset_synthesis_uses_dff_with_mux() {
+    fn test_sync_reset_synthesis_uses_dff_and_resets_once() {
         let source = r#"
         entity SyncSynth {
             in clk: clock
@@ -388,7 +388,8 @@ mod async_reset_pipeline_tests {
         );
         let netlist = &synth_result.netlist;
 
-        // Sync reset should use plain Dff cells with ResetMux
+        // Sync reset uses plain Dff cells. The data already holds the reset
+        // (`!rst & d`), so no reset multiplexer applies it a second time.
         let mut dffr_count = 0;
         let mut dff_count = 0;
         let mut reset_mux_count = 0;
@@ -409,7 +410,20 @@ mod async_reset_pipeline_tests {
 
         assert_eq!(dffr_count, 0, "Sync reset should NOT produce DffR cells");
         assert!(dff_count > 0, "Sync reset should produce plain Dff cells");
-        assert!(reset_mux_count > 0, "Sync reset should have ResetMux cells");
+        assert_eq!(
+            reset_mux_count, 0,
+            "A reset to 0 that the data holds needs no ResetMux"
+        );
+
+        use skalp_formal::{check_sequential_equivalence_sat, GateNetlistToAig, LirToAig};
+        let lir_aig = LirToAig::new().convert_sequential(&lir_result.lir);
+        let gate_aig = GateNetlistToAig::new().convert_sequential(netlist);
+        let result = check_sequential_equivalence_sat(&lir_aig, &gate_aig, false)
+            .expect("EC should not error");
+        assert!(
+            result.equivalent,
+            "Sync reset: LIR and gate netlist should be equivalent"
+        );
     }
 
     #[test]
