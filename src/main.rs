@@ -160,10 +160,19 @@ enum Commands {
         collect_training_data: Option<PathBuf>,
 
         // === Technology Library Options ===
-        /// Path to technology library file (.skalib format)
+        /// Path to technology library file: Skalp's own format (.sklib), or
+        /// a PDK's Liberty file (.lib), whose cells the design is then
+        /// mapped onto and written out with their real pin names.
         /// If not specified, uses the built-in generic ASIC library
         #[arg(long, value_name = "PATH")]
         library: Option<PathBuf>,
+
+        /// File of cell names (one per line, `*` matches any text, `#`
+        /// starts a comment) that a Liberty library's mapping must not
+        /// use, such as a flow's list of cells kept out of synthesis.
+        /// May be given more than once
+        #[arg(long, value_name = "PATH")]
+        library_exclude: Vec<PathBuf>,
 
         // === Gate-Level Optimization ===
         /// Gate optimization level (0=none, 1=basic, 2=full). Default: 1
@@ -983,6 +992,7 @@ fn main() -> Result<()> {
             ml_policy,
             collect_training_data,
             library,
+            library_exclude,
             gate_opt_level,
             architecture,
             emit,
@@ -1057,6 +1067,7 @@ fn main() -> Result<()> {
                 safety_options,
                 optimization_options,
                 library.as_ref(),
+                &library_exclude,
                 no_async_sta,
                 architecture.as_deref(),
                 emit.as_deref(),
@@ -1728,6 +1739,7 @@ fn build_design(
     safety_options: Option<SafetyBuildOptions>,
     optimization_options: OptimizationOptions,
     library_path: Option<&PathBuf>,
+    library_exclude: &[PathBuf],
     skip_async_sta: bool,
     architecture: Option<&str>,
     emit: Option<&str>,
@@ -1945,8 +1957,28 @@ fn build_design(
 
             info!("Generating optimized gate-level netlist...");
 
-            // Get technology library
-            let library = if let Some(path) = library_path {
+            // Get technology library. A Liberty file is a PDK's own cell
+            // library: the netlist is then made physical and written with
+            // the cells' real pins (see `skalp_lir::pdk_netlist`).
+            let is_liberty =
+                library_path.is_some_and(|path| path.extension().is_some_and(|ext| ext == "lib"));
+            if !library_exclude.is_empty() && !is_liberty {
+                anyhow::bail!("--library-exclude applies only to a Liberty (.lib) --library");
+            }
+            let library = if let (true, Some(path)) = (is_liberty, library_path) {
+                let exclude = read_cell_lists(library_exclude)?;
+                info!("Reading Liberty library from {:?}", path);
+                let (library, report) = skalp_lir::liberty::import_liberty_file(path, &exclude)
+                    .with_context(|| format!("Failed to read Liberty library {path:?}"))?;
+                println!("📚 Liberty library {}: {}", library.name, report.summary());
+                let skipped: String = report
+                    .skipped
+                    .iter()
+                    .map(|(cell, reason)| format!("{cell}: {reason}\n"))
+                    .collect();
+                fs::write(output_dir.join("liberty_cells_left_out.txt"), skipped)?;
+                library
+            } else if let Some(path) = library_path {
                 info!("Loading technology library from {:?}", path);
                 skalp_lir::TechLibrary::load_from_file(path)
                     .context("Failed to load technology library")?
@@ -2196,7 +2228,25 @@ fn build_design(
             }
 
             // Generate Verilog from gate netlist
-            let verilog = optimized_netlist.to_verilog();
+            let verilog = if is_liberty {
+                let describe = |problems: Vec<String>| {
+                    anyhow::anyhow!(
+                        "the design cannot be built from library {}:\n  {}",
+                        library.name,
+                        problems.join("\n  ")
+                    )
+                };
+                let warnings =
+                    skalp_lir::pdk_netlist::fit_to_library(&mut optimized_netlist, &library)
+                        .map_err(describe)?;
+                for warning in warnings {
+                    eprintln!("⚠️  {warning}");
+                }
+                skalp_lir::pdk_netlist::write_structural_verilog(&optimized_netlist, &library)
+                    .map_err(describe)?
+            } else {
+                optimized_netlist.to_verilog()
+            };
             let verilog_path = output_dir.join("design_gates.v");
             fs::write(&verilog_path, &verilog)?;
 
@@ -2230,6 +2280,23 @@ fn build_design(
     println!("📄 Output: {:?}", output_file);
 
     Ok(())
+}
+
+/// Cell-name patterns from `--library-exclude` files: one per line, blank
+/// lines and `#` comments skipped
+fn read_cell_lists(paths: &[PathBuf]) -> Result<Vec<String>> {
+    let mut patterns = Vec::new();
+    for path in paths {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read cell list {path:?}"))?;
+        patterns.extend(
+            text.lines()
+                .map(|line| line.split('#').next().unwrap_or("").trim())
+                .filter(|line| !line.is_empty())
+                .map(str::to_string),
+        );
+    }
+    Ok(patterns)
 }
 
 /// Build a SynthConfig from optimization options

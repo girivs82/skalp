@@ -828,7 +828,7 @@ impl AigWriterState<'_> {
         let enable_pattern = enable_pattern.and_then(|pattern| {
             let cell = match async_reset {
                 Some(_) => self.find_dffre_cell()?,
-                None => self.find_sdffe_cell(),
+                None => self.find_sdffe_cell()?,
             };
             Some((pattern, cell))
         });
@@ -1482,20 +1482,14 @@ impl AigWriterState<'_> {
         )
     }
 
-    /// Find a SDFFE cell (DFF with synchronous enable) in the library
-    ///
-    /// Panics if the library doesn't contain a DFFE cell.
-    fn find_sdffe_cell(&self) -> (String, f64) {
-        // Try to find DFFE in library (DFF with synchronous enable)
-        let sdffe_cells = self.library.find_cells_by_function(&CellFunction::DffE);
-        if let Some(cell) = sdffe_cells.first() {
-            return (cell.name.clone(), cell.fit);
-        }
-        panic!(
-            "Technology library '{}' does not contain DFFE (DFF with enable) cell. \
-             Cannot synthesize latches with enable pattern without this primitive.",
-            self.library.name
-        )
+    /// Find a DffE cell (DFF with synchronous enable) in the library. A
+    /// library without one (a PDK whose enable flip-flop is excluded from
+    /// synthesis) keeps the enable as logic on a plain flip-flop's data.
+    fn find_sdffe_cell(&self) -> Option<(String, f64)> {
+        self.library
+            .find_cells_by_function(&CellFunction::DffE)
+            .first()
+            .map(|cell| (cell.name.clone(), cell.fit))
     }
 
     /// Find a DffRE cell (DFF with enable and reset) in the library.

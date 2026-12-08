@@ -149,6 +149,37 @@ pub struct LibraryCell {
     /// `None` means no feedback (normal combinational cell).
     #[serde(default)]
     pub feedback_input: Option<usize>,
+
+    /// How this entry connects to a physical library cell whose pins are
+    /// not the conventional ones (a cell read from a PDK's Liberty file).
+    /// `None` for the built-in libraries, whose netlists use generic pin
+    /// names.
+    #[serde(default)]
+    pub pins: Option<CellPins>,
+}
+
+/// The pins of a physical library cell, for an entry read from a PDK
+///
+/// The entry's `inputs` and `outputs` already name the cell's data pins in
+/// the order a netlist cell lists its connections (a flip-flop's are `[D]`,
+/// or `[D, E]` with an enable). This adds what that order cannot say.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellPins {
+    /// The cell to instantiate, when it is not the entry's name: a cell
+    /// with two useful outputs (a tie cell with a high and a low output)
+    /// is one entry per output, both instantiating the same cell.
+    #[serde(default)]
+    pub physical_cell: Option<String>,
+    /// Clock pin of a flip-flop, or gate pin of a latch
+    #[serde(default)]
+    pub clock: Option<String>,
+    /// Asynchronous reset pin
+    #[serde(default)]
+    pub reset: Option<String>,
+    /// The reset pin resets the cell when low. A netlist cell's reset net
+    /// is active high, so the net reaches such a pin through an inverter.
+    #[serde(default)]
+    pub reset_active_low: bool,
 }
 
 /// RAM cell capabilities — technology-specific, queried by tech mapper
@@ -652,7 +683,16 @@ impl LibraryCell {
             io_info: None,
             lut_init: None,
             feedback_input: None,
+            pins: None,
         }
+    }
+
+    /// The name of the cell a netlist instantiates for this entry
+    pub fn physical_name(&self) -> &str {
+        self.pins
+            .as_ref()
+            .and_then(|p| p.physical_cell.as_deref())
+            .unwrap_or(&self.name)
     }
 
     /// Create a cell with specified drive strength
@@ -2676,6 +2716,9 @@ struct TomlCell {
     // Feedback input pin index (for C-elements / LUTs with combinational feedback)
     #[serde(default)]
     feedback_input: Option<usize>,
+    // Pins of the physical cell (for cells read from a PDK)
+    #[serde(default)]
+    pins: Option<CellPins>,
 }
 
 /// Timing information in TOML format
@@ -3184,6 +3227,7 @@ impl TomlCell {
                 }
             }),
             feedback_input: self.feedback_input,
+            pins: self.pins,
         })
     }
 
@@ -3363,6 +3407,7 @@ impl TomlCell {
             failure_modes,
             lut_init: cell.lut_init.map(|v| format!("0x{:X}", v)),
             feedback_input: cell.feedback_input,
+            pins: cell.pins.clone(),
         }
     }
 }
