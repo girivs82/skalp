@@ -313,11 +313,31 @@ impl Ports {
             declarations: Vec::new(),
             reference: HashMap::new(),
         };
+        // A flattened hierarchy names every net by its instance path, the
+        // top's ports included (`top.clk`). A port is known outside the
+        // module by its own name, so the path all ports share is dropped.
+        let prefix = {
+            let mut names = netlist
+                .inputs
+                .iter()
+                .chain(&netlist.outputs)
+                .map(|id| netlist.nets[id.0 as usize].name.as_str());
+            let first = names.next().and_then(|name| name.split_once('.'));
+            match first {
+                Some((path, _))
+                    if names.all(|n| n.split_once('.').is_some_and(|(p, _)| p == path)) =>
+                {
+                    path.len() + 1
+                }
+                _ => 0,
+            }
+        };
+        let port_name = |id: &GateNetId| &netlist.nets[id.0 as usize].name[prefix..];
         for (direction, nets) in [("input", &netlist.inputs), ("output", &netlist.outputs)] {
             // Bits of one base name, to see which bases are whole buses
             let mut bits: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
             for id in nets {
-                if let Some((base, index)) = bus_bit(&netlist.nets[id.0 as usize].name) {
+                if let Some((base, index)) = bus_bit(port_name(id)) {
                     bits.entry(base).or_default().push(index);
                 }
             }
@@ -328,7 +348,7 @@ impl Ports {
             };
             let mut declared: HashSet<&str> = HashSet::new();
             for id in nets {
-                let name = netlist.nets[id.0 as usize].name.as_str();
+                let name = port_name(id);
                 match bus_bit(name).filter(|(base, _)| whole_bus(base)) {
                     Some((base, index)) => {
                         if declared.insert(base) {
@@ -851,6 +871,37 @@ mod tests {
         assert!(
             !verilog.contains("TIE0_X1") && !verilog.contains("INV_X1"),
             "{verilog}"
+        );
+    }
+
+    #[test]
+    fn ports_of_a_flattened_hierarchy_keep_their_own_names() {
+        let lib = library();
+        let mut n = GateNetlist::new("top_design".into(), "demo".into());
+        let clk = n.add_clock("top.clk".into());
+        let d = n.add_input("top.d[0]".into());
+        let q = n.add_output("top.q[0]".into());
+        let inner = n.add_net(GateNet::new(GateNetId(0), "top.u1.x".into()));
+        comb(&mut n, "demo__inv_1", CellFunction::Inv, vec![d], inner);
+        flop(
+            &mut n,
+            "demo__dfxtp_1",
+            CellFunction::Dff,
+            inner,
+            q,
+            clk,
+            None,
+        );
+        fit_to_library(&mut n, &lib).unwrap();
+        let verilog = write_structural_verilog(&n, &lib).unwrap();
+        assert!(verilog.contains("    input clk,"), "{verilog}");
+        assert!(verilog.contains("    input [0:0] d,"), "{verilog}");
+        assert!(verilog.contains("    output [0:0] q\n"), "{verilog}");
+        assert!(verilog.contains(".A(d[0])"), "{verilog}");
+        assert!(verilog.contains("wire \\top.u1.x ;"), "{verilog}");
+        assert_eq!(
+            write_sdc(&n, 10_000).unwrap().lines().nth(1).unwrap(),
+            "create_clock -name {clk} -period 10 [get_ports {clk}]"
         );
     }
 

@@ -1422,19 +1422,30 @@ impl Mir {
             .iter()
             .filter(|m| !instantiated.contains(&m.id) && !is_template(m) && !is_specialization(m))
             .collect();
-        let size = |m: &&&Module| {
+        fn size(m: &Module) -> usize {
             m.instances.len()
                 + m.processes.len()
                 + m.signals.len()
                 + m.assignments.len()
                 + m.ports.len()
-        };
-        candidates
+        }
+        fn largest<'a>(modules: &[&'a Module]) -> Option<&'a Module> {
+            modules
+                .iter()
+                .filter(|m| m.is_from_main_source)
+                .max_by_key(|m| size(m))
+                .or_else(|| modules.iter().max_by_key(|m| size(m)))
+                .copied()
+        }
+        // When every entity is generic, each module is a specialization: the
+        // top is then the default-parameter copy that nothing instantiates.
+        let uninstantiated: Vec<&Module> = self
+            .modules
             .iter()
-            .filter(|m| m.is_from_main_source)
-            .max_by_key(size)
-            .or_else(|| candidates.iter().max_by_key(size))
-            .copied()
+            .filter(|m| !instantiated.contains(&m.id) && !is_template(m))
+            .collect();
+        largest(&candidates)
+            .or_else(|| largest(&uninstantiated))
             .or_else(|| self.modules.last())
     }
 }
