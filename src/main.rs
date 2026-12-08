@@ -657,6 +657,30 @@ enum Commands {
         check: bool,
     },
 
+    /// Check SKALP designs for likely mistakes (unused or undriven signals,
+    /// values with two drivers, silent truncation, long logic paths)
+    Lint {
+        /// Design files to check
+        #[arg(required_unless_present = "list")]
+        files: Vec<PathBuf>,
+
+        /// Report these lints as warnings (repeatable)
+        #[arg(short = 'W', long = "warn", value_name = "LINT")]
+        warn: Vec<String>,
+
+        /// Report these lints as errors (repeatable; `all` for every lint)
+        #[arg(short = 'D', long = "deny", value_name = "LINT")]
+        deny: Vec<String>,
+
+        /// Don't report these lints (repeatable)
+        #[arg(short = 'A', long = "allow", value_name = "LINT")]
+        allow: Vec<String>,
+
+        /// List the lints and their default levels
+        #[arg(long)]
+        list: bool,
+    },
+
     /// Run tests
     Test {
         /// Test filter
@@ -1394,6 +1418,16 @@ fn main() -> Result<()> {
 
         Commands::Fmt { files, check } => {
             format_files(&files, check)?;
+        }
+
+        Commands::Lint {
+            files,
+            warn,
+            deny,
+            allow,
+            list,
+        } => {
+            lint_files(&files, &warn, &deny, &allow, list)?;
         }
 
         Commands::Test { filter } => {
@@ -7505,6 +7539,71 @@ fn program_device(
 }
 
 /// Format SKALP source files
+/// `skalp lint`: check each file, print what the lints find, and fail if
+/// any finding is an error
+fn lint_files(
+    files: &[PathBuf],
+    warn: &[String],
+    deny: &[String],
+    allow: &[String],
+    list: bool,
+) -> Result<()> {
+    use skalp_lint::{all_lints, find_lint, LintContext, LintLevel};
+
+    if list {
+        for lint in all_lints() {
+            println!(
+                "{:<22} {:<5} {}",
+                lint.name, lint.default_level, lint.description
+            );
+        }
+        return Ok(());
+    }
+
+    // Deny, then warn, then allow, each overriding the ones before: so
+    // `-D all -A unused_input` makes every lint an error but unused inputs
+    let mut levels: Vec<(String, LintLevel)> = Vec::new();
+    for (names, level) in [
+        (deny, LintLevel::Deny),
+        (warn, LintLevel::Warn),
+        (allow, LintLevel::Allow),
+    ] {
+        for name in names {
+            if name == "all" {
+                for lint in all_lints() {
+                    levels.push((lint.name.to_string(), level));
+                }
+            } else if find_lint(name).is_some() {
+                levels.push((name.clone(), level));
+            } else {
+                anyhow::bail!("unknown lint `{name}` (`skalp lint --list` shows them all)");
+            }
+        }
+    }
+
+    let mut errors = 0;
+    let mut warnings = 0;
+    for file in files {
+        let mut ctx = LintContext::new();
+        for (name, level) in &levels {
+            ctx.set_lint_level(name.clone(), *level);
+        }
+        skalp_lint::lint_file(file, &mut ctx)
+            .with_context(|| format!("Failed to check {}", file.display()))?;
+        for diagnostic in ctx.diagnostics() {
+            eprintln!("{diagnostic}\n");
+        }
+        errors += ctx.error_count();
+        warnings += ctx.warning_count();
+    }
+
+    eprintln!("{errors} error(s), {warnings} warning(s)");
+    if errors > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn format_files(files: &[PathBuf], check: bool) -> Result<()> {
     if files.is_empty() {
         println!("No files specified");

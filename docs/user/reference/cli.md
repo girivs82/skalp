@@ -53,6 +53,7 @@ skalp --version             # Show version
 | `synth` | Synthesize for FPGA | `skalp synth design.sk --device ice40-hx8k` |
 | `program` | Program FPGA | `skalp program bitstream.bin` |
 | `fmt` | Format source files | `skalp fmt src/*.sk` |
+| `lint` | Check designs for likely mistakes | `skalp lint src/main.sk` |
 | `test` | Run tests | `skalp test` |
 | `ec` | Formal equivalence check (RTL vs gates) | `skalp ec design.sk` |
 
@@ -544,6 +545,57 @@ skalp program counter.bin
 - **iceprog** - For iCE40 devices
 - **openocd** - For ECP5 devices
 - FPGA board connected via USB
+
+---
+
+## `skalp lint` - Check Designs
+
+Report likely mistakes in SKALP designs. Each file is checked with what it
+imports, and only its own declarations are reported.
+
+### Usage
+```bash
+skalp lint [OPTIONS] <FILES>...
+```
+
+### Options
+- `-W, --warn <LINT>` - Report a lint as a warning (repeatable)
+- `-D, --deny <LINT>` - Report a lint as an error (repeatable; `all` for every lint)
+- `-A, --allow <LINT>` - Don't report a lint (repeatable)
+- `--list` - List the lints and their default levels
+
+Levels apply deny first, then warn, then allow, so `-D all -A unused_input`
+makes every lint an error except unused inputs. The command exits with
+status 1 when any finding is an error.
+
+### Lints
+
+| Lint | Default | Reports |
+|------|---------|---------|
+| `multiple_drivers` | deny | a signal or output driven from two places (two continuous assignments, or a continuous assignment and a clocked block) |
+| `undriven_signal` | warn | a signal that is read but never written and has no initial value |
+| `unused_signal` | warn | a signal that is never read |
+| `unused_variable` | warn | a `let` that is never read |
+| `unused_input` | warn | an input port the implementation never reads |
+| `unused_function` | warn | a function nothing calls (not reported in a file with no implementation, which is a library) |
+| `unused_parameter` | warn | a function parameter the body never reads |
+| `implicit_truncation` | warn | an assignment that silently drops the high bits of a wider value |
+| `deep_combinational` | warn | an output or register input reached through more than 32 levels of logic |
+
+Names starting with `_` are exempt from the `unused_*` lints. Clock-domain
+crossings are checked by every build.
+
+### Example
+
+```
+$ skalp lint src/top.sk
+error: `y` in `Top` is driven from 2 places: 2 continuous assignments
+  --> src/top.sk:1:1
+  help: drive it from one place: merge the assignments into one expression (a `match` or `if` expression), or split it into separate signals
+  lint: multiple_drivers
+
+1 error(s), 0 warning(s)
+```
 
 ---
 

@@ -1,39 +1,49 @@
-//! SKALP Linter - Static analysis and code quality checks for SKALP HDL
+//! SKALP Linter - static checks for SKALP designs
 //!
-//! This crate provides a comprehensive linting framework for SKALP code,
-//! catching common mistakes, suggesting improvements, and enforcing
-//! hardware design best practices.
+//! The lints read the HIR (High-level Intermediate Representation) of a
+//! design, where every signal, port and variable still has its name and,
+//! for declarations, its place in the source.
 //!
-//! # Architecture
+//! | Lint | Default | Reports |
+//! |---|---|---|
+//! | `multiple_drivers` | deny | a signal or output driven from two places (two continuous assignments, or a continuous assignment and a clocked block) |
+//! | `undriven_signal` | warn | a signal that is read but never written and has no initial value |
+//! | `unused_signal` | warn | a signal that is never read |
+//! | `unused_variable` | warn | a `let` that is never read |
+//! | `unused_input` | warn | an input port the implementation never reads |
+//! | `unused_function` | warn | a function nothing calls |
+//! | `unused_parameter` | warn | a function parameter the body never reads |
+//! | `implicit_truncation` | warn | an assignment that silently drops the high bits of a wider value |
+//! | `deep_combinational` | warn | a register input or output reached through more than [`lints::hardware::MAX_COMBINATIONAL_DEPTH`] levels of logic |
 //!
-//! The linter uses a visitor pattern over SKALP's HIR (High-level Intermediate
-//! Representation) and MIR (Mid-level Intermediate Representation):
-//!
-//! 1. **LintPass**: Trait for implementing individual lints
-//! 2. **LintContext**: Collects diagnostics and manages lint configuration
-//! 3. **Lint Registry**: Maps lint names to severity levels
-//! 4. **Lints**: Individual lint implementations in the `lints` module
+//! Names starting with `_` are exempt from the `unused_*` lints, as are
+//! names the compiler generates (containing `__`). Clock-domain crossings
+//! are checked by every build, not here.
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use skalp_lint::{LintContext, run_lints};
-//! use skalp_frontend::parse_and_build_hir;
+//! ```no_run
+//! use skalp_lint::{lint_file, LintContext};
 //!
-//! let hir = parse_and_build_hir(source_code)?;
+//! # fn main() -> anyhow::Result<()> {
 //! let mut ctx = LintContext::new();
-//! run_lints(&hir, &mut ctx);
-//!
+//! lint_file(std::path::Path::new("design.sk"), &mut ctx)?;
 //! for diagnostic in ctx.diagnostics() {
-//!     println!("{}", diagnostic);
+//!     eprintln!("{diagnostic}");
 //! }
+//! # Ok(())
+//! # }
 //! ```
 
 use indexmap::IndexMap;
-use skalp_frontend::hir::{Hir, HirExpression, HirFunction, HirParameter, HirStatement};
+use skalp_frontend::hir::{EntityId, Hir, HirEntity, HirImplementation};
+use skalp_frontend::SourceSpan;
+use std::collections::HashSet;
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 pub mod lints;
+pub mod walk;
 
 // ============================================================================
 // Core Types
@@ -85,12 +95,46 @@ impl Lint {
     }
 }
 
+/// Every lint, in the order `skalp lint --list` shows them
+pub static ALL_LINTS: [&Lint; 9] = [
+    &lints::drivers::MULTIPLE_DRIVERS,
+    &lints::unused::UNDRIVEN_SIGNAL,
+    &lints::unused::UNUSED_SIGNAL,
+    &lints::unused::UNUSED_VARIABLE,
+    &lints::unused::UNUSED_INPUT,
+    &lints::unused::UNUSED_FUNCTION,
+    &lints::unused::UNUSED_PARAMETER,
+    &lints::types::IMPLICIT_TRUNCATION,
+    &lints::hardware::DEEP_COMBINATIONAL,
+];
+
+/// Every lint, in the order `skalp lint --list` shows them
+pub fn all_lints() -> &'static [&'static Lint] {
+    &ALL_LINTS
+}
+
+/// The lint named `name`
+pub fn find_lint(name: &str) -> Option<&'static Lint> {
+    all_lints().iter().copied().find(|l| l.name == name)
+}
+
 /// Source location for diagnostics
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Span {
     pub file: String,
     pub line: usize,
     pub column: usize,
+}
+
+impl Span {
+    /// The location of a HIR span, if it has a file
+    pub fn from_source(span: &SourceSpan) -> Option<Self> {
+        span.file.as_ref().map(|f| Span {
+            file: f.display().to_string(),
+            line: span.line,
+            column: span.column,
+        })
+    }
 }
 
 impl fmt::Display for Span {
@@ -117,16 +161,13 @@ impl fmt::Display for Diagnostic {
             LintLevel::Deny => "error",
         };
 
-        if let Some(ref span) = self.span {
-            write!(f, "{}: ", span)?;
-        }
-
         write!(f, "{}: {}", level_str, self.message)?;
-
+        if let Some(ref span) = self.span {
+            write!(f, "\n  --> {}", span)?;
+        }
         if let Some(ref suggestion) = self.suggestion {
             write!(f, "\n  help: {}", suggestion)?;
         }
-
         write!(f, "\n  lint: {}", self.lint.name)?;
 
         Ok(())
@@ -171,19 +212,7 @@ impl LintContext {
 
     /// Emit a lint diagnostic
     pub fn emit_lint(&mut self, lint: &'static Lint, span: Option<Span>, message: String) {
-        let level = self.get_lint_level(lint);
-
-        if level == LintLevel::Allow {
-            return;
-        }
-
-        self.diagnostics.push(Diagnostic {
-            lint,
-            level,
-            span,
-            message,
-            suggestion: None,
-        });
+        self.push(lint, span, message, None);
     }
 
     /// Emit a lint diagnostic with suggestion
@@ -194,18 +223,26 @@ impl LintContext {
         message: String,
         suggestion: String,
     ) {
-        let level = self.get_lint_level(lint);
+        self.push(lint, span, message, Some(suggestion));
+    }
 
+    fn push(
+        &mut self,
+        lint: &'static Lint,
+        span: Option<Span>,
+        message: String,
+        suggestion: Option<String>,
+    ) {
+        let level = self.get_lint_level(lint);
         if level == LintLevel::Allow {
             return;
         }
-
         self.diagnostics.push(Diagnostic {
             lint,
             level,
             span,
             message,
-            suggestion: Some(suggestion),
+            suggestion,
         });
     }
 
@@ -234,6 +271,17 @@ impl LintContext {
             .filter(|d| d.level == LintLevel::Deny)
             .count()
     }
+
+    /// Sort diagnostics by file, line and column, those without a location
+    /// last
+    pub fn sort(&mut self) {
+        self.diagnostics.sort_by(|a, b| match (&a.span, &b.span) {
+            (Some(x), Some(y)) => (&x.file, x.line, x.column).cmp(&(&y.file, y.line, y.column)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+    }
 }
 
 impl Default for LintContext {
@@ -243,55 +291,96 @@ impl Default for LintContext {
 }
 
 // ============================================================================
-// Lint Pass Trait
+// Running the lints
 // ============================================================================
 
-/// Trait for implementing lints
-///
-/// Implement this trait to create a new lint. The lint framework will
-/// call the appropriate methods as it traverses the HIR.
-pub trait LintPass {
-    /// Called for each function in the HIR
-    fn check_function(&mut self, _func: &HirFunction, _ctx: &mut LintContext) {}
-
-    /// Called for each parameter in a function
-    fn check_parameter(&mut self, _param: &HirParameter, _ctx: &mut LintContext) {}
-
-    /// Called for each statement
-    fn check_statement(&mut self, _stmt: &HirStatement, _ctx: &mut LintContext) {}
-
-    /// Called for each expression
-    fn check_expression(&mut self, _expr: &HirExpression, _ctx: &mut LintContext) {}
+/// Which parts of a design to lint
+#[derive(Debug, Clone, Default)]
+pub struct LintOptions {
+    /// Lint only what is declared in this file (a design's HIR also holds
+    /// the entities and functions it imports). `None` lints everything.
+    pub file: Option<PathBuf>,
 }
 
-// ============================================================================
-// Lint Runner
-// ============================================================================
-
-/// Run all registered lints on the given HIR
-pub fn run_lints(hir: &Hir, ctx: &mut LintContext) {
-    // Create lint passes
-    let mut passes: Vec<Box<dyn LintPass>> = vec![
-        Box::new(lints::unused::UnusedVariables),
-        Box::new(lints::unused::UnusedFunctions),
-        Box::new(lints::types::WidthMismatch),
-        Box::new(lints::hardware::LongCombinational),
-    ];
-
-    // Run each lint pass
-    for func in &hir.functions {
-        for pass in &mut passes {
-            pass.check_function(func, ctx);
-
-            // Check parameters
-            for param in &func.params {
-                pass.check_parameter(param, ctx);
-            }
-
-            // TODO: Traverse statements and expressions
-            // This requires adding visitor methods to HIR nodes
+impl LintOptions {
+    /// Lint only what `file` declares
+    pub fn for_file(file: &Path) -> Self {
+        Self {
+            file: Some(file.to_path_buf()),
         }
     }
+
+    /// Whether something declared at `span` is linted
+    pub fn includes(&self, span: Option<&SourceSpan>) -> bool {
+        let Some(wanted) = &self.file else {
+            return true;
+        };
+        match span.and_then(|s| s.file.as_ref()) {
+            Some(file) => same_file(file, wanted),
+            // No location: generated by the compiler, not the user's to fix
+            None => false,
+        }
+    }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a.file_name() == b.file_name() && (a.ends_with(b) || b.ends_with(a)),
+    }
+}
+
+/// An implementation to lint with its entity
+pub struct Unit<'a> {
+    pub entity: &'a HirEntity,
+    pub imp: &'a HirImplementation,
+}
+
+/// The implementations `options` asks to lint. A generic entity is linted
+/// once: as written if the design still holds it, otherwise through its
+/// first specialization.
+pub fn units<'a>(hir: &'a Hir, options: &LintOptions) -> Vec<Unit<'a>> {
+    let by_id: std::collections::HashMap<EntityId, &HirEntity> =
+        hir.entities.iter().map(|e| (e.id, e)).collect();
+    let names: HashSet<&str> = hir.entities.iter().map(|e| e.name.as_str()).collect();
+    let mut specialized_seen = HashSet::new();
+    let mut out = Vec::new();
+    for imp in &hir.implementations {
+        let Some(entity) = by_id.get(&imp.entity).copied() else {
+            continue;
+        };
+        if !options.includes(entity.span.as_ref()) {
+            continue;
+        }
+        if let Some(original) = &entity.specialized_from {
+            if names.contains(original.as_str()) || !specialized_seen.insert(original.clone()) {
+                continue;
+            }
+        }
+        out.push(Unit { entity, imp });
+    }
+    out
+}
+
+/// Run all lints on `hir`
+pub fn run_lints(hir: &Hir, options: &LintOptions, ctx: &mut LintContext) {
+    let units = units(hir, options);
+    lints::drivers::check(hir, &units, ctx);
+    lints::unused::check(hir, &units, options, ctx);
+    lints::types::check(hir, &units, ctx);
+    lints::hardware::check(hir, &units, ctx);
+    ctx.sort();
+}
+
+/// Lint the design in `path`, with what it imports, linting only `path`'s
+/// own declarations
+pub fn lint_file(path: &Path, ctx: &mut LintContext) -> anyhow::Result<()> {
+    let context = skalp_frontend::parse_and_build_compilation_context(path)?;
+    run_lints(&context.main_hir, &LintOptions::for_file(path), ctx);
+    Ok(())
 }
 
 // ============================================================================
@@ -315,18 +404,15 @@ mod tests {
         default_level: LintLevel::Warn,
     };
 
-    static UNUSED_VAR_LINT: Lint = Lint {
-        name: "unused_variable",
-        description: "detect unused variables",
-        default_level: LintLevel::Warn,
-    };
-
     #[test]
     fn test_lint_level_configuration() {
         let mut ctx = LintContext::new();
         ctx.set_lint_level("unused_variable".to_string(), LintLevel::Deny);
 
-        assert_eq!(ctx.get_lint_level(&UNUSED_VAR_LINT), LintLevel::Deny);
+        assert_eq!(
+            ctx.get_lint_level(&lints::unused::UNUSED_VARIABLE),
+            LintLevel::Deny
+        );
     }
 
     #[test]
@@ -338,5 +424,14 @@ mod tests {
         assert_eq!(ctx.diagnostics().len(), 1);
         assert_eq!(ctx.warning_count(), 1);
         assert_eq!(ctx.error_count(), 0);
+    }
+
+    #[test]
+    fn every_lint_is_listed_once() {
+        let mut names = HashSet::new();
+        for lint in all_lints() {
+            assert!(names.insert(lint.name), "{} listed twice", lint.name);
+            assert_eq!(find_lint(lint.name).unwrap().name, lint.name);
+        }
     }
 }

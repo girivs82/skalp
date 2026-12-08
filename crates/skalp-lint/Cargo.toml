@@ -8,9 +8,7 @@ license = "MIT"
 
 [dependencies]
 skalp-frontend = { path = "../skalp-frontend" }
-skalp-mir = { path = "../skalp-mir" }
-thiserror = "1.0"
+anyhow = "1.0"
 indexmap = "2.0"
-tracing = "0.1"
 
 [dev-dependencies]
