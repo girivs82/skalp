@@ -241,7 +241,7 @@ It writes:
 | File | Contents |
 |------|----------|
 | `design_gates.v` | Structural Verilog on the PDK's cells |
-| `design.sdc` | A `create_clock` for each clock port |
+| `design.sdc` | A `create_clock` for each clock port; with several, a `set_clock_groups -asynchronous` over them, each clock port being its own domain |
 | `liberty_cells_left_out.txt` | Each library cell not used for mapping, with the reason (a scan flip-flop, a tristate buffer, an excluded cell) |
 
 Every combinational cell with one output and at most six inputs is used:
