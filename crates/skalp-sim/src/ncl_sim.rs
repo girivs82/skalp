@@ -956,12 +956,18 @@ impl NclSimulator {
             "TIE_HIGH" | "TIEH" | "VDD" => PrimitiveType::Constant { value: true },
             "TIE_LOW" | "TIEL" | "GND" | "VSS" => PrimitiveType::Constant { value: false },
             _ => {
-                // Default to buffer for unknown types
-                eprintln!(
-                    "WARNING: NCL sim treating unknown cell type '{}' (base '{}') as BUF",
-                    cell_type, base_type
-                );
-                PrimitiveType::Buf
+                // Vendor cells (an iCE40 `SB_LUT4_INV`, a Nexus `OXIDE_COMB_INV`)
+                // are named by the general cell-type table. Treating them as a
+                // buffer turned every inverter of an NCL encode into a
+                // buffer, so both rails of a bit carried the same value.
+                let ptype = skalp_lir::primitive_eval::cell_type_to_primitive(cell_type);
+                if matches!(ptype, PrimitiveType::Buf) && !upper.contains("BUF") {
+                    eprintln!(
+                        "WARNING: NCL sim treating unknown cell type '{}' (base '{}') as BUF",
+                        cell_type, base_type
+                    );
+                }
+                ptype
             }
         }
     }

@@ -80,3 +80,88 @@ mod tests {
         assert!(primitive_models("none").is_none());
     }
 }
+
+include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
+
+/// Write the embedded standard library to `dir`, unless a complete copy is
+/// already there, and return `dir`.
+///
+/// `dir` should name the compiler version and the library's contents (see
+/// [`embedded_fingerprint`]), so a copy is written once and never edited in
+/// place: a copy is complete once its marker file exists, and the marker is
+/// written last.
+pub fn materialize(dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let marker = dir.join(".complete");
+    if marker.exists() {
+        return Ok(dir.to_path_buf());
+    }
+    for (rel, contents) in EMBEDDED_FILES {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Write to a temporary name and rename, so a reader in another process
+        // never sees half a file.
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        std::fs::write(&tmp, contents)?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    std::fs::write(&marker, b"")?;
+    Ok(dir.to_path_buf())
+}
+
+/// A short hash of the embedded files, for naming the directory they are
+/// written to.
+pub fn embedded_fingerprint() -> String {
+    // FNV-1a: stable across Rust versions, unlike `DefaultHasher`.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for (rel, contents) in EMBEDDED_FILES {
+        for byte in rel.bytes().chain([0]).chain(contents.bytes()).chain([0]) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+#[cfg(test)]
+mod embedded_tests {
+    use super::*;
+
+    #[test]
+    fn the_embedded_library_has_the_floating_point_implementations() {
+        let names: Vec<&str> = EMBEDDED_FILES.iter().map(|(p, _)| *p).collect();
+        for required in [
+            "skalp/numeric/fp.sk",
+            "skalp/numeric/traits.sk",
+            "skalp/arithmetic/ops.sk",
+            "components/adder.sk",
+        ] {
+            assert!(
+                names.contains(&required),
+                "{required} missing from {names:?}"
+            );
+        }
+        assert!(!names
+            .iter()
+            .any(|p| p.starts_with("examples/") || p.starts_with("src/")));
+    }
+
+    #[test]
+    fn materialize_writes_every_file_once() {
+        let dir = std::env::temp_dir().join(format!("skalp-stdlib-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        materialize(&dir).unwrap();
+        for (rel, contents) in EMBEDDED_FILES {
+            assert_eq!(std::fs::read_to_string(dir.join(rel)).unwrap(), *contents);
+        }
+        // A second call finds the marker and leaves the copy alone.
+        std::fs::write(dir.join("skalp/numeric/fp.sk"), "edited").unwrap();
+        materialize(&dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("skalp/numeric/fp.sk")).unwrap(),
+            "edited"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

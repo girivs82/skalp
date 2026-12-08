@@ -8192,6 +8192,12 @@ impl<'hir> HirToMir<'hir> {
                             let has_trait = self
                                 .try_resolve_trait_operator(&bin.op, &bin.left)
                                 .is_some();
+                            if !has_trait
+                                && bin.impl_style != hir::ImplStyle::Primitive
+                                && !self.in_assertion
+                            {
+                                self.report_float_operator_without_impl(&bin.op, &bin.left);
+                            }
                             if has_trait {
                                 // Delegate to impl path which handles trait method inlining
                                 // (e.g., fp32 + fp32 -> FpAdd entity instantiation)
@@ -9224,6 +9230,9 @@ impl<'hir> HirToMir<'hir> {
                         "[TRAIT_RESOLVE] try_resolve_trait_operator result: {:?}",
                         resolve_result
                     );
+                    if resolve_result.is_none() {
+                        self.report_float_operator_without_impl(&binary.op, &binary.left);
+                    }
                     if let Some((type_name, trait_name, method_name)) = resolve_result {
                         trace!(
                             "[TRAIT_OP] Attempting to inline {}::{} for type '{}' (op: {:?})",
@@ -19710,6 +19719,90 @@ impl<'hir> HirToMir<'hir> {
     ///
     /// Returns Some((type_name, trait_name, method_name)) if trait resolution succeeds,
     /// None if we should fall back to primitive operator handling.
+    /// Record an error for an operator on floating-point operands that has no
+    /// trait implementation to lower it.
+    ///
+    /// IEEE 754 arithmetic and comparison come from the standard library's
+    /// `impl Add for fp32`, `impl PartialOrd for fp32` and so on. Without them
+    /// the operator fell through to the integer operator on the raw bits: `+`
+    /// added the encodings and `<` compared them unsigned, so every negative
+    /// number was larger than every positive one. That happened, without a
+    /// word, whenever the standard library was not on the search path.
+    fn report_float_operator_without_impl(
+        &mut self,
+        op: &hir::HirBinaryOp,
+        left_expr: &hir::HirExpression,
+    ) {
+        let type_name = match self.infer_hir_type(left_expr) {
+            Some(hir::HirType::Float16) => "fp16",
+            Some(hir::HirType::Float32) => "fp32",
+            Some(hir::HirType::Float64) => "fp64",
+            _ => return,
+        };
+        // Only arithmetic and comparison depend on IEEE 754 semantics. Bitwise
+        // operators and shifts act on the encoding whatever the type, and
+        // `&&`/`||` have no trait.
+        if !matches!(
+            op,
+            hir::HirBinaryOp::Add
+                | hir::HirBinaryOp::WidenAdd
+                | hir::HirBinaryOp::Sub
+                | hir::HirBinaryOp::Mul
+                | hir::HirBinaryOp::Div
+                | hir::HirBinaryOp::Mod
+                | hir::HirBinaryOp::Equal
+                | hir::HirBinaryOp::NotEqual
+                | hir::HirBinaryOp::Less
+                | hir::HirBinaryOp::LessEqual
+                | hir::HirBinaryOp::Greater
+                | hir::HirBinaryOp::GreaterEqual
+        ) {
+            return;
+        }
+        let trait_name = Self::operator_to_trait_name(op);
+        let msg = format!(
+            "`{}` on `{type_name}` operands needs `impl {trait_name} for {type_name}` from the \
+             standard library (skalp/numeric/fp.sk), which is not loaded; without it the \
+             operator would act on the raw bit encodings. Set SKALP_STDLIB_PATH to the \
+             standard library directory, or mark the operation `#[impl_style::primitive]` \
+             to operate on the bits on purpose",
+            Self::operator_symbol(op)
+        );
+        let entity = self.current_entity_name();
+        if !self
+            .conversion_errors
+            .iter()
+            .any(|(e, m)| *e == entity && *m == msg)
+        {
+            self.conversion_errors.push((entity, msg));
+        }
+    }
+
+    /// The source spelling of a binary operator, for messages.
+    fn operator_symbol(op: &hir::HirBinaryOp) -> &'static str {
+        match op {
+            hir::HirBinaryOp::Add => "+",
+            hir::HirBinaryOp::WidenAdd => "+:",
+            hir::HirBinaryOp::Sub => "-",
+            hir::HirBinaryOp::Mul => "*",
+            hir::HirBinaryOp::Div => "/",
+            hir::HirBinaryOp::Mod => "%",
+            hir::HirBinaryOp::And => "&",
+            hir::HirBinaryOp::Or => "|",
+            hir::HirBinaryOp::Xor => "^",
+            hir::HirBinaryOp::Equal => "==",
+            hir::HirBinaryOp::NotEqual => "!=",
+            hir::HirBinaryOp::Less => "<",
+            hir::HirBinaryOp::LessEqual => "<=",
+            hir::HirBinaryOp::Greater => ">",
+            hir::HirBinaryOp::GreaterEqual => ">=",
+            hir::HirBinaryOp::LogicalAnd => "&&",
+            hir::HirBinaryOp::LogicalOr => "||",
+            hir::HirBinaryOp::LeftShift => "<<",
+            hir::HirBinaryOp::RightShift => ">>",
+        }
+    }
+
     fn try_resolve_trait_operator(
         &self,
         op: &hir::HirBinaryOp,
@@ -24142,9 +24235,12 @@ impl<'hir> HirToMir<'hir> {
                 // Try to resolve the operator through trait implementations first.
                 // If a trait impl exists (e.g., `impl Add for fp32`), inline the trait method
                 // body instead of using a primitive binary operation.
-                if let Some((type_name, trait_name, method_name)) =
-                    self.try_resolve_trait_operator(&bin_expr.op, &bin_expr.left)
-                {
+                let module_resolution =
+                    self.try_resolve_trait_operator(&bin_expr.op, &bin_expr.left);
+                if module_resolution.is_none() && bin_expr.impl_style != hir::ImplStyle::Primitive {
+                    self.report_float_operator_without_impl(&bin_expr.op, &bin_expr.left);
+                }
+                if let Some((type_name, trait_name, method_name)) = module_resolution {
                     trace!(
                         "[MODULE_TRAIT_OP] Attempting to inline {}::{} for type '{}' (op: {:?})",
                         trait_name,
