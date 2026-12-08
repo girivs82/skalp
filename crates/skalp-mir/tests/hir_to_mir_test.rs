@@ -36,6 +36,7 @@ fn create_simple_entity() -> Hir {
     let entity = HirEntity {
         id: EntityId(1),
         specialized_from: None,
+        specialized_type_args: Default::default(),
         name: "counter".to_string(),
         comments: vec![],
         is_async: false,

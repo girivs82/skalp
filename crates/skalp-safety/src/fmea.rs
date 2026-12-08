@@ -1142,6 +1142,7 @@ mod tests {
         let entity = Entity {
             id: skalp_frontend::hir::EntityId(0),
             specialized_from: None,
+            specialized_type_args: Default::default(),
             name: "test_cpu".to_string(),
             is_async: false,
             visibility: skalp_frontend::hir::HirVisibility::Private,
