@@ -1754,6 +1754,45 @@ impl GateNetlistToAig {
                 }
             }
 
+            // A cell given by its truth table (a standard cell the named
+            // gates do not describe): Shannon expansion over its inputs,
+            // input k being bit k of the table's row
+            Some(CellFunction::Table { inputs, table }) => {
+                let pins: Vec<_> = (0..*inputs as usize)
+                    .map(|k| match cell.inputs.get(k) {
+                        Some(&net) => self.get_net(net),
+                        None => self.aig.false_lit(),
+                    })
+                    .collect();
+                // One literal per row of the pins expanded so far
+                let rows = 1usize << pins.len();
+                let mut level: Vec<_> = (0..rows)
+                    .map(|row| {
+                        if (table >> row) & 1 == 1 {
+                            self.aig.false_lit().invert()
+                        } else {
+                            self.aig.false_lit()
+                        }
+                    })
+                    .collect();
+                for &pin in &pins {
+                    level = level
+                        .chunks(2)
+                        .map(|pair| {
+                            if pair[0] == pair[1] {
+                                pair[0]
+                            } else {
+                                // add_mux(sel, a, b) is sel ? b : a
+                                self.aig.add_mux(pin, pair[0], pair[1])
+                            }
+                        })
+                        .collect();
+                }
+                if let Some(out) = output_net {
+                    self.set_net(out, level[0]);
+                }
+            }
+
             // For unknown cell types, try to infer from cell_type name
             // Note: Sequential cells are handled above via is_sequential() check
             _ => {

@@ -615,10 +615,19 @@ impl AigWriterState<'_> {
         // in the eval order — driven by pin function, not alphabetical sorting.
         let leaf_order_nets = raw_input_nets.clone();
         let input_nets: Vec<GateNetId> = if let Some(ref pm) = mapped.pin_mapping {
-            let eval_order = self
-                .lookup_cell_function(&mapped.cell_type)
-                .as_ref()
-                .and_then(|f| eval_pin_order(f));
+            let function = self.lookup_cell_function(&mapped.cell_type);
+            // A truth-table cell takes its inputs in the library's pin order
+            let table_order: Option<Vec<&str>> = match function {
+                Some(CellFunction::Table { .. }) => self
+                    .library
+                    .get_cell(&mapped.cell_type)
+                    .map(|cell| cell.inputs.iter().map(String::as_str).collect()),
+                _ => None,
+            };
+            let eval_order: Option<&[&str]> = match &table_order {
+                Some(order) => Some(order.as_slice()),
+                None => function.as_ref().and_then(|f| eval_pin_order(f)),
+            };
             if let Some(order) = eval_order {
                 if order.len() == raw_input_nets.len() && pm.len() == raw_input_nets.len() {
                     let mut reordered = vec![raw_input_nets[0]; order.len()];

@@ -195,6 +195,43 @@ pub struct CellMatcher {
     /// max_inputs), narrowest first. ANY truth table with ≤max_inputs is
     /// implementable in one such cell.
     universal_luts: Vec<(String, f64, f64, usize)>,
+    /// Area and delay of the library's smallest inverter: what a cell
+    /// matched on the complement of a cut's function costs on top
+    inverter: Option<(f64, f64)>,
+}
+
+/// Every order of `0..n`
+fn permutations(n: usize) -> Vec<Vec<usize>> {
+    let mut result = vec![Vec::new()];
+    for _ in 0..n {
+        result = result
+            .into_iter()
+            .flat_map(|prefix: Vec<usize>| {
+                (0..n)
+                    .filter(|i| !prefix.contains(i))
+                    .map(|i| {
+                        let mut next = prefix.clone();
+                        next.push(i);
+                        next
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+    }
+    result
+}
+
+/// The truth table over cut leaves of a cell with truth table `table` over
+/// its pins, when leaf `i` drives pin `order[i]`
+fn permuted_table(table: u64, order: &[usize]) -> u64 {
+    let mut result = 0u64;
+    for row in 0..1usize << order.len() {
+        let pin_row = order.iter().enumerate().fold(0usize, |acc, (leaf, &pin)| {
+            acc | (((row >> leaf) & 1) << pin)
+        });
+        result |= ((table >> pin_row) & 1) << row;
+    }
+    result
 }
 
 #[derive(Debug, Clone)]
@@ -217,6 +254,7 @@ impl CellMatcher {
             cells: IndexMap::new(),
             tt_to_cell: IndexMap::new(),
             universal_luts: Vec::new(),
+            inverter: None,
         };
         matcher.init_basic_cells();
         matcher
@@ -233,7 +271,16 @@ impl CellMatcher {
             cells: IndexMap::new(),
             tt_to_cell: IndexMap::new(),
             universal_luts: Vec::new(),
+            inverter: None,
         };
+
+        // Real areas where every cell logic can map onto has one
+        let real_area = !library.is_fpga()
+            && library.iter_cells().all(|(_, cell)| {
+                cell.area.is_some()
+                    || (Self::function_to_truth_tables(&cell.function).is_none()
+                        && !matches!(cell.function, CellFunction::Table { .. }))
+            });
 
         // Add cells from the library based on their function
         for (name, cell) in library.iter_cells() {
@@ -255,15 +302,46 @@ impl CellMatcher {
                 }
             }
 
-            if let Some(tt_pin_pairs) = Self::function_to_truth_tables(&cell.function) {
-                // Use library cell costs - fit represents relative complexity
-                // Scale to reasonable area units (fit ~0.05-0.2 → area ~1-4)
-                let area = 1.0 + cell.fit * 15.0;
-                let delay = 15.0 + cell.fit * 50.0;
+            // A standard cell library gives each cell's area: the mapper
+            // then weighs a wide gate against the small ones it replaces.
+            // Elsewhere fit stands for relative complexity
+            // (fit ~0.05-0.2 → area ~1-4).
+            let area = match cell.area {
+                Some(area) if real_area => area,
+                _ => 1.0 + cell.fit * 15.0,
+            };
+            let delay = 15.0 + cell.fit * 50.0;
+            if matches!(cell.function, CellFunction::Inv) {
+                let inverter = matcher.inverter.get_or_insert((area, delay));
+                if area < inverter.0 {
+                    *inverter = (area, delay);
+                }
+            }
 
+            if let Some(tt_pin_pairs) = Self::function_to_truth_tables(&cell.function) {
                 // Each pair has its own truth table and pin mapping
                 for (tt, pins) in tt_pin_pairs {
                     matcher.add_cell_match(tt, name, area, delay, pins);
+                }
+            }
+
+            // A cell given by its truth table matches under every order
+            // of its pins: one entry per distinct table
+            if let CellFunction::Table { inputs, table } = cell.function {
+                let inputs = inputs as usize;
+                if inputs == cell.inputs.len() {
+                    let mut seen = Vec::new();
+                    for order in permutations(inputs) {
+                        // Leaf `i` of the cut drives pin `order[i]`
+                        let tt = permuted_table(table, &order);
+                        if seen.contains(&tt) {
+                            continue;
+                        }
+                        seen.push(tt);
+                        let pins: Vec<&str> =
+                            order.iter().map(|&pin| cell.inputs[pin].as_str()).collect();
+                        matcher.add_cell_match(tt, name, area, delay, pins);
+                    }
                 }
             }
         }
@@ -540,6 +618,8 @@ impl CellMatcher {
         // Inverted match — fallback when no direct match exists, or when the
         // inverted cell has strictly better area/delay.
         let inverted_tt = !tt & mask;
+        // Readers of the node take it through an inverter
+        let (inverter_area, inverter_delay) = self.inverter.unwrap_or((0.0, 0.0));
         if let Some(cells) = self.tt_to_cell.get(&inverted_tt).filter(|_| !lut_covers) {
             for cell in cells {
                 if cell.input_pins.len() == num_inputs {
@@ -553,8 +633,8 @@ impl CellMatcher {
                             edge_count: num_inputs as u32,
                         },
                         cell_type: cell.cell_type.clone(),
-                        area: cell.area,
-                        delay: cell.delay,
+                        area: cell.area + inverter_area,
+                        delay: cell.delay + inverter_delay,
                         pin_mapping: cell.input_pins.clone(),
                         input_inversions: vec![false; num_inputs],
                         output_inverted: true,
@@ -593,6 +673,33 @@ impl CellMatcher {
         }
 
         matches
+    }
+
+    /// Whether the library has a LUT cell, which computes any function
+    pub fn has_universal_lut(&self) -> bool {
+        !self.universal_luts.is_empty()
+    }
+
+    /// Area of the library's smallest inverter (0 without one)
+    pub fn inverter_area(&self) -> f64 {
+        self.inverter.map_or(0.0, |(area, _)| area)
+    }
+
+    /// The smallest cell that computes the complement of `truth_table`, as
+    /// a match whose output is inverted, at the cell's own area and delay:
+    /// for a node whose readers all take it inverted, and so need no
+    /// inverter after this cell.
+    pub fn find_complement_cell(&self, truth_table: u64, num_inputs: usize) -> Option<CutMatch> {
+        let (inverter_area, inverter_delay) = self.inverter.unwrap_or((0.0, 0.0));
+        self.find_matches(truth_table, num_inputs)
+            .into_iter()
+            .filter(|m| m.output_inverted)
+            .min_by(|a, b| a.area.total_cmp(&b.area))
+            .map(|mut m| {
+                m.area -= inverter_area;
+                m.delay -= inverter_delay;
+                m
+            })
     }
 
     /// Get area for a cell type
@@ -645,6 +752,95 @@ mod tests {
     /// is what the cell computes with input i_k on the listed pin. A wrong
     /// pin list wires a matched cut into the cell crosswise (an AOI22 once
     /// paired (i0,i2)(i1,i3) where its table said (i0,i3)(i1,i2)).
+    /// A library with an inverter and one truth-table cell
+    fn table_library(name: &str, pins: &[&str], table: u64, area: f64) -> TechLibrary {
+        let mut library = TechLibrary::new("test");
+        let mut inverter =
+            crate::tech_library::LibraryCell::new_comb("inv", CellFunction::Inv, 0.0);
+        inverter.area = Some(3.75);
+        library.add_cell(inverter);
+        let mut cell = crate::tech_library::LibraryCell::new_comb(
+            name,
+            CellFunction::Table {
+                inputs: pins.len() as u8,
+                table,
+            },
+            0.0,
+        );
+        cell.inputs = pins.iter().map(|p| p.to_string()).collect();
+        cell.outputs = vec!["X".to_string()];
+        cell.area = Some(area);
+        library.add_cell(cell);
+        library
+    }
+
+    #[test]
+    fn a_truth_table_cell_matches_under_any_order_of_its_pins() {
+        // a21o: X = (A1 & A2) | B1, rows over [A1, A2, B1]
+        let cell_table = 0b1111_1000u64;
+        let pins = ["A1", "A2", "B1"];
+        let matcher = CellMatcher::from_library(&table_library("a21o", &pins, cell_table, 8.76));
+
+        // Every function of three leaves that the cell computes under some
+        // pin order: the match names, per leaf, the pin it drives
+        let mut matched = 0;
+        for order in permutations(3) {
+            let cut_table = permuted_table(cell_table, &order);
+            let found = matcher.find_matches(cut_table, 3);
+            let direct: Vec<_> = found.iter().filter(|m| !m.output_inverted).collect();
+            assert_eq!(direct.len(), 1, "order {order:?}");
+            let m = direct[0];
+            assert_eq!(m.cell_type, "a21o");
+            assert_eq!(m.area, 8.76);
+            for row in 0..8u64 {
+                // The cell's row when leaf i drives pin m.pin_mapping[i]
+                let cell_row = m
+                    .pin_mapping
+                    .iter()
+                    .enumerate()
+                    .fold(0u64, |acc, (leaf, pin)| {
+                        let k = pins.iter().position(|p| p == pin).unwrap() as u64;
+                        acc | (((row >> leaf) & 1) << k)
+                    });
+                assert_eq!(
+                    (cut_table >> row) & 1,
+                    (cell_table >> cell_row) & 1,
+                    "order {order:?} row {row}"
+                );
+            }
+            matched += 1;
+        }
+        assert_eq!(matched, 6);
+        // A1 and A2 are interchangeable: three distinct tables, not six
+        let distinct: std::collections::HashSet<u64> = permutations(3)
+            .iter()
+            .map(|order| permuted_table(cell_table, order))
+            .collect();
+        assert_eq!(distinct.len(), 3);
+        assert_eq!(
+            matcher.tt_to_cell.values().map(Vec::len).sum::<usize>(),
+            3,
+            "one entry per distinct table"
+        );
+    }
+
+    #[test]
+    fn a_cell_matched_on_the_complement_pays_for_its_inverter() {
+        let cell_table = 0b1111_1000u64;
+        let matcher = CellMatcher::from_library(&table_library(
+            "a21o",
+            &["A1", "A2", "B1"],
+            cell_table,
+            8.76,
+        ));
+        // The complement (an a21oi) has no cell of its own here
+        let found = matcher.find_matches(!cell_table & 0xff, 3);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].output_inverted);
+        assert_eq!(found[0].area, 8.76 + 3.75);
+        assert!(found[0].delay > matcher.find_matches(cell_table, 3)[0].delay);
+    }
+
     #[test]
     fn truth_tables_match_the_cells_on_their_pins() {
         use crate::primitive_eval::{cell_function_to_primitive, evaluate_primitive};

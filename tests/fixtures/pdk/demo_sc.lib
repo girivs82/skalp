@@ -1305,6 +1305,335 @@ library ("demo_sc_tt") {
             }
         }
     }
+    cell ("demo_sc__a21o_1") {
+        area : 7.5;
+        pin ("A1") { direction : "input"; capacitance : 0.002; }
+        pin ("A2") { direction : "input"; capacitance : 0.002; }
+        pin ("B1") { direction : "input"; capacitance : 0.002; }
+        pin ("X") {
+            direction : "output";
+            function : "(A1&A2) | B1";
+            timing () {
+                related_pin : "A1";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+            timing () {
+                related_pin : "A2";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+            timing () {
+                related_pin : "B1";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+        }
+    }
+    cell ("demo_sc__o21a_1") {
+        area : 7.5;
+        pin ("A1") { direction : "input"; capacitance : 0.002; }
+        pin ("A2") { direction : "input"; capacitance : 0.002; }
+        pin ("B1") { direction : "input"; capacitance : 0.002; }
+        pin ("X") {
+            direction : "output";
+            function : "(A1&B1) | (A2&B1)";
+            timing () {
+                related_pin : "A1";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+            timing () {
+                related_pin : "A2";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+            timing () {
+                related_pin : "B1";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+        }
+    }
+    cell ("demo_sc__nand2b_1") {
+        area : 6.26;
+        pin ("A_N") { direction : "input"; capacitance : 0.002; }
+        pin ("B") { direction : "input"; capacitance : 0.002; }
+        pin ("Y") {
+            direction : "output";
+            function : "A_N | !B";
+            timing () {
+                related_pin : "A_N";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+            timing () {
+                related_pin : "B";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+        }
+    }
+    cell ("demo_sc__nor2b_1") {
+        area : 6.26;
+        pin ("A") { direction : "input"; capacitance : 0.002; }
+        pin ("B_N") { direction : "input"; capacitance : 0.002; }
+        pin ("Y") {
+            direction : "output";
+            function : "!A & B_N";
+            timing () {
+                related_pin : "A";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+            timing () {
+                related_pin : "B_N";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+        }
+    }
+    cell ("demo_sc__mux2i_1") {
+        area : 10.0;
+        pin ("A0") { direction : "input"; capacitance : 0.002; }
+        pin ("A1") { direction : "input"; capacitance : 0.002; }
+        pin ("S") { direction : "input"; capacitance : 0.002; }
+        pin ("Y") {
+            direction : "output";
+            function : "(!A0&!S) | (!A1&S)";
+            timing () {
+                related_pin : "A0";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+            timing () {
+                related_pin : "A1";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+            timing () {
+                related_pin : "S";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+        }
+    }
+    cell ("demo_sc__maj3_1") {
+        area : 10.0;
+        pin ("A") { direction : "input"; capacitance : 0.002; }
+        pin ("B") { direction : "input"; capacitance : 0.002; }
+        pin ("C") { direction : "input"; capacitance : 0.002; }
+        pin ("X") {
+            direction : "output";
+            function : "(A&B) | (A&C) | (B&C)";
+            timing () {
+                related_pin : "A";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+            timing () {
+                related_pin : "B";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+            timing () {
+                related_pin : "C";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+        }
+    }
+    cell ("demo_sc__a211oi_1") {
+        area : 7.5;
+        pin ("A1") { direction : "input"; capacitance : 0.002; }
+        pin ("A2") { direction : "input"; capacitance : 0.002; }
+        pin ("B1") { direction : "input"; capacitance : 0.002; }
+        pin ("C1") { direction : "input"; capacitance : 0.002; }
+        pin ("Y") {
+            direction : "output";
+            function : "(!A1&!B1&!C1) | (!A2&!B1&!C1)";
+            timing () {
+                related_pin : "A1";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+            timing () {
+                related_pin : "A2";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+            timing () {
+                related_pin : "B1";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+            timing () {
+                related_pin : "C1";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.08, 0.12", "0.06, 0.11, 0.16", "0.2, 0.3, 0.4");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.04, 0.07, 0.10", "0.05, 0.08, 0.11", "0.2, 0.3, 0.4");
+                }
+            }
+        }
+    }
     cell ("demo_sc__conb_1") {
         area : 3.75;
         pin ("HI") {

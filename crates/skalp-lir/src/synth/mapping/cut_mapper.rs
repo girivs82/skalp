@@ -565,6 +565,8 @@ impl CutMapper {
             }
         }
 
+        self.complement_nodes_read_inverted(aig, &required_nodes, &mut node_best_cut);
+
         // ──────────────────────────────────────────────────────────────
         // Phase 4: Build result — only map required AND nodes
         // ──────────────────────────────────────────────────────────────
@@ -667,6 +669,97 @@ impl CutMapper {
             .fold(0.0, f64::max);
 
         result
+    }
+
+    /// Give a node that is only ever read inverted the cell of its
+    /// complement, where the library has one.
+    ///
+    /// Cuts are functions of their leaves' own values, so a node that feeds
+    /// other cells is needed as it is. A node read only by outputs and
+    /// register pins, and by all of them inverted (`q = !(a & b)`), is
+    /// different: built as it is, it needs an inverter after its cell, while
+    /// the cell of its complement (a NAND) drives those readers directly.
+    fn complement_nodes_read_inverted(
+        &self,
+        aig: &Aig,
+        covered: &HashSet<AigNodeId>,
+        best_cut: &mut IndexMap<AigNodeId, Option<CutMatch>>,
+    ) {
+        if self.matcher.has_universal_lut() {
+            // A LUT computes either polarity
+            return;
+        }
+        let mut plain: HashSet<AigNodeId> = HashSet::new();
+        let mut inverted: HashSet<AigNodeId> = HashSet::new();
+        let mut read = |lit: AigLit| {
+            if lit.inverted {
+                inverted.insert(lit.node);
+            } else {
+                plain.insert(lit.node);
+            }
+        };
+        for &node_id in covered {
+            if let Some(Some(m)) = best_cut.get(&node_id) {
+                m.cut
+                    .leaves
+                    .iter()
+                    .for_each(|&leaf| read(AigLit::new(leaf)));
+            } else if let Some(AigNode::And { left, right }) = aig.get_node(node_id) {
+                read(*left);
+                read(*right);
+            }
+        }
+        for (_, lit) in aig.outputs() {
+            read(*lit);
+        }
+        for (_, node) in aig.iter_nodes() {
+            match node {
+                AigNode::Latch {
+                    data, clock, reset, ..
+                } => {
+                    read(*data);
+                    clock.iter().for_each(|&c| read(AigLit::new(c)));
+                    reset.iter().for_each(|&r| read(r));
+                }
+                AigNode::Barrier {
+                    data,
+                    enable,
+                    clock,
+                    reset,
+                    ..
+                } => {
+                    read(*data);
+                    enable.iter().for_each(|&e| read(e));
+                    clock.iter().for_each(|&c| read(AigLit::new(c)));
+                    reset.iter().for_each(|&r| read(r));
+                }
+                _ => {}
+            }
+        }
+
+        for &node_id in covered {
+            if plain.contains(&node_id) || !inverted.contains(&node_id) {
+                continue;
+            }
+            let Some(Some(current)) = best_cut.get(&node_id) else {
+                continue;
+            };
+            if current.output_inverted {
+                continue;
+            }
+            let leaves = current.cut.leaves.len();
+            let Some(mut complement) = self
+                .matcher
+                .find_complement_cell(current.cut.truth_table, leaves)
+            else {
+                continue;
+            };
+            if complement.area >= current.area + self.matcher.inverter_area() {
+                continue;
+            }
+            complement.cut = current.cut.clone();
+            best_cut.insert(node_id, Some(complement));
+        }
     }
 
     /// Nodes the cover must compute: output drivers and the data, enable,

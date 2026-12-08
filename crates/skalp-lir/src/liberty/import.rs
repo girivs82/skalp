@@ -12,6 +12,10 @@
 //!   [`evaluate_primitive`], the gate simulator's own definition of each
 //!   function, so a cell is accepted exactly when it computes what Skalp
 //!   simulates. The ordering that matches becomes the entry's pin list.
+//! - **Other gates.** Any other cell with one output and up to six inputs
+//!   (`a21o`, `o211ai`, `nand2b`, `mux2i`, ...) becomes a
+//!   [`CellFunction::Table`]: its truth table over its pins in the
+//!   library's order, which the mapper matches under every pin order.
 //! - **Flip-flops and latches.** The `ff` or `latch` group gives the clock,
 //!   the next state and the asynchronous clear; they are matched against
 //!   the plain, reset, enable and reset-enable flip-flops, and the latch.
@@ -390,7 +394,37 @@ fn recognise(cell: &Group) -> Result<Vec<View>, String> {
             }]);
         }
     }
-    Err("computes a function the mapper has no use for yet".to_string())
+    // Any other function of one output is a truth table over the cell's
+    // pins in the order the library lists them
+    let [(pin, expr)] = outputs.as_slice() else {
+        return Err("has several outputs and is none of the adders".to_string());
+    };
+    let table = expr.truth_table(&inputs).map_err(|e| e.to_string())?;
+    if let Some(unused) = (0..inputs.len()).find(|&k| !table_depends_on(table, inputs.len(), k)) {
+        return Err(format!(
+            "output `{pin}` does not depend on input `{}`",
+            inputs[unused]
+        ));
+    }
+    Ok(vec![View {
+        entry: name.to_string(),
+        function: CellFunction::Table {
+            inputs: inputs.len() as u8,
+            table,
+        },
+        inputs: inputs.iter().map(|i| i.to_string()).collect(),
+        outputs: vec![pin.to_string()],
+        clock: None,
+        reset: None,
+        reset_active_low: false,
+    }])
+}
+
+/// Whether a truth table over `inputs` variables changes with variable `k`
+fn table_depends_on(table: u64, inputs: usize, k: usize) -> bool {
+    (0..1usize << inputs)
+        .filter(|row| row & (1 << k) == 0)
+        .any(|row| (table >> row) & 1 != (table >> (row | (1 << k))) & 1)
 }
 
 /// If the cell computes `function` under some ordering of its input and
@@ -942,6 +976,19 @@ mod tests {
             pin ("S") { direction : "input"; }
             pin ("X") { direction : "output"; function : "(A0&!S) | (A1&S)"; }
         }
+        cell ("demo__a21o_1") {
+            area : 8.76;
+            pin ("A1") { direction : "input"; }
+            pin ("A2") { direction : "input"; }
+            pin ("B1") { direction : "input"; }
+            pin ("X") { direction : "output"; function : "(A1&A2) | B1"; }
+        }
+        cell ("demo__lazy_1") {
+            area : 5.0;
+            pin ("A") { direction : "input"; }
+            pin ("B") { direction : "input"; }
+            pin ("X") { direction : "output"; function : "(A&B) | (A&!B)"; }
+        }
         cell ("demo__and2b_1") {
             area : 7.5;
             pin ("A_N") { direction : "input"; }
@@ -1090,6 +1137,31 @@ mod tests {
     }
 
     #[test]
+    fn any_other_single_output_cell_is_a_truth_table_over_its_pins() {
+        let (lib, _) = import(&[]);
+        let cell = lib.get_cell("demo__a21o_1").unwrap();
+        // Row bits: A1, A2, B1. (A1 & A2) | B1 holds at rows 3..=7.
+        assert_eq!(
+            cell.function,
+            CellFunction::Table {
+                inputs: 3,
+                table: 0b1111_1000
+            }
+        );
+        assert_eq!(cell.inputs, ["A1", "A2", "B1"]);
+        assert_eq!(cell.outputs, ["X"]);
+        assert_eq!(cell.area, Some(8.76));
+
+        // The simulator's primitive computes the same function
+        let primitive = cell_function_to_primitive(&cell.function);
+        for row in 0..8usize {
+            let pins: Vec<bool> = (0..3).map(|k| (row >> k) & 1 == 1).collect();
+            let want = (pins[0] && pins[1]) || pins[2];
+            assert_eq!(evaluate_primitive(&primitive, &pins), [want], "row {row}");
+        }
+    }
+
+    #[test]
     fn a_cell_with_two_constant_outputs_is_both_tie_cells() {
         let (lib, _) = import(&[]);
         let high = lib.find_best_cell(&CellFunction::TieHigh).unwrap();
@@ -1148,7 +1220,8 @@ mod tests {
         assert!(reason("demo__inputiso0p_1").contains("isolation"));
         assert!(reason("demo__inv_2").contains("excluded"));
         assert!(lib.get_cell("demo__inv_2").is_none());
-        assert_eq!(report.imported.len() + report.skipped.len(), 17);
+        assert!(reason("demo__lazy_1").contains("does not depend on input `B`"));
+        assert_eq!(report.imported.len() + report.skipped.len(), 19);
     }
 
     #[test]

@@ -534,3 +534,107 @@ fn an_asynchronous_reset_reaches_only_the_reset_pins() {
         assert_eq!(sim.get_bus("count", 8), 0, "{preset:?}");
     }
 }
+
+/// Cells the named gates do not describe (an AND-OR, a NAND with an
+/// inverted input) are mapped by their truth tables, each pin taking the
+/// right signal.
+#[test]
+fn compound_cells_are_used_for_the_functions_they_compute() {
+    let source = r#"
+        entity Compound {
+            in a: bit
+            in b: bit
+            in c: bit
+            out and_or: bit
+            out majority: bit
+            out nand_b: bit
+        }
+        impl Compound {
+            and_or = (b & c) | a
+            majority = (a & b) | (b & c) | (a & c)
+            nand_b = ~(~c & a)
+        }
+    "#;
+    for preset in [SynthPreset::Quick, SynthPreset::Balanced] {
+        let verilog = build(source, preset);
+        let mut sim = LibertySim::new(&verilog);
+        // One cell each for the AND-OR and the NAND; the majority is one
+        // maj3 or two AND-OR cells, as the optimizer left it
+        assert!(sim.count("demo_sc__a21o_1") >= 1, "{preset:?}\n{verilog}");
+        assert_eq!(sim.count("demo_sc__nand2b_1"), 1, "{preset:?}\n{verilog}");
+        assert!(sim.instances.len() <= 4, "{preset:?}\n{verilog}");
+        assert_eq!(sim.count("demo_sc__inv_1"), 0, "{preset:?}\n{verilog}");
+        // (b & c) | a: the OR input is the cell's B1
+        assert!(verilog.contains(".B1(a)"), "{preset:?}\n{verilog}");
+        // ~(~c & a) = c | ~a: the inverted pin takes c
+        assert!(verilog.contains(".A_N(c)"), "{preset:?}\n{verilog}");
+
+        for row in 0..8u64 {
+            let (a, b, c) = (row & 1 == 1, row & 2 == 2, row & 4 == 4);
+            sim.set("a", a);
+            sim.set("b", b);
+            sim.set("c", c);
+            sim.settle();
+            assert_eq!(sim.get("and_or"), (b && c) || a, "{preset:?} row {row}");
+            assert_eq!(
+                sim.get("majority"),
+                (a && b) || (b && c) || (a && c),
+                "{preset:?} row {row}"
+            );
+            assert_eq!(sim.get("nand_b"), !(!c && a), "{preset:?} row {row}");
+        }
+    }
+}
+
+/// The equivalence checker and the gate-level primitive evaluator read a
+/// truth-table cell as the function its Liberty entry gives: a netlist that
+/// uses such cells is proven equal to the design it was made from.
+#[test]
+fn a_netlist_with_compound_cells_is_proven_equivalent() {
+    use skalp_formal::{check_sequential_equivalence_sat, GateNetlistToAig, LirToAig};
+    use skalp_lir::tech_library::CellFunction;
+
+    let source = r#"
+        entity Alu {
+            in clk: clock
+            in a: bit[4]
+            in b: bit[4]
+            in op: bit[2]
+            out y: bit[4]
+        }
+        impl Alu {
+            signal r: bit[4]
+            on(clk.rise) {
+                r = match op {
+                    0 => a + b,
+                    1 => a - b,
+                    2 => (a & b) | ~r,
+                    _ => a ^ b
+                }
+            }
+            y = r
+        }
+    "#;
+    let liberty = parse_liberty(LIBERTY).expect("the fixture library parses");
+    let (library, _) = import_liberty(&liberty, &[]).expect("the fixture library imports");
+    let hir = parse_and_build_hir(source).expect("the design parses");
+    let mir = MirCompiler::new()
+        .compile(&hir)
+        .expect("the design compiles");
+    let lir = lower_mir_module_to_lir(mir.modules.first().expect("a module"));
+    for preset in [SynthPreset::Quick, SynthPreset::Balanced] {
+        let netlist = synthesize(&lir.lir, &library, preset).netlist;
+        let tables = netlist
+            .cells
+            .iter()
+            .filter(|c| matches!(c.function, Some(CellFunction::Table { .. })))
+            .count();
+        assert!(tables > 0, "{preset:?}: no truth-table cell was used");
+
+        let lir_aig = LirToAig::new().convert_sequential(&lir.lir);
+        let gate_aig = GateNetlistToAig::new().convert_sequential(&netlist);
+        let result =
+            check_sequential_equivalence_sat(&lir_aig, &gate_aig, false).expect("the check runs");
+        assert!(result.equivalent, "{preset:?}: the netlist differs");
+    }
+}

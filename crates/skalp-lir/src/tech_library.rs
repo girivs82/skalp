@@ -897,6 +897,17 @@ pub enum CellFunction {
     Mux2,
     Mux4,
 
+    /// A single-output combinational cell given by its truth table, for
+    /// the cells of a standard cell library that none of the named gates
+    /// describes (`a21o`, `o211ai`, `nand2b`, `mux2i`, ...). Bit `r` of
+    /// `table` is the output at input row `r`, where bit `k` of `r` is the
+    /// cell's input `k` in the order the library lists its pins. At most 6
+    /// inputs.
+    Table {
+        inputs: u8,
+        table: u64,
+    },
+
     // Arithmetic
     HalfAdder,
     FullAdder,
@@ -1196,6 +1207,10 @@ impl CellFunction {
             ),
             CellFunction::Mux2 => (
                 vec!["sel".into(), "d0".into(), "d1".into()],
+                vec!["y".into()],
+            ),
+            CellFunction::Table { inputs, .. } => (
+                (0..*inputs).map(|i| format!("i{i}")).collect(),
                 vec!["y".into()],
             ),
             CellFunction::Mux4 => (
@@ -3415,6 +3430,17 @@ impl TomlCell {
 /// Parse a function name string to CellFunction
 fn parse_cell_function(s: &str) -> Result<CellFunction, LibraryLoadError> {
     let lower = s.to_lowercase();
+    // `table3:e8`: a truth table over that many inputs, in hexadecimal
+    if let Some((inputs, table)) = lower
+        .strip_prefix("table")
+        .and_then(|rest| rest.split_once(':'))
+    {
+        if let (Ok(inputs @ 1..=6), Ok(table)) =
+            (inputs.parse::<u8>(), u64::from_str_radix(table, 16))
+        {
+            return Ok(CellFunction::Table { inputs, table });
+        }
+    }
     match lower.as_str() {
         "inv" | "not" => Ok(CellFunction::Inv),
         "buf" | "buffer" => Ok(CellFunction::Buf),
@@ -3539,6 +3565,7 @@ fn format_cell_function(f: &CellFunction) -> String {
         CellFunction::Lut6 => "lut6".to_string(),
         CellFunction::Mux2 => "mux2".to_string(),
         CellFunction::Mux4 => "mux4".to_string(),
+        CellFunction::Table { inputs, table } => format!("table{inputs}:{table:x}"),
         CellFunction::HalfAdder => "half_adder".to_string(),
         CellFunction::FullAdder => "full_adder".to_string(),
         CellFunction::Carry => "carry".to_string(),

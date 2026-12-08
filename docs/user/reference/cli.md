@@ -244,6 +244,11 @@ It writes:
 | `design.sdc` | A `create_clock` for each clock port |
 | `liberty_cells_left_out.txt` | Each library cell not used for mapping, with the reason (a scan flip-flop, a tristate buffer, an excluded cell) |
 
+Every combinational cell with one output and at most six inputs is used:
+the simple gates, and compound cells such as `a21o`, `o211ai`, `nand2b` and
+`mux2i`, matched by their Liberty `function` under any order of their pins.
+The mapper weighs cells by the `area` the library gives.
+
 Things a standard-cell library cannot build are reported as errors, not
 approximated: a register that loads on the falling clock edge is one today.
 A standard cell powers up holding an unknown value, so a register's start
