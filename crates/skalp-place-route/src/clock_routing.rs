@@ -404,6 +404,54 @@ pub struct KeptClockNet {
     pub route: Option<Route>,
     /// The inputs other than clock pins that the route reaches
     pub dedicated_inputs: Vec<(skalp_lir::gate_netlist::CellId, usize)>,
+    /// Whether the net's inputs other than clock pins have changed since
+    /// (its driver and clock pins have not): the route is then cut back to
+    /// its clock pins and `dedicated_inputs` (those still where they were),
+    /// and the net's other inputs are branched off what is left. The clock
+    /// keeps its way onto the network, and so its arrival at every clock
+    /// pin. (A clock made in the fabric often feeds logic too, and a change
+    /// to that logic routed the whole clock again: through another entry,
+    /// which moved the timing of everything it clocks.)
+    pub inputs_changed: bool,
+}
+
+/// `route` cut back to the PIPs that lead to `wanted` wires
+fn cut_back_to<D: Device + ?Sized>(device: &D, route: &Route, wanted: &[WireId]) -> Route {
+    let driver_of: HashMap<WireId, PipId> = route
+        .pips
+        .iter()
+        .filter_map(|&id| Some((device.pip(id)?.dst_wire, id)))
+        .collect();
+    let mut needed: HashSet<PipId> = HashSet::default();
+    for &sink in wanted {
+        let mut cursor = sink;
+        while let Some(&pip) = driver_of.get(&cursor) {
+            if !needed.insert(pip) {
+                break;
+            }
+            let Some(pip) = device.pip(pip) else {
+                break;
+            };
+            cursor = pip.src_wire;
+        }
+    }
+    let mut cut = Route::new(route.net_id);
+    cut.source = route.source;
+    cut.delay = route.delay;
+    cut.pips = route
+        .pips
+        .iter()
+        .copied()
+        .filter(|pip| needed.contains(pip))
+        .collect();
+    cut.wires = cut
+        .pips
+        .iter()
+        .filter_map(|&id| Some(device.pip(id)?.dst_wire))
+        .collect();
+    cut.wires.push(route.source);
+    cut.sinks = wanted.to_vec();
+    cut
 }
 
 /// [`route_clock_nets`], keeping the routing `kept` gives for a net (an
@@ -478,7 +526,31 @@ fn route_clock_nets_ordered<D: Device + ?Sized>(
         if !net.fanout.iter().any(|(_, pin)| is_clock_pin(*pin)) {
             continue;
         }
-        if let Some(k) = kept(net.id) {
+        if let Some(mut k) = kept(net.id) {
+            if k.inputs_changed {
+                if let Some(route) = &k.route {
+                    // A route with no wire in the fabric has nothing to
+                    // branch new inputs off: the net is routed again
+                    if !route
+                        .wires
+                        .iter()
+                        .any(|&w| w != route.source && device.is_general_routing_wire(w))
+                    {
+                        continue;
+                    }
+                    let wanted: Vec<WireId> = net
+                        .fanout
+                        .iter()
+                        .filter(|&&(cell, pin)| {
+                            is_clock_pin(pin) || k.dedicated_inputs.contains(&(cell, pin))
+                        })
+                        .filter_map(|&(cell, pin)| {
+                            clock_pin_wire(device, placement, cell, CellPin::Input(pin))
+                        })
+                        .collect();
+                    k.route = Some(cut_back_to(device, route, &wanted));
+                }
+            }
             for &wire in k.route.iter().flat_map(|r| &r.wires) {
                 owners.insert(wire, net.id);
             }
@@ -537,7 +609,57 @@ fn route_clock_nets_ordered<D: Device + ?Sized>(
         clock_pins.sort_unstable_by_key(|(cell, pin)| (cell.0, *pin));
         if let Some(k) = kept_nets.remove(&net.id) {
             match k.route {
-                Some(route) => {
+                Some(mut route) => {
+                    if k.inputs_changed {
+                        // The inputs the route does not reach are branched
+                        // off its wires in the fabric, as when it was first
+                        // routed (below)
+                        let tree: HashSet<WireId> = route.wires.iter().copied().collect();
+                        let from: Vec<WireId> = std::iter::once(route.source)
+                            .chain(
+                                route
+                                    .wires
+                                    .iter()
+                                    .copied()
+                                    .filter(|&w| device.is_general_routing_wire(w)),
+                            )
+                            .collect();
+                        let others: Vec<(skalp_lir::gate_netlist::CellId, usize, WireId)> = net
+                            .fanout
+                            .iter()
+                            .filter(|(_, pin)| !is_clock_pin(*pin))
+                            .filter(|end| !k.dedicated_inputs.contains(end))
+                            .filter_map(|&(cell, pin)| {
+                                clock_pin_wire(device, placement, cell, CellPin::Input(pin))
+                                    .map(|sink| (cell, pin, sink))
+                            })
+                            .collect();
+                        let other_sinks: Vec<WireId> = others.iter().map(|&(_, _, w)| w).collect();
+                        let branches = branches_from(device, &from, &tree, &other_sinks, &owners);
+                        let mut tree = tree;
+                        for (cell, pin, sink) in others {
+                            let Some(path) = path_to(device, sink, &tree, &branches) else {
+                                return Err(PlaceRouteError::RoutingFailed(format!(
+                                    "Clock net '{}' keeps its route, and one of its new inputs cannot be reached from it",
+                                    net.name
+                                )));
+                            };
+                            for pip_id in path {
+                                let Some(pip) = device.pip(pip_id) else {
+                                    continue;
+                                };
+                                route.pips.push(pip_id);
+                                route.wires.push(pip.dst_wire);
+                                tree.insert(pip.dst_wire);
+                                owners.insert(pip.dst_wire, net.id);
+                            }
+                            route.sinks.push(sink);
+                            routing.dedicated_inputs.insert((cell, pin));
+                        }
+                        // (the source stays last, as in a new route)
+                        route.wires.retain(|&w| w != route.source);
+                        route.wires.push(route.source);
+                    }
                     routing
                         .claimed
                         .extend(route.wires.iter().copied().filter(|&w| w != route.source));
@@ -1183,6 +1305,197 @@ mod tests {
         assert_eq!(lines(40, 20, "JCLK_SLICED"), here);
         assert_eq!(lines(41, 20, "JCLK_SLICEA"), here);
         assert_ne!(lines(40, 21, "JCLK_SLICEA"), here);
+    }
+
+    /// A clock a LUT makes, on the clock pins of two flip-flops and on an
+    /// input of a LUT at each of `readers`' tiles: the netlist as it is
+    /// routed, its placement, and the readers' cells
+    fn clock_with_readers(
+        device: &NexusDevice,
+        readers: &[(u32, u32)],
+    ) -> (
+        GateNetlist,
+        PlacementResult,
+        Vec<skalp_lir::gate_netlist::CellId>,
+    ) {
+        use crate::bitstream::prepare::prepare_for_routing;
+        use crate::device::BelType;
+        use crate::placer::PlacementLoc;
+        use skalp_lir::gate_netlist::{Cell, CellId, GateNet};
+
+        let mut n = GateNetlist::new("t".to_string(), "test".to_string());
+        let net = |n: &mut GateNetlist, name: &str| {
+            n.add_net(GateNet::new(GateNetId(0), name.to_string()))
+        };
+        let cell = |kind: &str, name: &str, inputs: Vec<GateNetId>, out: GateNetId| {
+            Cell::new_comb(
+                CellId(0),
+                kind.to_string(),
+                "nexus".to_string(),
+                0.0,
+                name.to_string(),
+                inputs,
+                vec![out],
+            )
+        };
+        let mut placement = PlacementResult::new();
+        let mut put = |id: CellId, x: u32, y: u32, ff: bool| {
+            let bels = device.tile_at(x, y).unwrap().bels();
+            let bel = bels
+                .iter()
+                .position(|b| {
+                    if ff {
+                        b.bel_type.is_ff()
+                    } else {
+                        b.bel_type == BelType::Lut4
+                    }
+                })
+                .unwrap();
+            let t = if ff { BelType::Dff } else { BelType::Lut4 };
+            placement
+                .placements
+                .insert(id, PlacementLoc::new(x, y, bel, t));
+        };
+        let a = net(&mut n, "a");
+        n.inputs.push(a);
+        let clk = net(&mut n, "clk");
+        let osc = n.add_cell(cell("OXIDE_COMB", "osc", vec![a], clk));
+        put(osc, 40, 20, false);
+        for (k, (x, y)) in [(30, 30), (50, 40)].into_iter().enumerate() {
+            let q = net(&mut n, &format!("q{k}"));
+            n.outputs.push(q);
+            let mut ff = cell("OXIDE_FF", &format!("ff{k}"), vec![a], q);
+            ff.clock = Some(clk);
+            ff.function = Some(skalp_lir::tech_library::CellFunction::Dff);
+            let ff = n.add_cell(ff);
+            put(ff, x, y, true);
+        }
+        let mut cells = Vec::new();
+        for &(x, y) in readers {
+            let o = net(&mut n, &format!("o{x}_{y}"));
+            n.outputs.push(o);
+            let lut = n.add_cell(cell("OXIDE_COMB", &format!("r{x}_{y}"), vec![clk], o));
+            put(lut, x, y, false);
+            cells.push(lut);
+        }
+        let (routable, _) = prepare_for_routing(&n, device);
+        (routable, placement, cells)
+    }
+
+    /// A clock whose driver and clock pins are where they were keeps its
+    /// way onto the network and to every clock pin when the logic that
+    /// reads it changes: a reader that is gone loses its branch, and a new
+    /// one is branched off the wires kept
+    #[test]
+    fn a_clock_keeps_its_route_when_the_logic_reading_it_changes() {
+        let Some(db) = find_database() else {
+            eprintln!("PRJOXIDE_DB not found — skipping");
+            return;
+        };
+        let device = NexusDevice::from_prjoxide_bbox(NexusVariant::Lfcpnx100, &db, (0, 0, 80, 60))
+            .expect("build device");
+        let clock_of = |n: &GateNetlist| {
+            n.nets
+                .iter()
+                .find(|net| net.fanout.iter().any(|&(_, pin)| is_clock_pin(pin)))
+                .unwrap()
+                .clone()
+        };
+        let input_wire = |placement: &PlacementResult, n: &GateNetlist, cell| {
+            let pin = clock_of(n)
+                .fanout
+                .iter()
+                .find(|&&(c, _)| c == cell)
+                .unwrap()
+                .1;
+            clock_pin_wire(&device, placement, cell, CellPin::Input(pin)).unwrap()
+        };
+        let pips_to = |route: &Route, sinks: &[WireId]| -> HashSet<PipId> {
+            cut_back_to(&device, route, sinks)
+                .pips
+                .into_iter()
+                .collect()
+        };
+
+        // First with readers at two tiles
+        let (first, placed, readers) = clock_with_readers(&device, &[(42, 22), (36, 24)]);
+        let routing = route_clock_nets(&device, &first, &placed, &|_| false).unwrap();
+        assert_eq!(routing.routes.len(), 1);
+        let route = routing.routes[0].clone();
+        let clock = clock_of(&first);
+        let clock_sinks: Vec<WireId> = clock
+            .fanout
+            .iter()
+            .filter(|&&(_, pin)| is_clock_pin(pin))
+            .map(|&(c, pin)| clock_pin_wire(&device, &placed, c, CellPin::Input(pin)).unwrap())
+            .collect();
+        assert_eq!(clock_sinks.len(), 2);
+        let stay = input_wire(&placed, &first, readers[0]);
+        let gone = input_wire(&placed, &first, readers[1]);
+        assert!(route.wires.contains(&stay) && route.wires.contains(&gone));
+        assert!(
+            route
+                .wires
+                .iter()
+                .any(|&w| w != route.source && device.is_general_routing_wire(w)),
+            "the clock did not enter through the fabric"
+        );
+
+        // Then with the second reader gone and a new one elsewhere (cells
+        // are numbered as they are made, so the first reader is the same)
+        let (second, placed, readers) = clock_with_readers(&device, &[(42, 22), (45, 17)]);
+        let new = input_wire(&placed, &second, readers[1]);
+        let stay_pin = clock_of(&second)
+            .fanout
+            .iter()
+            .find(|&&(c, _)| c == readers[0])
+            .copied()
+            .unwrap();
+        let kept = |id: GateNetId| {
+            let mut route = route.clone();
+            route.net_id = id;
+            Some(KeptClockNet {
+                route: Some(route),
+                dedicated_inputs: vec![stay_pin],
+                inputs_changed: true,
+            })
+        };
+        let again = route_clock_nets_keeping(&device, &second, &placed, &|_| false, &kept).unwrap();
+        assert_eq!(again.routes.len(), 1);
+        let rerouted = &again.routes[0];
+        // The same switches to the clock pins and to the reader that stayed
+        let mut keep = clock_sinks.clone();
+        assert_eq!(pips_to(rerouted, &keep), pips_to(&route, &keep));
+        keep.push(stay);
+        assert_eq!(pips_to(rerouted, &keep), pips_to(&route, &keep));
+        // The old reader's branch is gone, and the new reader has one
+        assert!(!rerouted.wires.contains(&gone));
+        assert!(rerouted.wires.contains(&new));
+        assert!(rerouted.sinks.contains(&new));
+        assert!(again.dedicated_inputs.contains(&stay_pin));
+        assert!(again.dedicated_inputs.iter().any(|&(c, _)| c == readers[1]));
+        // One driver per wire, every wire claimed but the source
+        let mut driven: HashSet<WireId> = HashSet::default();
+        for &pip in &rerouted.pips {
+            assert!(driven.insert(device.pip(pip).unwrap().dst_wire));
+        }
+        assert_eq!(rerouted.wires.last(), Some(&rerouted.source));
+        for &w in &rerouted.wires {
+            assert_eq!(again.claimed.contains(&w), w != rerouted.source);
+        }
+
+        // Unchanged, the route is kept as it is
+        let same = |id: GateNetId| {
+            let mut route = rerouted.clone();
+            route.net_id = id;
+            Some(KeptClockNet {
+                route: Some(route),
+                dedicated_inputs: again.dedicated_inputs.iter().copied().collect(),
+                inputs_changed: false,
+            })
+        };
+        let third = route_clock_nets_keeping(&device, &second, &placed, &|_| false, &same).unwrap();
+        assert_eq!(third.routes[0].pips, rerouted.pips);
     }
 
     fn is_general(device: &NexusDevice, name: &str) -> bool {
