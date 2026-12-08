@@ -356,34 +356,221 @@ impl DelayAnnotation {
     /// Every delay multiplied by `factor`, as when the whole die runs
     /// slower by that much (supply droop under load)
     pub fn derated(&self, factor: f64) -> Self {
-        let by = |ps: i64| (ps as f64 * factor).round() as i64;
+        self.scaled_per_cell(&|_| factor, format!("{} derated by {factor}", self.corner))
+    }
+
+    /// The delays with the data slowed and the async timing sped up, each by
+    /// `factor`: the own delays of each bundled-data block's timing cells
+    /// (its matched delays and step control, see [`is_bundle_timing_cell`])
+    /// and the wires into them divided by `factor`, every other delay
+    /// multiplied by it. A matched delay is meant to track the paths it
+    /// covers; the largest `factor` a design still runs at says how far the
+    /// two may drift apart (process, supply, temperature, routing) before it
+    /// fails, which compares how sensitive designs or styles of async
+    /// timing are. A wire takes the factor of the cell it enters, as in the
+    /// cross-corner bundle checks; the clock wires of registers a block's
+    /// strobe clocks are the registers', so slowed.
+    pub fn skewed(&self, netlist: &GateNetlist, factor: f64) -> Result<Self, String> {
+        if self.cells.len() != netlist.cells.len() {
+            return Err(format!(
+                "the delays are for {} cells but the netlist has {}",
+                self.cells.len(),
+                netlist.cells.len()
+            ));
+        }
+        let timing: Vec<bool> = netlist.cells.iter().map(is_bundle_timing_cell).collect();
+        // A measured wire is data, whichever cell it enters
+        let measured: Vec<Vec<bool>> = netlist
+            .cells
+            .iter()
+            .map(|c| {
+                c.inputs
+                    .iter()
+                    .map(|&n| is_measured_wire(netlist, n))
+                    .collect()
+            })
+            .collect();
+        Ok(self.scaled_per_cell_and_wire(
+            &|i| if timing[i] { 1.0 / factor } else { factor },
+            &|i, pin| {
+                if measured[i].get(pin).copied().unwrap_or(false) || !timing[i] {
+                    factor
+                } else {
+                    1.0 / factor
+                }
+            },
+            format!(
+                "{} skewed by {factor} (data slower, async timing faster)",
+                self.corner
+            ),
+        ))
+    }
+
+    /// Every routing wire of the data multiplied by `factor`: the wires
+    /// into cells other than the bundled-data blocks' own timing cells, and
+    /// the rails of measured nets wherever they go (see
+    /// [`is_measured_wire`]). Cells' own delays, the timing cells' wires and
+    /// clock wires keep theirs. Wires and logic sit at different points
+    /// between the corners on silicon; this stresses that apart from a
+    /// uniform skew.
+    pub fn wire_skewed(&self, netlist: &GateNetlist, factor: f64) -> Result<Self, String> {
+        if self.cells.len() != netlist.cells.len() {
+            return Err(format!(
+                "the delays are for {} cells but the netlist has {}",
+                self.cells.len(),
+                netlist.cells.len()
+            ));
+        }
+        let timing: Vec<bool> = netlist.cells.iter().map(is_bundle_timing_cell).collect();
+        let measured: Vec<Vec<bool>> = netlist
+            .cells
+            .iter()
+            .map(|c| {
+                c.inputs
+                    .iter()
+                    .map(|&n| is_measured_wire(netlist, n))
+                    .collect()
+            })
+            .collect();
+        let mut skewed = self.scaled_per_cell_and_wire(
+            &|_| 1.0,
+            &|i, pin| {
+                if !timing[i] || measured[i].get(pin).copied().unwrap_or(false) {
+                    factor
+                } else {
+                    1.0
+                }
+            },
+            format!("{} with data wires x{factor}", self.corner),
+        );
+        for (c, orig) in skewed.cells.iter_mut().zip(&self.cells) {
+            c.clock_wire_ps = orig.clock_wire_ps;
+        }
+        Ok(skewed)
+    }
+
+    /// Every cell's delays (its own and the wires into it) multiplied by a
+    /// factor of its own, drawn uniformly from `1 - spread` to `1 + spread`
+    /// by `seed`: local variation between cells (and their routes) that no
+    /// corner and no calibration captures (clock network wires, balanced
+    /// by construction, keep theirs). Each seed is one die. Where a
+    /// design's correctness rests on the order of nearly simultaneous
+    /// events (a glitch-free control signal, a chain clearing before its
+    /// input rises again), some seeds expose it.
+    pub fn jittered(&self, spread: f64, seed: u64) -> Self {
+        // splitmix64: a well-mixed value for each cell from the seed alone
+        let mix = |i: usize| {
+            let mut z = seed
+                .wrapping_add(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add((i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let mut jittered = self.scaled_per_cell(
+            &|i| {
+                let u = (mix(i) >> 11) as f64 / (1u64 << 53) as f64;
+                1.0 + spread * (2.0 * u - 1.0)
+            },
+            format!("{} jittered by {spread} (seed {seed})", self.corner),
+        );
+        // A clock network is built balanced: its wires to the clock pins do
+        // not vary apart from each other like general routing
+        for (cell, own) in jittered.cells.iter_mut().zip(&self.cells) {
+            cell.clock_wire_ps = own.clock_wire_ps;
+        }
+        jittered
+    }
+
+    /// Every delay of cell `i` (its own and the wires into it) multiplied
+    /// by `factor(i)`
+    fn scaled_per_cell(&self, factor: &dyn Fn(usize) -> f64, corner: String) -> Self {
+        self.scaled_per_cell_and_wire(factor, &|i, _| factor(i), corner)
+    }
+
+    /// Each cell's own delays multiplied by `factor` of its index, and the
+    /// wire into each of its pins by `wire` of its index and pin
+    fn scaled_per_cell_and_wire(
+        &self,
+        factor: &dyn Fn(usize) -> f64,
+        wire: &dyn Fn(usize, usize) -> f64,
+        corner: String,
+    ) -> Self {
         Self {
-            corner: format!("{} derated by {factor}", self.corner),
+            corner,
             cells: self
                 .cells
                 .iter()
-                .map(|c| CellDelays {
-                    wire_ps: c.wire_ps.iter().map(|&ps| by(ps)).collect(),
-                    wire_classes: c
-                        .wire_classes
-                        .iter()
-                        .map(|split| split.iter().map(|&(class, ps)| (class, by(ps))).collect())
-                        .collect(),
-                    clock_wire_ps: by(c.clock_wire_ps),
-                    arcs: c
-                        .arcs
-                        .iter()
-                        .map(|outputs| outputs.iter().map(|arc| arc.map(by)).collect())
-                        .collect(),
-                    clock_to_out_ps: by(c.clock_to_out_ps),
-                    launches: c.launches.clone(),
-                    setup_ps: c.setup_ps.iter().map(|&ps| by(ps)).collect(),
-                    hold_ps: c.hold_ps.iter().map(|&ps| by(ps)).collect(),
+                .enumerate()
+                .map(|(i, c)| {
+                    let factor = factor(i);
+                    let by = |ps: i64| (ps as f64 * factor).round() as i64;
+                    let by_wire = |pin: usize, ps: i64| (ps as f64 * wire(i, pin)).round() as i64;
+                    CellDelays {
+                        wire_ps: c
+                            .wire_ps
+                            .iter()
+                            .enumerate()
+                            .map(|(pin, &ps)| by_wire(pin, ps))
+                            .collect(),
+                        wire_classes: c
+                            .wire_classes
+                            .iter()
+                            .enumerate()
+                            .map(|(pin, split)| {
+                                split
+                                    .iter()
+                                    .map(|&(class, ps)| (class, by_wire(pin, ps)))
+                                    .collect()
+                            })
+                            .collect(),
+                        clock_wire_ps: by(c.clock_wire_ps),
+                        arcs: c
+                            .arcs
+                            .iter()
+                            .map(|outputs| outputs.iter().map(|arc| arc.map(by)).collect())
+                            .collect(),
+                        clock_to_out_ps: by(c.clock_to_out_ps),
+                        launches: c.launches.clone(),
+                        setup_ps: c.setup_ps.iter().map(|&ps| by(ps)).collect(),
+                        hold_ps: c.hold_ps.iter().map(|&ps| by(ps)).collect(),
+                    }
                 })
                 .collect(),
             classes: self.classes.clone(),
         }
     }
+}
+
+/// Whether `cell` is one of a bundled-data async block's own timing cells:
+/// a stage or the AND of a matched delay, the step control (the step latch
+/// and its guard), or the completion detection of measured nets. These are
+/// what a matched delay's timing rests on, and what the cross-corner bundle
+/// checks time at the other corner from the paths they cover.
+pub fn is_bundle_timing_cell(cell: &crate::gate_netlist::Cell) -> bool {
+    matches!(
+        cell.source_op.as_deref(),
+        Some(crate::gate_netlist::MATCHED_DELAY_OP)
+            | Some(crate::gate_netlist::STEP_CONTROL_OP)
+            | Some(crate::gate_netlist::MEASURE_OP)
+    )
+}
+
+/// Whether `net` is a rail of a measured net (driven by its encoder, see
+/// `ncl_measure`). The wire of such a net is measured, not covered: the
+/// data it carries and the completion detection that watches it take the
+/// same route, so a check that times the paths at one corner and the
+/// timing cells at the other times this wire at the paths' corner on both
+/// sides.
+pub fn is_measured_wire(netlist: &GateNetlist, net: crate::gate_netlist::GateNetId) -> bool {
+    netlist
+        .nets
+        .get(net.0 as usize)
+        .and_then(|n| n.driver)
+        .is_some_and(|d| {
+            netlist.cells[d.0 as usize].source_op.as_deref()
+                == Some(crate::gate_netlist::MEASURE_ENCODE_OP)
+        })
 }
 
 #[cfg(test)]
@@ -507,5 +694,69 @@ mod tests {
         let calibration = DelayCalibration::from_json(json).unwrap();
         assert_eq!(calibration.wires[0].factor, 0.8);
         assert!(DelayCalibration::from_json(r#"{ "corner": "slow", "clock": {} }"#).is_err());
+    }
+
+    /// Skewing slows every cell but a matched delay's and the step
+    /// control's, and their input wires, by the factor and speeds those up
+    /// by it
+    #[test]
+    fn skew_slows_data_and_speeds_up_async_timing() {
+        let mut netlist = netlist();
+        netlist.cells[0].source_op = Some(crate::gate_netlist::MATCHED_DELAY_OP.into());
+        netlist.cells[1].source_op = Some(crate::gate_netlist::STEP_CONTROL_OP.into());
+        let delays = DelayAnnotation {
+            corner: "slow".into(),
+            classes: Vec::new(),
+            cells: vec![
+                cell(vec![500], vec![], 200, 0),
+                cell(vec![300], vec![], 100, 0),
+                cell(vec![400], vec![], 200, 600),
+            ],
+        };
+        let skewed = delays.skewed(&netlist, 1.25).unwrap();
+        assert_eq!(skewed.cells[0].wire_ps, vec![400]);
+        assert_eq!(skewed.cells[0].arcs, vec![vec![Some(160)]]);
+        assert_eq!(skewed.cells[1].wire_ps, vec![240]);
+        assert_eq!(skewed.cells[1].arcs, vec![vec![Some(80)]]);
+        assert_eq!(skewed.cells[2].wire_ps, vec![500]);
+        assert_eq!(skewed.cells[2].arcs, vec![vec![Some(250)]]);
+        // the strobe's clock wires belong to the registers it clocks
+        assert_eq!(skewed.cells[2].clock_wire_ps, 750);
+        assert!(skewed.corner.contains("skewed by 1.25"));
+        // a skew of 1 changes nothing but the name
+        assert_eq!(delays.skewed(&netlist, 1.0).unwrap().cells, delays.cells);
+        // delays of another netlist are refused
+        netlist.cells.pop();
+        assert!(delays.skewed(&netlist, 1.25).is_err());
+    }
+
+    /// Jitter scales each cell by its own factor within the spread, the
+    /// same for the same seed and different for another
+    #[test]
+    fn jitter_scales_each_cell_within_the_spread() {
+        let delays = DelayAnnotation {
+            corner: "slow".into(),
+            classes: Vec::new(),
+            cells: (0..64).map(|_| cell(vec![1000], vec![], 1000, 0)).collect(),
+        };
+        let a = delays.jittered(0.1, 7);
+        assert_eq!(a.cells, delays.jittered(0.1, 7).cells);
+        assert_ne!(a.cells, delays.jittered(0.1, 8).cells);
+        let arcs: Vec<i64> = a.cells.iter().map(|c| c.arcs[0][0].unwrap()).collect();
+        assert!(arcs.iter().all(|&ps| (900..=1100).contains(&ps)));
+        // each cell's wire moves with its own delays
+        assert!(a
+            .cells
+            .iter()
+            .all(|c| c.wire_ps[0] == c.arcs[0][0].unwrap()));
+        // spread over the range, not one value
+        assert!(arcs.iter().any(|&ps| ps < 960) && arcs.iter().any(|&ps| ps > 1040));
+        assert_eq!(delays.jittered(0.0, 3).cells, delays.cells);
+        // clock network wires are left as they are
+        let clocked = DelayAnnotation {
+            cells: vec![cell(vec![1000], vec![], 1000, 600)],
+            ..delays.clone()
+        };
+        assert_eq!(clocked.jittered(0.3, 5).cells[0].clock_wire_ps, 600);
     }
 }

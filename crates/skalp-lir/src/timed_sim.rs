@@ -1901,9 +1901,26 @@ impl<'a> TimedSim<'a> {
             .push(self.now, Event::new(T_NET_DRIVE, net, value));
     }
 
+    /// Drive a net (a primary input) to `value` at `time_ps` (now, if that
+    /// has passed)
+    pub fn set_at(&mut self, net: GateNetId, time_ps: i64, value: Logic) {
+        let net = self.netlist.resolve_alias(net).0;
+        self.wheel
+            .push(time_ps.max(self.now), Event::new(T_NET_DRIVE, net, value));
+    }
+
     /// Drive a net with a clock of period `period_ps`: low now, rising half
     /// a period from now
     pub fn add_clock(&mut self, net: GateNetId, period_ps: i64) {
+        self.add_clock_from(net, period_ps, self.now);
+    }
+
+    /// As [`add_clock`](Self::add_clock), with the clock held low until
+    /// `start_ps` and first rising half a period after it: a clock that only
+    /// starts once something else is up (a PLL locking, a divider coming out
+    /// of reset), so the design sits with no edges until then
+    pub fn add_clock_from(&mut self, net: GateNetId, period_ps: i64, start_ps: i64) {
+        let start_ps = start_ps.max(self.now);
         let net = self.netlist.resolve_alias(net).0;
         let half_period_ps = (period_ps / 2).max(1);
         let clock = self.clocks.len() as u32;
@@ -1915,7 +1932,7 @@ impl<'a> TimedSim<'a> {
         self.wheel
             .push(self.now, Event::new(T_NET_DRIVE, net, Logic::Zero));
         self.wheel.push(
-            self.now + half_period_ps,
+            start_ps + half_period_ps,
             Event::new(T_CLOCK_TICK, clock, Logic::One),
         );
     }
@@ -3453,6 +3470,34 @@ mod tests {
             ]
         );
         assert!(sim.violations().is_empty());
+    }
+
+    /// A clock started late gives no edges until its start, and a pulse
+    /// driven on the clock net before that is one edge of its own
+    #[test]
+    fn a_clock_can_start_late_after_a_runt_pulse() {
+        let mut nl = GateNetlist::new("t".into(), "test".into());
+        let clk = nl.add_clock("clk".into());
+        let q = nl.add_output("q".into());
+        let d = net(&mut nl, "d");
+        gate(&mut nl, "inv", CellFunction::Inv, vec![q], d);
+        register(&mut nl, "r", d, q, clk);
+        let mut sim = TimedSim::new(&nl, &TestDelays::default()).unwrap();
+        sim.watch(q);
+        sim.add_clock_from(clk, 1_000, 5_000);
+        // a 200 ps runt at 2 ns
+        sim.set_at(clk, 2_000, Logic::One);
+        sim.set_at(clk, 2_200, Logic::Zero);
+        sim.run_until(7_900).unwrap();
+        assert_eq!(
+            changes_of(&sim, q),
+            vec![
+                (2_100, Logic::One),
+                (5_600, Logic::Zero),
+                (6_600, Logic::One),
+                (7_600, Logic::Zero)
+            ]
+        );
     }
 
     /// Data that changes inside the setup or hold window is captured as
