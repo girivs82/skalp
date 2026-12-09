@@ -75,9 +75,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the register's output (`create_generated_clock`) under the clock
     signal's name, with the ratio counted on the divider's logic; a
     declared ratio the divider does not have is a compile error
-  - The FPGA timing analysis and placement time the registers on a
-    divided clock at the frequency of the clock it divides (they were
-    timed at the default frequency)
+  - The FPGA timing analysis relates a divided clock to the clock it
+    divides: paths inside it have its period, paths across have one
+    period of the faster clock, and it arrives its divider's
+    clock-to-output delay late for setup and hold; placement and retiming
+    time its registers at the dividing clock's frequency
   - A constraint that cannot be honoured is a compile error
   - `--library-frequency` now sets only the clocks that declare no frequency
 
