@@ -273,12 +273,14 @@ fn test_sv_hir_emits_from_hir() {
     assert!(!out.join("design.sv").exists());
 }
 
-/// A design the NCL handshake bridge changes is emitted from MIR, which has
-/// the bridge, and says why (issue #24)
+/// A design a MIR-only pass changes (here the step clock of an async block
+/// coalesced into a self-timed one) is emitted from MIR, and says why
+/// (issue #24)
 #[test]
-fn test_sv_hir_falls_back_to_mir_for_async_designs() {
+fn test_sv_hir_falls_back_to_mir_for_mir_only_hardware() {
     let temp_dir = TempDir::new().unwrap();
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/ncl/ncl_inverter.sk");
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/ncl_streams_child_condition.sk");
     let out = temp_dir.path().join("out");
     let output = build_sv_hir(&source, &out);
     assert!(
@@ -293,7 +295,7 @@ fn test_sv_hir_falls_back_to_mir_for_async_designs() {
         "{}",
         &sv[..200.min(sv.len())]
     );
-    assert!(sv.contains("NCL handshake bridge for async `NclInverter`"));
+    assert!(sv.contains("NCL step clock for async `CcProducer`"), "{sv}");
 }
 
 /// sv-hir runs the design checks every flow runs: an unconnected instance

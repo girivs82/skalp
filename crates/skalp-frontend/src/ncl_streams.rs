@@ -1486,7 +1486,7 @@ fn lower_taken(
 }
 
 /// Call `f` on every expression in `expr`, innermost first
-fn map_expr_mut(expr: &mut HirExpression, f: &mut dyn FnMut(&mut HirExpression)) {
+pub(crate) fn map_expr_mut(expr: &mut HirExpression, f: &mut dyn FnMut(&mut HirExpression)) {
     match expr {
         HirExpression::Binary(b) => {
             map_expr_mut(&mut b.left, f);
@@ -1552,7 +1552,10 @@ fn map_expr_mut(expr: &mut HirExpression, f: &mut dyn FnMut(&mut HirExpression))
     f(expr);
 }
 
-fn map_statements_mut(statements: &mut [HirStatement], f: &mut dyn FnMut(&mut HirExpression)) {
+pub(crate) fn map_statements_mut(
+    statements: &mut [HirStatement],
+    f: &mut dyn FnMut(&mut HirExpression),
+) {
     for s in statements {
         match s {
             HirStatement::Assignment(a) => map_expr_mut(&mut a.rhs, f),

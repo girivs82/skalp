@@ -1986,7 +1986,10 @@ fn build_design(
             let prepared = compiler
                 .prepare_hir(&hir, &module_hirs)
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
-            let files = skalp_hir_codegen::generate_systemverilog_files(&prepared)?;
+            let files = skalp_hir_codegen::generate_systemverilog_files_for(
+                &prepared,
+                &compiler.reachable_modules(),
+            )?;
             for file in &files {
                 let path = output_dir.join(format!("{}.sv", file.name.to_lowercase()));
                 fs::write(&path, &file.code)?;

@@ -439,8 +439,9 @@ fn emit_module(
         }
 
         // Event blocks (always blocks)
+        let step = async_step(entity, imp, resolver);
         for eb in &imp.event_blocks {
-            emit_always_block(out, eb, resolver, 1);
+            emit_always_block(out, eb, resolver, 1, step.as_ref());
         }
 
         // Assertions and covergroups, which synthesis ignores. Immediate
@@ -474,9 +475,99 @@ fn emit_module(
     writeln!(out, "endmodule").unwrap();
 }
 
-fn emit_always_block(out: &mut String, eb: &HirEventBlock, resolver: &NameResolver, level: usize) {
+/// When an `async` entity's `on()` registers take their writes: one per
+/// request, at the rising edge of `ncl_req` (in hardware, the bundled-data
+/// `go` strobe a matched delay after it), or, in a self-timed block (stream
+/// ports), at each rising edge of its tick while it runs and its channels
+/// are ready. The simulator's model is the same
+/// (`skalp_mir::ncl_bridge::handshake_clocked_process`).
+struct AsyncStep {
+    clock: String,
+    enable: Option<String>,
+}
+
+fn async_step(
+    entity: &HirEntity,
+    imp: &HirImplementation,
+    resolver: &NameResolver,
+) -> Option<AsyncStep> {
+    if !entity.is_async {
+        return None;
+    }
+    let input = |name: &str| {
+        entity
+            .ports
+            .iter()
+            .find(|p| p.name == name && matches!(p.direction, HirPortDirection::Input))
+            .map(|p| sv_id(resolver.port_name(p.id)))
+    };
+    let req = input(NCL_REQ_PORT)?;
+    let ready = imp
+        .signals
+        .iter()
+        .find(|s| s.name == skalp_frontend::ncl_streams::NCL_READY_SIGNAL)
+        .map(|s| sv_id(resolver.signal_name(s.id)));
+    match (input(skalp_frontend::ncl_streams::NCL_TICK_PORT), ready) {
+        (Some(tick), Some(ready)) => Some(AsyncStep {
+            clock: tick,
+            enable: Some(format!("{req} && {ready}")),
+        }),
+        _ => Some(AsyncStep {
+            clock: req,
+            enable: None,
+        }),
+    }
+}
+
+fn has_register_write(statements: &[HirStatement]) -> bool {
+    statements.iter().any(|s| match s {
+        HirStatement::Assignment(a) => {
+            matches!(a.assignment_type, HirAssignmentType::NonBlocking)
+        }
+        HirStatement::Block(b) => has_register_write(b),
+        HirStatement::If(i) => {
+            has_register_write(&i.then_statements)
+                || i.else_statements
+                    .as_ref()
+                    .is_some_and(|e| has_register_write(e))
+        }
+        HirStatement::Match(m) => m.arms.iter().any(|a| has_register_write(&a.statements)),
+        HirStatement::For(f) => has_register_write(&f.body),
+        _ => false,
+    })
+}
+
+fn emit_always_block(
+    out: &mut String,
+    eb: &HirEventBlock,
+    resolver: &NameResolver,
+    level: usize,
+    step: Option<&AsyncStep>,
+) {
     let ind = indent(level);
     emit_comments(out, &eb.comments, "//", &ind);
+
+    // An `on()` block of an async entity: its registers step per request
+    if let Some(step) =
+        step.filter(|_| eb.triggers.is_empty() && has_register_write(&eb.statements))
+    {
+        writeln!(out, "{ind}always_ff @(posedge {}) begin", step.clock).unwrap();
+        let body_level = match &step.enable {
+            Some(enable) => {
+                writeln!(out, "{}if ({enable}) begin", indent(level + 1)).unwrap();
+                level + 2
+            }
+            None => level + 1,
+        };
+        for stmt in &eb.statements {
+            emit_sv_statement(out, stmt, resolver, body_level, true);
+        }
+        if step.enable.is_some() {
+            writeln!(out, "{}end", indent(level + 1)).unwrap();
+        }
+        writeln!(out, "{ind}end").unwrap();
+        return;
+    }
 
     // Determine always type from triggers
     let has_clock_edge = eb
@@ -1546,7 +1637,7 @@ fn emit_sv_generate_body(
         emit_sv_instance(out, inst, resolver, level);
     }
     for eb in &body.event_blocks {
-        emit_always_block(out, eb, resolver, level);
+        emit_always_block(out, eb, resolver, level, None);
     }
     for assign in &body.assignments {
         let ind = indent(level);

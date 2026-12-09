@@ -72,6 +72,21 @@ pub fn generate_systemverilog_files(hir: &Hir) -> Result<Vec<GeneratedFile>> {
     reject_unsupported(sv_emit::emit_per_entity(&filtered, hir, &resolver)?)
 }
 
+/// [`generate_systemverilog_files`] for the named entities only: the ones a
+/// design is made of (`skalp_mir::MirCompiler::reachable_modules`), leaving
+/// out library entities it does not use
+pub fn generate_systemverilog_files_for(
+    hir: &Hir,
+    entities: &std::collections::HashSet<String>,
+) -> Result<Vec<GeneratedFile>> {
+    let resolver = NameResolver::from_hir(hir);
+    let filtered: Vec<&HirEntity> = filter_entities(hir)
+        .into_iter()
+        .filter(|e| entities.contains(&e.name))
+        .collect();
+    reject_unsupported(sv_emit::emit_per_entity(&filtered, hir, &resolver)?)
+}
+
 /// Generate skalp source code from HIR (single string, for backward compat)
 pub fn generate_skalp_source(hir: &Hir) -> Result<String> {
     let files = generate_skalp_files(hir)?;
@@ -120,11 +135,15 @@ fn filter_entities(hir: &Hir) -> Vec<&HirEntity> {
                 // Concrete entity — always emit
                 true
             } else {
-                // Generic template — skip if any monomorphized version exists
+                // Generic template — skip if any monomorphized version
+                // exists, or if it can't be one module (a parameter with no
+                // default, such as a type: `FpConvert<FROM, TO>`); only its
+                // specializations are hardware
                 let has_specialization = concrete_names
                     .iter()
                     .any(|name| name.starts_with(&entity.name) && name.len() > entity.name.len());
-                !has_specialization
+                let all_defaults = entity.generics.iter().all(|g| g.default_value.is_some());
+                !has_specialization && all_defaults
             }
         })
         .collect()

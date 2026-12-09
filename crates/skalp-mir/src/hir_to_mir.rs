@@ -204,6 +204,10 @@ pub struct HirToMir<'hir> {
     /// generic-arg bindings in declaration order). The compiler specializes
     /// these at HIR level and re-runs the transform (see compiler.rs).
     pending_specializations: IndexMap<String, (String, Vec<(String, ConstValue)>)>,
+    /// (entity, type) of each operator on a type other than `bit` that was
+    /// lowered by inlining its trait impl (`impl Mul for fp32`): hardware the
+    /// HIR expression does not show
+    trait_operators: indexmap::IndexSet<(String, String)>,
     /// True while converting an assertion/assume/cover condition. Verification
     /// expressions must not instantiate hardware through trait-operator
     /// resolution — the stdlib std_adder's own `assert property (… a + b …)`
@@ -444,6 +448,7 @@ impl<'hir> HirToMir<'hir> {
             conversion_errors: Vec::new(),
             tuple_call_results: std::collections::HashMap::new(),
             pending_specializations: IndexMap::new(),
+            trait_operators: indexmap::IndexSet::new(),
             in_assertion: false,
             module_hirs: module_hirs.iter().map(|(p, h)| (p.clone(), h)).collect(),
             current_entity_id: None,
@@ -492,6 +497,12 @@ impl<'hir> HirToMir<'hir> {
     /// missing from the HIR (see the `pending_specializations` field docs).
     /// Keyed by specialized name; value = (generic entity name, generic-arg
     /// bindings in declaration order).
+    /// (entity, type) of each operator on a type other than `bit` lowered
+    /// through its trait impl
+    pub fn trait_operators(&self) -> &indexmap::IndexSet<(String, String)> {
+        &self.trait_operators
+    }
+
     pub fn pending_entity_specializations(
         &self,
     ) -> IndexMap<String, (String, Vec<(String, ConstValue)>)> {
@@ -9527,6 +9538,10 @@ impl<'hir> HirToMir<'hir> {
                                 method_name,
                                 type_name
                             );
+                            if !type_name.starts_with("bit[") {
+                                let entity = self.current_entity_name();
+                                self.trait_operators.insert((entity, type_name.clone()));
+                            }
                             return Some(result);
                         }
 

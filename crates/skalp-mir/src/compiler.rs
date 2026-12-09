@@ -52,6 +52,12 @@ pub struct MirCompiler {
     debug_scan_map: std::sync::Mutex<Option<skalp_frontend::debug_scan::ScanMap>>,
     /// The MIR passes that added hardware in the last compile
     hardware_passes: std::sync::Mutex<Vec<HardwarePass>>,
+    /// Problems the HIR handshake bridge found in the last `prepare_hir`
+    /// (entity, message), reported for the entities the design uses
+    bridge_errors: std::sync::Mutex<Vec<(String, String)>>,
+    /// Names of the modules reachable from the design's top entities in the
+    /// last compile (stdlib entities only when the design instantiates them)
+    reachable: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// A MIR pass that adds hardware the HIR does not describe. A backend that
@@ -60,10 +66,10 @@ pub struct MirCompiler {
 /// on HIR (issue #24).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HardwarePass {
-    /// The handshake bridge to `async` instances and the behavioural
-    /// acknowledge of `async` modules (`crate::ncl_bridge`), for the
-    /// named async modules
-    NclBridge { async_modules: Vec<String> },
+    /// The behavioural step clock and enable of async modules coalesced
+    /// into a self-timed block (`crate::ncl_bridge::step_coalesced_children`),
+    /// for the named modules
+    NclStepCoalesced { modules: Vec<String> },
     /// Stages added for `#[pipeline(stages = N)]` (`crate::pipelining`):
     /// the entity, its latency before and after
     PipelineStages {
@@ -71,15 +77,18 @@ pub enum HardwarePass {
         before: u32,
         after: u32,
     },
+    /// An operator on a non-bit type (`fp32 * fp32`) lowered by inlining
+    /// the type's operator trait: the entity and the operand type
+    TraitOperator { entity: String, type_name: String },
 }
 
 impl std::fmt::Display for HardwarePass {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            HardwarePass::NclBridge { async_modules } => write!(
+            HardwarePass::NclStepCoalesced { modules } => write!(
                 f,
-                "NCL handshake bridge for async {}",
-                async_modules
+                "NCL step clock for async {} coalesced into a self-timed block",
+                modules
                     .iter()
                     .map(|m| format!("`{m}`"))
                     .collect::<Vec<_>>()
@@ -92,6 +101,10 @@ impl std::fmt::Display for HardwarePass {
             } => write!(
                 f,
                 "#[pipeline] stages for `{entity}` (latency {before} -> {after})"
+            ),
+            HardwarePass::TraitOperator { entity, type_name } => write!(
+                f,
+                "operators on `{type_name}` in `{entity}`, lowered through its operator traits"
             ),
         }
     }
@@ -137,7 +150,15 @@ impl MirCompiler {
             debug_scan: None,
             debug_scan_map: std::sync::Mutex::new(None),
             hardware_passes: std::sync::Mutex::new(Vec::new()),
+            bridge_errors: std::sync::Mutex::new(Vec::new()),
+            reachable: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// Names of the modules reachable from the design's top entities in the
+    /// last compile: the hardware the design is made of
+    pub fn reachable_modules(&self) -> std::collections::HashSet<String> {
+        self.reachable.lock().map(|r| r.clone()).unwrap_or_default()
     }
 
     /// The MIR passes that added hardware in the last compile, in the
@@ -182,8 +203,11 @@ impl MirCompiler {
 
     /// The HIR passes every flow applies before emitting or lowering a
     /// design: async stream ports become data and phase ports
-    /// (`skalp_frontend::ncl_streams`), and the debug scan is added when
-    /// asked for. `compile_to_mir_with_modules` lowers the result; a
+    /// (`skalp_frontend::ncl_streams`), the debug scan is added when asked
+    /// for, and clocked parents reach their async instances through the
+    /// handshake bridge (`skalp_frontend::ncl_bridge`; its errors are
+    /// reported by `compile_to_mir_with_modules`, for the entities the
+    /// design uses). `compile_to_mir_with_modules` lowers the result; a
     /// backend that emits from HIR must start from it too.
     pub fn prepare_hir(
         &self,
@@ -220,6 +244,11 @@ impl MirCompiler {
                 *slot = Some(map);
             }
         }
+        // The handshake bridge between clocked parents and async instances
+        let errors = skalp_frontend::ncl_bridge::apply_ncl_bridges(&mut prepared);
+        if let Ok(mut slot) = self.bridge_errors.lock() {
+            *slot = errors;
+        }
         Ok(prepared)
     }
 
@@ -247,7 +276,8 @@ impl MirCompiler {
         // as pending; we specialize them at HIR level and re-run the transform
         // until fixpoint (bounded), so the emitted design contains real
         // specialized modules instead of dangling generic references.
-        let (mut mir, mut conversion_errors, mut pending) = Self::run_transform(hir, module_hirs);
+        let (mut mir, mut conversion_errors, mut pending, mut trait_operators) =
+            Self::run_transform(hir, module_hirs);
         let mut augmented: Option<Hir> = None;
         for _round in 0..8 {
             if pending.is_empty() {
@@ -257,10 +287,11 @@ impl MirCompiler {
             if !Self::apply_pending_specializations(&mut base, &pending, module_hirs) {
                 break;
             }
-            let (m, ce, p) = Self::run_transform(&base, module_hirs);
+            let (m, ce, p, t) = Self::run_transform(&base, module_hirs);
             mir = m;
             conversion_errors = ce;
             pending = p;
+            trait_operators = t;
             augmented = Some(base);
         }
 
@@ -278,6 +309,27 @@ impl MirCompiler {
             .flat_map(|h| h.entities.iter().map(|e| e.name.clone()))
             .collect();
         let reachable_names = Self::reachable_module_names(&mir, hir, &external_entity_names);
+        if let Ok(mut slot) = self.reachable.lock() {
+            *slot = reachable_names.clone();
+        }
+        // Operators on non-bit types (`fp32 * fp32`) are lowered here by
+        // inlining the type's operator trait; HIR still holds the bare
+        // operator, so a HIR backend would emit an integer operator.
+        {
+            let lowered: Vec<HardwarePass> = trait_operators
+                .iter()
+                .filter(|(entity, _)| reachable_names.contains(entity))
+                .map(|(entity, type_name)| HardwarePass::TraitOperator {
+                    entity: entity.clone(),
+                    type_name: type_name.clone(),
+                })
+                .collect();
+            if !lowered.is_empty() {
+                if let Ok(mut passes) = self.hardware_passes.lock() {
+                    passes.extend(lowered);
+                }
+            }
+        }
         if !conversion_errors.is_empty() {
             use std::collections::HashSet;
             let mut seen = HashSet::new();
@@ -403,6 +455,9 @@ impl MirCompiler {
                         ) && !instance.connections.iter().any(|c| c.port == port.name)
                             // checked by the NCL bridge (only a clocked parent needs it)
                             && port.name != skalp_frontend::hir::NCL_REQ_PORT
+                            // driven by the bridge where a parent has one to
+                            // give (an async top level's children have none)
+                            && port.name != skalp_frontend::hir::NCL_RST_PORT
                             && port.name != skalp_frontend::ncl_streams::NCL_TICK_PORT
                             // wired by the simulator (`sim_clocks::wire_sim_clocks`)
                             && !target
@@ -504,18 +559,28 @@ impl MirCompiler {
         // and a synchronised acknowledge (and async modules get a behavioural
         // acknowledge) before the undriven-output check runs.
         {
-            let async_modules: Vec<String> = mir
-                .modules
-                .iter()
-                .filter(|m| m.is_async && reachable_names.contains(&m.name))
-                .map(|m| m.name.clone())
+            let mut ncl_errors: Vec<String> = self
+                .bridge_errors
+                .lock()
+                .map(|errors| {
+                    errors
+                        .iter()
+                        .filter(|(entity, _)| reachable_names.contains(entity))
+                        .map(|(_, message)| message.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let stepped = crate::ncl_bridge::step_coalesced_children(&mut mir);
+            let stepped: Vec<String> = stepped
+                .into_iter()
+                .filter(|name| reachable_names.contains(name))
                 .collect();
-            if !async_modules.is_empty() {
+            if !stepped.is_empty() {
                 if let Ok(mut passes) = self.hardware_passes.lock() {
-                    passes.push(HardwarePass::NclBridge { async_modules });
+                    passes.push(HardwarePass::NclStepCoalesced { modules: stepped });
                 }
             }
-            let ncl_errors = crate::ncl_bridge::apply_ncl_bridges(&mut mir, &reachable_names);
+            ncl_errors.dedup();
             if !ncl_errors.is_empty() {
                 return Err(format!(
                     "async handshake check failed with {} error(s):\n  {}",
@@ -1671,12 +1736,14 @@ impl MirCompiler {
                 Vec<(String, skalp_frontend::const_eval::ConstValue)>,
             ),
         >,
+        Vec<(String, String)>,
     ) {
         let mut transformer = HirToMir::new_with_modules(module_hirs);
         let mir = transformer.transform(hir);
         let conversion_errors = transformer.conversion_errors().to_vec();
         let pending = transformer.pending_entity_specializations();
-        (mir, conversion_errors, pending)
+        let trait_operators = transformer.trait_operators().iter().cloned().collect();
+        (mir, conversion_errors, pending, trait_operators)
     }
 
     /// Specialize the pending generic entities at HIR level and append the
