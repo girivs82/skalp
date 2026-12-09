@@ -299,6 +299,10 @@ impl OptimizationPass for DeadCodeElimination {
                 }
             }
 
+            // Mark what assertions and covergroups read: they check the
+            // design, so the signals they name stay in it
+            module.for_each_verification_expression(&mut |expr| self.mark_used_in_expression(expr));
+
             // Also mark signals/variables that are assigned to ports as used
             for assign in &module.assignments {
                 if let LValue::Port(_) = assign.lhs {

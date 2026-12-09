@@ -32,8 +32,9 @@ impl std_adder {
     // Overflow detection for signed arithmetic
     overflow = (a[WIDTH-1] == b[WIDTH-1]) && (sum[WIDTH-1] != a[WIDTH-1]);
 
-    // Verification
-    assert property (extended_sum == a + b + carry_in);
+    // Verification: the outputs carry the full-width sum. (`a + b` alone
+    // is WIDTH bits wide and wraps, so it is widened first.)
+    assert property ({carry_out, sum} == {1'b0, a} + {1'b0, b} + carry_in);
 }
 
 // Wide adder with barrier — splits into two halves with a pipeline/completion

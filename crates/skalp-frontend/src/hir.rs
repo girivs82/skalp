@@ -677,7 +677,6 @@ pub enum HirStatement {
     Block(Vec<HirStatement>),
     Assert(HirAssertStatement),
     Assume(HirAssumeStatement),
-    Property(HirPropertyStatement),
     Cover(HirCoverStatement),
     Let(HirLetStatement),
     Return(Option<HirExpression>),
@@ -2472,10 +2471,6 @@ pub struct ClockDomainId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AssertionId(pub u32);
 
-/// Property identifier
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct PropertyId(pub u32);
-
 /// Cover identifier
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CoverId(pub u32);
@@ -2514,8 +2509,6 @@ pub struct HirBuilder {
     next_clock_domain_id: u32,
     /// Next assertion ID
     next_assertion_id: u32,
-    /// Next property ID
-    next_property_id: u32,
     /// Next cover ID
     next_cover_id: u32,
     /// Next module ID
@@ -2544,7 +2537,6 @@ impl HirBuilder {
             next_instance_id: 0,
             next_clock_domain_id: 0,
             next_assertion_id: 0,
-            next_property_id: 0,
             next_cover_id: 0,
             next_module_id: 0,
             next_import_id: 0,
@@ -2635,13 +2627,6 @@ impl HirBuilder {
     fn next_assertion_id(&mut self) -> AssertionId {
         let id = AssertionId(self.next_assertion_id);
         self.next_assertion_id += 1;
-        id
-    }
-
-    /// Generate next property ID
-    fn next_property_id(&mut self) -> PropertyId {
-        let id = PropertyId(self.next_property_id);
-        self.next_property_id += 1;
         id
     }
 
@@ -2920,111 +2905,15 @@ pub struct HirAssumeStatement {
     pub message: Option<String>,
 }
 
-/// Property statement in HIR (concurrent assertions)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HirPropertyStatement {
-    /// Property identifier
-    pub id: PropertyId,
-    /// Property name
-    pub name: String,
-    /// Property definition
-    pub property: HirProperty,
-    /// Clock expression for property evaluation
-    pub clock: Option<HirExpression>,
-    /// Optional disable condition
-    pub disable: Option<HirExpression>,
-}
-
-/// Cover statement in HIR
+/// Immediate cover statement in HIR: `cover!(condition)`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HirCoverStatement {
     /// Cover identifier
     pub id: CoverId,
-    /// Property to cover
-    pub property: HirProperty,
-    /// Optional cover name
-    pub name: Option<String>,
-}
-
-/// Property definition in HIR
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum HirProperty {
-    /// Simple expression property
-    Expression(HirExpression),
-    /// Sequence property
-    Sequence(HirSequence),
-    /// Implication property (antecedent |-> consequent)
-    Implication {
-        antecedent: Box<HirProperty>,
-        consequent: Box<HirProperty>,
-    },
-    /// Overlapping implication (antecedent |=> consequent)
-    OverlappingImplication {
-        antecedent: Box<HirProperty>,
-        consequent: Box<HirProperty>,
-    },
-    /// Logical AND of properties
-    And(Box<HirProperty>, Box<HirProperty>),
-    /// Logical OR of properties
-    Or(Box<HirProperty>, Box<HirProperty>),
-    /// Logical NOT of property
-    Not(Box<HirProperty>),
-    /// Always property (always p)
-    Always(Box<HirProperty>),
-    /// Eventually property (eventually p)
-    Eventually(Box<HirProperty>),
-    /// Until property (p until q)
-    Until {
-        left: Box<HirProperty>,
-        right: Box<HirProperty>,
-        strong: bool, // true for strong until, false for weak
-    },
-    /// Throughout property (p throughout q)
-    Throughout {
-        left: Box<HirProperty>,
-        right: Box<HirProperty>,
-    },
-    /// Clocked property with edge
-    Clocked {
-        clock_edge: HirClockEdge,
-        property: Box<HirProperty>,
-    },
-}
-
-/// Sequence definition in HIR
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HirSequence {
-    /// Sequence elements
-    pub elements: Vec<HirSequenceElement>,
-}
-
-/// Sequence element in HIR
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum HirSequenceElement {
-    /// Boolean expression
-    Expression(HirExpression),
-    /// Delay (##n)
-    Delay(u32),
-    /// Variable delay (##[m:n])
-    DelayRange(u32, u32),
-    /// Repetition ([*n])
-    Repetition(Box<HirSequenceElement>, u32),
-    /// Variable repetition ([*m:n])
-    RepetitionRange(Box<HirSequenceElement>, u32, u32),
-    /// Consecutive repetition ([+n])
-    ConsecutiveRepetition(Box<HirSequenceElement>, u32),
-    /// Variable consecutive repetition ([+m:n])
-    ConsecutiveRepetitionRange(Box<HirSequenceElement>, u32, u32),
-    /// Goto repetition ([=n])
-    GotoRepetition(Box<HirSequenceElement>, u32),
-    /// Variable goto repetition ([=m:n])
-    GotoRepetitionRange(Box<HirSequenceElement>, u32, u32),
-    /// Sequence concatenation
-    Concatenation(Vec<HirSequenceElement>),
-    /// Sequence intersection
-    Intersection(Box<HirSequenceElement>, Box<HirSequenceElement>),
-    /// Sequence union
-    Union(Box<HirSequenceElement>, Box<HirSequenceElement>),
+    /// Condition whose occurrence is counted
+    pub condition: HirExpression,
+    /// Optional message naming the cover point
+    pub message: Option<String>,
 }
 
 /// Assertion severity levels
@@ -3036,7 +2925,102 @@ pub enum HirAssertionSeverity {
     Fatal,
 }
 
-/// Clock edge specification for assertions
+// ============================================================================
+// Temporal layer: sequences, properties, concurrent assertions
+// ============================================================================
+
+/// A number of clock cycles, or a range of them, as a temporal operator
+/// takes it: `##3` is `3..=3`, `##[1:4]` is `1..=4`, `##[1:$]` is one or
+/// more with no upper bound (`max: None`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirCycleRange {
+    pub min: u32,
+    /// `None` for an unbounded range (`$`)
+    pub max: Option<u32>,
+}
+
+impl HirCycleRange {
+    /// Exactly `n` cycles
+    pub fn exactly(n: u32) -> Self {
+        Self {
+            min: n,
+            max: Some(n),
+        }
+    }
+}
+
+/// Kind of a sequence repetition
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HirRepetitionKind {
+    /// `s[*n]`: `s` matches in `n` consecutive cycles
+    Consecutive,
+    /// `b[->n]`: the `n`th cycle in which `b` holds, ending there
+    Goto,
+    /// `b[=n]`: `b` holds in `n` cycles, not necessarily consecutive
+    NonConsecutive,
+}
+
+/// A sequence: a pattern of boolean conditions over clock cycles
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum HirSequence {
+    /// A boolean condition, matched in one cycle
+    Boolean(HirExpression),
+    /// `before ##delay after`, or `##delay after` with no `before`
+    Delay {
+        before: Option<Box<HirSequence>>,
+        delay: HirCycleRange,
+        after: Box<HirSequence>,
+    },
+    /// `sequence[*n]`, `[->n]` or `[=n]`
+    Repetition {
+        sequence: Box<HirSequence>,
+        kind: HirRepetitionKind,
+        count: HirCycleRange,
+    },
+    /// `a intersect b`: both match, starting and ending together
+    Intersect(Box<HirSequence>, Box<HirSequence>),
+    /// `condition throughout sequence`: `condition` holds in every cycle of
+    /// the match of `sequence`
+    Throughout {
+        condition: HirExpression,
+        sequence: Box<HirSequence>,
+    },
+}
+
+/// A property: what a concurrent assertion checks
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum HirProperty {
+    /// The sequence matches
+    Sequence(HirSequence),
+    /// `antecedent |-> consequent` (`overlapping`: the consequent starts in
+    /// the cycle where the antecedent's match ends) or `antecedent |=>
+    /// consequent` (it starts in the cycle after)
+    Implication {
+        antecedent: HirSequence,
+        consequent: Box<HirProperty>,
+        overlapping: bool,
+    },
+    /// `a and b`
+    And(Box<HirProperty>, Box<HirProperty>),
+    /// `a or b`
+    Or(Box<HirProperty>, Box<HirProperty>),
+    /// `not p`
+    Not(Box<HirProperty>),
+    /// `always p`: `p` holds from every cycle on
+    Always(Box<HirProperty>),
+    /// `eventually p`: `p` holds in some later cycle (a strong, unbounded
+    /// liveness obligation)
+    Eventually(Box<HirProperty>),
+    /// `left until right`: `left` holds until `right` does; `strong` also
+    /// requires that `right` eventually holds
+    Until {
+        left: Box<HirProperty>,
+        right: Box<HirProperty>,
+        strong: bool,
+    },
+}
+
+/// Clock edge specification for assertions and covergroups
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HirClockEdge {
     /// Positive edge (posedge)
@@ -3047,6 +3031,78 @@ pub enum HirClockEdge {
     Edge(HirExpression),
 }
 
+/// What a concurrent assertion does with its property
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HirAssertionKind {
+    /// The property must hold
+    Assert,
+    /// The property is taken to hold (a constraint for formal tools)
+    Assume,
+    /// Count or reach the cases where the property holds
+    Cover,
+}
+
+/// The class a formal block gives a property. Every class is checked the
+/// same way; the class says what the property is meant to establish
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HirFormalPropertyType {
+    /// `assert property`, `assume property`, `cover property`, `prove`
+    Assertion,
+    /// `invariant`: holds in every reachable state
+    Invariant,
+    /// `safety`: something bad never happens
+    Safety,
+    /// `liveness`: something good eventually happens
+    Liveness,
+}
+
+/// A concurrent assertion: a clocked property, asserted, assumed or covered
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HirFormalProperty {
+    /// Property identifier
+    pub id: FormalPropertyId,
+    /// Label of the property, if it has one
+    pub name: Option<String>,
+    /// Assert, assume or cover
+    pub kind: HirAssertionKind,
+    /// Class in its formal block
+    pub class: HirFormalPropertyType,
+    /// Clock the property is sampled on
+    pub clock: HirClockEdge,
+    /// `disable iff (condition)`: while the condition holds, the property
+    /// is not checked
+    pub disable_iff: Option<HirExpression>,
+    /// The property
+    pub property: HirProperty,
+    /// `bounded[...]`: depth for bounded model checking
+    pub bounds: Option<HirVerificationBounds>,
+    /// Message reported when the assertion fails
+    pub message: Option<String>,
+}
+
+/// Verification bounds for bounded model checking: `bounded[max]` or
+/// `bounded[min:max]`
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct HirVerificationBounds {
+    /// Minimum depth for verification
+    pub min_depth: Option<u32>,
+    /// Maximum depth for verification
+    pub max_depth: u32,
+}
+
+/// Formal verification block in HIR: `formal name { ... }`. The concurrent
+/// assertions written directly in an implementation are gathered in one
+/// block with no name
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HirFormalBlock {
+    /// Block identifier
+    pub id: FormalBlockId,
+    /// Block name
+    pub name: Option<String>,
+    /// Properties of the block
+    pub properties: Vec<HirFormalProperty>,
+}
+
 /// Coverage group definition in HIR
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HirCovergroup {
@@ -3054,8 +3110,8 @@ pub struct HirCovergroup {
     pub id: CovergroupId,
     /// Covergroup name
     pub name: String,
-    /// Sampling event (optional)
-    pub sampling_event: Option<HirClockEdge>,
+    /// Clock edge the covergroup samples on
+    pub sampling_event: HirClockEdge,
     /// Coverage points
     pub coverpoints: Vec<HirCoverpoint>,
     /// Coverage crosses
@@ -3067,11 +3123,11 @@ pub struct HirCovergroup {
 pub struct HirCoverpoint {
     /// Coverpoint identifier
     pub id: CoverpointId,
-    /// Coverpoint name
+    /// Coverpoint name: its label, or the signal it covers
     pub name: String,
     /// Expression to cover
     pub expression: HirExpression,
-    /// Bins definition
+    /// Bins definition (none: one bin for each value)
     pub bins: Vec<HirBins>,
 }
 
@@ -3084,12 +3140,25 @@ pub struct HirBins {
     pub name: String,
     /// Bins type
     pub bins_type: HirBinsType,
-    /// Value ranges or expressions
+    /// How the values are spread over bins
+    pub shape: HirBinsShape,
+    /// Values and ranges of values the bin counts
     pub values: Vec<HirBinsValue>,
 }
 
-/// Types of bins in HIR
+/// How the values of a bins declaration are spread over bins
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum HirBinsShape {
+    /// `bins name = ...`: one bin counts every value
+    Single,
+    /// `bins name[] = ...`: a bin for each value
+    PerValue,
+    /// `bins name[n] = ...`: the values spread evenly over `n` bins
+    Split(HirExpression),
+}
+
+/// Types of bins in HIR
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HirBinsType {
     /// Regular bins for coverage
     Regular,
@@ -3104,11 +3173,9 @@ pub enum HirBinsType {
 pub enum HirBinsValue {
     /// Single value
     Value(HirExpression),
-    /// Range of values [min, max]
+    /// Range of values `[min:max]`, both included
     Range(HirExpression, HirExpression),
-    /// Set of discrete values
-    Set(Vec<HirExpression>),
-    /// Default bin (covers all other values)
+    /// Every value no other bin counts (`default`)
     Default,
 }
 
@@ -3119,10 +3186,228 @@ pub struct HirCross {
     pub id: CrossId,
     /// Cross name
     pub name: String,
-    /// List of coverpoints to cross
-    pub coverpoints: Vec<CoverpointId>,
-    /// Optional bins for cross coverage
-    pub bins: Vec<HirBins>,
+    /// The coverpoints crossed, by name
+    pub coverpoints: Vec<String>,
+}
+
+impl HirClockEdge {
+    /// The clock expression
+    pub fn clock(&self) -> &HirExpression {
+        match self {
+            HirClockEdge::Posedge(e) | HirClockEdge::Negedge(e) | HirClockEdge::Edge(e) => e,
+        }
+    }
+
+    /// The clock expression, to change
+    pub fn clock_mut(&mut self) -> &mut HirExpression {
+        match self {
+            HirClockEdge::Posedge(e) | HirClockEdge::Negedge(e) | HirClockEdge::Edge(e) => e,
+        }
+    }
+}
+
+impl HirSequence {
+    /// Call `f` on every expression of the sequence
+    pub fn for_each_expression<'a>(&'a self, f: &mut dyn FnMut(&'a HirExpression)) {
+        match self {
+            HirSequence::Boolean(e) => f(e),
+            HirSequence::Delay { before, after, .. } => {
+                if let Some(before) = before {
+                    before.for_each_expression(f);
+                }
+                after.for_each_expression(f);
+            }
+            HirSequence::Repetition { sequence, .. } => sequence.for_each_expression(f),
+            HirSequence::Intersect(a, b) => {
+                a.for_each_expression(f);
+                b.for_each_expression(f);
+            }
+            HirSequence::Throughout {
+                condition,
+                sequence,
+            } => {
+                f(condition);
+                sequence.for_each_expression(f);
+            }
+        }
+    }
+
+    /// Call `f` on every expression of the sequence, to change it
+    pub fn for_each_expression_mut(&mut self, f: &mut dyn FnMut(&mut HirExpression)) {
+        match self {
+            HirSequence::Boolean(e) => f(e),
+            HirSequence::Delay { before, after, .. } => {
+                if let Some(before) = before {
+                    before.for_each_expression_mut(f);
+                }
+                after.for_each_expression_mut(f);
+            }
+            HirSequence::Repetition { sequence, .. } => sequence.for_each_expression_mut(f),
+            HirSequence::Intersect(a, b) => {
+                a.for_each_expression_mut(f);
+                b.for_each_expression_mut(f);
+            }
+            HirSequence::Throughout {
+                condition,
+                sequence,
+            } => {
+                f(condition);
+                sequence.for_each_expression_mut(f);
+            }
+        }
+    }
+}
+
+impl HirProperty {
+    /// Call `f` on every expression of the property
+    pub fn for_each_expression<'a>(&'a self, f: &mut dyn FnMut(&'a HirExpression)) {
+        match self {
+            HirProperty::Sequence(s) => s.for_each_expression(f),
+            HirProperty::Implication {
+                antecedent,
+                consequent,
+                ..
+            } => {
+                antecedent.for_each_expression(f);
+                consequent.for_each_expression(f);
+            }
+            HirProperty::And(a, b) | HirProperty::Or(a, b) => {
+                a.for_each_expression(f);
+                b.for_each_expression(f);
+            }
+            HirProperty::Not(p) | HirProperty::Always(p) | HirProperty::Eventually(p) => {
+                p.for_each_expression(f)
+            }
+            HirProperty::Until { left, right, .. } => {
+                left.for_each_expression(f);
+                right.for_each_expression(f);
+            }
+        }
+    }
+
+    /// Call `f` on every expression of the property, to change it
+    pub fn for_each_expression_mut(&mut self, f: &mut dyn FnMut(&mut HirExpression)) {
+        match self {
+            HirProperty::Sequence(s) => s.for_each_expression_mut(f),
+            HirProperty::Implication {
+                antecedent,
+                consequent,
+                ..
+            } => {
+                antecedent.for_each_expression_mut(f);
+                consequent.for_each_expression_mut(f);
+            }
+            HirProperty::And(a, b) | HirProperty::Or(a, b) => {
+                a.for_each_expression_mut(f);
+                b.for_each_expression_mut(f);
+            }
+            HirProperty::Not(p) | HirProperty::Always(p) | HirProperty::Eventually(p) => {
+                p.for_each_expression_mut(f)
+            }
+            HirProperty::Until { left, right, .. } => {
+                left.for_each_expression_mut(f);
+                right.for_each_expression_mut(f);
+            }
+        }
+    }
+}
+
+impl HirFormalProperty {
+    /// Call `f` on every expression of the assertion: its clock, `disable
+    /// iff` condition and property
+    pub fn for_each_expression<'a>(&'a self, f: &mut dyn FnMut(&'a HirExpression)) {
+        f(self.clock.clock());
+        if let Some(disable) = &self.disable_iff {
+            f(disable);
+        }
+        self.property.for_each_expression(f);
+    }
+
+    /// Call `f` on every expression of the assertion, to change it
+    pub fn for_each_expression_mut(&mut self, f: &mut dyn FnMut(&mut HirExpression)) {
+        f(self.clock.clock_mut());
+        if let Some(disable) = &mut self.disable_iff {
+            f(disable);
+        }
+        self.property.for_each_expression_mut(f);
+    }
+}
+
+impl HirCovergroup {
+    /// Call `f` on every expression of the covergroup: its sampling clock,
+    /// the expressions it covers and the values of its bins
+    pub fn for_each_expression<'a>(&'a self, f: &mut dyn FnMut(&'a HirExpression)) {
+        f(self.sampling_event.clock());
+        for point in &self.coverpoints {
+            f(&point.expression);
+            for bins in &point.bins {
+                if let HirBinsShape::Split(count) = &bins.shape {
+                    f(count);
+                }
+                for value in &bins.values {
+                    match value {
+                        HirBinsValue::Value(v) => f(v),
+                        HirBinsValue::Range(low, high) => {
+                            f(low);
+                            f(high);
+                        }
+                        HirBinsValue::Default => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Call `f` on every expression of the covergroup, to change it
+    pub fn for_each_expression_mut(&mut self, f: &mut dyn FnMut(&mut HirExpression)) {
+        f(self.sampling_event.clock_mut());
+        for point in &mut self.coverpoints {
+            f(&mut point.expression);
+            for bins in &mut point.bins {
+                if let HirBinsShape::Split(count) = &mut bins.shape {
+                    f(count);
+                }
+                for value in &mut bins.values {
+                    match value {
+                        HirBinsValue::Value(v) => f(v),
+                        HirBinsValue::Range(low, high) => {
+                            f(low);
+                            f(high);
+                        }
+                        HirBinsValue::Default => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl HirImplementation {
+    /// Call `f` on every expression of the implementation's formal blocks
+    /// and covergroups
+    pub fn for_each_verification_expression<'a>(&'a self, f: &mut dyn FnMut(&'a HirExpression)) {
+        for block in &self.formal_blocks {
+            for property in &block.properties {
+                property.for_each_expression(f);
+            }
+        }
+        for group in &self.covergroups {
+            group.for_each_expression(f);
+        }
+    }
+
+    /// Call `f` on every expression of the implementation's formal blocks
+    /// and covergroups, to change it
+    pub fn for_each_verification_expression_mut(&mut self, f: &mut dyn FnMut(&mut HirExpression)) {
+        for block in &mut self.formal_blocks {
+            for property in &mut block.properties {
+                property.for_each_expression_mut(f);
+            }
+        }
+        for group in &mut self.covergroups {
+            group.for_each_expression_mut(f);
+        }
+    }
 }
 
 /// Unique identifiers for coverage constructs
@@ -3130,149 +3415,6 @@ pub type CovergroupId = u32;
 pub type CoverpointId = u32;
 pub type BinsId = u32;
 pub type CrossId = u32;
-
-/// Formal verification property definition in HIR
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HirFormalProperty {
-    /// Property identifier
-    pub id: FormalPropertyId,
-    /// Property name
-    pub name: String,
-    /// Property type
-    pub property_type: HirFormalPropertyType,
-    /// Property expression
-    pub property: HirProperty,
-    /// Verification bounds (for bounded model checking)
-    pub bounds: Option<HirVerificationBounds>,
-    /// Clock domain for this property
-    pub clock_domain: Option<HirClockEdge>,
-}
-
-/// Types of formal verification properties
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum HirFormalPropertyType {
-    /// Safety property (something bad never happens)
-    Safety,
-    /// Liveness property (something good eventually happens)
-    Liveness,
-    /// Invariant property (always true)
-    Invariant,
-    /// Bounded property (true within bounds)
-    Bounded,
-}
-
-/// Verification bounds for bounded model checking
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HirVerificationBounds {
-    /// Minimum depth for verification
-    pub min_depth: Option<u32>,
-    /// Maximum depth for verification
-    pub max_depth: u32,
-    /// Step size for incremental verification
-    pub step_size: Option<u32>,
-}
-
-/// Formal verification block in HIR
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HirFormalBlock {
-    /// Block identifier
-    pub id: FormalBlockId,
-    /// Block name
-    pub name: Option<String>,
-    /// Formal properties in this block
-    pub properties: Vec<HirFormalProperty>,
-    /// Assumptions for this verification context
-    pub assumptions: Vec<HirProperty>,
-    /// Verification engine configuration
-    pub config: HirVerificationConfig,
-}
-
-/// Verification engine configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HirVerificationConfig {
-    /// Target verification engine
-    pub engine: HirVerificationEngine,
-    /// Timeout for verification (in seconds)
-    pub timeout: Option<u32>,
-    /// Memory limit for verification (in MB)
-    pub memory_limit: Option<u32>,
-    /// Additional engine-specific options
-    pub options: Vec<(String, String)>,
-}
-
-/// Supported verification engines
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum HirVerificationEngine {
-    /// Built-in bounded model checker
-    BuiltinBMC,
-    /// Induction-based prover
-    Induction,
-    /// SAT-based model checker
-    SATSolver,
-    /// SMT-based verification
-    SMTSolver,
-    /// External tool integration
-    External(String),
-}
-
-/// Verification result from formal verification
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HirVerificationResult {
-    /// Property that was verified
-    pub property_id: FormalPropertyId,
-    /// Verification status
-    pub status: HirVerificationStatus,
-    /// Verification statistics
-    pub statistics: HirVerificationStatistics,
-    /// Counterexample (if property failed)
-    pub counterexample: Option<HirCounterexample>,
-}
-
-/// Verification status
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum HirVerificationStatus {
-    /// Property is proven true
-    Proven,
-    /// Property is disproven (counterexample found)
-    Disproven,
-    /// Verification timed out
-    Timeout,
-    /// Verification failed due to error
-    Error(String),
-    /// Verification is inconclusive
-    Unknown,
-}
-
-/// Verification statistics
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HirVerificationStatistics {
-    /// Time taken for verification (in seconds)
-    pub verification_time: f64,
-    /// Memory used for verification (in MB)
-    pub memory_used: u32,
-    /// Number of solver calls
-    pub solver_calls: u32,
-    /// Maximum depth reached
-    pub max_depth_reached: u32,
-}
-
-/// Counterexample for failed properties
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HirCounterexample {
-    /// Length of the counterexample trace
-    pub length: u32,
-    /// Signal values at each step
-    pub trace: Vec<HirTraceStep>,
-}
-
-/// Single step in a counterexample trace
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HirTraceStep {
-    /// Step number
-    pub step: u32,
-    /// Signal assignments at this step
-    pub assignments: Vec<(String, HirExpression)>,
-}
 
 /// Unique identifiers for formal verification constructs
 pub type FormalPropertyId = u32;

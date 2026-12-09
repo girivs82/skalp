@@ -497,9 +497,13 @@ impl<'a> ParseState<'a> {
                 Some(SyntaxKind::CovergroupKw) => self.parse_covergroup_decl(),
                 Some(SyntaxKind::FormalKw) => self.parse_formal_block(),
                 Some(SyntaxKind::InvariantKw) => self.parse_invariant_decl(),
-                Some(SyntaxKind::SafetyKw) => self.parse_safety_kv_pair(),
+                Some(SyntaxKind::SafetyKw) => self.parse_safety_property(),
                 Some(SyntaxKind::LivenessKw) => self.parse_liveness_property(),
+                Some(SyntaxKind::BoundedKw) => self.parse_bounded_property(),
                 Some(SyntaxKind::ProveKw) => self.parse_prove_statement(),
+                Some(SyntaxKind::PropertyKw) => self.parse_property_statement(),
+                Some(SyntaxKind::SequenceKw) => self.parse_sequence_statement(),
+                Some(SyntaxKind::ExpectKw) => self.parse_expect_statement(),
                 // Formal verification statements (assert, assume, cover)
                 Some(SyntaxKind::AssertKw) => self.parse_assert_statement(),
                 Some(SyntaxKind::AssumeKw) => self.parse_assume_statement(),
@@ -2265,9 +2269,12 @@ impl<'a> ParseState<'a> {
             self.bump(); // consume '!'
         }
 
-        // Optional 'property' keyword: assert property (cond)
+        // Concurrent form: assert property (p [, "message"])
         if self.at(SyntaxKind::PropertyKw) {
             self.bump(); // consume 'property'
+            self.parse_concurrent_assertion_body();
+            self.finish_node();
+            return;
         }
 
         // Expect opening parenthesis
@@ -2308,24 +2315,28 @@ impl<'a> ParseState<'a> {
         self.finish_node();
     }
 
-    /// Parse property statement
+    /// Parse the `(p [, "message"]) [;]` of a concurrent assertion
+    /// (`assert property`, `assume property`, `cover property`, `expect`)
+    fn parse_concurrent_assertion_body(&mut self) {
+        self.expect(SyntaxKind::LParen);
+        self.parse_temporal_expression();
+        if self.at(SyntaxKind::Comma) {
+            self.bump(); // ','
+            self.parse_expression(); // message
+        }
+        self.expect(SyntaxKind::RParen);
+        self.consume_semicolon();
+    }
+
+    /// Parse a named property declaration: `property name { p }`. The
+    /// property is checked where an assertion names it
     fn parse_property_statement(&mut self) {
         self.start_node(SyntaxKind::PropertyStmt);
-
-        // 'property' keyword
         self.expect(SyntaxKind::PropertyKw);
-
-        // Property name (identifier)
         self.expect(SyntaxKind::Ident);
-
-        // Property body
         self.expect(SyntaxKind::LBrace);
-
-        // For now, parse as generic expression until we implement full property syntax
-        self.parse_expression();
-
+        self.parse_temporal_expression();
         self.expect(SyntaxKind::RBrace);
-
         self.finish_node();
     }
 
@@ -2381,37 +2392,20 @@ impl<'a> ParseState<'a> {
 
             // 'property' keyword
             self.expect(SyntaxKind::PropertyKw);
-
-            // Property expression in parentheses
-            self.expect(SyntaxKind::LParen);
-            self.parse_expression();
-            self.expect(SyntaxKind::RParen);
-
-            // Expect semicolon
-            self.expect(SyntaxKind::Semicolon);
+            self.parse_concurrent_assertion_body();
 
             self.finish_node();
         }
     }
 
-    /// Parse sequence statement
+    /// Parse a named sequence declaration: `sequence name { s }`
     fn parse_sequence_statement(&mut self) {
         self.start_node(SyntaxKind::SequenceStmt);
-
-        // 'sequence' keyword
         self.expect(SyntaxKind::SequenceKw);
-
-        // Sequence name (identifier)
         self.expect(SyntaxKind::Ident);
-
-        // Sequence body
         self.expect(SyntaxKind::LBrace);
-
-        // Parse sequence elements
-        self.parse_sequence_expression();
-
+        self.parse_temporal_expression();
         self.expect(SyntaxKind::RBrace);
-
         self.finish_node();
     }
 
@@ -2464,32 +2458,20 @@ impl<'a> ParseState<'a> {
 
             self.expect(SyntaxKind::AssumeKw);
             self.expect(SyntaxKind::PropertyKw);
-
-            // Property expression in parentheses
-            self.expect(SyntaxKind::LParen);
-            self.parse_temporal_expression();
-            self.expect(SyntaxKind::RParen);
-
-            self.expect(SyntaxKind::Semicolon);
+            self.parse_concurrent_assertion_body();
             self.finish_node();
         }
     }
 
-    /// Parse expect statement
+    /// Parse expect statement: `expect [property] (p [, "message"]) [;]`,
+    /// a concurrent assertion
     fn parse_expect_statement(&mut self) {
         self.start_node(SyntaxKind::ExpectStmt);
-
-        // 'expect' keyword
         self.expect(SyntaxKind::ExpectKw);
-
-        // Property expression in parentheses
-        self.expect(SyntaxKind::LParen);
-        self.parse_temporal_expression();
-        self.expect(SyntaxKind::RParen);
-
-        // Expect semicolon
-        self.expect(SyntaxKind::Semicolon);
-
+        if self.at(SyntaxKind::PropertyKw) {
+            self.bump(); // 'property'
+        }
+        self.parse_concurrent_assertion_body();
         self.finish_node();
     }
 
@@ -2511,103 +2493,314 @@ impl<'a> ParseState<'a> {
         self.finish_node();
     }
 
-    /// Parse temporal expression (properties and sequences)
+    /// Parse a temporal expression: a property, which may be a sequence or
+    /// a plain boolean condition.
+    ///
+    /// Operators, loosest first (as in SVA):
+    ///
+    /// - `always p`, `eventually p` / `s_eventually p`, and a clocking event
+    ///   `@(posedge clk) [disable iff (c)] p`: prefixes that take the whole
+    ///   property to their right
+    /// - `s |-> p`, `s |=> p` (right associative)
+    /// - `p until q`, `p s_until q` (right associative)
+    /// - `p or q` (also `||` between properties)
+    /// - `p and q` (also `&&` between properties)
+    /// - `not p`, `strong(p until q)` / `weak(p until q)`, `( p )`
+    /// - sequences: `a intersect b`, `c throughout s`, `a ##n b`,
+    ///   `##[m:n] b`, and the repetitions `s[*n]`, `s[*m:n]`, `s[*]`,
+    ///   `s[+]`, `b[->n]`, `b[=n]`
+    /// - boolean conditions: ordinary expressions, where `&&`, `||` and `!`
+    ///   are the boolean operators
     fn parse_temporal_expression(&mut self) {
         self.start_node(SyntaxKind::TemporalExpr);
-
-        self.parse_temporal_or_expression();
-
+        self.parse_property();
         self.finish_node();
     }
 
-    /// Parse temporal OR expression
-    fn parse_temporal_or_expression(&mut self) {
-        self.parse_temporal_and_expression();
-
-        while self.at(SyntaxKind::PipePipe) {
-            self.bump(); // consume ||
-            self.parse_temporal_and_expression();
-        }
-    }
-
-    /// Parse temporal AND expression
-    fn parse_temporal_and_expression(&mut self) {
-        self.parse_temporal_implication_expression();
-
-        while self.at(SyntaxKind::AmpAmp) {
-            self.bump(); // consume &&
-            self.parse_temporal_implication_expression();
-        }
-    }
-
-    /// Parse temporal implication expression
-    fn parse_temporal_implication_expression(&mut self) {
-        self.start_node(SyntaxKind::ImplicationExpr);
-
-        self.parse_temporal_primary();
-
-        // Check for implication operators
-        if self.at(SyntaxKind::Implies) {
-            self.bump(); // consume |->
-            self.parse_temporal_primary();
-        } else if self.at(SyntaxKind::ImpliesOverlap) {
-            self.bump(); // consume |=>
-            self.parse_temporal_primary();
-        }
-
-        self.finish_node();
-    }
-
-    /// Parse temporal primary expression
-    fn parse_temporal_primary(&mut self) {
+    /// Parse a property, prefixes included
+    fn parse_property(&mut self) {
         match self.current_kind() {
             Some(SyntaxKind::AlwaysKw) => {
-                self.bump(); // consume 'always'
-                self.parse_temporal_primary();
+                self.start_node(SyntaxKind::PropAlwaysExpr);
+                self.bump(); // 'always'
+                self.parse_property();
+                self.finish_node();
             }
             Some(SyntaxKind::EventuallyKw) => {
-                self.bump(); // consume 'eventually'
-                self.parse_temporal_primary();
+                self.start_node(SyntaxKind::PropEventuallyExpr);
+                self.bump(); // 'eventually'
+                self.parse_property();
+                self.finish_node();
             }
-            Some(SyntaxKind::StrongKw) | Some(SyntaxKind::WeakKw) => {
-                self.bump(); // consume 'strong' or 'weak'
-                self.expect(SyntaxKind::LParen);
-                self.parse_temporal_expression();
-                self.expect(SyntaxKind::UntilKw);
-                self.parse_temporal_expression();
-                self.expect(SyntaxKind::RParen);
+            Some(SyntaxKind::Ident) if self.at_ident_text("s_eventually") => {
+                self.start_node(SyntaxKind::PropEventuallyExpr);
+                self.bump(); // 's_eventually'
+                self.parse_property();
+                self.finish_node();
             }
             Some(SyntaxKind::At) => {
+                self.start_node(SyntaxKind::PropClockedExpr);
                 self.parse_clocking_event();
-                self.parse_temporal_primary();
+                if self.at_ident_text("disable") {
+                    self.start_node(SyntaxKind::DisableIff);
+                    self.bump(); // 'disable'
+                    if self.at_ident_text("iff") {
+                        self.bump(); // 'iff'
+                    } else {
+                        self.error("expected 'iff' after 'disable'");
+                    }
+                    self.expect(SyntaxKind::LParen);
+                    self.parse_expression();
+                    self.expect(SyntaxKind::RParen);
+                    self.finish_node();
+                }
+                self.parse_property();
+                self.finish_node();
             }
-            Some(SyntaxKind::LParen) => {
-                self.bump(); // consume (
-                self.parse_temporal_expression();
-                self.expect(SyntaxKind::RParen);
-            }
-            _ => {
-                // Parse as regular expression or sequence
-                self.parse_sequence_expression();
-            }
+            _ => self.parse_property_implication(),
         }
     }
 
-    /// Parse clocking event (@(posedge clk))
+    /// Parse `s |-> p` / `s |=> p`
+    fn parse_property_implication(&mut self) {
+        let checkpoint = self.builder.checkpoint();
+        self.parse_property_until();
+        if self.at(SyntaxKind::Implies) || self.at(SyntaxKind::ImpliesOverlap) {
+            self.builder.start_node_at(
+                checkpoint,
+                rowan::SyntaxKind(SyntaxKind::ImplicationExpr as u16),
+            );
+            self.bump(); // '|->' or '|=>'
+            self.parse_property();
+            self.builder.finish_node();
+        }
+    }
+
+    /// Parse `p until q` / `p s_until q`
+    fn parse_property_until(&mut self) {
+        let checkpoint = self.builder.checkpoint();
+        self.parse_property_or();
+        if self.at(SyntaxKind::UntilKw) || self.at_ident_text("s_until") {
+            self.builder.start_node_at(
+                checkpoint,
+                rowan::SyntaxKind(SyntaxKind::PropUntilExpr as u16),
+            );
+            self.bump(); // 'until' or 's_until'
+            self.parse_property_until();
+            self.builder.finish_node();
+        }
+    }
+
+    /// Parse `p or q`
+    fn parse_property_or(&mut self) {
+        let checkpoint = self.builder.checkpoint();
+        self.parse_property_and();
+        while self.at_ident_text("or") || self.at(SyntaxKind::PipePipe) {
+            self.builder
+                .start_node_at(checkpoint, rowan::SyntaxKind(SyntaxKind::PropOrExpr as u16));
+            self.bump(); // 'or' or '||'
+            self.parse_property_and();
+            self.builder.finish_node();
+        }
+    }
+
+    /// Parse `p and q`
+    fn parse_property_and(&mut self) {
+        let checkpoint = self.builder.checkpoint();
+        self.parse_property_unary();
+        while self.at_ident_text("and") || self.at(SyntaxKind::AmpAmp) {
+            self.builder.start_node_at(
+                checkpoint,
+                rowan::SyntaxKind(SyntaxKind::PropAndExpr as u16),
+            );
+            self.bump(); // 'and' or '&&'
+            self.parse_property_unary();
+            self.builder.finish_node();
+        }
+    }
+
+    /// Parse `not p`, `strong(...)`, `weak(...)`, or a sequence
+    fn parse_property_unary(&mut self) {
+        if self.at_ident_text("not") {
+            self.start_node(SyntaxKind::PropNotExpr);
+            self.bump(); // 'not'
+            self.parse_property_unary();
+            self.finish_node();
+        } else if self.at(SyntaxKind::StrongKw) || self.at(SyntaxKind::WeakKw) {
+            self.start_node(SyntaxKind::PropStrengthExpr);
+            self.bump(); // 'strong' or 'weak'
+            self.expect(SyntaxKind::LParen);
+            self.parse_property();
+            self.expect(SyntaxKind::RParen);
+            self.finish_node();
+        } else {
+            self.parse_sequence_intersect();
+        }
+    }
+
+    /// Parse `a intersect b`
+    fn parse_sequence_intersect(&mut self) {
+        let checkpoint = self.builder.checkpoint();
+        self.parse_sequence_throughout();
+        while self.at_ident_text("intersect") {
+            self.builder.start_node_at(
+                checkpoint,
+                rowan::SyntaxKind(SyntaxKind::SeqIntersectExpr as u16),
+            );
+            self.bump(); // 'intersect'
+            self.parse_sequence_throughout();
+            self.builder.finish_node();
+        }
+    }
+
+    /// Parse `c throughout s` (right associative)
+    fn parse_sequence_throughout(&mut self) {
+        let checkpoint = self.builder.checkpoint();
+        self.parse_sequence_concat();
+        if self.at(SyntaxKind::ThroughoutKw) {
+            self.builder.start_node_at(
+                checkpoint,
+                rowan::SyntaxKind(SyntaxKind::SeqThroughoutExpr as u16),
+            );
+            self.bump(); // 'throughout'
+            self.parse_sequence_throughout();
+            self.builder.finish_node();
+        }
+    }
+
+    /// Parse `a ##n b ##m c` and `##n b`
+    fn parse_sequence_concat(&mut self) {
+        let checkpoint = self.builder.checkpoint();
+        if self.at(SyntaxKind::HashHash) {
+            // A leading delay: `##n b`
+            self.start_node(SyntaxKind::SeqDelayExpr);
+            self.parse_delay();
+            self.parse_sequence_repetition();
+            self.finish_node();
+        } else {
+            self.parse_sequence_repetition();
+        }
+        while self.at(SyntaxKind::HashHash) {
+            self.builder.start_node_at(
+                checkpoint,
+                rowan::SyntaxKind(SyntaxKind::SeqDelayExpr as u16),
+            );
+            self.parse_delay();
+            self.parse_sequence_repetition();
+            self.builder.finish_node();
+        }
+    }
+
+    /// Parse a sequence operand with its repetitions: `s[*n]`, `b[->n]`, ...
+    fn parse_sequence_repetition(&mut self) {
+        let checkpoint = self.builder.checkpoint();
+        self.parse_sequence_primary();
+        while self.at_repetition() {
+            self.builder.start_node_at(
+                checkpoint,
+                rowan::SyntaxKind(SyntaxKind::SeqRepeatExpr as u16),
+            );
+            self.parse_repetition();
+            self.builder.finish_node();
+        }
+    }
+
+    /// At the start of a repetition: `[*`, `[+`, `[=` or `[->`
+    fn at_repetition(&self) -> bool {
+        self.at(SyntaxKind::RepeatOpen)
+            || self.at(SyntaxKind::RepeatPlusOpen)
+            || self.at(SyntaxKind::RepeatEqualOpen)
+            || (self.at(SyntaxKind::LBracket) && self.peek_at(1, SyntaxKind::Arrow))
+    }
+
+    /// Parse a sequence operand: a parenthesized temporal expression, or a
+    /// boolean condition
+    fn parse_sequence_primary(&mut self) {
+        if self.at(SyntaxKind::LParen) && self.paren_group_is_temporal() {
+            self.start_node(SyntaxKind::PropGroupExpr);
+            self.bump(); // '('
+            self.parse_property();
+            self.expect(SyntaxKind::RParen);
+            self.finish_node();
+        } else if self.at(SyntaxKind::At) {
+            self.error_and_bump(
+                "a clocking event can only start a property; a sequence or property \
+                 that changes clocks part way is not supported",
+            );
+        } else {
+            // A boolean condition. `&&`, `||` and `?:` are its own operators,
+            // so `a && b ##1 c` is `(a && b) ##1 c`, as in SVA
+            self.parse_ternary_expr();
+        }
+    }
+
+    /// Whether the parenthesized group starting at the current `(` holds a
+    /// temporal expression (a delay, implication, repetition, temporal
+    /// keyword, ...) rather than an ordinary boolean expression
+    fn paren_group_is_temporal(&self) -> bool {
+        use crate::lexer::Token;
+        let mut depth = 0usize;
+        let mut pos = self.current;
+        while let Some(token) = self.tokens.get(pos) {
+            match &token.token {
+                Token::LeftParen => depth += 1,
+                Token::RightParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                Token::HashHash
+                | Token::Implies
+                | Token::ImpliesOverlap
+                | Token::RepeatOpen
+                | Token::RepeatPlusOpen
+                | Token::RepeatEqualOpen
+                | Token::At
+                | Token::Always
+                | Token::Eventually
+                | Token::Until
+                | Token::Strong
+                | Token::Weak
+                | Token::Throughout => return true,
+                Token::LeftBracket => {
+                    if matches!(
+                        self.tokens.get(pos + 1).map(|t| &t.token),
+                        Some(Token::Arrow)
+                    ) {
+                        return true;
+                    }
+                }
+                Token::Identifier(name)
+                    if matches!(
+                        name.as_str(),
+                        "not" | "and" | "or" | "intersect" | "s_eventually" | "s_until"
+                    ) =>
+                {
+                    return true;
+                }
+                Token::LeftBrace | Token::RightBrace | Token::Semicolon => return false,
+                _ => {}
+            }
+            pos += 1;
+        }
+        false
+    }
+
+    /// Parse clocking event: `@(posedge clk)`, `@(negedge clk)`,
+    /// `@(clk.rise)`, `@(clk.fall)` or `@(clk)` (any edge)
     fn parse_clocking_event(&mut self) {
         self.start_node(SyntaxKind::ClockingEvent);
 
         self.expect(SyntaxKind::At);
         self.expect(SyntaxKind::LParen);
 
-        // Parse edge type (posedge, negedge, or just expression)
-        if self.at_keyword("posedge") {
-            self.bump(); // consume 'posedge'
-        } else if self.at_keyword("negedge") {
-            self.bump(); // consume 'negedge'
+        // Edge type: posedge, negedge, or none
+        if self.at_keyword("posedge") || self.at_keyword("negedge") {
+            self.bump();
         }
 
-        // Parse clock expression
+        // Clock expression
         self.parse_expression();
 
         self.expect(SyntaxKind::RParen);
@@ -2615,109 +2808,64 @@ impl<'a> ParseState<'a> {
         self.finish_node();
     }
 
-    /// Parse sequence expression
-    fn parse_sequence_expression(&mut self) {
-        self.start_node(SyntaxKind::SequenceExpr);
-
-        self.parse_sequence_concatenation();
-
-        self.finish_node();
-    }
-
-    /// Parse sequence concatenation
-    fn parse_sequence_concatenation(&mut self) {
-        self.parse_sequence_primary();
-
-        // Handle repetition operators
-        while self.at(SyntaxKind::RepeatOpen)
-            || self.at(SyntaxKind::RepeatPlusOpen)
-            || self.at(SyntaxKind::RepeatEqualOpen)
-        {
-            self.parse_repetition();
-        }
-
-        // Handle delay operators
-        while self.at(SyntaxKind::HashHash) {
-            self.parse_delay();
-        }
-    }
-
-    /// Parse sequence primary
-    fn parse_sequence_primary(&mut self) {
-        if self.at(SyntaxKind::LParen) {
-            self.bump(); // consume (
-            self.parse_sequence_expression();
-            self.expect(SyntaxKind::RParen);
-        } else {
-            // Parse as boolean expression
-            self.parse_expression();
-        }
-    }
-
-    /// Parse repetition ([*n], [+n], [=n])
+    /// Parse a repetition: `[*n]`, `[*m:n]`, `[*m:$]`, `[*]`, `[+]`,
+    /// `[->n]`, `[->m:n]`, `[=n]`, `[=m:n]`
     fn parse_repetition(&mut self) {
         self.start_node(SyntaxKind::RepetitionExpr);
 
-        // Consume opening bracket
-        if self.at(SyntaxKind::RepeatOpen) {
-            self.bump(); // consume [*
-        } else if self.at(SyntaxKind::RepeatPlusOpen) {
-            self.bump(); // consume [+
-        } else if self.at(SyntaxKind::RepeatEqualOpen) {
-            self.bump(); // consume [=
+        let shorthand_allowed = self.at(SyntaxKind::RepeatOpen);
+        if self.at(SyntaxKind::LBracket) {
+            self.bump(); // '['
+            self.bump(); // '->'
+        } else {
+            self.bump(); // '[*', '[+' or '[='
         }
 
-        // Parse count (number or range)
-        if self.at(SyntaxKind::IntLiteral) {
-            self.bump(); // consume number
-
-            // Check for range (:)
+        let plus = self
+            .tokens
+            .get(self.current.saturating_sub(1))
+            .is_some_and(|t| matches!(t.token, crate::lexer::Token::RepeatPlusOpen));
+        if self.at(SyntaxKind::RBracket) {
+            // `[*]` (zero or more) or `[+]` (one or more)
+            if !shorthand_allowed && !plus {
+                self.error("expected a repetition count");
+            }
+        } else if plus {
+            self.error("`[+]` takes no count; write `[*n]` or `[*m:n]`");
+        } else {
+            self.expect(SyntaxKind::IntLiteral);
             if self.at(SyntaxKind::Colon) {
-                self.bump(); // consume :
-                if self.at(SyntaxKind::IntLiteral) {
-                    self.bump(); // consume upper bound
-                } else if self.at(SyntaxKind::Dollar) {
-                    self.bump(); // consume $ (infinity)
+                self.bump(); // ':'
+                if self.at(SyntaxKind::Dollar) {
+                    self.bump(); // '$'
+                } else {
+                    self.expect(SyntaxKind::IntLiteral);
                 }
             }
-        } else if self.at(SyntaxKind::Dollar) {
-            self.bump(); // consume $ (infinity)
         }
 
-        // Consume closing bracket
-        if self.at(SyntaxKind::RepeatClose) {
-            self.bump(); // consume *]
-        } else if self.at(SyntaxKind::RepeatPlusClose) {
-            self.bump(); // consume +]
-        } else if self.at(SyntaxKind::RepeatEqualClose) {
-            self.bump(); // consume =]
-        }
-
+        self.expect(SyntaxKind::RBracket);
         self.finish_node();
     }
 
-    /// Parse delay (##n, ##[m:n])
+    /// Parse a delay: `##n`, `##[m:n]`, `##[m:$]`
     fn parse_delay(&mut self) {
         self.start_node(SyntaxKind::DelayExpr);
 
         self.expect(SyntaxKind::HashHash);
 
         if self.at(SyntaxKind::LBracket) {
-            self.bump(); // consume [
+            self.bump(); // '['
             self.expect(SyntaxKind::IntLiteral); // min delay
-            if self.at(SyntaxKind::Colon) {
-                self.bump(); // consume :
-                if self.at(SyntaxKind::IntLiteral) {
-                    self.bump(); // consume max delay
-                } else if self.at(SyntaxKind::Dollar) {
-                    self.bump(); // consume $ (infinity)
-                }
+            self.expect(SyntaxKind::Colon);
+            if self.at(SyntaxKind::Dollar) {
+                self.bump(); // '$': no upper bound
+            } else {
+                self.expect(SyntaxKind::IntLiteral); // max delay
             }
             self.expect(SyntaxKind::RBracket);
-        } else if self.at(SyntaxKind::IntLiteral) {
-            self.bump(); // consume fixed delay
-        } else if self.at(SyntaxKind::Dollar) {
-            self.bump(); // consume $ (infinity)
+        } else {
+            self.expect(SyntaxKind::IntLiteral);
         }
 
         self.finish_node();
@@ -2780,6 +2928,12 @@ impl<'a> ParseState<'a> {
         // 'coverpoint' keyword
         self.expect(SyntaxKind::CoverpointKw);
 
+        // Optional label: `coverpoint name: expr`
+        if self.at(SyntaxKind::Ident) && self.peek_at(1, SyntaxKind::Colon) {
+            self.bump(); // name
+            self.bump(); // ':'
+        }
+
         // Expression to cover
         self.parse_expression();
 
@@ -2821,8 +2975,9 @@ impl<'a> ParseState<'a> {
         // 'bins' keyword
         self.expect(SyntaxKind::BinsKw);
 
-        // Bins name
+        // Bins name, with `[]` or `[n]` for an array of bins
         self.expect(SyntaxKind::Ident);
+        self.parse_bins_array_shape();
 
         // Bins values
         self.expect(SyntaxKind::Assign);
@@ -2841,8 +2996,9 @@ impl<'a> ParseState<'a> {
         // 'ignore_bins' keyword
         self.expect(SyntaxKind::IgnoreBinsKw);
 
-        // Bins name
+        // Bins name, with `[]` or `[n]` for an array of bins
         self.expect(SyntaxKind::Ident);
+        self.parse_bins_array_shape();
 
         // Bins values
         self.expect(SyntaxKind::Assign);
@@ -2861,8 +3017,9 @@ impl<'a> ParseState<'a> {
         // 'illegal_bins' keyword
         self.expect(SyntaxKind::IllegalBinsKw);
 
-        // Bins name
+        // Bins name, with `[]` or `[n]` for an array of bins
         self.expect(SyntaxKind::Ident);
+        self.parse_bins_array_shape();
 
         // Bins values
         self.expect(SyntaxKind::Assign);
@@ -2874,9 +3031,24 @@ impl<'a> ParseState<'a> {
         self.finish_node();
     }
 
+    /// Parse the optional array shape after a bins name: `[]` (a bin for
+    /// each value) or `[n]` (the values spread over `n` bins)
+    fn parse_bins_array_shape(&mut self) {
+        if self.at(SyntaxKind::LBracket) {
+            self.bump(); // consume [
+            if !self.at(SyntaxKind::RBracket) {
+                self.parse_expression();
+            }
+            self.expect(SyntaxKind::RBracket);
+        }
+    }
+
     /// Parse bins values (ranges, sets, etc.)
     fn parse_bins_values(&mut self) {
-        if self.at(SyntaxKind::LBrace) {
+        if self.at_ident_text("default") {
+            // Every value no other bin counts
+            self.bump();
+        } else if self.at(SyntaxKind::LBrace) {
             // Set of values and/or ranges: { 1, 2, [0:127] }
             self.bump(); // consume {
             while !self.at(SyntaxKind::RBrace) && !self.is_at_end() {
@@ -2975,9 +3147,13 @@ impl<'a> ParseState<'a> {
             self.skip_trivia();
             match self.current_kind() {
                 Some(SyntaxKind::InvariantKw) => self.parse_invariant_decl(),
-                Some(SyntaxKind::SafetyKw) => self.parse_safety_kv_pair(),
+                Some(SyntaxKind::SafetyKw) => self.parse_safety_property(),
                 Some(SyntaxKind::LivenessKw) => self.parse_liveness_property(),
                 Some(SyntaxKind::BoundedKw) => self.parse_bounded_property(),
+                Some(SyntaxKind::AssertKw) => self.parse_assert_statement(),
+                Some(SyntaxKind::CoverKw) => self.parse_cover_statement(),
+                Some(SyntaxKind::PropertyKw) => self.parse_property_statement(),
+                Some(SyntaxKind::SequenceKw) => self.parse_sequence_statement(),
                 Some(SyntaxKind::AssumeKw) => self.parse_assume_statement(),
                 Some(SyntaxKind::ProveKw) => self.parse_prove_statement(),
                 Some(SyntaxKind::RBrace) => break,
@@ -2988,154 +3164,96 @@ impl<'a> ParseState<'a> {
         }
     }
 
-    /// Parse invariant declaration
+    /// Parse invariant declaration: `invariant [name:] p [bounded[...]] [;]`
     fn parse_invariant_decl(&mut self) {
-        self.start_node(SyntaxKind::InvariantDecl);
-
-        // 'invariant' keyword
-        self.expect(SyntaxKind::InvariantKw);
-
-        // Optional invariant name
-        if self.at(SyntaxKind::Ident) {
-            self.bump(); // consume name
-        }
-
-        // Colon separator
-        if self.at(SyntaxKind::Colon) {
-            self.bump();
-        }
-
-        // Property expression
-        self.parse_temporal_expression();
-
-        // Optional semicolon
-        if self.at(SyntaxKind::Semicolon) {
-            self.bump();
-        }
-
-        self.finish_node();
+        self.parse_formal_property(SyntaxKind::InvariantDecl, SyntaxKind::InvariantKw);
     }
 
-    /// Parse safety property
+    /// Parse safety property: `safety [name:] p [bounded[...]] [;]`
     fn parse_safety_property(&mut self) {
-        self.start_node(SyntaxKind::SafetyProperty);
-
-        // 'safety' keyword
-        self.expect(SyntaxKind::SafetyKw);
-
-        // Optional property name
-        if self.at(SyntaxKind::Ident) {
-            self.bump(); // consume name
-        }
-
-        // Colon separator
-        if self.at(SyntaxKind::Colon) {
-            self.bump();
-        }
-
-        // Property expression
-        self.parse_temporal_expression();
-
-        // Optional bounds
-        if self.at(SyntaxKind::BoundedKw) {
-            self.parse_verification_bounds();
-        }
-
-        // Optional semicolon
-        if self.at(SyntaxKind::Semicolon) {
-            self.bump();
-        }
-
-        self.finish_node();
+        self.parse_formal_property(SyntaxKind::SafetyProperty, SyntaxKind::SafetyKw);
     }
 
-    /// Parse liveness property
+    /// Parse liveness property: `liveness [name:] p [bounded[...]] [;]`
     fn parse_liveness_property(&mut self) {
-        self.start_node(SyntaxKind::LivenessProperty);
+        self.parse_formal_property(SyntaxKind::LivenessProperty, SyntaxKind::LivenessKw);
+    }
 
-        // 'liveness' keyword
-        self.expect(SyntaxKind::LivenessKw);
+    /// Parse prove statement: `prove [name:] p [bounded[...]] [;]`
+    fn parse_prove_statement(&mut self) {
+        self.parse_formal_property(SyntaxKind::ProveStmt, SyntaxKind::ProveKw);
+    }
 
-        // Optional property name
-        if self.at(SyntaxKind::Ident) {
-            self.bump(); // consume name
-        }
-
-        // Colon separator
-        if self.at(SyntaxKind::Colon) {
-            self.bump();
-        }
-
-        // Property expression
+    /// Parse a formal property introduced by `keyword`: `keyword [name:]
+    /// property [bounded[...]] [;]`
+    fn parse_formal_property(&mut self, node: SyntaxKind, keyword: SyntaxKind) {
+        self.start_node(node);
+        self.expect(keyword);
+        self.parse_property_label();
         self.parse_temporal_expression();
-
-        // Optional bounds
-        if self.at(SyntaxKind::BoundedKw) {
+        if self.at_trailing_bounds() {
             self.parse_verification_bounds();
         }
-
-        // Optional semicolon
-        if self.at(SyntaxKind::Semicolon) {
-            self.bump();
-        }
-
+        self.consume_semicolon();
         self.finish_node();
     }
 
-    /// Parse bounded property
+    /// At `bounded[...]` that ends the property before it, rather than
+    /// starting a `bounded[...] p` property of its own: the bounds are
+    /// followed by `;`, `}` or the end of input
+    fn at_trailing_bounds(&self) -> bool {
+        if !self.at(SyntaxKind::BoundedKw) {
+            return false;
+        }
+        let mut offset = 1;
+        while let Some(kind) = self.peek_kind(offset) {
+            offset += 1;
+            if kind == SyntaxKind::RBracket {
+                return matches!(
+                    self.peek_kind(offset),
+                    None | Some(SyntaxKind::Semicolon) | Some(SyntaxKind::RBrace)
+                );
+            }
+            if !matches!(
+                kind,
+                SyntaxKind::LBracket | SyntaxKind::IntLiteral | SyntaxKind::Colon
+            ) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Parse bounded property: `bounded[max] [name:] p [;]`, or
+    /// `bounded[min:max] ...`
     fn parse_bounded_property(&mut self) {
         self.start_node(SyntaxKind::BoundedProperty);
-
-        // 'bounded' keyword
-        self.expect(SyntaxKind::BoundedKw);
-
-        // Bounds specification
         self.parse_verification_bounds();
-
-        // Property expression
+        self.parse_property_label();
         self.parse_temporal_expression();
-
-        // Optional semicolon
-        if self.at(SyntaxKind::Semicolon) {
-            self.bump();
-        }
-
+        self.consume_semicolon();
         self.finish_node();
     }
 
-    /// Parse verification bounds
-    fn parse_verification_bounds(&mut self) {
-        // Bounds: bounded[min:max] or bounded[max]
-        self.expect(SyntaxKind::LBracket);
-
-        self.parse_expression(); // min or max
-
-        if self.at(SyntaxKind::Colon) {
-            self.bump(); // consume :
-            self.parse_expression(); // max
+    /// Parse the optional `name:` label of a formal property
+    fn parse_property_label(&mut self) {
+        if self.at(SyntaxKind::Ident) && self.peek_at(1, SyntaxKind::Colon) {
+            self.bump(); // name
+            self.bump(); // ':'
         }
-
-        self.expect(SyntaxKind::RBracket);
     }
 
-    /// Parse prove statement
-    fn parse_prove_statement(&mut self) {
-        self.start_node(SyntaxKind::ProveStmt);
-
-        // 'prove' keyword
-        self.expect(SyntaxKind::ProveKw);
-
-        // Property to prove
-        self.parse_temporal_expression();
-
-        // Optional verification bounds
-        if self.at(SyntaxKind::BoundedKw) {
-            self.parse_verification_bounds();
+    /// Parse verification bounds: `bounded[max]` or `bounded[min:max]`
+    fn parse_verification_bounds(&mut self) {
+        self.start_node(SyntaxKind::VerificationBounds);
+        self.expect(SyntaxKind::BoundedKw);
+        self.expect(SyntaxKind::LBracket);
+        self.expect(SyntaxKind::IntLiteral); // min or max
+        if self.at(SyntaxKind::Colon) {
+            self.bump(); // ':'
+            self.expect(SyntaxKind::IntLiteral); // max
         }
-
-        // Semicolon
-        self.expect(SyntaxKind::Semicolon);
-
+        self.expect(SyntaxKind::RBracket);
         self.finish_node();
     }
 
@@ -5291,7 +5409,9 @@ impl<'a> ParseState<'a> {
                                     }
                                     has_postfix = true;
                                 }
-                                Some(SyntaxKind::LBracket) => {
+                                Some(SyntaxKind::LBracket)
+                                    if !self.peek_at(1, SyntaxKind::Arrow) =>
+                                {
                                     // Array/bit indexing on parenthesized expression
                                     if has_postfix {
                                         self.finish_node(); // finish previous postfix node
@@ -5678,7 +5798,9 @@ impl<'a> ParseState<'a> {
                         self.error("expected field name or tuple index after '.'");
                     }
                 }
-                Some(SyntaxKind::LBracket) => {
+                // `b[->n]` is a goto repetition of a temporal expression,
+                // not an index
+                Some(SyntaxKind::LBracket) if !self.peek_at(1, SyntaxKind::Arrow) => {
                     // Array/bit indexing
                     self.finish_node(); // finish current expression
                     self.start_node(SyntaxKind::IndexExpr);

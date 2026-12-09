@@ -74,9 +74,6 @@ mod flow_block_tests {
                                 skalp_frontend::hir::HirStatement::Assert(_) => {
                                     println!("      Then statement {}: Assert", k);
                                 }
-                                skalp_frontend::hir::HirStatement::Property(_) => {
-                                    println!("      Then statement {}: Property", k);
-                                }
                                 skalp_frontend::hir::HirStatement::Cover(_) => {
                                     println!("      Then statement {}: Cover", k);
                                 }
@@ -102,9 +99,6 @@ mod flow_block_tests {
                                 skalp_frontend::hir::HirStatement::Assert(_) => {
                                     println!("      Sub-statement {}: Assert", k);
                                 }
-                                skalp_frontend::hir::HirStatement::Property(_) => {
-                                    println!("      Sub-statement {}: Property", k);
-                                }
                                 skalp_frontend::hir::HirStatement::Cover(_) => {
                                     println!("      Sub-statement {}: Cover", k);
                                 }
@@ -116,9 +110,6 @@ mod flow_block_tests {
                     }
                     skalp_frontend::hir::HirStatement::Assert(_) => {
                         println!("    Statement {}: Assert", j);
-                    }
-                    skalp_frontend::hir::HirStatement::Property(_) => {
-                        println!("    Statement {}: Property", j);
                     }
                     skalp_frontend::hir::HirStatement::Cover(_) => {
                         println!("    Statement {}: Cover", j);

@@ -14,6 +14,8 @@ use indexmap::IndexMap;
 use std::path::PathBuf;
 use tracing::trace;
 
+mod temporal;
+
 /// Maximum recursion depth to prevent stack overflow
 /// Note: Deeply nested expressions should use intermediate let bindings instead
 const MAX_RECURSION_DEPTH: usize = 100;
@@ -94,8 +96,13 @@ pub struct HirBuilderContext {
     next_clock_domain_id: u32,
     next_power_domain_id: u32,
     next_assertion_id: u32,
-    next_property_id: u32,
+    /// Next ID of a formal property, formal block, covergroup, coverpoint,
+    /// bins or cross
+    next_formal_id: u32,
     next_cover_id: u32,
+    /// Named sequences and properties, and clocks, of the implementation
+    /// being built
+    temporal_scope: temporal::TemporalScope,
     next_import_id: u32,
     next_for_loop_id: u32,
     next_barrier_stage_id: u32,
@@ -342,8 +349,9 @@ impl HirBuilderContext {
             next_clock_domain_id: 0,
             next_power_domain_id: 0,
             next_assertion_id: 0,
-            next_property_id: 0,
+            next_formal_id: 0,
             next_cover_id: 0,
+            temporal_scope: temporal::TemporalScope::default(),
             next_import_id: 0,
             next_for_loop_id: 0,
             next_barrier_stage_id: 0,
@@ -2310,6 +2318,13 @@ impl HirBuilderContext {
                 .add_to_scope(&generic.name, SymbolId::GenericParam(generic.name.clone()));
         }
 
+        // Named sequences and properties, and the clocks, that the
+        // implementation's assertions and covergroups use
+        self.enter_temporal_scope(node, &ports);
+        // Concurrent assertions, formal blocks and covergroups: built after
+        // every other item, so that they can name any signal or instance
+        let mut verification_nodes = Vec::new();
+
         let mut signals = Vec::new();
         let mut variables = Vec::new();
         let mut constants = Vec::new();
@@ -2554,20 +2569,19 @@ impl HirBuilderContext {
                         }
                     }
                 }
-                // Formal verification statements in impl blocks
+                // Concurrent assertions, formal blocks and covergroups
+                _ if Self::is_verification_item(&child)
+                    || matches!(
+                        child.kind(),
+                        SyntaxKind::FormalBlock | SyntaxKind::CovergroupDecl
+                    ) =>
+                {
+                    verification_nodes.push(child.clone());
+                }
+                // Immediate assertions in impl blocks
                 SyntaxKind::AssertStmt => {
                     if let Some(stmt) = self.build_assert_statement(&child) {
                         statements.push(HirStatement::Assert(stmt));
-                    }
-                }
-                SyntaxKind::AssumeStmt => {
-                    if let Some(stmt) = self.build_assume_macro_statement(&child) {
-                        statements.push(HirStatement::Assume(stmt));
-                    }
-                }
-                SyntaxKind::CoverStmt => {
-                    if let Some(stmt) = self.build_cover_macro_statement(&child) {
-                        statements.push(HirStatement::Cover(stmt));
                     }
                 }
                 SyntaxKind::AssumeMacroStmt => {
@@ -2649,6 +2663,36 @@ impl HirBuilderContext {
         }
         self.clear_item_attribute_state();
 
+        // Concurrent assertions, formal blocks and covergroups. Assertions
+        // written directly in the impl form one formal block with no name
+        let mut formal_blocks = Vec::new();
+        let mut covergroups = Vec::new();
+        let mut impl_properties = Vec::new();
+        for item in &verification_nodes {
+            match item.kind() {
+                SyntaxKind::FormalBlock => formal_blocks.extend(self.build_formal_block(item)),
+                SyntaxKind::CovergroupDecl => covergroups.extend(self.build_covergroup(item)),
+                _ => match self.build_impl_verification_item(item) {
+                    Some(temporal::ImplVerificationItem::Property(property)) => {
+                        impl_properties.push(property)
+                    }
+                    Some(temporal::ImplVerificationItem::Immediate(statement)) => {
+                        statements.push(statement)
+                    }
+                    None => {}
+                },
+            }
+        }
+        if !impl_properties.is_empty() {
+            let id = self.next_formal_id();
+            formal_blocks.push(HirFormalBlock {
+                id,
+                name: None,
+                properties: impl_properties,
+            });
+        }
+        self.exit_temporal_scope();
+
         trace!(
             "[HIR_IMPL_DEBUG] build_implementation '{}' complete: {} signals, {} constants, {} assignments",
             entity_name, signals.len(), constants.len(), assignments.len()
@@ -2666,8 +2710,8 @@ impl HirBuilderContext {
             functions,
             event_blocks,
             assignments,
-            covergroups: Vec::new(),   // TODO: Implement covergroup building
-            formal_blocks: Vec::new(), // TODO: Implement formal verification building
+            covergroups,
+            formal_blocks,
             instances,
             statements,
         };
@@ -4414,91 +4458,70 @@ impl HirBuilderContext {
 
     /// Build import path from use declaration
     fn build_import_path(&mut self, node: &SyntaxNode) -> Option<HirImportPath> {
-        // Find the UsePath child
         let use_path = node.first_child_of_kind(SyntaxKind::UsePath)?;
+        Self::use_path_to_hir(&use_path)
+    }
 
-        // Collect path segments  (before any UseTree)
+    /// One `UsePath` node: `a::b::C`, `a::b::C as D`, `a::b::*` or
+    /// `a::b::{C, D as E, f::G}`. The items of a `{...}` list are paths
+    /// relative to its prefix.
+    fn use_path_to_hir(use_path: &SyntaxNode) -> Option<HirImportPath> {
         let mut segments = Vec::new();
-        let mut has_use_tree = false;
-        let mut saw_alias = false;
-
+        let mut alias = None;
+        let mut saw_as = false;
+        let mut glob = false;
+        let mut tree = None;
         for element in use_path.children_with_tokens() {
             match element {
                 rowan::NodeOrToken::Node(child) => {
                     if child.kind() == SyntaxKind::UseTree {
-                        has_use_tree = true;
+                        tree = Some(child);
                     }
                 }
                 rowan::NodeOrToken::Token(token) => {
-                    // The PARSER accepts keywords as path segments; this
-                    // extractor collected only Ident, so a module named after
-                    // a keyword — `skalp::numeric::int` — silently lost its
-                    // last segment and the resolver was handed
-                    // `skalp::numeric`. Accept keywords here too.
-                    //
-                    // `as` is excluded: it introduces an ALIAS, which is not
-                    // part of the module path. Stop collecting once seen.
-                    if token.kind() == SyntaxKind::AsKw {
-                        saw_alias = true;
-                    } else if !saw_alias
-                        && (token.kind() == SyntaxKind::Ident || token.kind().is_keyword())
-                    {
+                    let kind = token.kind();
+                    if kind == SyntaxKind::AsKw {
+                        saw_as = true;
+                    } else if kind == SyntaxKind::Star {
+                        glob = true;
+                    } else if kind == SyntaxKind::Ident || kind.is_keyword() {
+                        // The parser accepts keywords as path segments and
+                        // aliases (`skalp::numeric::int`, `{fp32 as f}`)
                         let text = token.text().to_string();
-                        segments.push(text);
-                    }
-                }
-            }
-        }
-
-        if segments.is_empty() {
-            return None;
-        }
-
-        // Check for UseTree (nested imports like {Foo, Bar})
-        if has_use_tree {
-            if let Some(use_tree) = use_path.first_child_of_kind(SyntaxKind::UseTree) {
-                // Parse nested import paths
-                let mut paths = Vec::new();
-                for tree_child in use_tree.children() {
-                    if tree_child.kind() == SyntaxKind::UsePath {
-                        // Extract the symbol name from this nested path (tokens, not nodes)
-                        for element in tree_child.children_with_tokens() {
-                            if let rowan::NodeOrToken::Token(token) = element {
-                                if token.kind() == SyntaxKind::Ident {
-                                    let symbol = token.text().to_string();
-                                    // Create a simple path for this symbol
-                                    paths.push(HirImportPath::Simple {
-                                        segments: vec![symbol],
-                                    });
-                                }
-                            }
+                        if saw_as {
+                            alias = Some(text);
+                        } else {
+                            segments.push(text);
                         }
                     }
                 }
-
-                if !paths.is_empty() {
-                    return Some(HirImportPath::Nested {
-                        prefix: segments,
-                        paths,
-                    });
-                }
             }
         }
 
-        // Check for glob (*)
-        if use_path.children_with_tokens().any(|c| {
-            c.as_token()
-                .map(|t| t.kind() == SyntaxKind::Star)
-                .unwrap_or(false)
-        }) {
+        if let Some(tree) = tree {
+            let paths: Vec<HirImportPath> = tree
+                .children()
+                .filter(|c| c.kind() == SyntaxKind::UsePath)
+                .filter_map(|c| Self::use_path_to_hir(&c))
+                .collect();
+            if paths.is_empty() {
+                return None;
+            }
+            return Some(HirImportPath::Nested {
+                prefix: segments,
+                paths,
+            });
+        }
+        if segments.is_empty() {
+            return None;
+        }
+        if glob {
             return Some(HirImportPath::Glob { segments });
         }
-
-        // Check for rename (as keyword)
-        // TODO: Implement renamed imports properly
-
-        // Simple path import
-        Some(HirImportPath::Simple { segments })
+        match alias {
+            Some(alias) => Some(HirImportPath::Renamed { segments, alias }),
+            None => Some(HirImportPath::Simple { segments }),
+        }
     }
 
     /// Build type alias from syntax node
@@ -4759,6 +4782,14 @@ impl HirBuilderContext {
                         statements.push(HirStatement::Flow(flow_stmt));
                     }
                 }
+                _ if Self::is_verification_item(&child)
+                    || matches!(
+                        child.kind(),
+                        SyntaxKind::PropertyStmt | SyntaxKind::SequenceStmt
+                    ) =>
+                {
+                    self.reject_procedural_concurrent_assertion(&child);
+                }
                 SyntaxKind::AssertStmt => {
                     if let Some(assert_stmt) = self.build_assert_statement(&child) {
                         statements.push(HirStatement::Assert(assert_stmt));
@@ -4767,16 +4798,6 @@ impl HirBuilderContext {
                 SyntaxKind::AssumeMacroStmt => {
                     if let Some(assume_stmt) = self.build_assume_macro_statement(&child) {
                         statements.push(HirStatement::Assume(assume_stmt));
-                    }
-                }
-                SyntaxKind::PropertyStmt => {
-                    if let Some(property_stmt) = self.build_property_statement(&child) {
-                        statements.push(HirStatement::Property(property_stmt));
-                    }
-                }
-                SyntaxKind::CoverStmt => {
-                    if let Some(cover_stmt) = self.build_cover_statement(&child) {
-                        statements.push(HirStatement::Cover(cover_stmt));
                     }
                 }
                 SyntaxKind::CoverMacroStmt => {
@@ -4899,14 +4920,19 @@ impl HirBuilderContext {
             SyntaxKind::WhileStmt => self.build_while_statement(node).map(HirStatement::While),
             SyntaxKind::MatchStmt => self.build_match_statement(node).map(HirStatement::Match),
             SyntaxKind::FlowStmt => self.build_flow_statement(node).map(HirStatement::Flow),
+            _ if Self::is_verification_item(node)
+                || matches!(
+                    node.kind(),
+                    SyntaxKind::PropertyStmt | SyntaxKind::SequenceStmt
+                ) =>
+            {
+                self.reject_procedural_concurrent_assertion(node);
+                None
+            }
             SyntaxKind::AssertStmt => self.build_assert_statement(node).map(HirStatement::Assert),
             SyntaxKind::AssumeMacroStmt => self
                 .build_assume_macro_statement(node)
                 .map(HirStatement::Assume),
-            SyntaxKind::PropertyStmt => self
-                .build_property_statement(node)
-                .map(HirStatement::Property),
-            SyntaxKind::CoverStmt => self.build_cover_statement(node).map(HirStatement::Cover),
             SyntaxKind::CoverMacroStmt => self
                 .build_cover_macro_statement(node)
                 .map(HirStatement::Cover),
@@ -8175,8 +8201,8 @@ impl HirBuilderContext {
             HirExpression::Literal(HirLiteral::Boolean(false))
         };
 
-        // Check for optional name/message (second expression)
-        let name = if expressions.len() > 1 {
+        // Check for optional message (second expression)
+        let message = if expressions.len() > 1 {
             if let Some(expr) = self.build_expression(&expressions[1]) {
                 match expr {
                     HirExpression::Literal(HirLiteral::String(s)) => Some(s),
@@ -8191,83 +8217,8 @@ impl HirBuilderContext {
 
         Some(HirCoverStatement {
             id,
-            property: HirProperty::Expression(condition),
-            name,
-        })
-    }
-
-    /// Build property statement
-    fn build_property_statement(&mut self, node: &SyntaxNode) -> Option<HirPropertyStatement> {
-        let id = self.next_property_id();
-
-        // Extract property name
-        let name = node
-            .children_with_tokens()
-            .filter_map(|element| {
-                element
-                    .as_token()
-                    .filter(|token| token.kind() == SyntaxKind::Ident)
-                    .map(|token| token.text().to_string())
-            })
-            .next()
-            .unwrap_or_else(|| "unnamed_property".to_string());
-
-        // For now, parse the property body as a simple expression
-        // This will be expanded to handle full SVA syntax in future milestones
-        let property = if let Some(expr_node) = node.children().find(|n| {
-            matches!(
-                n.kind(),
-                SyntaxKind::LiteralExpr
-                    | SyntaxKind::IdentExpr
-                    | SyntaxKind::BinaryExpr
-                    | SyntaxKind::UnaryExpr
-                    | SyntaxKind::FieldExpr
-                    | SyntaxKind::IndexExpr
-            )
-        }) {
-            let expr = self.build_expression(&expr_node)?;
-            HirProperty::Expression(expr)
-        } else {
-            // Default to a literal true property
-            HirProperty::Expression(HirExpression::Literal(HirLiteral::Boolean(true)))
-        };
-
-        Some(HirPropertyStatement {
-            id,
-            name,
-            property,
-            clock: None, // Will be parsed in future milestones
-            disable: None,
-        })
-    }
-
-    /// Build cover statement
-    fn build_cover_statement(&mut self, node: &SyntaxNode) -> Option<HirCoverStatement> {
-        let id = self.next_cover_id();
-
-        // Find the property expression
-        let property = if let Some(expr_node) = node.children().find(|n| {
-            matches!(
-                n.kind(),
-                SyntaxKind::LiteralExpr
-                    | SyntaxKind::IdentExpr
-                    | SyntaxKind::BinaryExpr
-                    | SyntaxKind::UnaryExpr
-                    | SyntaxKind::FieldExpr
-                    | SyntaxKind::IndexExpr
-            )
-        }) {
-            let expr = self.build_expression(&expr_node)?;
-            HirProperty::Expression(expr)
-        } else {
-            // Default to a literal true property
-            HirProperty::Expression(HirExpression::Literal(HirLiteral::Boolean(true)))
-        };
-
-        Some(HirCoverStatement {
-            id,
-            property,
-            name: None, // Optional cover name
+            condition,
+            message,
         })
     }
 
@@ -16625,21 +16576,12 @@ impl HirBuilderContext {
     /// This prevents ID collisions between constants in different modules/entities
     /// that would otherwise get sequential IDs like 0, 1, 2 which collide.
     fn next_constant_id(&mut self, constant_name: &str) -> ConstantId {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
         // Build qualified name: "EntityName::constant_name" or "global::constant_name"
         let qualified_name = match &self.current_impl_entity_name {
             Some(entity) => format!("{}::{}", entity, constant_name),
             None => format!("global::{}", constant_name),
         };
-
-        // Hash the qualified name to get a unique ID
-        let mut hasher = DefaultHasher::new();
-        qualified_name.hash(&mut hasher);
-        let hash = hasher.finish() as u32;
-
-        ConstantId(hash)
+        constant_id_for(&qualified_name)
     }
 
     fn next_function_id(&mut self) -> FunctionId {
@@ -16678,19 +16620,13 @@ impl HirBuilderContext {
         id
     }
 
-    fn next_assertion_id(&mut self) -> AssertionId {
+    pub(super) fn next_assertion_id(&mut self) -> AssertionId {
         let id = AssertionId(self.next_assertion_id);
         self.next_assertion_id += 1;
         id
     }
 
-    fn next_property_id(&mut self) -> PropertyId {
-        let id = PropertyId(self.next_property_id);
-        self.next_property_id += 1;
-        id
-    }
-
-    fn next_cover_id(&mut self) -> CoverId {
+    pub(super) fn next_cover_id(&mut self) -> CoverId {
         let id = CoverId(self.next_cover_id);
         self.next_cover_id += 1;
         id
@@ -16761,6 +16697,19 @@ impl SymbolTable {
 }
 
 /// Parse binary literal
+/// The ID of the constant with the qualified name `qualified_name`
+/// (`"Entity::NAME"`, or `"global::NAME"` for one outside any entity).
+/// The ID is a hash of that name, so constants of different modules and
+/// entities never share one
+pub(crate) fn constant_id_for(qualified_name: &str) -> ConstantId {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    qualified_name.hash(&mut hasher);
+    ConstantId(hasher.finish() as u32)
+}
+
 fn parse_bin_literal(text: &str) -> u64 {
     let without_prefix = text.strip_prefix("0b").unwrap_or(text);
     u64::from_str_radix(without_prefix, 2).unwrap_or(0)

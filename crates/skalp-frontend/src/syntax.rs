@@ -379,6 +379,34 @@ pub enum SyntaxKind {
     ImplicationExpr,
     RepetitionExpr,
     DelayExpr,
+    /// `always p`
+    PropAlwaysExpr,
+    /// `eventually p` / `s_eventually p`
+    PropEventuallyExpr,
+    /// `@(edge clk) [disable iff (c)] p`
+    PropClockedExpr,
+    /// `disable iff (c)`
+    DisableIff,
+    /// `p until q` / `p s_until q`
+    PropUntilExpr,
+    /// `p or q`
+    PropOrExpr,
+    /// `p and q`
+    PropAndExpr,
+    /// `not p`
+    PropNotExpr,
+    /// `strong(p)` / `weak(p)`
+    PropStrengthExpr,
+    /// `( p )` holding a temporal expression
+    PropGroupExpr,
+    /// `a intersect b`
+    SeqIntersectExpr,
+    /// `c throughout s`
+    SeqThroughoutExpr,
+    /// `a ##n b`, `##n b`
+    SeqDelayExpr,
+    /// `s[*n]`, `b[->n]`, `b[=n]`
+    SeqRepeatExpr,
 
     // Coverage
     CovergroupDecl,
@@ -392,6 +420,8 @@ pub enum SyntaxKind {
     SafetyProperty,
     LivenessProperty,
     BoundedProperty,
+    /// `bounded[max]` / `bounded[min:max]`
+    VerificationBounds,
     FormalBlock,
     ProveStmt,
     InstanceDecl,

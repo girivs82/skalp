@@ -149,6 +149,6 @@ impl std_uart {
     rx_error = (rx_state == RxState::StopBit) && rx_baud_tick && (rx_sync[1] == 0);
     
     // Verification properties
-    assert property (tx_start && !tx_busy |=> tx_busy) @(posedge clk);
-    assert property (rx_ready -> !rx_error) @(posedge clk);
+    assert property (@(posedge clk) tx_start && !tx_busy |=> tx_busy);
+    assert property (@(posedge clk) rx_ready |-> !rx_error);
 }

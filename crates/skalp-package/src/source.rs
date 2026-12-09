@@ -10,15 +10,19 @@ use std::path::PathBuf;
 pub enum SourceKind {
     /// Registry package with version
     Registry { version: String },
-    /// Git repository
+    /// Git repository, at a branch, tag or revision (none of them: the
+    /// default branch)
     Git {
         url: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         tag: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         rev: Option<String>,
+        /// The full commit id the reference resolved to, once resolved
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
     },
     /// Local path
     Path { path: PathBuf },
@@ -48,6 +52,7 @@ impl PackageSource {
     /// Create a git source
     pub fn git(name: impl Into<String>, url: impl Into<String>, reference: GitReference) -> Self {
         let (branch, tag, rev) = match reference {
+            GitReference::DefaultBranch => (None, None, None),
             GitReference::Branch(b) => (Some(b), None, None),
             GitReference::Tag(t) => (None, Some(t), None),
             GitReference::Rev(r) => (None, None, Some(r)),
@@ -60,7 +65,26 @@ impl PackageSource {
                 branch,
                 tag,
                 rev,
+                commit: None,
             },
+        }
+    }
+
+    /// The git reference a git source asks for
+    pub fn git_reference(&self) -> Option<GitReference> {
+        match &self.kind {
+            SourceKind::Git {
+                branch, tag, rev, ..
+            } => Some(if let Some(b) = branch {
+                GitReference::Branch(b.clone())
+            } else if let Some(t) = tag {
+                GitReference::Tag(t.clone())
+            } else if let Some(r) = rev {
+                GitReference::Rev(r.clone())
+            } else {
+                GitReference::DefaultBranch
+            }),
+            _ => None,
         }
     }
 
@@ -81,10 +105,13 @@ impl PackageSource {
                 branch,
                 tag,
                 rev,
+                commit,
             } => {
-                let ref_str = branch
+                // A resolved source is the commit; until then, the reference
+                let ref_str = commit
                     .as_ref()
-                    .map(|b| format!("branch={}", b))
+                    .map(|c| format!("commit={}", c))
+                    .or_else(|| branch.as_ref().map(|b| format!("branch={}", b)))
                     .or_else(|| tag.as_ref().map(|t| format!("tag={}", t)))
                     .or_else(|| rev.as_ref().map(|r| format!("rev={}", r)))
                     .unwrap_or_else(|| "default".to_string());
@@ -114,6 +141,7 @@ impl PackageSource {
                 branch,
                 tag,
                 rev,
+                ..
             } => {
                 if url.is_empty() {
                     return Err(PackageError::InvalidSource(
@@ -142,8 +170,10 @@ impl PackageSource {
 }
 
 /// Git reference type
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitReference {
+    /// The branch the repository's HEAD names
+    DefaultBranch,
     Branch(String),
     Tag(String),
     Rev(String),
