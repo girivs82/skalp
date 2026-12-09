@@ -2259,6 +2259,20 @@ fn build_design(
                     );
                     skalp_lir::synthesize(&flat, &library, preset).netlist
                 } else {
+                    // A divider the source declares a ratio for is counted
+                    // here as well, on the design as a whole
+                    let makes_clocks = hier_lir.instances.values().any(|instance| {
+                        instance.lir_result.lir.signals.iter().any(|signal| {
+                            matches!(
+                                signal.timing_exception,
+                                Some(skalp_lir::gate_netlist::TimingException::DividesClock(_))
+                            )
+                        })
+                    });
+                    if makes_clocks && !has_async {
+                        settle_clock_dividers(&mut hier_lir.flatten())?;
+                    }
+
                     // Single-pass hierarchical synthesis using AIG-based engine
                     let hier_netlist =
                         skalp_lir::synthesize_hierarchical(&hier_lir, &library, preset);
@@ -2328,7 +2342,7 @@ fn build_design(
                 };
 
                 let mut final_lir = final_lir;
-                if !library.is_fpga() && !top_module.is_async {
+                if !top_module.is_async {
                     made_clocks = settle_clock_dividers(&mut final_lir)?;
                 }
 
