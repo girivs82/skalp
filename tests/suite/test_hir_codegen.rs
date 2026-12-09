@@ -1293,3 +1293,36 @@ impl Builtins {
         assert_eq!(sv.matches(function).count(), 1, "{function}:\n{sv}");
     }
 }
+
+/// A tuple is a packed struct (`_0` first); its literal an assignment
+/// pattern and `t.0` the member `_0`. These were placeholders, so `-t sv`
+/// refused designs with tuple `let`s once it emitted from HIR.
+#[test]
+fn test_tuples_as_packed_structs() {
+    let sv = compile_hir_to_sv(
+        r#"
+entity TupleSv {
+    in clk: clock
+    in x: bit[32]
+    out y: bit[32]
+}
+
+impl TupleSv {
+    signal r: bit[32] = 0
+    on(clk.rise) {
+        let t: (bit[32], bit[8]) = (x + 10, x[7:0]);
+        let (a, b) = t;
+        r = a + t.0;
+    }
+    y = r
+}
+"#,
+    );
+    assert!(
+        sv.contains("struct packed { logic [31:0] _0; logic [7:0] _1; } t;"),
+        "{sv}"
+    );
+    assert!(sv.contains("t = '{"), "{sv}");
+    assert!(sv.contains("t._0"), "{sv}");
+    assert!(!sv.contains("unsupported"), "{sv}");
+}
