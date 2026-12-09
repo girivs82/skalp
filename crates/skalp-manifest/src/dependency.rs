@@ -23,11 +23,9 @@ pub struct Dependency {
     #[serde(default)]
     pub version: Option<String>,
 
-    /// Git repository URL
-    ///
-    /// NOTE (triage #26): git dependencies parse but resolution is NOT
-    /// yet implemented — the resolver errors with "Git dependencies not
-    /// yet implemented". Use registry versions or path dependencies.
+    /// Git repository URL. At most one of `branch`, `tag` and `rev` picks
+    /// the commit (default: the remote's default branch); the resolved
+    /// commit is pinned in `skalp.lock`.
     #[serde(default)]
     pub git: Option<String>,
 
