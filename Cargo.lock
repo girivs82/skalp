@@ -3349,11 +3349,9 @@ dependencies = [
 name = "skalp-lint"
 version = "0.2.0"
 dependencies = [
+ "anyhow",
  "indexmap 2.11.4",
  "skalp-frontend",
- "skalp-mir",
- "thiserror 1.0.69",
- "tracing",
 ]
 
 [[package]]

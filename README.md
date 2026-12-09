@@ -102,6 +102,7 @@ See the [tutorial](https://mikaana.com/projects/skalp/) for a walkthrough.
 | `skalp pnr <netlist>` | Place and route an existing gate-level netlist |
 | `skalp program <bitstream>` | Program an iCE40 FPGA board |
 | `skalp fmt [files]` | Format SKALP source files |
+| `skalp lint <files>` | Check designs for likely mistakes (unused or undriven signals, two drivers, silent truncation, long logic paths) |
 | `skalp test [filter]` | Run tests |
 | `skalp analyze <file>` | Gate-level analysis and fault simulation |
 | `skalp ec <file>` | Equivalence checking between RTL and gate-level |
