@@ -200,6 +200,15 @@ pub fn synthesize(
     let carry_chain_min_width = library
         .find_best_cell(&CellFunction::Ccu2)
         .map(|_| crate::carry_chain::CARRY_CHAIN_MIN_WIDTH);
+    // Where arithmetic is built as logic, the standard library's adders
+    // (two additions each, for the carry in) are read back as the plain
+    // addition or subtraction they compute
+    let plain = if carry_chain_min_width.is_none() {
+        crate::synth::adder_forms::plain_arithmetic(lir)
+    } else {
+        None
+    };
+    let lir = plain.as_ref().unwrap_or(lir);
     let converter = LirToSynthAig::new(lir)
         .with_dsp_max_width(dsp_max_width)
         .with_carry_chain_min_width(carry_chain_min_width);
@@ -5110,10 +5119,14 @@ fn create_blackbox_netlist(
         failure_modes: Vec::new(),
         inputs: input_nets.clone(),
         outputs: output_nets.clone(),
-        path: format!("{}.{}", module_name, blackbox_info.cell_name),
+        path: crate::gate_netlist::blackbox_cell_path(module_name, &blackbox_info.cell_name),
         clock: None,
         reset: None,
-        source_op: Some(format!("blackbox:{}", blackbox_info.cell_name)),
+        source_op: Some(format!(
+            "{}{}",
+            crate::gate_netlist::BLACKBOX_SOURCE_OP_PREFIX,
+            blackbox_info.cell_name
+        )),
         safety_classification: CellSafetyClassification::Functional,
         lut_init: None,
         parameters: blackbox_parameters(blackbox_info),

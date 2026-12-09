@@ -340,6 +340,12 @@ pub struct Aig {
 
     /// Input node IDs that are reset signals
     pub reset_inputs: HashSet<AigNodeId>,
+
+    /// The design's name for each latch that has one (the register it
+    /// holds, a bit of it as `name[i]`), which the netlist writer gives the
+    /// flip-flop's output net. The passes that rebuild the AIG carry it over
+    /// ([`Aig::copy_latch_name`]).
+    latch_names: IndexMap<AigNodeId, String>,
 }
 
 impl Aig {
@@ -355,6 +361,7 @@ impl Aig {
             choices: IndexMap::new(),
             clock_inputs: HashSet::new(),
             reset_inputs: HashSet::new(),
+            latch_names: IndexMap::new(),
         };
 
         // Node 0 is always constant false
@@ -664,6 +671,24 @@ impl Aig {
     ) {
         if let Some(AigNode::Latch { timing, .. }) = self.nodes.get_mut(latch_id.0 as usize) {
             *timing = exception;
+        }
+    }
+
+    /// Name a latch after the register it holds
+    pub fn set_latch_name(&mut self, latch_id: AigNodeId, name: String) {
+        self.latch_names.insert(latch_id, name);
+    }
+
+    /// The name of the register a latch holds, if it has one
+    pub fn latch_name(&self, latch_id: AigNodeId) -> Option<&str> {
+        self.latch_names.get(&latch_id).map(String::as_str)
+    }
+
+    /// Give latch `to` of this AIG the name latch `from` has in `source` (a
+    /// pass that rebuilds an AIG calls this for each latch it copies)
+    pub fn copy_latch_name(&mut self, to: AigNodeId, source: &Aig, from: AigNodeId) {
+        if let Some(name) = source.latch_name(from) {
+            self.set_latch_name(to, name.to_string());
         }
     }
 

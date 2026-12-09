@@ -286,6 +286,15 @@ impl<'a> LirToSynthAig<'a> {
                         latch_id,
                         self.lir.signals[node.output.0 as usize].timing_exception,
                     );
+                    let signal = &self.lir.signals[node.output.0 as usize].name;
+                    self.aig.set_latch_name(
+                        latch_id,
+                        if *width == 1 {
+                            signal.clone()
+                        } else {
+                            format!("{signal}[{bit}]")
+                        },
+                    );
                     // AUDIT-2 #4: a SYNC reset must not use the DFFR async
                     // reset pin — mark it so the writer folds it into D.
                     if *has_reset && !*async_reset {
