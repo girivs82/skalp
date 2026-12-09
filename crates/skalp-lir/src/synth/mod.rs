@@ -33,6 +33,7 @@
 //! let optimized_netlist = writer.write(&aig);
 //! ```
 
+pub mod adder_forms;
 mod aig;
 mod aig_builder;
 mod aig_writer;

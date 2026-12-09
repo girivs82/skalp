@@ -105,25 +105,33 @@ pub const FF_CLOCK_FALLING: &str = "FALL";
 /// [`TimingException`]): absent for a flip-flop timed as usual.
 pub const FF_TIMING_PARAM: &str = "TIMING";
 
-/// A flip-flop static timing does not time paths through, as the design says
-/// (`#[cdc]`): its input or output changes with no timing relation to the
-/// clocks on the other side.
+/// How static timing treats the paths of a flip-flop, when not as usual:
+/// as the design says of its register (`#[cdc]`, `#[false_path]`,
+/// `#[multicycle(N)]`, `#[max_delay(T)]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TimingException {
     /// No path from it is timed: it changes only while every clock that
     /// reads it is stopped or held (`#[cdc(cdc_type = quasi_static)]`)
     UntimedFrom,
     /// No path into it is timed: the first register of a synchronizer, whose
-    /// input changes with no relation to its clock (`#[cdc]`)
+    /// input changes with no relation to its clock (`#[cdc]`), or a register
+    /// declared `#[false_path]`
     UntimedTo,
+    /// The paths into it have this many clock periods (`#[multicycle(N)]`)
+    Multicycle(u32),
+    /// The paths into it have this long, in picoseconds, whatever the clock
+    /// (`#[max_delay(T)]`)
+    MaxDelay(u32),
 }
 
 impl TimingException {
     /// Its [`FF_TIMING_PARAM`] value
-    pub fn param(self) -> &'static str {
+    pub fn param(self) -> String {
         match self {
-            TimingException::UntimedFrom => "UNTIMED_FROM",
-            TimingException::UntimedTo => "UNTIMED_TO",
+            TimingException::UntimedFrom => "UNTIMED_FROM".to_string(),
+            TimingException::UntimedTo => "UNTIMED_TO".to_string(),
+            TimingException::Multicycle(cycles) => format!("MULTICYCLE_{cycles}"),
+            TimingException::MaxDelay(picoseconds) => format!("MAX_DELAY_PS_{picoseconds}"),
         }
     }
 
@@ -132,7 +140,14 @@ impl TimingException {
         match value {
             "UNTIMED_FROM" => Some(TimingException::UntimedFrom),
             "UNTIMED_TO" => Some(TimingException::UntimedTo),
-            _ => None,
+            _ => {
+                if let Some(cycles) = value.strip_prefix("MULTICYCLE_") {
+                    cycles.parse().ok().map(TimingException::Multicycle)
+                } else {
+                    let picoseconds = value.strip_prefix("MAX_DELAY_PS_")?;
+                    picoseconds.parse().ok().map(TimingException::MaxDelay)
+                }
+            }
         }
     }
 }
@@ -263,6 +278,17 @@ pub const TAKE_OP: &str = "NclTake";
 /// timed simulation, which reports any moment two of one merge are high.
 pub const EXCLUSIVE_OP: &str = "NclExclusive";
 
+/// Prefix of a blackbox cell's `source_op`, before the vendor cell's name
+pub const BLACKBOX_SOURCE_OP_PREFIX: &str = "blackbox:";
+
+/// The path of the blackbox cell for vendor cell `cell_name` in the netlist
+/// synthesis makes of module `module_name` (one cell); the instance's path
+/// goes in front when the netlist is flattened into its parent's
+/// ([`Cell::blackbox_instance_path`] undoes both).
+pub fn blackbox_cell_path(module_name: &str, cell_name: &str) -> String {
+    format!("{module_name}.{cell_name}")
+}
+
 /// Parameter naming a blackbox cell's input pins, comma-separated in
 /// `inputs` order (a bus bit as `NAME[i]`).
 pub const BLACKBOX_INPUTS_PARAM: &str = "BLACKBOX_INPUTS";
@@ -390,6 +416,37 @@ impl Cell {
             signed_b: signed_a + 1,
             product_width: bits(DSP_P_BITS_PARAM)?,
         })
+    }
+
+    /// Whether this is a vendor block with no model here: a blackbox cell
+    /// (a vendor primitive or IP block the netlist instantiates as it is)
+    /// that no function, truth table or hard-block port map describes.
+    pub fn is_blackbox(&self) -> bool {
+        (self.cell_type.starts_with("BLACKBOX_")
+            || self.parameters.contains_key(BLACKBOX_OUTPUTS_PARAM))
+            && self.function.is_none()
+            && self.lut_init.is_none()
+            && self.dsp_ports().is_none()
+    }
+
+    /// The path of the instance a blackbox cell stands for: its path less
+    /// the `<module>.<cell>` that [`blackbox_cell_path`] gave it inside the
+    /// module's own netlist (`top.lane0.dqs_odl` for the cell
+    /// `top.lane0.dqs_odl.OUTDELAYA.OUTDELAYA`). A blackbox cell made
+    /// otherwise keeps its whole path.
+    pub fn blackbox_instance_path(&self) -> &str {
+        let Some(name) = self
+            .source_op
+            .as_deref()
+            .and_then(|op| op.strip_prefix(BLACKBOX_SOURCE_OP_PREFIX))
+        else {
+            return &self.path;
+        };
+        self.path
+            .strip_suffix(name)
+            .and_then(|p| p.strip_suffix('.'))
+            .and_then(|p| p.rsplit_once('.'))
+            .map_or(&self.path, |(instance, _module)| instance)
     }
 
     /// The name of a blackbox cell's `index`-th input or output pin
@@ -2877,6 +2934,31 @@ pub fn truth_table_mask(variables: usize) -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_timing_exception_is_read_back_from_its_parameter() {
+        for exception in [
+            TimingException::UntimedFrom,
+            TimingException::UntimedTo,
+            TimingException::Multicycle(2),
+            TimingException::Multicycle(16),
+            TimingException::MaxDelay(3500),
+        ] {
+            assert_eq!(
+                TimingException::from_param(&exception.param()),
+                Some(exception)
+            );
+        }
+        for not_one in [
+            "",
+            "MULTICYCLE_",
+            "MULTICYCLE_two",
+            "MAX_DELAY_PS_-1",
+            "UNTIMED",
+        ] {
+            assert_eq!(TimingException::from_param(not_one), None, "{not_one}");
+        }
+    }
+
     /// The mutual exclusion's state `w` turns to the side that requests
     /// alone and holds otherwise, over the inputs `[r0, r1, w, w]`; with the
     /// grants `r0 & !w` and `r1 & w` at most one side is ever granted
@@ -2920,6 +3002,30 @@ mod tests {
 
     /// A latch bit's truth table is `en ? d : q` over `[d, en, q, -]`, the
     /// unused input a don't-care
+    #[test]
+    fn blackbox_cell_knows_its_instance() {
+        let mut cell = Cell::new_comb(
+            CellId(0),
+            "BLACKBOX_OUTDELAYA".to_string(),
+            "blackbox".to_string(),
+            0.0,
+            format!(
+                "top.lane0.dqs_odl.{}",
+                blackbox_cell_path("OUTDELAYA_3", "OUTDELAYA")
+            ),
+            vec![],
+            vec![],
+        );
+        cell.source_op = Some(format!("{BLACKBOX_SOURCE_OP_PREFIX}OUTDELAYA"));
+        assert_eq!(cell.blackbox_instance_path(), "top.lane0.dqs_odl");
+        // made some other way: its own path
+        cell.source_op = None;
+        assert_eq!(
+            cell.blackbox_instance_path(),
+            "top.lane0.dqs_odl.OUTDELAYA_3.OUTDELAYA"
+        );
+    }
+
     #[test]
     fn latch_lut_init_is_the_latch() {
         assert_eq!(LATCH_LUT_INIT, 0xb8b8);

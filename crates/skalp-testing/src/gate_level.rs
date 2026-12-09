@@ -33,10 +33,7 @@ pub fn substitute_gate_level(
     preset: SynthPreset,
     pass: Option<NetlistPass<'_>>,
 ) -> Result<Vec<String>> {
-    let family = skalp_frontend::primitive_family(device)
-        .with_context(|| format!("no device family for '{device}'"))?;
-    let library = skalp_lir::get_stdlib_library(family)
-        .map_err(|e| anyhow::anyhow!("technology library '{family}': {e:?}"))?;
+    let library = device_library(device)?;
 
     let instantiated: std::collections::HashSet<ModuleId> = mir
         .modules
@@ -85,6 +82,27 @@ pub fn substitute_gate_level(
         splice(mir, name, gates, &entity);
     }
     Ok(targets)
+}
+
+/// The technology library of `device`'s family
+fn device_library(device: &str) -> Result<skalp_lir::tech_library::TechLibrary> {
+    let family = skalp_frontend::primitive_family(device)
+        .with_context(|| format!("no device family for '{device}'"))?;
+    skalp_lir::get_stdlib_library(family)
+        .map_err(|e| anyhow::anyhow!("technology library '{family}': {e:?}"))
+}
+
+/// The netlist of module `name` of `mir` and the modules under it, as a
+/// build for `device` would synthesize it and as [`substitute_gate_level`]
+/// simulates it (for checking that netlist against the module some other
+/// way, formally say)
+pub fn synthesize_for_device(
+    mir: &Mir,
+    name: &str,
+    device: &str,
+    preset: SynthPreset,
+) -> Result<GateNetlist> {
+    synthesize_module(mir, name, &device_library(device)?, preset)
 }
 
 /// The netlist of module `name` and the modules under it, as a build for

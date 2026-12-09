@@ -1,0 +1,19 @@
+name: Nightly
+
+# The LPDDR4 gate-level simulations: the PHY and the DFI controller as
+# synthesized for the Nexus device, run end to end (training and traffic)
+# against the LPDDR4 model. Each takes 20 to 30 minutes, so they run here
+# rather than on every pull request (add the `full-tests` label to run them
+# on one). Also runs on demand from the Actions tab.
+
+on:
+  schedule:
+    - cron: '0 3 * * *'  # 03:00 UTC daily
+  workflow_dispatch:
+
+jobs:
+  gate-level:
+    name: Gate level
+    uses: ./.github/workflows/test-suite.yml
+    with:
+      shards: nightly

@@ -112,6 +112,12 @@ pub struct Aig {
     /// Mapping from state-input node IDs to their corresponding latch node IDs
     /// Used during simulation: state_input reads from its linked latch's current value
     pub state_input_to_latch: BTreeMap<u32, u32>,
+    /// The AND node already built for each pair of operands (smaller first),
+    /// so building the same AND twice gives the same node (structural
+    /// hashing). The MIR side converts a shared expression once per use, and
+    /// without this its AIG grew hundreds of times larger than the gate
+    /// netlist's (3.6 M nodes against 16 k for the LPDDR4 DFI controller).
+    strash: HashMap<(AigLit, AigLit), AigNodeId>,
 }
 
 impl Aig {
@@ -125,6 +131,7 @@ impl Aig {
             input_names: Vec::new(),
             latches: Vec::new(),
             state_input_to_latch: BTreeMap::new(),
+            strash: HashMap::new(),
         }
     }
 
@@ -179,8 +186,18 @@ impl Aig {
             return self.false_lit();
         }
 
+        // AND is commutative: key the pair in one order
+        let key = if (left.node.0, left.inverted) <= (right.node.0, right.inverted) {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        if let Some(&id) = self.strash.get(&key) {
+            return AigLit::positive(id);
+        }
         let id = AigNodeId(self.nodes.len() as u32);
         self.nodes.push(AigNode::And { left, right });
+        self.strash.insert(key, id);
         AigLit::positive(id)
     }
 
@@ -441,7 +458,7 @@ impl LirToAig {
                     let next_lit = if *has_reset {
                         if let Some(rst_id) = node.reset {
                             let rst_lit = self.get_input_bit(rst_id, 0);
-                            let reset_bit = (reset_val >> bit) & 1 != 0;
+                            let reset_bit = bit_set(reset_val, bit);
                             // MUX: rst ? reset_bit : d
                             if reset_bit {
                                 // rst | (!rst & d) = rst | d
@@ -458,7 +475,7 @@ impl LirToAig {
                     };
 
                     // Init value from reset_value
-                    let init_value = (reset_val >> bit) & 1 != 0;
+                    let init_value = bit_set(reset_val, bit);
 
                     // Create latch
                     let latch_lit = self.aig.add_latch(latch_name, next_lit, init_value);
@@ -802,7 +819,7 @@ impl LirToAig {
         match &node.op {
             LirOp::Constant { width, value } => {
                 for bit in 0..*width {
-                    let lit = if (value >> bit) & 1 == 1 {
+                    let lit = if bit_set(*value, bit) {
                         self.aig.true_lit()
                     } else {
                         self.aig.false_lit()
@@ -1440,11 +1457,14 @@ impl GateNetlistToAig {
             self.net_map.insert(input_id.0, lit);
         }
 
+        self.add_blackbox_outputs(netlist);
+
         // Process cells in topological order
         // GateNetlist cells should already be in topological order
         for cell in &netlist.cells {
             self.convert_cell(cell, netlist);
         }
+        self.add_blackbox_inputs(netlist);
 
         // Add primary outputs
         // BUG #248 FIX: Resolve net aliases before looking up in net_map.
@@ -1470,6 +1490,39 @@ impl GateNetlistToAig {
         }
 
         self.aig
+    }
+
+    /// Make each output of each blackbox cell a free input, named
+    /// [`blackbox_pin_name`] after the cell's instance and pin, as
+    /// [`MirToAig`] names the outputs of the same primitive instance.
+    fn add_blackbox_outputs(&mut self, netlist: &GateNetlist) {
+        for cell in netlist.cells.iter().filter(|c| c.is_blackbox()) {
+            for (k, &out) in cell.outputs.iter().enumerate() {
+                let pin = blackbox_cell_pin(cell, netlist, true, k);
+                let lit = self.aig.add_input(blackbox_pin_name(
+                    true,
+                    cell.blackbox_instance_path(),
+                    &pin,
+                ));
+                self.set_net(out, lit);
+            }
+        }
+    }
+
+    /// Make what drives each input of each blackbox cell an output, named
+    /// [`blackbox_pin_name`] (compared with what drives the same pin of the
+    /// RTL's primitive instance).
+    fn add_blackbox_inputs(&mut self, netlist: &GateNetlist) {
+        for cell in netlist.cells.iter().filter(|c| c.is_blackbox()) {
+            for (k, &input) in cell.inputs.iter().enumerate() {
+                let pin = blackbox_cell_pin(cell, netlist, false, k);
+                let lit = self.get_net(netlist.resolve_alias(input));
+                self.aig.add_output(
+                    blackbox_pin_name(false, cell.blackbox_instance_path(), &pin),
+                    lit,
+                );
+            }
+        }
     }
 
     fn get_net(&self, net_id: skalp_lir::GateNetId) -> AigLit {
@@ -1569,6 +1622,12 @@ impl GateNetlistToAig {
 
         let output_net = cell.outputs.first().copied();
 
+        // A blackbox's outputs were made inputs before any cell was converted
+        // (add_blackbox_outputs)
+        if cell.is_blackbox() {
+            return;
+        }
+
         // Check if cell is sequential (has clock) - treat output as input for CEC
         if cell.is_sequential() {
             if let Some(out) = output_net {
@@ -1577,6 +1636,20 @@ impl GateNetlistToAig {
                 self.set_net(out, lit);
             }
             return;
+        }
+
+        // A LUT computes its truth table (`lut_init`, the INIT the device is
+        // programmed with), whatever gate its function names: a LUT
+        // optimization may have rewritten the table of a cell mapped as a
+        // NOR2, say. Simulation reads LUTs the same way.
+        if let Some(vars) = cell.lut_variables() {
+            if cell.outputs.len() == 1 {
+                let lit = self.truth_table(cell, vars, cell.lut_init.unwrap_or(0));
+                if let Some(out) = output_net {
+                    self.set_net(out, lit);
+                }
+                return;
+            }
         }
 
         match &cell.function {
@@ -1735,6 +1808,39 @@ impl GateNetlistToAig {
                 }
             }
 
+            // Lattice carry cell: two halves, each a LUT4 propagate and a
+            // LUT3 generate on the carry chain (skalp_lir::carry_chain).
+            // Inputs [A0, B0, C0, D0, A1, B1, C1, D1, CIN], outputs
+            // [S0, S1, COUT]. Without this the sums of every adder and
+            // comparator mapped onto the chain were free inputs, and any
+            // design with one failed equivalence.
+            Some(CellFunction::Ccu2) => {
+                let Some((init0, init1)) = skalp_lir::carry_chain::ccu2_inits(cell) else {
+                    panic!("CCU2 cell '{}' has no INIT0/INIT1 parameters", cell.path);
+                };
+                let pins: Vec<AigLit> = (0..9)
+                    .map(|i| match cell.inputs.get(i) {
+                        Some(&net) => self.get_net(net),
+                        None => self.aig.false_lit(),
+                    })
+                    .collect();
+                let mut carry = pins[8];
+                let mut outs = Vec::with_capacity(3);
+                for (half, init) in [(0usize, init0), (1usize, init1)] {
+                    let [a, b, c, d] = [0, 1, 2, 3].map(|k| pins[half * 4 + k]);
+                    let p = self.build_lut4(init, a, b, c, d);
+                    // generate: the table's row of A, B and C with D at 0
+                    let g = self.build_lut4(init, a, b, c, self.aig.false_lit());
+                    outs.push(self.aig.add_xor(p, carry));
+                    // p ? carry : g (add_mux(s, a, b) is s ? b : a)
+                    carry = self.aig.add_mux(p, g, carry);
+                }
+                outs.push(carry);
+                for (&net, &lit) in cell.outputs.iter().zip(outs.iter()) {
+                    self.set_net(net, lit);
+                }
+            }
+
             Some(CellFunction::Mux2) => {
                 // Mux2 inputs: [sel, d0, d1]
                 // Based on mir_to_lir.rs, inputs are [cond, else_value, then_value]
@@ -1758,38 +1864,21 @@ impl GateNetlistToAig {
             // gates do not describe): Shannon expansion over its inputs,
             // input k being bit k of the table's row
             Some(CellFunction::Table { inputs, table }) => {
-                let pins: Vec<_> = (0..*inputs as usize)
-                    .map(|k| match cell.inputs.get(k) {
-                        Some(&net) => self.get_net(net),
-                        None => self.aig.false_lit(),
-                    })
-                    .collect();
-                // One literal per row of the pins expanded so far
-                let rows = 1usize << pins.len();
-                let mut level: Vec<_> = (0..rows)
-                    .map(|row| {
-                        if (table >> row) & 1 == 1 {
-                            self.aig.false_lit().invert()
-                        } else {
-                            self.aig.false_lit()
-                        }
-                    })
-                    .collect();
-                for &pin in &pins {
-                    level = level
-                        .chunks(2)
-                        .map(|pair| {
-                            if pair[0] == pair[1] {
-                                pair[0]
-                            } else {
-                                // add_mux(sel, a, b) is sel ? b : a
-                                self.aig.add_mux(pin, pair[0], pair[1])
-                            }
-                        })
-                        .collect();
-                }
+                let lit = self.truth_table(cell, *inputs as usize, *table);
                 if let Some(out) = output_net {
-                    self.set_net(out, level[0]);
+                    self.set_net(out, lit);
+                }
+            }
+
+            Some(CellFunction::TieLow) => {
+                if let Some(out) = output_net {
+                    self.set_net(out, self.aig.false_lit());
+                }
+            }
+
+            Some(CellFunction::TieHigh) => {
+                if let Some(out) = output_net {
+                    self.set_net(out, self.aig.true_lit());
                 }
             }
 
@@ -2049,7 +2138,9 @@ impl GateNetlistToAig {
                 };
 
                 if !handled {
-                    if let Some(out) = output_net {
+                    // No model: every output is a free input, named so a
+                    // check can tell (an output left out would read 0)
+                    for &out in &cell.outputs {
                         let net = &netlist.nets[out.0 as usize];
                         let lit = self.aig.add_input(format!("{}_unknown", net.name));
                         self.set_net(out, lit);
@@ -2057,6 +2148,45 @@ impl GateNetlistToAig {
                 }
             }
         }
+    }
+
+    /// The output of a single-output cell given by a truth table over its
+    /// first `vars` inputs (at most 6): bit `r` of `table` is the output at
+    /// row `r`, where bit `k` of `r` is input `k`. Inputs the cell does not
+    /// connect read 0. Built by Shannon expansion, input 0 innermost.
+    fn truth_table(&mut self, cell: &skalp_lir::Cell, vars: usize, table: u64) -> AigLit {
+        debug_assert!(vars <= 6, "truth table over {vars} inputs");
+        let pins: Vec<_> = (0..vars)
+            .map(|k| match cell.inputs.get(k) {
+                Some(&net) => self.get_net(net),
+                None => self.aig.false_lit(),
+            })
+            .collect();
+        // One literal per row of the pins expanded so far
+        let rows = 1usize << pins.len();
+        let mut level: Vec<_> = (0..rows)
+            .map(|row| {
+                if bit_set(table, row as u32) {
+                    self.aig.true_lit()
+                } else {
+                    self.aig.false_lit()
+                }
+            })
+            .collect();
+        for &pin in &pins {
+            level = level
+                .chunks(2)
+                .map(|pair| {
+                    if pair[0] == pair[1] {
+                        pair[0]
+                    } else {
+                        // add_mux(sel, a, b) is sel ? b : a
+                        self.aig.add_mux(pin, pair[0], pair[1])
+                    }
+                })
+                .collect();
+        }
+        level[0]
     }
 
     /// Build a 4-input LUT as a mux tree
@@ -2105,16 +2235,18 @@ impl GateNetlistToAig {
     /// This is needed for BMC (Bounded Model Checking) which unrolls
     /// the sequential circuit over multiple cycles.
     pub fn convert_sequential(mut self, netlist: &GateNetlist) -> Aig {
-        // Add primary inputs (excluding clock which is implicit)
+        // Add primary inputs. Clocks are inputs like any other: no flip-flop
+        // reads one as data, but a vendor primitive's clock pin does.
         for &input_id in &netlist.inputs {
             let net = &netlist.nets[input_id.0 as usize];
-            // Skip clock signals for sequential AIG
-            if net.name.contains("clk") || net.name.contains("clock") {
-                continue;
-            }
             let lit = self.aig.add_input(net.name.clone());
             self.net_map.insert(input_id.0, lit);
         }
+
+        // Blackbox outputs are free inputs, made before any cell is
+        // converted: a blackbox's outputs do not depend on its inputs here,
+        // so logic around it may loop through it.
+        self.add_blackbox_outputs(netlist);
 
         // First pass: identify all DFF cells and create placeholder literals for their outputs
         // We need this because the D input might reference other DFF outputs
@@ -2313,11 +2445,12 @@ impl GateNetlistToAig {
                             None,
                         )
                     } else {
-                        // No reset
-                        (d_lit, false, latch_name.clone(), None)
+                        // No reset: the flip-flop starts at its power-up
+                        // value (a signal's initializer, `= MR14` say)
+                        (d_lit, powers_up_high(cell), latch_name.clone(), None)
                     }
                 } else {
-                    (d_lit, false, latch_name.clone(), None)
+                    (d_lit, powers_up_high(cell), latch_name.clone(), None)
                 };
 
             // Create latch with proper init value and effective name
@@ -2338,6 +2471,8 @@ impl GateNetlistToAig {
                 self.net_map.insert(inv_q_net.0, latch_lit);
             }
         }
+
+        self.add_blackbox_inputs(netlist);
 
         // Add primary outputs
         // BUG #248 FIX: Resolve net aliases before looking up in net_map.
@@ -2824,17 +2959,20 @@ pub fn check_sequential_equivalence_sat(
             // The unconstrained SAT may find counterexamples in unreachable states
             // (e.g., count=31 in a 16-deep FIFO). If UNSAT with init constraints,
             // the difference is only in unreachable states — not a real failure.
+            // One incremental solver serves every recheck: the formula and
+            // the init constraints once, each diff gate as an assumption
+            // (adding the whole miter again per gate took minutes when
+            // hundreds of gates needed rechecking).
+            let mut solver = Solver::new();
+            solver.add_formula(&formula);
+            for &lit in &init_constraints {
+                solver.add_clause(&[lit]);
+            }
             for (idx, diff_name, _model) in &sat_results {
                 let recheck_gate = output_gates.iter().find(|(i, _, _)| i == idx);
                 if let Some((_idx, _, sat_lit)) = recheck_gate {
-                    let mut solver = Solver::new();
-                    solver.add_formula(&formula);
-                    for &lit in &init_constraints {
-                        solver.add_clause(&[lit]);
-                    }
-                    solver.add_clause(&[*sat_lit]);
                     solver.set_conflict_limit(5_000_000);
-                    match solver.solve() {
+                    match solver.solve_with(&[*sat_lit]) {
                         Ok(false) => {
                             // UNSAT with init constraints — counterexample is in unreachable state
                             eprintln!(
@@ -5723,7 +5861,7 @@ impl SequentialEquivalenceChecker {
                     if let Some(reset_val) = reg.reset_value {
                         for bit in 0..reg.width {
                             let var = get_var(reg.q_output.0, bit, 0);
-                            let bit_val = (reset_val >> bit) & 1;
+                            let bit_val = u8::from(bit_set(reset_val, bit));
                             if bit_val == 1 {
                                 formula.add_clause(&[Lit::positive(var)]);
                             } else {
@@ -6018,11 +6156,15 @@ impl<'a> MirToAig<'a> {
                             .unwrap_or_else(|| self.aig.false_lit())
                     });
 
-                // Get reset value (default to false if not specified)
-                let init_value = reset_values
-                    .get(&(*sig_ref, bit))
-                    .map(|&v| v != 0)
-                    .unwrap_or(false);
+                // Power-up value: the reset value when the register has one,
+                // otherwise the signal's declared initial value (the gate
+                // netlist carries the latter as the flip-flop's INIT), else 0.
+                let init_value = match reset_values.get(&(*sig_ref, bit)) {
+                    Some(&v) => bit_set(v, bit),
+                    None => {
+                        initial_value_of(self.module, *sig_ref).is_some_and(|v| bit_set(v, bit))
+                    }
+                };
 
                 // Create latch with proper init value
                 let latch_lit = self.aig.add_latch(latch_name, next_lit, init_value);
@@ -6091,8 +6233,13 @@ impl<'a> MirToAig<'a> {
         // First pass: collect all registers from all instances
         // (instance_path, sig_ref, name, width)
         let mut all_registers: Vec<(String, MirSignalRef, String, u32)> = Vec::new();
+        // Declared initial (power-up) values of those registers, per instance.
+        let mut initial_values: BTreeMap<(String, MirSignalRef), u64> = BTreeMap::new();
 
         for (inst_path, module) in &all_instances {
+            if is_blackbox_module(module) {
+                continue;
+            }
             for process in &module.processes {
                 if matches!(process.kind, ProcessKind::Sequential) {
                     let mut module_regs: Vec<(MirSignalRef, String, u32)> = Vec::new();
@@ -6103,6 +6250,9 @@ impl<'a> MirToAig<'a> {
                     );
 
                     for (sig_ref, name, width) in module_regs {
+                        if let Some(v) = initial_value_of(module, sig_ref) {
+                            initial_values.insert((inst_path.clone(), sig_ref), v);
+                        }
                         let prefixed_name = if inst_path.is_empty() {
                             name.clone()
                         } else {
@@ -6183,6 +6333,28 @@ impl<'a> MirToAig<'a> {
             }
         }
 
+        // The outputs of each vendor primitive instance are free inputs, named
+        // as GateNetlistToAig names the same blackbox cell's outputs
+        for (inst_path, module) in &all_instances {
+            if !is_blackbox_module(module) {
+                continue;
+            }
+            self.switch_to_instance(inst_path);
+            for port in &module.ports {
+                if port.direction == PortDirection::Input {
+                    continue;
+                }
+                let width = self.get_type_width(&port.port_type);
+                for bit in 0..width {
+                    let pin = blackbox_port_pin(&port.name, width, bit);
+                    let lit = self.aig.add_input(blackbox_pin_name(true, inst_path, &pin));
+                    self.signal_map
+                        .insert((MirSignalRef::Port(port.id), bit as u32), lit);
+                }
+            }
+        }
+        self.switch_to_instance("");
+
         // Create temporary input nodes for all register current values
         let mut reg_current_lits: BTreeMap<(String, MirSignalRef, u32), AigLit> = BTreeMap::new();
         for (inst_path, sig_ref, name, width) in &all_registers {
@@ -6253,12 +6425,15 @@ impl<'a> MirToAig<'a> {
                 }
 
                 // Process continuous assignments and combinational processes
-                for assign in &module.assignments {
-                    self.convert_continuous_assign(assign);
-                }
-                for process in &module.processes {
-                    if matches!(process.kind, ProcessKind::Combinational) {
-                        self.convert_combinational_process(process);
+                // (none for a black box, whose outputs are free inputs)
+                if !is_blackbox_module(module) {
+                    for assign in &module.assignments {
+                        self.convert_continuous_assign(assign);
+                    }
+                    for process in &module.processes {
+                        if matches!(process.kind, ProcessKind::Combinational) {
+                            self.convert_combinational_process(process);
+                        }
                     }
                 }
 
@@ -6386,18 +6561,31 @@ impl<'a> MirToAig<'a> {
                 }
             }
 
+            // A black box has no logic here: its inputs are connected above
+            // and its outputs are free inputs
+            let logic: &[Process] = if is_blackbox_module(module) {
+                &[]
+            } else {
+                &module.processes
+            };
+            let assignments: &[ContinuousAssign] = if is_blackbox_module(module) {
+                &[]
+            } else {
+                &module.assignments
+            };
+
             // Re-process continuous assignments and combinational logic
-            for assign in &module.assignments {
+            for assign in assignments {
                 self.convert_continuous_assign(assign);
             }
-            for process in &module.processes {
+            for process in logic {
                 if matches!(process.kind, ProcessKind::Combinational) {
                     self.convert_combinational_process(process);
                 }
             }
 
             // Process sequential processes (only in post-order pass)
-            for process in &module.processes {
+            for process in logic {
                 if matches!(process.kind, ProcessKind::Sequential) {
                     let mut inst_next_state: BTreeMap<(MirSignalRef, u32), AigLit> =
                         BTreeMap::new();
@@ -6447,10 +6635,14 @@ impl<'a> MirToAig<'a> {
                             .unwrap_or_else(|| self.aig.false_lit())
                     });
 
-                let init_value = reset_values
-                    .get(&(inst_path.clone(), *sig_ref, bit))
-                    .map(|&v| v != 0)
-                    .unwrap_or(false);
+                // Reset value first, then the declared initial value (see the
+                // flat path above).
+                let init_value = match reset_values.get(&(inst_path.clone(), *sig_ref, bit)) {
+                    Some(&v) => bit_set(v, bit),
+                    None => initial_values
+                        .get(&(inst_path.clone(), *sig_ref))
+                        .is_some_and(|&v| bit_set(v, bit)),
+                };
 
                 let latch_lit = self.aig.add_latch(latch_name, next_lit, init_value);
                 let latch_id = latch_lit.node.0;
@@ -6464,6 +6656,32 @@ impl<'a> MirToAig<'a> {
                 }
 
                 self.signal_map.insert((*sig_ref, bit), latch_lit);
+            }
+        }
+
+        // What drives each input pin of each vendor primitive instance is an
+        // output, named as GateNetlistToAig names the same blackbox cell's
+        // inputs
+        for (inst_path, module) in &all_instances {
+            if !is_blackbox_module(module) {
+                continue;
+            }
+            self.switch_to_instance(inst_path);
+            for port in &module.ports {
+                if port.direction == PortDirection::Output {
+                    continue;
+                }
+                let width = self.get_type_width(&port.port_type);
+                for bit in 0..width {
+                    let pin = blackbox_port_pin(&port.name, width, bit);
+                    let lit = self
+                        .signal_map
+                        .get(&(MirSignalRef::Port(port.id), bit as u32))
+                        .copied()
+                        .unwrap_or_else(|| self.aig.false_lit());
+                    self.aig
+                        .add_output(blackbox_pin_name(false, inst_path, &pin), lit);
+                }
             }
         }
 
@@ -6503,6 +6721,13 @@ impl<'a> MirToAig<'a> {
         mir: &'b Mir,
         result: &mut Vec<(String, &'b Module)>,
     ) {
+        // A vendor primitive is a black box: whatever models it has inside
+        // are not the design's logic
+        if is_blackbox_module(module) {
+            result.push((parent_path.to_string(), module));
+            return;
+        }
+
         // First, recursively process child instances (post-order traversal)
         for instance in &module.instances {
             let child_path = if parent_path.is_empty() {
@@ -6592,6 +6817,9 @@ impl<'a> MirToAig<'a> {
                     if let Some(default) = &case_stmt.default {
                         self.collect_register_signals_from_module(module, default, registers);
                     }
+                }
+                Statement::Block(inner_block) => {
+                    self.collect_register_signals_from_module(module, inner_block, registers);
                 }
                 Statement::ResolvedConditional(resolved) => {
                     let sig_ref = self.lvalue_to_ref_in_module(module, &resolved.target);
@@ -7417,7 +7645,7 @@ impl<'a> MirToAig<'a> {
                         if let Some(value) = self.try_extract_reset_constant(&assign.rhs) {
                             let width = self.get_signal_ref_width(sig_ref);
                             for bit in 0..width {
-                                let bit_val = (value >> bit) & 1;
+                                let bit_val = u64::from(bit_set(value, bit));
                                 reset_values.insert((sig_ref, bit), bit_val);
                             }
                         }
@@ -7782,7 +8010,7 @@ impl<'a> MirToAig<'a> {
     fn const_lits(&mut self, value: usize, width: usize) -> Vec<AigLit> {
         (0..width)
             .map(|i| {
-                if (value >> i) & 1 == 1 {
+                if bit_set(value as u64, i) {
                     self.aig.true_lit()
                 } else {
                     self.aig.false_lit()
@@ -8331,7 +8559,7 @@ impl<'a> MirToAig<'a> {
             Value::BitVector { width, value } => {
                 let mut result = Vec::with_capacity(*width);
                 for bit in 0..*width {
-                    let lit = if (value >> bit) & 1 == 1 {
+                    let lit = if bit_set(*value, bit) {
                         self.aig.true_lit()
                     } else {
                         self.aig.false_lit()
@@ -11719,7 +11947,8 @@ impl SimBasedEquivalenceChecker {
                 for (gate_name, bit_idx) in gate_bits {
                     if let Some(idx) = bit_idx {
                         // Extract the specific bit from value
-                        let bit_val = (value >> idx) & 1;
+                        // bits past the value's 64 are 0, as on the MIR side
+                        let bit_val = u64::from(bit_set(value, *idx));
                         gate_sim.set_input(gate_name, bit_val).await;
                     } else {
                         // No bit index - single-bit signal, use the same masked value as MIR
@@ -11777,7 +12006,8 @@ impl SimBasedEquivalenceChecker {
                     if let Some(gv) = gate_sim.get_output_raw(gate_name).await {
                         has_gate = true;
                         if let Some(idx) = bit_idx {
-                            gate_val |= (gv & 1) << idx;
+                            // a u64 holds bits 0-63 (as the MIR side's raw value does)
+                            gate_val |= shl_or_zero(gv & 1, *idx);
                         } else {
                             gate_val = gv;
                         }
@@ -11829,7 +12059,8 @@ impl SimBasedEquivalenceChecker {
                         has_bits = true;
                         if let Some(idx) = bit_idx {
                             // Set the specific bit
-                            gate_val |= (gv & 1) << idx;
+                            // a u64 holds bits 0-63 (as the MIR side's raw value does)
+                            gate_val |= shl_or_zero(gv & 1, *idx);
                         } else {
                             // No bit index - use the whole value
                             gate_val = gv;
@@ -11875,7 +12106,7 @@ impl SimBasedEquivalenceChecker {
                         let val: u64 = bits
                             .iter()
                             .enumerate()
-                            .fold(0u64, |acc, (i, &b)| acc | ((b as u64) << i));
+                            .fold(0u64, |acc, (i, &b)| acc | shl_or_zero(b as u64, i));
                         diagnostics.gate_signals.push((sig_name.clone(), val));
                     }
 
@@ -12208,7 +12439,7 @@ impl SimBasedEquivalenceChecker {
                     mir_sim.set_input(mir_name, mir_value).await;
                     for (gate_name, bit_idx) in gate_bits {
                         if let Some(idx) = bit_idx {
-                            let bit_val = (*value >> idx) & 1;
+                            let bit_val = u64::from(bit_set(*value, *idx));
                             gate_sim.set_input(gate_name, bit_val).await;
                         } else {
                             gate_sim.set_input(gate_name, mir_value).await;
@@ -12257,7 +12488,8 @@ impl SimBasedEquivalenceChecker {
                     if let Some(gv) = gate_sim.get_output_raw(gate_name).await {
                         has_bits = true;
                         if let Some(idx) = bit_idx {
-                            gate_val |= (gv & 1) << idx;
+                            // a u64 holds bits 0-63 (as the MIR side's raw value does)
+                            gate_val |= shl_or_zero(gv & 1, *idx);
                         } else {
                             gate_val = gv;
                         }
@@ -13529,5 +13761,382 @@ mod tests {
         //        = 100 > 50
         //        = true
         assert!(out_val, "ThresholdComparator-like MUX chain should return true for 100 > 50 with compare_high=1, state=0");
+    }
+}
+
+/// Bit `bit` of `value`: a constant narrower than the signal it drives
+/// (a `u64` value of a 128-bit signal, say) is zero above its top bit,
+/// where a plain `value >> bit` would overflow the shift
+/// The name, in a sequential AIG, of a vendor primitive's pin: for an
+/// output pin the free input that stands for it, for an input pin the output
+/// that carries what drives it. `instance` is the primitive instance's path
+/// (a netlist's leading `top.` is dropped); `pin` is the pin, with `[i]` for
+/// bit `i` of a bus. [`GateNetlistToAig`] and [`MirToAig`] both name
+/// primitive pins so, which is how a netlist's blackbox cells are matched
+/// with the RTL's primitive instances.
+pub fn blackbox_pin_name(output: bool, instance: &str, pin: &str) -> String {
+    let instance = instance.strip_prefix("top.").unwrap_or(instance);
+    let side = if output { "out" } else { "in" };
+    format!("__bb_{side}_{instance}.{pin}")
+}
+
+/// Whether a MIR module is a vendor primitive or IP block: a black box,
+/// which synthesis keeps as a blackbox cell rather than synthesizing
+fn is_blackbox_module(module: &Module) -> bool {
+    module.vendor_ip_config.is_some()
+}
+
+/// The pin name of bit `bit` of a `width`-bit port, as a blackbox cell
+/// names its pins: the port's name, with `[bit]` on a bus
+fn blackbox_port_pin(port: &str, width: usize, bit: usize) -> String {
+    if width == 1 {
+        port.to_string()
+    } else {
+        format!("{port}[{bit}]")
+    }
+}
+
+/// The name of a blackbox cell's `index`-th input or output pin: its
+/// declared pin name, else the net's name past the cell's own path
+fn blackbox_cell_pin(
+    cell: &skalp_lir::Cell,
+    netlist: &GateNetlist,
+    output: bool,
+    index: usize,
+) -> String {
+    if let Some(pin) = cell.blackbox_pin(output, index) {
+        return pin.to_string();
+    }
+    let net = if output {
+        cell.outputs[index]
+    } else {
+        cell.inputs[index]
+    };
+    let name = &netlist.nets[net.0 as usize].name;
+    name.strip_prefix(&format!("{}_", cell.blackbox_instance_path()))
+        .unwrap_or(name)
+        .to_string()
+}
+
+/// The declared initial value of a MIR register, as raw bits. Ports have none.
+fn initial_value_of(module: &Module, sig_ref: MirSignalRef) -> Option<u64> {
+    let initial = match sig_ref {
+        MirSignalRef::Port(_) => None,
+        MirSignalRef::Signal(id) => module.signal(id)?.initial.as_ref(),
+        MirSignalRef::Variable(id) => module
+            .variables
+            .iter()
+            .find(|v| v.id == id)?
+            .initial
+            .as_ref(),
+    }?;
+    match initial {
+        Value::Integer(n) => Some(*n as u64),
+        Value::BitVector { value, .. } => Some(*value),
+        _ => None,
+    }
+}
+
+fn bit_set<T: Into<u128>, B: TryInto<u32>>(value: T, bit: B) -> bool {
+    bit.try_into()
+        .ok()
+        .and_then(|bit| value.into().checked_shr(bit))
+        .is_some_and(|v| v & 1 == 1)
+}
+
+/// `value << shift`, or 0 when the shift is past the top of a `u64`: a bit
+/// of a port wider than 64 bits has no place in a `u64` value
+fn shl_or_zero<S: TryInto<u32>>(value: u64, shift: S) -> u64 {
+    shift
+        .try_into()
+        .ok()
+        .and_then(|shift| value.checked_shl(shift))
+        .unwrap_or(0)
+}
+
+/// Whether flip-flop `cell` powers up high ([`skalp_lir::gate_netlist::FF_INIT_PARAM`])
+fn powers_up_high(cell: &skalp_lir::Cell) -> bool {
+    cell.parameters
+        .get(skalp_lir::gate_netlist::FF_INIT_PARAM)
+        .map(String::as_str)
+        == Some("1")
+}
+
+#[cfg(test)]
+mod netlist_and_rtl_model_tests {
+    use super::*;
+    use skalp_lir::gate_netlist::{
+        blackbox_cell_path, Cell, CellId, GateNetlist, BLACKBOX_INPUTS_PARAM,
+        BLACKBOX_OUTPUTS_PARAM, BLACKBOX_SOURCE_OP_PREFIX,
+    };
+
+    /// Evaluate a combinational AIG's outputs for the named input values
+    /// (inputs not named read 0)
+    fn eval_outputs(aig: &Aig, inputs: &[(&str, bool)]) -> BTreeMap<String, bool> {
+        let mut values = vec![false; aig.nodes.len()];
+        for (i, node) in aig.nodes.iter().enumerate() {
+            values[i] = match node {
+                AigNode::False => false,
+                AigNode::Input { name } => inputs
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .is_some_and(|&(_, v)| v),
+                AigNode::And { left, right } => {
+                    (values[left.node.0 as usize] ^ left.inverted)
+                        && (values[right.node.0 as usize] ^ right.inverted)
+                }
+                AigNode::Latch { .. } => panic!("combinational AIG expected"),
+            };
+        }
+        aig.output_names
+            .iter()
+            .zip(&aig.outputs)
+            .map(|(name, lit)| (name.clone(), values[lit.node.0 as usize] ^ lit.inverted))
+            .collect()
+    }
+
+    fn comb_cell(id: u32, cell_type: &str, ins: Vec<GateNetId>, outs: Vec<GateNetId>) -> Cell {
+        Cell::new_comb(
+            CellId(id),
+            cell_type.to_string(),
+            "test".to_string(),
+            0.0,
+            format!("top.c{id}"),
+            ins,
+            outs,
+        )
+    }
+
+    use skalp_lir::GateNetId;
+
+    #[test]
+    fn and_nodes_are_structurally_hashed() {
+        let mut aig = Aig::new();
+        let a = aig.add_input("a".to_string());
+        let b = aig.add_input("b".to_string());
+        let ab = aig.add_and(a, b);
+        assert_eq!(aig.add_and(b, a), ab, "AND is commutative: one node");
+        assert_eq!(aig.add_and(a, b), ab);
+        assert_ne!(aig.add_and(a, b.invert()), ab);
+        assert_eq!(aig.and_count(), 2);
+    }
+
+    /// A LUT computes its truth table even when its function names another
+    /// gate (a LUT optimization rewrote the table of a cell mapped as NOR2)
+    #[test]
+    fn lut_follows_its_truth_table_not_its_gate_label() {
+        let mut netlist = GateNetlist::new("t".to_string(), "test".to_string());
+        let a = netlist.add_input("a".to_string());
+        let b = netlist.add_input("b".to_string());
+        let y = netlist.add_output("y".to_string());
+        let mut cell = comb_cell(0, "OXIDE_COMB_NOR2", vec![a, b, a, a], vec![y]);
+        cell.function = Some(CellFunction::Nor2);
+        cell.lut_init = Some(0xEEEE); // a | b
+        netlist.add_cell(cell);
+        let aig = GateNetlistToAig::new().convert(&netlist);
+        for (va, vb) in [(false, false), (false, true), (true, false), (true, true)] {
+            let out = eval_outputs(&aig, &[("a", va), ("b", vb)]);
+            assert_eq!(out["y"], va | vb, "a={va} b={vb}");
+        }
+    }
+
+    /// A 5-input LUT: input k is bit k of the table's row
+    #[test]
+    fn lut5_rows_follow_input_order() {
+        let mut netlist = GateNetlist::new("t".to_string(), "test".to_string());
+        let ins: Vec<_> = (0..5).map(|k| netlist.add_input(format!("i{k}"))).collect();
+        let y = netlist.add_output("y".to_string());
+        let mut cell = comb_cell(0, "OXIDE_LUT5", ins, vec![y]);
+        cell.function = Some(CellFunction::Lut5);
+        let table: u64 = 0x8000_0001 | (1 << 0b10110);
+        cell.lut_init = Some(table);
+        netlist.add_cell(cell);
+        let aig = GateNetlistToAig::new().convert(&netlist);
+        for row in 0..32u32 {
+            let names: Vec<String> = (0..5).map(|k| format!("i{k}")).collect();
+            let inputs: Vec<(&str, bool)> = names
+                .iter()
+                .enumerate()
+                .map(|(k, n)| (n.as_str(), row >> k & 1 == 1))
+                .collect();
+            assert_eq!(
+                eval_outputs(&aig, &inputs)["y"],
+                bit_set(table, row),
+                "row {row}"
+            );
+        }
+    }
+
+    /// A cell the converter has no model for makes every output a free
+    /// `_unknown` input, so a check can tell it is there
+    #[test]
+    fn every_output_of_an_unmodeled_cell_is_marked_unknown() {
+        let mut netlist = GateNetlist::new("t".to_string(), "test".to_string());
+        let a = netlist.add_input("a".to_string());
+        let y0 = netlist.add_output("y0".to_string());
+        let y1 = netlist.add_output("y1".to_string());
+        netlist.add_cell(comb_cell(0, "MYSTERY", vec![a], vec![y0, y1]));
+        let aig = GateNetlistToAig::new().convert(&netlist);
+        let unknown: Vec<_> = aig
+            .nodes
+            .iter()
+            .filter_map(|n| match n {
+                AigNode::Input { name } if name.ends_with("_unknown") => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(unknown, ["y0_unknown", "y1_unknown"]);
+    }
+
+    /// A blackbox cell's outputs are free inputs and what drives its inputs
+    /// is an output, both named after the instance and pin
+    #[test]
+    fn blackbox_pins_are_named_after_the_instance() {
+        let mut netlist = GateNetlist::new("t".to_string(), "test".to_string());
+        let a = netlist.add_input("a".to_string());
+        let z = netlist.add_output("y".to_string());
+        let mut cell = comb_cell(0, "BLACKBOX_DELAYB", vec![a], vec![z]);
+        cell.path = format!("top.u.dl.{}", blackbox_cell_path("DELAYB_3", "DELAYB"));
+        cell.source_op = Some(format!("{BLACKBOX_SOURCE_OP_PREFIX}DELAYB"));
+        cell.parameters
+            .insert(BLACKBOX_INPUTS_PARAM.to_string(), "A".to_string());
+        cell.parameters
+            .insert(BLACKBOX_OUTPUTS_PARAM.to_string(), "Z".to_string());
+        netlist.add_cell(cell);
+        let aig = GateNetlistToAig::new().convert(&netlist);
+        let out_pin = blackbox_pin_name(true, "u.dl", "Z");
+        let in_pin = blackbox_pin_name(false, "u.dl", "A");
+        assert_eq!(out_pin, "__bb_out_u.dl.Z");
+        assert!(aig
+            .nodes
+            .iter()
+            .any(|n| matches!(n, AigNode::Input { name } if *name == out_pin)));
+        let out = eval_outputs(&aig, &[("a", true), (out_pin.as_str(), false)]);
+        assert!(out[&in_pin], "the A pin carries input a");
+        assert!(!out["y"], "y is the blackbox's Z");
+        let out = eval_outputs(&aig, &[("a", false), (out_pin.as_str(), true)]);
+        assert!(!out[&in_pin]);
+        assert!(out["y"]);
+    }
+
+    /// The CCU2 carry cell's AIG agrees with the cell's reference model
+    /// (`carry_chain::ccu2_eval`) on every input, for adder, subtractor and
+    /// arbitrary tables
+    #[test]
+    fn ccu2_matches_its_reference_model() {
+        for (init0, init1) in [(0x9666u16, 0x9666u16), (0x6999, 0x6999), (0x1234, 0xBEEF)] {
+            let mut netlist = GateNetlist::new("t".to_string(), "test".to_string());
+            let ins: Vec<_> = (0..9).map(|k| netlist.add_input(format!("i{k}"))).collect();
+            let outs: Vec<_> = ["s0", "s1", "cout"]
+                .iter()
+                .map(|n| netlist.add_output(n.to_string()))
+                .collect();
+            let mut cell = comb_cell(0, "CCU2", ins, outs);
+            cell.function = Some(CellFunction::Ccu2);
+            cell.parameters.insert(
+                "INIT0".to_string(),
+                skalp_lir::carry_chain::format_init(init0),
+            );
+            cell.parameters.insert(
+                "INIT1".to_string(),
+                skalp_lir::carry_chain::format_init(init1),
+            );
+            netlist.add_cell(cell);
+            let aig = GateNetlistToAig::new().convert(&netlist);
+            let names: Vec<String> = (0..9).map(|k| format!("i{k}")).collect();
+            for row in 0..512u32 {
+                let bits: Vec<bool> = (0..9).map(|k| row >> k & 1 == 1).collect();
+                let inputs: Vec<(&str, bool)> = names
+                    .iter()
+                    .map(String::as_str)
+                    .zip(bits.iter().copied())
+                    .collect();
+                let out = eval_outputs(&aig, &inputs);
+                let want = skalp_lir::carry_chain::ccu2_eval(init0, init1, &bits);
+                assert_eq!(
+                    [out["s0"], out["s1"], out["cout"]],
+                    want,
+                    "INIT {init0:#06x}/{init1:#06x}, inputs {row:09b}"
+                );
+            }
+        }
+    }
+
+    fn compile(source: &str) -> Mir {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sk");
+        std::fs::write(&path, source).unwrap();
+        let context = skalp_frontend::parse_and_build_compilation_context(&path).unwrap();
+        skalp_mir::MirCompiler::new()
+            .compile_to_mir_with_modules(&context.main_hir, &context.module_hirs)
+            .unwrap()
+    }
+
+    fn latch_inits(aig: &Aig, prefix: &str) -> Vec<(String, bool)> {
+        let mut inits: Vec<_> = aig
+            .latches
+            .iter()
+            .filter_map(|&l| match &aig.nodes[l.0 as usize] {
+                AigNode::Latch { name, init, .. } if name.starts_with(prefix) => {
+                    Some((name.clone(), *init))
+                }
+                _ => None,
+            })
+            .collect();
+        inits.sort();
+        inits
+    }
+
+    const POWER_UP: &str = "
+entity PowerUp {
+    in clk: clock
+    in d: bit[4]
+    out q: bit[4]
+}
+impl PowerUp {
+    signal r: bit[4] = 5
+    on(clk.rise) {
+        r = d
+    }
+    q = r
+}
+";
+
+    /// A register with no reset starts at its declared initial value
+    #[test]
+    fn rtl_register_powers_up_at_its_initial_value() {
+        let mir = compile(POWER_UP);
+        let top = mir.modules.iter().find(|m| m.name == "PowerUp").unwrap();
+        let aig = MirToAig::new_with_mir(&mir, top).convert_sequential_hierarchical();
+        assert_eq!(
+            latch_inits(&aig, "r"),
+            [
+                ("r[0]".to_string(), true),
+                ("r[1]".to_string(), false),
+                ("r[2]".to_string(), true),
+                ("r[3]".to_string(), false)
+            ]
+        );
+    }
+
+    /// A register assigned inside a nested block is still a register
+    #[test]
+    fn rtl_register_in_a_nested_block_is_found() {
+        let mut mir = compile(POWER_UP);
+        let top = mir
+            .modules
+            .iter_mut()
+            .find(|m| m.name == "PowerUp")
+            .unwrap();
+        let process = top
+            .processes
+            .iter_mut()
+            .find(|p| matches!(p.kind, ProcessKind::Sequential))
+            .unwrap();
+        let body = std::mem::take(&mut process.body.statements);
+        process.body.statements = vec![Statement::Block(Block { statements: body })];
+        let top = mir.modules.iter().find(|m| m.name == "PowerUp").unwrap();
+        let aig = MirToAig::new_with_mir(&mir, top).convert_sequential_hierarchical();
+        assert_eq!(latch_inits(&aig, "r").len(), 4, "r's four bits are latches");
     }
 }
