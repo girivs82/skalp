@@ -4357,91 +4357,70 @@ impl HirBuilderContext {
 
     /// Build import path from use declaration
     fn build_import_path(&mut self, node: &SyntaxNode) -> Option<HirImportPath> {
-        // Find the UsePath child
         let use_path = node.first_child_of_kind(SyntaxKind::UsePath)?;
+        Self::use_path_to_hir(&use_path)
+    }
 
-        // Collect path segments  (before any UseTree)
+    /// One `UsePath` node: `a::b::C`, `a::b::C as D`, `a::b::*` or
+    /// `a::b::{C, D as E, f::G}`. The items of a `{...}` list are paths
+    /// relative to its prefix.
+    fn use_path_to_hir(use_path: &SyntaxNode) -> Option<HirImportPath> {
         let mut segments = Vec::new();
-        let mut has_use_tree = false;
-        let mut saw_alias = false;
-
+        let mut alias = None;
+        let mut saw_as = false;
+        let mut glob = false;
+        let mut tree = None;
         for element in use_path.children_with_tokens() {
             match element {
                 rowan::NodeOrToken::Node(child) => {
                     if child.kind() == SyntaxKind::UseTree {
-                        has_use_tree = true;
+                        tree = Some(child);
                     }
                 }
                 rowan::NodeOrToken::Token(token) => {
-                    // The PARSER accepts keywords as path segments; this
-                    // extractor collected only Ident, so a module named after
-                    // a keyword — `skalp::numeric::int` — silently lost its
-                    // last segment and the resolver was handed
-                    // `skalp::numeric`. Accept keywords here too.
-                    //
-                    // `as` is excluded: it introduces an ALIAS, which is not
-                    // part of the module path. Stop collecting once seen.
-                    if token.kind() == SyntaxKind::AsKw {
-                        saw_alias = true;
-                    } else if !saw_alias
-                        && (token.kind() == SyntaxKind::Ident || token.kind().is_keyword())
-                    {
+                    let kind = token.kind();
+                    if kind == SyntaxKind::AsKw {
+                        saw_as = true;
+                    } else if kind == SyntaxKind::Star {
+                        glob = true;
+                    } else if kind == SyntaxKind::Ident || kind.is_keyword() {
+                        // The parser accepts keywords as path segments and
+                        // aliases (`skalp::numeric::int`, `{fp32 as f}`)
                         let text = token.text().to_string();
-                        segments.push(text);
-                    }
-                }
-            }
-        }
-
-        if segments.is_empty() {
-            return None;
-        }
-
-        // Check for UseTree (nested imports like {Foo, Bar})
-        if has_use_tree {
-            if let Some(use_tree) = use_path.first_child_of_kind(SyntaxKind::UseTree) {
-                // Parse nested import paths
-                let mut paths = Vec::new();
-                for tree_child in use_tree.children() {
-                    if tree_child.kind() == SyntaxKind::UsePath {
-                        // Extract the symbol name from this nested path (tokens, not nodes)
-                        for element in tree_child.children_with_tokens() {
-                            if let rowan::NodeOrToken::Token(token) = element {
-                                if token.kind() == SyntaxKind::Ident {
-                                    let symbol = token.text().to_string();
-                                    // Create a simple path for this symbol
-                                    paths.push(HirImportPath::Simple {
-                                        segments: vec![symbol],
-                                    });
-                                }
-                            }
+                        if saw_as {
+                            alias = Some(text);
+                        } else {
+                            segments.push(text);
                         }
                     }
                 }
-
-                if !paths.is_empty() {
-                    return Some(HirImportPath::Nested {
-                        prefix: segments,
-                        paths,
-                    });
-                }
             }
         }
 
-        // Check for glob (*)
-        if use_path.children_with_tokens().any(|c| {
-            c.as_token()
-                .map(|t| t.kind() == SyntaxKind::Star)
-                .unwrap_or(false)
-        }) {
+        if let Some(tree) = tree {
+            let paths: Vec<HirImportPath> = tree
+                .children()
+                .filter(|c| c.kind() == SyntaxKind::UsePath)
+                .filter_map(|c| Self::use_path_to_hir(&c))
+                .collect();
+            if paths.is_empty() {
+                return None;
+            }
+            return Some(HirImportPath::Nested {
+                prefix: segments,
+                paths,
+            });
+        }
+        if segments.is_empty() {
+            return None;
+        }
+        if glob {
             return Some(HirImportPath::Glob { segments });
         }
-
-        // Check for rename (as keyword)
-        // TODO: Implement renamed imports properly
-
-        // Simple path import
-        Some(HirImportPath::Simple { segments })
+        match alias {
+            Some(alias) => Some(HirImportPath::Renamed { segments, alias }),
+            None => Some(HirImportPath::Simple { segments }),
+        }
     }
 
     /// Build type alias from syntax node
@@ -16320,21 +16299,12 @@ impl HirBuilderContext {
     /// This prevents ID collisions between constants in different modules/entities
     /// that would otherwise get sequential IDs like 0, 1, 2 which collide.
     fn next_constant_id(&mut self, constant_name: &str) -> ConstantId {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
         // Build qualified name: "EntityName::constant_name" or "global::constant_name"
         let qualified_name = match &self.current_impl_entity_name {
             Some(entity) => format!("{}::{}", entity, constant_name),
             None => format!("global::{}", constant_name),
         };
-
-        // Hash the qualified name to get a unique ID
-        let mut hasher = DefaultHasher::new();
-        qualified_name.hash(&mut hasher);
-        let hash = hasher.finish() as u32;
-
-        ConstantId(hash)
+        constant_id_for(&qualified_name)
     }
 
     fn next_function_id(&mut self) -> FunctionId {
@@ -16454,6 +16424,19 @@ impl SymbolTable {
 }
 
 /// Parse binary literal
+/// The ID of the constant with the qualified name `qualified_name`
+/// (`"Entity::NAME"`, or `"global::NAME"` for one outside any entity).
+/// The ID is a hash of that name, so constants of different modules and
+/// entities never share one
+pub(crate) fn constant_id_for(qualified_name: &str) -> ConstantId {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    qualified_name.hash(&mut hasher);
+    ConstantId(hasher.finish() as u32)
+}
+
 fn parse_bin_literal(text: &str) -> u64 {
     let without_prefix = text.strip_prefix("0b").unwrap_or(text);
     u64::from_str_radix(without_prefix, 2).unwrap_or(0)
