@@ -5441,106 +5441,36 @@ impl MirToLirTransform {
         }
     }
 
-    /// Mark each register whose output is a clock with how far it divides
-    /// its own clock ([`TimingException::DividesClock`]), where the design
-    /// says: the clock it makes is a signal of a domain with a frequency
-    /// (`signal half: clock<'slow>`, `'slow: 'fast / 2`), and its own
-    /// clock a port or signal of one. Timing constraints declare the clock
-    /// at the register's output from it. A divider the design says nothing
-    /// of is found in the netlist, and taken to halve its clock.
-    ///
-    /// [`TimingException::DividesClock`]: crate::gate_netlist::TimingException::DividesClock
+    /// Mark the signals the source types as clocks, with the frequency
+    /// their domain declares, and the registers that make a clock for
+    /// other registers ([`crate::clock_dividers`]).
     fn record_clock_dividers(&mut self, module: &Module) {
-        use crate::gate_netlist::TimingException;
         let frequency_of = |domain: &Option<String>| {
             let name = domain.as_ref()?;
             let domain = module.clock_domains.iter().find(|d| d.name == *name)?;
             domain.frequency_hz.filter(|hz| *hz > 0)
         };
-        // Clocks the design gives a frequency, by LIR signal
-        let mut declared: HashMap<LirSignalId, u64> = HashMap::new();
         for port in &module.ports {
             if !matches!(port.port_type, DataType::Clock { .. }) {
                 continue;
             }
-            if let (Some(&signal), Some(hz)) = (
-                self.port_to_signal.get(&port.id),
-                frequency_of(&port.clock_domain_name),
-            ) {
-                declared.insert(signal, hz);
+            if let Some(&signal) = self.port_to_signal.get(&port.id) {
+                let signal = &mut self.lir.signals[signal.0 as usize];
+                signal.is_clock = true;
+                signal.clock_hz = frequency_of(&port.clock_domain_name);
             }
         }
         for signal in &module.signals {
             if !matches!(signal.signal_type, DataType::Clock { .. }) {
                 continue;
             }
-            if let (Some(&lir_signal), Some(hz)) = (
-                self.signal_to_lir_signal.get(&signal.id),
-                frequency_of(&signal.clock_domain_name),
-            ) {
-                declared.insert(lir_signal, hz);
+            if let Some(&lir_signal) = self.signal_to_lir_signal.get(&signal.id) {
+                let lir_signal = &mut self.lir.signals[lir_signal.0 as usize];
+                lir_signal.is_clock = true;
+                lir_signal.clock_hz = frequency_of(&signal.clock_domain_name);
             }
         }
-        if declared.is_empty() {
-            return;
-        }
-
-        let is_register = |op: &LirOp| matches!(op, LirOp::Reg { .. });
-        // Where clocks are read: registers' clock pins, and the declared
-        // clock signals themselves (one may only be passed to an instance)
-        let mut clock_signals: Vec<LirSignalId> = self
-            .lir
-            .nodes
-            .iter()
-            .filter(|node| is_register(&node.op))
-            .filter_map(|node| node.clock)
-            .collect();
-        clock_signals.extend(declared.keys().copied());
-
-        let mut dividers: Vec<(LirSignalId, u32)> = Vec::new();
-        for start in clock_signals {
-            // Back through plain copies to the register that makes the
-            // clock, noting the frequency the design gives it on the way
-            let mut signal = start;
-            let mut made_hz = None;
-            let mut steps = 0;
-            let register = loop {
-                made_hz = made_hz.or_else(|| declared.get(&signal).copied());
-                let Some(driver) = self.lir.signals[signal.0 as usize].driver else {
-                    break None;
-                };
-                let node = &self.lir.nodes[driver.0 as usize];
-                match node.op {
-                    LirOp::Reg { .. } => break Some(node),
-                    LirOp::Buf { .. } | LirOp::Buffer { .. }
-                        if node.inputs.len() == 1 && steps < 1_000 =>
-                    {
-                        signal = node.inputs[0];
-                        steps += 1;
-                    }
-                    _ => break None,
-                }
-            };
-            let (Some(register), Some(made_hz)) = (register, made_hz) else {
-                continue;
-            };
-            let Some(own_hz) = register.clock.and_then(|c| declared.get(&c).copied()) else {
-                continue;
-            };
-            // A register divides by a whole number, and by two at least
-            if own_hz % made_hz == 0 && own_hz / made_hz >= 2 {
-                if let Ok(ratio) = u32::try_from(own_hz / made_hz) {
-                    dividers.push((register.output, ratio));
-                }
-            }
-        }
-        for (signal, ratio) in dividers {
-            let slot = &mut self.lir.signals[signal.0 as usize].timing_exception;
-            // What the register's own attribute says stays
-            if slot.is_none() {
-                *slot = Some(TimingException::DividesClock(ratio));
-            }
-        }
+        crate::clock_dividers::mark(&mut self.lir);
     }
 
     fn record_initial_values(&mut self, module: &Module) {
@@ -6725,6 +6655,8 @@ impl HierarchicalMirToLirResult {
                     flat_signal.initial = signal.initial;
                     flat_signal.timing_exception = signal.timing_exception;
                     flat_signal.is_detection = signal.is_detection;
+                    flat_signal.is_clock = signal.is_clock;
+                    flat_signal.clock_hz = signal.clock_hz;
                     signal_id_map.insert((inst_path.clone(), LirSignalId(old_id as u32)), new_id);
                     name_to_signal.insert(new_name, new_id);
                 }

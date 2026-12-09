@@ -2150,6 +2150,15 @@ fn build_design(
             let has_hierarchy =
                 mir.modules.len() > 1 || mir.modules.iter().any(|m| !m.instances.is_empty());
 
+            // Clocks the design makes with a divider register: each one's
+            // ratio is measured on its logic, and has to agree with the
+            // one the source declares
+            let settle_clock_dividers = |lir: &mut skalp_lir::lir::Lir| {
+                skalp_lir::clock_dividers::settle(lir)
+                    .map_err(|problems| anyhow::anyhow!("{}", problems.join("\n")))
+            };
+            let mut made_clocks = Vec::new();
+
             let optimized_netlist = if has_hierarchy {
                 // Hierarchical synthesis: optimize each module independently
                 info!(
@@ -2214,7 +2223,8 @@ fn build_design(
                     // boundaries (an adder in one entity and a subtraction
                     // beside it, an output nothing reads). The cells carry
                     // no hierarchy that placement would use.
-                    let flat = hier_lir.flatten();
+                    let mut flat = hier_lir.flatten();
+                    made_clocks = settle_clock_dividers(&mut flat)?;
                     info!(
                         "Synthesizing {} instances as one netlist ({} nodes)",
                         hier_lir.instances.len(),
@@ -2289,6 +2299,11 @@ fn build_design(
                     Some("auto") => skalp_lir::synth::SynthPreset::Auto,
                     Some(other) => anyhow::bail!("Unknown optimization preset: '{}'", other),
                 };
+
+                let mut final_lir = final_lir;
+                if !library.is_fpga() && !top_module.is_async {
+                    made_clocks = settle_clock_dividers(&mut final_lir)?;
+                }
 
                 // Direct LIR → AIG → optimize → map path
                 let synth_result = skalp_lir::synthesize(&final_lir, &library, preset);
@@ -2432,7 +2447,7 @@ fn build_design(
                 match skalp_lir::pdk_netlist::write_sdc(
                     &optimized_netlist,
                     &library,
-                    &timing_constraints,
+                    &timing_constraints.clone().with_made_clocks(&made_clocks),
                 ) {
                     Ok(Some(sdc)) => fs::write(output_dir.join("design.sdc"), sdc)?,
                     Ok(None) => {}

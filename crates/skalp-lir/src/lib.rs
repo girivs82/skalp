@@ -29,6 +29,7 @@
 pub mod async_sta;
 pub mod async_sta_fix;
 pub mod carry_chain;
+pub mod clock_dividers;
 pub mod compiled_ip;
 pub mod delay_calibration;
 pub mod floorplan;

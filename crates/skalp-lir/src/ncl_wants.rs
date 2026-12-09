@@ -291,7 +291,7 @@ fn mask(width: u32) -> u64 {
 
 /// One operation on values of at most 64 bits, each with its width; `None`
 /// where the operation is not modelled
-fn eval_op(op: &LirOp, args: &[(u64, u32)]) -> Option<u64> {
+pub(crate) fn eval_op(op: &LirOp, args: &[(u64, u32)]) -> Option<u64> {
     let a = |i: usize| args.get(i).map(|&(v, _)| v);
     let fold = |f: fn(u64, u64) -> u64| -> Option<u64> {
         let mut it = args.iter().map(|&(v, _)| v);
