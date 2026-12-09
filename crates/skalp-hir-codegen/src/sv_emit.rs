@@ -1,6 +1,10 @@
 //! HIR → SystemVerilog source code emitter
 
 use crate::skalp_emit::emit_expression_inline as sk_expr;
+use crate::sv_types::{
+    collect_design_types, enum_has_payloads, enum_member_names, enum_tag_bits, enum_variant_value,
+    scalar_width, TypeDef, TYPES_PACKAGE,
+};
 use crate::{emit_comments, indent, is_port_sequential, NameResolver};
 use anyhow::Result;
 use skalp_frontend::hir::*;
@@ -11,22 +15,112 @@ pub(crate) fn emit_per_entity(
     hir: &Hir,
     resolver: &NameResolver,
 ) -> Result<Vec<crate::GeneratedFile>> {
-    entities
+    let types = collect_design_types(hir, entities);
+    let mut resolver = resolver.clone();
+    resolver.enum_members = enum_member_names(&types);
+    for def in &types {
+        if let TypeDef::Enum(e) = def {
+            resolver.enums.insert(e.name.clone(), e.clone());
+        }
+    }
+    let resolver = &resolver;
+    let mut files = Vec::new();
+    if !types.is_empty() {
+        files.push(crate::GeneratedFile {
+            name: TYPES_PACKAGE.to_string(),
+            code: emit_types_package(&types, resolver),
+        });
+    }
+    let has_types = !types.is_empty();
+    let modules: Result<Vec<_>> = entities
         .iter()
         .map(|entity| {
             let mut out = String::new();
-            emit_comments(&mut out, &entity.comments, "//", "");
             let imp = hir
                 .implementations
                 .iter()
                 .find(|imp| imp.entity == entity.id);
-            emit_module(&mut out, entity, imp, resolver);
+            let resolver = resolver.scoped(entity, imp);
+            emit_module(&mut out, entity, imp, &resolver, has_types, hir);
             Ok(crate::GeneratedFile {
                 name: entity.name.clone(),
                 code: out,
             })
         })
-        .collect()
+        .collect();
+    files.extend(modules?);
+    Ok(files)
+}
+
+/// `package skalp_types` with a typedef for each named type
+fn emit_types_package(types: &[TypeDef], resolver: &NameResolver) -> String {
+    let mut out = String::new();
+    writeln!(out, "package {TYPES_PACKAGE};").unwrap();
+    for def in types {
+        let ind = indent(1);
+        match def {
+            TypeDef::Struct(st) => {
+                writeln!(out, "{ind}typedef struct packed {{").unwrap();
+                for f in &st.fields {
+                    writeln!(
+                        out,
+                        "{ind}    {} {};",
+                        emit_type(&f.field_type),
+                        sv_id(&f.name)
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "{ind}}} {};", st.name).unwrap();
+            }
+            TypeDef::Union(un) => {
+                writeln!(out, "{ind}typedef union packed {{").unwrap();
+                for f in &un.fields {
+                    writeln!(
+                        out,
+                        "{ind}    {} {};",
+                        emit_type(&f.field_type),
+                        sv_id(&f.name)
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "{ind}}} {};", un.name).unwrap();
+            }
+            TypeDef::Enum(e) => {
+                let w = scalar_width(&e.base_type).unwrap_or(32);
+                if enum_has_payloads(e) {
+                    // Tag in the low bits, the variant's data above it
+                    writeln!(out, "{ind}typedef logic [{}:0] {};", w - 1, e.name).unwrap();
+                } else {
+                    let members: Vec<String> = (0..e.variants.len())
+                        .map(|i| {
+                            let name = resolver
+                                .enum_members
+                                .get(&(e.name.clone(), e.variants[i].name.clone()))
+                                .cloned()
+                                .unwrap_or_else(|| e.variants[i].name.clone());
+                            match enum_variant_value(e, i) {
+                                Some(v) => format!("{name} = {w}'d{v}"),
+                                None => name,
+                            }
+                        })
+                        .collect();
+                    writeln!(
+                        out,
+                        "{ind}typedef enum logic [{}:0] {{{}}} {};",
+                        w - 1,
+                        members.join(", "),
+                        e.name
+                    )
+                    .unwrap();
+                }
+            }
+            TypeDef::Alias(name, target) => {
+                writeln!(out, "{ind}typedef {} {name};", emit_type(target)).unwrap();
+            }
+        }
+    }
+    writeln!(out, "endpackage").unwrap();
+    out
 }
 
 fn emit_module(
@@ -34,10 +128,15 @@ fn emit_module(
     entity: &HirEntity,
     imp: Option<&HirImplementation>,
     resolver: &NameResolver,
+    import_types: bool,
+    hir: &Hir,
 ) {
     emit_comments(out, &entity.comments, "//", "");
 
-    write!(out, "module {}", entity.name).unwrap();
+    write!(out, "module {}", sv_id(&entity.name)).unwrap();
+    if import_types {
+        write!(out, "\n    import {TYPES_PACKAGE}::*;").unwrap();
+    }
 
     // Parameters
     if !entity.generics.is_empty() {
@@ -82,23 +181,23 @@ fn emit_module(
         for (i, port) in entity.ports.iter().enumerate() {
             emit_comments(out, &port.comments, "//", &indent(1));
             let ind = indent(1);
-            let is_seq = matches!(port.direction, HirPortDirection::Output)
-                && imp.is_some_and(|imp| is_port_sequential(port.id, imp));
             let dir = match port.direction {
                 HirPortDirection::Input => "input",
-                HirPortDirection::Output => {
-                    if is_seq {
-                        "output reg"
-                    } else {
-                        "output"
-                    }
-                }
+                HirPortDirection::Output => "output",
                 HirPortDirection::Bidirectional => "inout",
                 HirPortDirection::Protocol => "inout",
             };
-            let ty = emit_type(&port.port_type);
+            // An output driven from a clocked process is a `reg` (#23):
+            // `output reg [7:0] q`, never `output reg logic`
+            let is_seq = matches!(port.direction, HirPortDirection::Output)
+                && imp.is_some_and(|imp| is_port_sequential(port.id, imp));
+            let decl = emit_decl(&port.port_type, &sv_id(&port.name));
+            let decl = match decl.strip_prefix("logic") {
+                Some(rest) if is_seq => format!("reg{rest}"),
+                _ => decl,
+            };
             let sep = if i + 1 < entity.ports.len() { "," } else { "" };
-            writeln!(out, "{ind}{dir} {ty} {}{sep}", port.name).unwrap();
+            writeln!(out, "{ind}{dir} {decl}{sep}").unwrap();
         }
         writeln!(out, ");").unwrap();
     } else {
@@ -122,18 +221,7 @@ fn emit_module(
         if signal.cdc_config.is_some() {
             writeln!(out, "{ind}(* ASYNC_REG = \"TRUE\" *)").unwrap();
         }
-        let ty = emit_type(&signal.signal_type);
-        if let Some(ref init) = signal.initial_value {
-            writeln!(
-                out,
-                "{ind}{ty} {} = {};",
-                signal.name,
-                emit_expr(init, resolver)
-            )
-            .unwrap();
-        } else {
-            writeln!(out, "{ind}{ty} {};", signal.name).unwrap();
-        }
+        emit_signal_decl(out, signal, resolver, &ind);
     }
 
     // Entity-level breakpoints
@@ -196,36 +284,54 @@ fn emit_module(
             if signal.cdc_config.is_some() {
                 writeln!(out, "{ind}(* ASYNC_REG = \"TRUE\" *)").unwrap();
             }
-            let ty = emit_type(&signal.signal_type);
-            if let Some(ref init) = signal.initial_value {
-                writeln!(
-                    out,
-                    "{ind}{ty} {} = {};",
-                    signal.name,
-                    emit_expr(init, resolver)
-                )
-                .unwrap();
-            } else {
-                writeln!(out, "{ind}{ty} {};", signal.name).unwrap();
-            }
+            emit_signal_decl(out, signal, resolver, &ind);
         }
 
         // Constants
         for constant in &imp.constants {
             let ind = indent(1);
             emit_comments(out, &constant.comments, "//", &ind);
-            let ty = emit_type(&constant.const_type);
             writeln!(
                 out,
-                "{ind}localparam {ty} {} = {};",
-                constant.name,
+                "{ind}localparam {} = {};",
+                emit_decl(&constant.const_type, &sv_id(&constant.name)),
                 emit_expr(&constant.value, resolver)
             )
             .unwrap();
         }
 
-        if !imp.signals.is_empty() || !imp.constants.is_empty() {
+        // Variables: impl-level `let` bindings (driven by continuous
+        // assignments) and those bound in event blocks
+        let signal_names: std::collections::HashSet<&str> = entity
+            .signals
+            .iter()
+            .chain(imp.signals.iter())
+            .map(|s| s.name.as_str())
+            .chain(entity.ports.iter().map(|p| p.name.as_str()))
+            .collect();
+        let mut declared_vars = false;
+        for var in &imp.variables {
+            if resolver.instance_name(var.id).is_some() || signal_names.contains(var.name.as_str())
+            {
+                continue;
+            }
+            let ind = indent(1);
+            emit_comments(out, &var.comments, "//", &ind);
+            writeln!(out, "{ind}{};", emit_decl(&var.var_type, &sv_id(&var.name))).unwrap();
+            declared_vars = true;
+        }
+        for (_, name, ty) in &resolver.block_lets {
+            writeln!(out, "{}{};", indent(1), emit_decl(ty, &sv_id(name))).unwrap();
+            declared_vars = true;
+        }
+
+        if !imp.signals.is_empty() || !imp.constants.is_empty() || declared_vars {
             writeln!(out).unwrap();
+        }
+
+        // Functions the module calls, and those they call
+        for func in called_functions(entity, imp, hir) {
+            emit_sv_function(out, func, resolver, 1);
         }
 
         // Breakpoint assertions
@@ -277,6 +383,25 @@ fn emit_module(
             writeln!(out).unwrap();
         }
 
+        // Signals declared with a value that is not a constant
+        // (`signal x: bit = a & b`) are driven by it continuously
+        for signal in entity.signals.iter().chain(imp.signals.iter()) {
+            if let Some(init) = signal
+                .initial_value
+                .as_ref()
+                .filter(|init| !is_constant_expr(init))
+            {
+                writeln!(
+                    out,
+                    "{}assign {} = {};",
+                    indent(1),
+                    sv_id(&signal.name),
+                    emit_expr(init, resolver)
+                )
+                .unwrap();
+            }
+        }
+
         // Continuous assignments
         for assign in &imp.assignments {
             let ind = indent(1);
@@ -284,6 +409,28 @@ fn emit_module(
             let lhs = emit_lvalue(&assign.lhs, resolver);
             let rhs = emit_expr(&assign.rhs, resolver);
             writeln!(out, "{ind}assign {lhs} = {rhs};").unwrap();
+        }
+
+        // Nets driven by instance outputs that the port map leaves open;
+        // reads of `inst.port` use them
+        let mut declared_nets = false;
+        for inst in &imp.instances {
+            for port in instance_open_outputs(inst, resolver) {
+                writeln!(
+                    out,
+                    "{}{};",
+                    indent(1),
+                    emit_decl(
+                        &port.port_type,
+                        &instance_output_net(&inst.name, &port.name, resolver)
+                    )
+                )
+                .unwrap();
+                declared_nets = true;
+            }
+        }
+        if declared_nets {
+            writeln!(out).unwrap();
         }
 
         // Instances
@@ -345,8 +492,8 @@ fn emit_always_block(out: &mut String, eb: &HirEventBlock, resolver: &NameResolv
             .iter()
             .map(|t| {
                 let sig = match &t.signal {
-                    HirEventSignal::Port(id) => resolver.port_name(*id).to_string(),
-                    HirEventSignal::Signal(id) => resolver.signal_name(*id).to_string(),
+                    HirEventSignal::Port(id) => sv_id(resolver.port_name(*id)),
+                    HirEventSignal::Signal(id) => sv_id(resolver.signal_name(*id)),
                 };
                 let edge = resolve_sv_edge(t, resolver);
                 format!("{edge} {sig}")
@@ -408,10 +555,26 @@ fn is_reset_active_high(trigger: &HirEventTrigger, resolver: &NameResolver) -> b
     }
 }
 
+/// Some(true) for an active-high reset port or signal, Some(false) for
+/// an active-low one, None for anything else
+fn reset_polarity(expr: &HirExpression, resolver: &NameResolver) -> Option<bool> {
+    let ty = match expr {
+        HirExpression::Port(id) => resolver.port_type(*id),
+        HirExpression::Signal(id) => resolver.signal_type(*id),
+        _ => None,
+    };
+    match ty {
+        Some(HirType::Reset { polarity, .. }) => {
+            Some(matches!(polarity, HirResetPolarity::ActiveHigh))
+        }
+        _ => None,
+    }
+}
+
 fn emit_sv_instance(out: &mut String, inst: &HirInstance, resolver: &NameResolver, level: usize) {
     let ind = indent(level);
     emit_comments(out, &inst.comments, "//", &ind);
-    let entity_name = resolver.entity_name(inst.entity);
+    let entity_name = sv_id(resolver.entity_name(inst.entity));
 
     write!(out, "{ind}{entity_name}").unwrap();
 
@@ -433,29 +596,210 @@ fn emit_sv_instance(out: &mut String, inst: &HirInstance, resolver: &NameResolve
         write!(out, "{ind})").unwrap();
     }
 
-    write!(out, " {}", inst.name).unwrap();
+    write!(out, " {}", sv_id(&inst.name)).unwrap();
 
-    // Port connections
-    if !inst.connections.is_empty() {
-        writeln!(out, " (").unwrap();
-        for (i, conn) in inst.connections.iter().enumerate() {
-            let sep = if i + 1 < inst.connections.len() {
-                ","
-            } else {
-                ""
-            };
-            writeln!(
-                out,
-                "{ind}    .{}({}){sep}",
-                conn.port,
+    // Port connections: the port map as written, then each output it
+    // leaves open on the net that `inst.port` reads use
+    let mut conns: Vec<String> = inst
+        .connections
+        .iter()
+        .map(|conn| {
+            format!(
+                ".{}({})",
+                sv_id(&conn.port),
                 emit_expr(&conn.expr, resolver)
             )
-            .unwrap();
+        })
+        .collect();
+    for port in instance_open_outputs(inst, resolver) {
+        conns.push(format!(
+            ".{}({})",
+            sv_id(&port.name),
+            instance_output_net(&inst.name, &port.name, resolver)
+        ));
+    }
+    if !conns.is_empty() {
+        writeln!(out, " (").unwrap();
+        for (i, conn) in conns.iter().enumerate() {
+            let sep = if i + 1 < conns.len() { "," } else { "" };
+            writeln!(out, "{ind}    {conn}{sep}").unwrap();
         }
         writeln!(out, "{ind});").unwrap();
     } else {
         writeln!(out, "();").unwrap();
     }
+}
+
+/// Declare `signal`. A constant initializer is its initial value; any
+/// other initializer drives it continuously and is emitted as an `assign`
+/// with the module's other continuous assignments.
+fn emit_signal_decl(out: &mut String, signal: &HirSignal, resolver: &NameResolver, ind: &str) {
+    let decl = emit_decl(&signal.signal_type, &sv_id(&signal.name));
+    match signal
+        .initial_value
+        .as_ref()
+        .filter(|i| is_constant_expr(i))
+    {
+        Some(init) => writeln!(out, "{ind}{decl} = {};", emit_expr(init, resolver)).unwrap(),
+        None => writeln!(out, "{ind}{decl};").unwrap(),
+    }
+}
+
+/// Whether `expr` has the same value at every time: built only from
+/// literals, constants, generic parameters and enum variants
+fn is_constant_expr(expr: &HirExpression) -> bool {
+    match expr {
+        HirExpression::Literal(_)
+        | HirExpression::Constant(_)
+        | HirExpression::GenericParam(_)
+        | HirExpression::EnumVariant { .. }
+        | HirExpression::AssociatedConstant { .. } => true,
+        HirExpression::Binary(b) => is_constant_expr(&b.left) && is_constant_expr(&b.right),
+        HirExpression::Unary(u) => is_constant_expr(&u.operand),
+        HirExpression::Cast(c) => is_constant_expr(&c.expr),
+        HirExpression::Concat(es)
+        | HirExpression::TupleLiteral(es)
+        | HirExpression::ArrayLiteral(es) => es.iter().all(is_constant_expr),
+        HirExpression::ArrayRepeat { value, count } => {
+            is_constant_expr(value) && is_constant_expr(count)
+        }
+        HirExpression::StructLiteral(s) => s.fields.iter().all(|f| is_constant_expr(&f.value)),
+        HirExpression::Ternary {
+            condition,
+            true_expr,
+            false_expr,
+        } => {
+            is_constant_expr(condition)
+                && is_constant_expr(true_expr)
+                && is_constant_expr(false_expr)
+        }
+        HirExpression::If(i) => {
+            is_constant_expr(&i.condition)
+                && is_constant_expr(&i.then_expr)
+                && is_constant_expr(&i.else_expr)
+        }
+        HirExpression::Block {
+            statements,
+            result_expr,
+        } => statements.is_empty() && is_constant_expr(result_expr),
+        _ => false,
+    }
+}
+
+/// The functions `imp` calls, directly or through other functions, in the
+/// order first called. A function of the implementation hides a global one
+/// of the same name; generic functions are left out.
+fn called_functions<'a>(
+    entity: &'a HirEntity,
+    imp: &'a HirImplementation,
+    hir: &'a Hir,
+) -> Vec<&'a HirFunction> {
+    let lookup = |name: &str| -> Option<&'a HirFunction> {
+        imp.functions
+            .iter()
+            .chain(hir.functions.iter())
+            .find(|f| f.name == name && f.generics.is_empty())
+    };
+    let mut names: Vec<String> = Vec::new();
+    crate::walk::visit_implementation(entity, imp, &mut |e| {
+        if let HirExpression::Call(c) = e {
+            names.push(c.function.clone());
+        }
+    });
+    let mut found: Vec<&'a HirFunction> = Vec::new();
+    let mut i = 0;
+    while i < names.len() {
+        if let Some(f) = lookup(&names[i]) {
+            if !found.iter().any(|g| std::ptr::eq(*g, f)) {
+                found.push(f);
+                crate::walk::visit_stmts(&f.body, &mut |e| {
+                    if let HirExpression::Call(c) = e {
+                        names.push(c.function.clone());
+                    }
+                });
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// `function automatic`, its `let` variables declared first
+fn emit_sv_function(out: &mut String, func: &HirFunction, resolver: &NameResolver, level: usize) {
+    let ind = indent(level);
+    emit_comments(out, &func.comments, "//", &ind);
+    let ret = func
+        .return_type
+        .as_ref()
+        .map(emit_type)
+        .unwrap_or_else(|| "void".to_string());
+    let params: Vec<String> = func
+        .params
+        .iter()
+        .map(|p| format!("input {} {}", emit_type(&p.param_type), sv_id(&p.name)))
+        .collect();
+    writeln!(
+        out,
+        "{ind}function automatic {ret} {}({});",
+        sv_id(&func.name),
+        params.join(", ")
+    )
+    .unwrap();
+    // Local variables: one per `let`, renamed if a name repeats
+    let mut r = resolver.clone();
+    let mut bindings = Vec::new();
+    crate::collect_block_bindings(&func.body, &mut bindings);
+    let mut used: std::collections::HashSet<String> =
+        func.params.iter().map(|p| p.name.clone()).collect();
+    used.insert(func.name.clone());
+    for b in bindings {
+        match b {
+            crate::Binding::Let(l) => {
+                let mut name = l.name.clone();
+                let mut n = 1;
+                while used.contains(&name) {
+                    name = format!("{}_{n}", l.name);
+                    n += 1;
+                }
+                used.insert(name.clone());
+                writeln!(out, "{ind}    {};", emit_decl(&l.var_type, &sv_id(&name))).unwrap();
+                r.instances.remove(&l.id);
+                r.variables.insert(l.id, (name, l.var_type.clone()));
+            }
+            crate::Binding::ForIterator(id, name) => {
+                r.variables.insert(id, (name, HirType::Int(32)));
+            }
+        }
+    }
+    for stmt in &func.body {
+        emit_sv_statement(out, stmt, &r, level + 1, false);
+    }
+    writeln!(out, "{ind}endfunction").unwrap();
+    writeln!(out).unwrap();
+}
+
+/// The net in the parent that carries output `port` of instance `inst`
+fn instance_output_net(inst: &str, port: &str, resolver: &NameResolver) -> String {
+    resolver
+        .instance_nets
+        .get(&(inst.to_string(), port.to_string()))
+        .cloned()
+        .unwrap_or_else(|| format!("{inst}_{port}"))
+}
+
+/// The output ports of `inst`'s entity that its port map does not connect
+fn instance_open_outputs<'a>(inst: &HirInstance, resolver: &'a NameResolver) -> Vec<&'a HirPort> {
+    resolver
+        .entity_ports
+        .get(&inst.entity)
+        .map(|ports| {
+            ports
+                .iter()
+                .filter(|p| matches!(p.direction, HirPortDirection::Output))
+                .filter(|p| !inst.connections.iter().any(|c| c.port == p.name))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn emit_sv_statement(
@@ -471,7 +815,9 @@ fn emit_sv_statement(
             emit_comments(out, &assign.comments, "//", &ind);
             let lhs = emit_lvalue(&assign.lhs, resolver);
             let rhs = emit_expr(&assign.rhs, resolver);
-            let op = if is_sequential { "<=" } else { "=" };
+            // A `let` variable is procedure-local: assigned immediately
+            let local = matches!(assign.lhs, HirLValue::Variable(_));
+            let op = if is_sequential && !local { "<=" } else { "=" };
             writeln!(out, "{ind}{lhs} {op} {rhs};").unwrap();
         }
         HirStatement::If(if_stmt) => {
@@ -489,22 +835,69 @@ fn emit_sv_statement(
             writeln!(out, "{ind}end").unwrap();
         }
         HirStatement::Match(match_stmt) => {
-            let expr = emit_expr(&match_stmt.expr, resolver);
-            writeln!(out, "{ind}case ({expr})").unwrap();
-            for arm in &match_stmt.arms {
-                let pat = emit_sv_pattern(&arm.pattern);
-                writeln!(out, "{ind}    {pat}: begin").unwrap();
-                for s in &arm.statements {
-                    emit_sv_statement(out, s, resolver, level + 2, is_sequential);
+            let sel = emit_expr(&match_stmt.expr, resolver);
+            let simple = match_stmt
+                .arms
+                .iter()
+                .all(|arm| arm.guard.is_none() && pattern_is_case_label(&arm.pattern, resolver));
+            if simple {
+                // First matching arm wins, as in a `case`
+                writeln!(out, "{ind}case ({sel})").unwrap();
+                for arm in &match_stmt.arms {
+                    let pat = emit_sv_pattern(&arm.pattern, resolver);
+                    writeln!(out, "{ind}    {pat}: begin").unwrap();
+                    for s in &arm.statements {
+                        emit_sv_statement(out, s, resolver, level + 2, is_sequential);
+                    }
+                    writeln!(out, "{ind}    end").unwrap();
                 }
-                writeln!(out, "{ind}    end").unwrap();
+                writeln!(out, "{ind}endcase").unwrap();
+            } else {
+                // Guards and data-carrying variants: an if / else-if chain,
+                // each arm's bindings read from the matched value
+                let mut first = true;
+                let mut closed = false;
+                for arm in &match_stmt.arms {
+                    let test = pattern_test(&arm.pattern, &sel, resolver);
+                    let arm_resolver = test.bind(resolver);
+                    let mut conds: Vec<String> = test.condition.into_iter().collect();
+                    if let Some(g) = &arm.guard {
+                        conds.push(emit_expr(g, &arm_resolver));
+                    }
+                    let kw = if first { "if" } else { "end else if" };
+                    if conds.is_empty() {
+                        if first {
+                            writeln!(out, "{ind}begin").unwrap();
+                        } else {
+                            writeln!(out, "{ind}end else begin").unwrap();
+                        }
+                    } else {
+                        writeln!(out, "{ind}{kw} ({}) begin", conds.join(" && ")).unwrap();
+                    }
+                    for s in &arm.statements {
+                        emit_sv_statement(out, s, &arm_resolver, level + 1, is_sequential);
+                    }
+                    first = false;
+                    if conds.is_empty() {
+                        writeln!(out, "{ind}end").unwrap();
+                        closed = true;
+                        break;
+                    }
+                }
+                if !first && !closed {
+                    writeln!(out, "{ind}end").unwrap();
+                }
             }
-            writeln!(out, "{ind}endcase").unwrap();
         }
         HirStatement::Let(let_stmt) => {
-            let ty = emit_type(&let_stmt.var_type);
+            // Declared at module level; bound here, immediately (blocking)
             let val = emit_expr(&let_stmt.value, resolver);
-            writeln!(out, "{ind}{ty} {} = {val};", let_stmt.name).unwrap();
+            writeln!(
+                out,
+                "{ind}{} = {val};",
+                sv_id(resolver.variable_name(let_stmt.id))
+            )
+            .unwrap();
         }
         HirStatement::Return(expr) => {
             if let Some(ref e) = expr {
@@ -562,6 +955,7 @@ fn emit_sv_statement(
             writeln!(out, "{ind}end").unwrap();
         }
         HirStatement::Assert(assert_stmt) => {
+            let _scope = AssertionScope::enter(resolver);
             let cond = emit_expr(&assert_stmt.condition, resolver);
             let severity_fn = match assert_stmt.severity {
                 HirAssertionSeverity::Info => "$info",
@@ -580,6 +974,7 @@ fn emit_sv_statement(
             }
         }
         HirStatement::Assume(assume_stmt) => {
+            let _scope = AssertionScope::enter(resolver);
             let cond = emit_expr(&assume_stmt.condition, resolver);
             if let Some(ref msg) = assume_stmt.message {
                 writeln!(out, "{ind}assume({cond}); // {msg}").unwrap();
@@ -588,6 +983,7 @@ fn emit_sv_statement(
             }
         }
         HirStatement::Cover(cover_stmt) => {
+            let _scope = AssertionScope::enter(resolver);
             let cond = emit_expr(&cover_stmt.condition, resolver);
             if let Some(ref msg) = cover_stmt.message {
                 writeln!(out, "{ind}cover({cond}); // {msg}").unwrap();
@@ -614,6 +1010,7 @@ fn emit_sv_deferred_check(
     // SystemVerilog strings share
     match stmt {
         HirStatement::Assert(assert_stmt) => {
+            let _scope = AssertionScope::enter(resolver);
             let cond = emit_expr(&assert_stmt.condition, resolver);
             let severity_fn = match assert_stmt.severity {
                 HirAssertionSeverity::Info => "$info",
@@ -633,6 +1030,7 @@ fn emit_sv_deferred_check(
             .unwrap();
         }
         HirStatement::Assume(assume_stmt) => {
+            let _scope = AssertionScope::enter(resolver);
             let cond = emit_expr(&assume_stmt.condition, resolver);
             match &assume_stmt.message {
                 Some(msg) => writeln!(out, "{ind}assume final ({cond}) else $error(\"{msg}\");"),
@@ -641,6 +1039,7 @@ fn emit_sv_deferred_check(
             .unwrap();
         }
         HirStatement::Cover(cover_stmt) => {
+            let _scope = AssertionScope::enter(resolver);
             let cond = emit_expr(&cover_stmt.condition, resolver);
             match &cover_stmt.message {
                 Some(msg) => writeln!(out, "{ind}cover final ({cond}) $info(\"{msg}\");"),
@@ -1033,6 +1432,7 @@ fn emit_sv_formal_block(
     resolver: &NameResolver,
     level: usize,
 ) {
+    let _scope = AssertionScope::enter(resolver);
     let ind = indent(level);
     if let Some(ref name) = fb.name {
         writeln!(out, "{ind}// Formal verification block: {name}").unwrap();
@@ -1063,6 +1463,7 @@ fn emit_sv_formal_block(
 
 /// Emit a covergroup and its instance.
 fn emit_sv_covergroup(out: &mut String, cg: &HirCovergroup, resolver: &NameResolver, level: usize) {
+    let _scope = AssertionScope::enter(resolver);
     let ind = indent(level);
     let inner = indent(level + 1);
     writeln!(
@@ -1134,8 +1535,12 @@ fn emit_sv_generate_body(
     for signal in &body.signals {
         let ind = indent(level);
         emit_comments(out, &signal.comments, "//", &ind);
-        let ty = emit_type(&signal.signal_type);
-        writeln!(out, "{ind}{ty} {};", signal.name).unwrap();
+        writeln!(
+            out,
+            "{ind}{};",
+            emit_decl(&signal.signal_type, &sv_id(&signal.name))
+        )
+        .unwrap();
     }
     for inst in &body.instances {
         emit_sv_instance(out, inst, resolver, level);
@@ -1155,14 +1560,104 @@ fn emit_sv_generate_body(
     }
 }
 
-fn emit_sv_pattern(pat: &HirPattern) -> String {
+/// A `case` label for a pattern [`pattern_is_case_label`] accepts
+fn emit_sv_pattern(pat: &HirPattern, resolver: &NameResolver) -> String {
     match pat {
         HirPattern::Literal(lit) => emit_sv_literal(lit),
-        HirPattern::Variable(_) => "default".to_string(),
-        HirPattern::Wildcard => "default".to_string(),
-        HirPattern::Tuple(_) => "default".to_string(),
-        HirPattern::Path(_, variant) => variant.clone(),
-        HirPattern::TupleVariant(_, variant, _) => variant.clone(),
+        HirPattern::Path(enum_name, variant) => {
+            emit_enum_variant(enum_name, variant, &[], resolver)
+        }
+        _ => "default".to_string(),
+    }
+}
+
+/// Whether a pattern is a plain `case` label: a literal, a variant of an
+/// enum without data, or a catch-all that binds nothing
+fn pattern_is_case_label(pat: &HirPattern, resolver: &NameResolver) -> bool {
+    match pat {
+        HirPattern::Literal(_) | HirPattern::Wildcard => true,
+        HirPattern::Path(enum_name, _) => resolver
+            .enums
+            .get(enum_name)
+            .is_none_or(|e| !enum_has_payloads(e)),
+        _ => false,
+    }
+}
+
+/// What matching a pattern against a value tests, and what it binds
+struct PatternTest {
+    /// None: the pattern always matches
+    condition: Option<String>,
+    /// Variables the pattern binds, with the part of the value each reads
+    bindings: Vec<(VariableId, String)>,
+}
+
+impl PatternTest {
+    /// `resolver` with this pattern's bindings read in place
+    fn bind(&self, resolver: &NameResolver) -> NameResolver {
+        let mut r = resolver.clone();
+        for (id, value) in &self.bindings {
+            let ty = r
+                .variables
+                .get(id)
+                .map(|(_, t)| t.clone())
+                .unwrap_or(HirType::Bit(32));
+            r.instances.remove(id);
+            r.variables.insert(*id, (format!("({value})"), ty));
+        }
+        r
+    }
+}
+
+fn pattern_test(pat: &HirPattern, sel: &str, resolver: &NameResolver) -> PatternTest {
+    let none = |condition| PatternTest {
+        condition,
+        bindings: Vec::new(),
+    };
+    match pat {
+        HirPattern::Wildcard | HirPattern::Variable(_) => none(None),
+        HirPattern::Literal(lit) => none(Some(format!("{sel} == {}", emit_sv_literal(lit)))),
+        HirPattern::Path(enum_name, variant) => match resolver.enums.get(enum_name) {
+            Some(e) if enum_has_payloads(e) => {
+                let idx = e
+                    .variants
+                    .iter()
+                    .position(|v| &v.name == variant)
+                    .unwrap_or(0);
+                let tb = enum_tag_bits(e.variants.len());
+                none(Some(format!("{sel}[{}:0] == {tb}'d{idx}", tb - 1)))
+            }
+            _ => none(Some(format!(
+                "{sel} == {}",
+                emit_enum_variant(enum_name, variant, &[], resolver)
+            ))),
+        },
+        HirPattern::TupleVariant(enum_name, variant, fields) => {
+            let Some(e) = resolver.enums.get(enum_name) else {
+                return none(Some(
+                    "1'b0 /* unsupported: pattern of unknown enum */".into(),
+                ));
+            };
+            let idx = e
+                .variants
+                .iter()
+                .position(|v| &v.name == variant)
+                .unwrap_or(0);
+            let tb = enum_tag_bits(e.variants.len());
+            let data = e.variants[idx].associated_data.clone().unwrap_or_default();
+            let mut bindings = Vec::new();
+            let mut offset = tb;
+            for ((_, id), ty) in fields.iter().zip(data.iter()) {
+                let w = scalar_width(ty).unwrap_or(32);
+                bindings.push((*id, format!("{sel}[{offset} +: {w}]")));
+                offset += w;
+            }
+            PatternTest {
+                condition: Some(format!("{sel}[{}:0] == {tb}'d{idx}", tb - 1)),
+                bindings,
+            }
+        }
+        HirPattern::Tuple(_) => none(Some("1'b0 /* unsupported: tuple pattern */".into())),
     }
 }
 
@@ -1189,19 +1684,162 @@ fn emit_sv_literal(lit: &HirLiteral) -> String {
     }
 }
 
+/// Marks the resolver as inside a verification construct until dropped
+struct AssertionScope<'a> {
+    resolver: &'a NameResolver,
+    saved: bool,
+}
+
+impl<'a> AssertionScope<'a> {
+    fn enter(resolver: &'a NameResolver) -> Self {
+        let saved = resolver.in_assertion.replace(true);
+        Self { resolver, saved }
+    }
+}
+
+impl Drop for AssertionScope<'_> {
+    fn drop(&mut self) {
+        self.resolver.in_assertion.set(self.saved);
+    }
+}
+
+/// The width an arithmetic operator has in hardware. On `bit<N>` operands
+/// `+`, `-` and `*` are the stdlib operator traits (`impl Add for bit<N>`
+/// and so on), which keep the operand width (`+`, `-`) or give a 2N-bit
+/// product (`*`), unlike SystemVerilog, whose width comes from the context.
+/// This follows the MIR lowering's choice of operator (left operand's type,
+/// not in assertions, not `#[impl_style::primitive]`).
+enum OperatorWidth {
+    Keep(u32),
+    Product(u32),
+}
+
+fn operator_width(bin: &HirBinaryExpr, resolver: &NameResolver) -> Option<OperatorWidth> {
+    if bin.impl_style == ImplStyle::Primitive || resolver.in_assertion.get() {
+        return None;
+    }
+    let n = match operator_type(&bin.left, resolver)? {
+        HirType::Bit(n) => n,
+        _ => return None,
+    };
+    match bin.op {
+        HirBinaryOp::Add | HirBinaryOp::Sub => Some(OperatorWidth::Keep(n)),
+        // Wider multipliers stay primitive (see the MIR lowering, TRIAGE #32)
+        HirBinaryOp::Mul if n * 2 < 128 => Some(OperatorWidth::Product(n)),
+        _ => None,
+    }
+}
+
+/// Width of `a +: b`: one bit more than the wider operand. An unsized
+/// integer literal takes the other operand's width.
+fn widen_add_width(bin: &HirBinaryExpr, resolver: &NameResolver) -> Option<u32> {
+    if !matches!(bin.op, HirBinaryOp::WidenAdd) {
+        return None;
+    }
+    let width = |e: &HirExpression| match e {
+        HirExpression::Literal(HirLiteral::Integer(_)) => None,
+        _ => operator_type(e, resolver).as_ref().and_then(scalar_width),
+    };
+    let w = match (width(&bin.left), width(&bin.right)) {
+        (Some(l), Some(r)) => l.max(r),
+        (Some(w), None) | (None, Some(w)) => w,
+        (None, None) => return None,
+    };
+    Some(w + 1)
+}
+
+/// The type the MIR lowering infers for an operator's left operand
+fn operator_type(expr: &HirExpression, resolver: &NameResolver) -> Option<HirType> {
+    match expr {
+        HirExpression::Literal(lit) => match lit {
+            HirLiteral::Integer(_) => Some(HirType::Bit(32)),
+            HirLiteral::Boolean(_) => Some(HirType::Bool),
+            HirLiteral::Float(_) => Some(HirType::Float32),
+            HirLiteral::String(_) => None,
+            HirLiteral::BitVector(bits) => Some(HirType::Bit(bits.len() as u32)),
+        },
+        HirExpression::Signal(id) => resolver.signals.get(id).map(|(_, t)| t.clone()),
+        HirExpression::Port(id) => resolver.ports.get(id).map(|(_, t)| t.clone()),
+        HirExpression::Variable(id) => resolver.variables.get(id).map(|(_, t)| t.clone()),
+        HirExpression::Constant(id) => Some(
+            resolver
+                .constants
+                .get(id)
+                .map(|(_, t)| t.clone())
+                .unwrap_or(HirType::Bit(32)),
+        ),
+        HirExpression::Binary(b) if matches!(b.op, HirBinaryOp::WidenAdd) => {
+            let width =
+                |e: &HirExpression| operator_type(e, resolver).as_ref().and_then(scalar_width);
+            match (width(&b.left), width(&b.right)) {
+                (Some(l), Some(r)) => Some(HirType::Bit(l.max(r) + 1)),
+                _ => operator_type(&b.left, resolver),
+            }
+        }
+        HirExpression::Binary(b) => operator_type(&b.left, resolver),
+        HirExpression::Index(base, _) => operator_type(base, resolver).map(|t| match t {
+            HirType::Array(elem, _)
+            | HirType::ArrayExpr(elem, _)
+            | HirType::Vec2(elem)
+            | HirType::Vec3(elem)
+            | HirType::Vec4(elem) => *elem,
+            _ => HirType::Bit(1),
+        }),
+        HirExpression::Range(base, hi, lo) => {
+            use skalp_frontend::const_eval::{ConstEvaluator, ConstValue};
+            let mut eval = ConstEvaluator::new();
+            if let (Ok(ConstValue::Nat(h)), Ok(ConstValue::Nat(l))) = (eval.eval(hi), eval.eval(lo))
+            {
+                return Some(HirType::Bit((h - l + 1) as u32));
+            }
+            // As the MIR lowering: a range it can't size counts as 32 bits
+            operator_type(base, resolver).map(|_| HirType::Bit(32))
+        }
+        HirExpression::Cast(c) => Some(c.target_type.clone()),
+        HirExpression::Call(call) => resolver.function_returns.get(&call.function).cloned(),
+        HirExpression::FieldAccess { base, field } => match operator_type(base, resolver)? {
+            HirType::Struct(st) => st
+                .fields
+                .iter()
+                .find(|f| &f.name == field)
+                .map(|f| f.field_type.clone()),
+            HirType::Vec2(e) | HirType::Vec3(e) | HirType::Vec4(e) => Some(*e),
+            HirType::Array(e, _) | HirType::ArrayExpr(e, _)
+                if matches!(field.as_str(), "x" | "y" | "z" | "w") =>
+            {
+                Some(*e)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn emit_expr(expr: &HirExpression, resolver: &NameResolver) -> String {
     match expr {
         HirExpression::Literal(lit) => emit_sv_literal(lit),
-        HirExpression::Signal(id) => resolver.signal_name(*id).to_string(),
-        HirExpression::Port(id) => resolver.port_name(*id).to_string(),
-        HirExpression::Variable(id) => resolver.variable_name(*id).to_string(),
-        HirExpression::Constant(id) => resolver.constant_name(*id).to_string(),
+        HirExpression::Signal(id) => sv_id(resolver.signal_name(*id)),
+        HirExpression::Port(id) => sv_id(resolver.port_name(*id)),
+        HirExpression::Variable(id) => sv_id(resolver.variable_name(*id)),
+        HirExpression::Constant(id) => sv_id(resolver.constant_name(*id)),
         HirExpression::GenericParam(name) => name.clone(),
         HirExpression::Binary(bin) => {
             let left = emit_expr(&bin.left, resolver);
             let right = emit_expr(&bin.right, resolver);
             let op = emit_sv_binary_op(&bin.op);
-            format!("({left} {op} {right})")
+            if let Some(w) = widen_add_width(bin, resolver) {
+                // `a +: b`: one bit wider than the wider operand, carry kept
+                return format!("{w}'({left} {op} {right})");
+            }
+            match operator_width(bin, resolver) {
+                // `impl Add/Sub for bit<N>`: an N-bit adder, the carry dropped
+                Some(OperatorWidth::Keep(n)) => format!("{n}'({left} {op} {right})"),
+                // `impl Mul for bit<N>`: an N x N multiplier, 2N-bit product
+                Some(OperatorWidth::Product(n)) => {
+                    format!("{}'({left} {op} {n}'({right}))", 2 * n)
+                }
+                None => format!("({left} {op} {right})"),
+            }
         }
         HirExpression::Unary(un) => {
             let operand = emit_expr(&un.operand, resolver);
@@ -1216,6 +1854,11 @@ fn emit_expr(expr: &HirExpression, resolver: &NameResolver) -> String {
             format!("{op}{operand}")
         }
         HirExpression::Call(call) => {
+            if let Some((enum_name, variant)) = call.function.split_once("::") {
+                if resolver.enums.contains_key(enum_name) {
+                    return emit_enum_variant(enum_name, variant, &call.args, resolver);
+                }
+            }
             let args: Vec<_> = call.args.iter().map(|a| emit_expr(a, resolver)).collect();
             format!("{}({})", call.function, args.join(", "))
         }
@@ -1234,10 +1877,33 @@ fn emit_expr(expr: &HirExpression, resolver: &NameResolver) -> String {
                 emit_expr(lo, resolver)
             )
         }
-        HirExpression::FieldAccess { base, field } => {
-            format!("{}.{field}", emit_expr(base, resolver))
+        // `rst.active` / `rst.inactive`: the reset's level, by its polarity
+        HirExpression::FieldAccess { base, field }
+            if (field == "active" || field == "inactive")
+                && reset_polarity(base, resolver).is_some() =>
+        {
+            let high = reset_polarity(base, resolver) == Some(true);
+            let name = emit_expr(base, resolver);
+            if high == (field == "active") {
+                name
+            } else {
+                format!("!{name}")
+            }
         }
-        HirExpression::EnumVariant { variant, .. } => variant.clone(),
+        HirExpression::FieldAccess { base, field } => match base.as_ref() {
+            // An instance's output: read through the net its port drives
+            HirExpression::Variable(id) if resolver.instance_name(*id).is_some() => {
+                instance_output_net(
+                    resolver.instance_name(*id).unwrap_or_default(),
+                    field,
+                    resolver,
+                )
+            }
+            _ => format!("{}.{}", emit_expr(base, resolver), sv_id(field)),
+        },
+        HirExpression::EnumVariant { enum_type, variant } => {
+            emit_enum_variant(enum_type, variant, &[], resolver)
+        }
         HirExpression::Concat(exprs) => {
             let parts: Vec<_> = exprs.iter().map(|e| emit_expr(e, resolver)).collect();
             format!("{{{}}}", parts.join(", "))
@@ -1270,31 +1936,69 @@ fn emit_expr(expr: &HirExpression, resolver: &NameResolver) -> String {
                 emit_expr(&if_expr.else_expr, resolver)
             )
         }
+        HirExpression::Block {
+            statements,
+            result_expr,
+        } if statements.is_empty() => emit_expr(result_expr, resolver),
         HirExpression::Match(match_expr) => {
-            // Emit as nested ternary: (sel == pat1) ? val1 : (sel == pat2) ? val2 : default
+            // A chain of conditionals, first matching arm first; with no
+            // arm that always matches, the value is 0
             let sel = emit_expr(&match_expr.expr, resolver);
-            let mut default = String::from("'0");
-            let mut arms_without_wildcard = Vec::new();
-            for arm in &match_expr.arms {
-                match &arm.pattern {
-                    HirPattern::Wildcard => {
-                        default = emit_expr(&arm.expr, resolver);
-                    }
-                    _ => {
-                        arms_without_wildcard.push(arm);
-                    }
+            let mut out = String::from("'0");
+            for arm in match_expr.arms.iter().rev() {
+                let test = pattern_test(&arm.pattern, &sel, resolver);
+                let arm_resolver = test.bind(resolver);
+                let mut conds: Vec<String> = test.condition.into_iter().collect();
+                if let Some(g) = &arm.guard {
+                    conds.push(emit_expr(g, &arm_resolver));
                 }
-            }
-            let mut out = default;
-            for arm in arms_without_wildcard.iter().rev() {
-                let pat = emit_sv_pattern(&arm.pattern);
-                let val = emit_expr(&arm.expr, resolver);
-                out = format!("({sel} == {pat}) ? {val} : {out}");
+                let val = emit_expr(&arm.expr, &arm_resolver);
+                out = if conds.is_empty() {
+                    val
+                } else {
+                    format!("(({}) ? {val} : {out})", conds.join(" && "))
+                };
             }
             out
         }
         _ => sk_expr(expr, resolver),
     }
+}
+
+/// A value of an enum: a member of a plain enum, or for an enum whose
+/// variants carry data, the tag (the variant's index) in the low bits with
+/// `args` packed above it, first argument lowest
+fn emit_enum_variant(
+    enum_name: &str,
+    variant: &str,
+    args: &[HirExpression],
+    resolver: &NameResolver,
+) -> String {
+    let Some(e) = resolver.enums.get(enum_name) else {
+        return variant.to_string();
+    };
+    let Some(idx) = e.variants.iter().position(|v| v.name == variant) else {
+        return variant.to_string();
+    };
+    if !enum_has_payloads(e) {
+        return resolver
+            .enum_members
+            .get(&(enum_name.to_string(), variant.to_string()))
+            .cloned()
+            .unwrap_or_else(|| variant.to_string());
+    }
+    let tag_bits = enum_tag_bits(e.variants.len());
+    let mut parts: Vec<String> = Vec::new();
+    let data = e.variants[idx].associated_data.clone().unwrap_or_default();
+    for (arg, ty) in args.iter().zip(data.iter()).rev() {
+        let v = emit_expr(arg, resolver);
+        match scalar_width(ty) {
+            Some(w) => parts.push(format!("{w}'({v})")),
+            None => parts.push(v),
+        }
+    }
+    parts.push(format!("{tag_bits}'d{idx}"));
+    format!("{enum_name}'({{{}}})", parts.join(", "))
 }
 
 fn emit_sv_cast(expr: &HirExpression, target: &HirType, resolver: &NameResolver) -> String {
@@ -1341,10 +2045,19 @@ fn emit_type(ty: &HirType) -> String {
         HirType::Nat(n) => format!("logic [{n_1}:0]", n_1 = n - 1),
         HirType::Clock(_) => "logic".to_string(),
         HirType::Reset { .. } => "logic".to_string(),
-        HirType::Array(inner, n) => format!("{} [0:{}]", emit_type(inner), n - 1),
+        // Packed: element i of `logic [0:3][7:0] a` is `a[i]`
+        HirType::Array(inner, n) => with_packed_dim(&emit_type(inner), &format!("[0:{}]", n - 1)),
+        HirType::ArrayExpr(inner, n) => with_packed_dim(
+            &emit_type(inner),
+            &format!("[0:{}-1]", sk_expr(n, &NameResolver::from_empty())),
+        ),
         HirType::Custom(name) => name.clone(),
         HirType::Struct(s) => s.name.clone(),
         HirType::Enum(e) => e.name.clone(),
+        HirType::Union(u) => u.name.clone(),
+        HirType::Float16 => "logic [15:0]".to_string(),
+        HirType::Float32 => "logic [31:0]".to_string(),
+        HirType::Float64 => "logic [63:0]".to_string(),
         HirType::BitParam(p) => format!("logic [{p}-1:0]"),
         HirType::NatParam(p) => format!("logic [{p}-1:0]"),
         HirType::IntParam(p) => format!("logic signed [{p}-1:0]"),
@@ -1365,6 +2078,39 @@ fn emit_type(ty: &HirType) -> String {
     }
 }
 
+/// `ty` (packed form) with `dim` as its outermost packed dimension
+fn with_packed_dim(ty: &str, dim: &str) -> String {
+    match ty.find(" [") {
+        Some(i) => format!("{}{dim}{}", &ty[..i + 1], &ty[i + 1..]),
+        None => format!("{ty} {dim}"),
+    }
+}
+
+/// A declaration of `name` with type `ty`. Arrays are unpacked (`logic
+/// [7:0] mem [0:15]`), as memories are written; their elements are packed.
+fn emit_decl(ty: &HirType, name: &str) -> String {
+    let mut dims = Vec::new();
+    let mut t = ty;
+    loop {
+        match t {
+            HirType::Array(inner, n) => {
+                dims.push(format!("[0:{}]", n - 1));
+                t = inner;
+            }
+            HirType::ArrayExpr(inner, n) => {
+                dims.push(format!("[0:{}-1]", sk_expr(n, &NameResolver::from_empty())));
+                t = inner;
+            }
+            _ => break,
+        }
+    }
+    if dims.is_empty() {
+        format!("{} {name}", emit_type(t))
+    } else {
+        format!("{} {name} {}", emit_type(t), dims.join(""))
+    }
+}
+
 fn emit_sv_param_type(ty: &HirType) -> String {
     match ty {
         HirType::Nat(_) | HirType::Int(_) => "int".to_string(),
@@ -1375,9 +2121,9 @@ fn emit_sv_param_type(ty: &HirType) -> String {
 
 fn emit_lvalue(lval: &HirLValue, resolver: &NameResolver) -> String {
     match lval {
-        HirLValue::Signal(id) => resolver.signal_name(*id).to_string(),
-        HirLValue::Variable(id) => resolver.variable_name(*id).to_string(),
-        HirLValue::Port(id) => resolver.port_name(*id).to_string(),
+        HirLValue::Signal(id) => sv_id(resolver.signal_name(*id)),
+        HirLValue::Variable(id) => sv_id(resolver.variable_name(*id)),
+        HirLValue::Port(id) => sv_id(resolver.port_name(*id)),
         HirLValue::Index(base, idx) => {
             format!(
                 "{}[{}]",
@@ -1394,7 +2140,270 @@ fn emit_lvalue(lval: &HirLValue, resolver: &NameResolver) -> String {
             )
         }
         HirLValue::FieldAccess { base, field } => {
-            format!("{}.{field}", emit_lvalue(base, resolver))
+            format!("{}.{}", emit_lvalue(base, resolver), sv_id(field))
         }
     }
 }
+
+/// `name` as a SystemVerilog identifier: a reserved word (a signal called
+/// `force`, a field called `integer`) is written as an escaped identifier.
+/// Text a pattern binding substituted in (`(sel[3 +: 4])`) is kept as is.
+fn sv_id(name: &str) -> String {
+    if name.starts_with('(') || !SV_KEYWORDS.contains(&name) {
+        name.to_string()
+    } else {
+        format!("\\{name} ")
+    }
+}
+
+/// IEEE 1800-2017 Annex B reserved keywords
+const SV_KEYWORDS: &[&str] = &[
+    "accept_on",
+    "alias",
+    "always",
+    "always_comb",
+    "always_ff",
+    "always_latch",
+    "and",
+    "assert",
+    "assign",
+    "assume",
+    "automatic",
+    "before",
+    "begin",
+    "bind",
+    "bins",
+    "binsof",
+    "bit",
+    "break",
+    "buf",
+    "bufif0",
+    "bufif1",
+    "byte",
+    "case",
+    "casex",
+    "casez",
+    "cell",
+    "chandle",
+    "checker",
+    "class",
+    "clocking",
+    "cmos",
+    "config",
+    "const",
+    "constraint",
+    "context",
+    "continue",
+    "cover",
+    "covergroup",
+    "coverpoint",
+    "cross",
+    "deassign",
+    "default",
+    "defparam",
+    "design",
+    "disable",
+    "dist",
+    "do",
+    "edge",
+    "else",
+    "end",
+    "endcase",
+    "endchecker",
+    "endclass",
+    "endclocking",
+    "endconfig",
+    "endfunction",
+    "endgenerate",
+    "endgroup",
+    "endinterface",
+    "endmodule",
+    "endpackage",
+    "endprimitive",
+    "endprogram",
+    "endproperty",
+    "endspecify",
+    "endsequence",
+    "endtable",
+    "endtask",
+    "enum",
+    "event",
+    "eventually",
+    "expect",
+    "export",
+    "extends",
+    "extern",
+    "final",
+    "first_match",
+    "for",
+    "force",
+    "foreach",
+    "forever",
+    "fork",
+    "forkjoin",
+    "function",
+    "generate",
+    "genvar",
+    "global",
+    "highz0",
+    "highz1",
+    "if",
+    "iff",
+    "ifnone",
+    "ignore_bins",
+    "illegal_bins",
+    "implements",
+    "implies",
+    "import",
+    "incdir",
+    "include",
+    "initial",
+    "inout",
+    "input",
+    "inside",
+    "instance",
+    "int",
+    "integer",
+    "interconnect",
+    "interface",
+    "intersect",
+    "join",
+    "join_any",
+    "join_none",
+    "large",
+    "let",
+    "liblist",
+    "library",
+    "local",
+    "localparam",
+    "logic",
+    "longint",
+    "macromodule",
+    "matches",
+    "medium",
+    "modport",
+    "module",
+    "nand",
+    "negedge",
+    "nettype",
+    "new",
+    "nexttime",
+    "nmos",
+    "nor",
+    "noshowcancelled",
+    "not",
+    "notif0",
+    "notif1",
+    "null",
+    "or",
+    "output",
+    "package",
+    "packed",
+    "parameter",
+    "pmos",
+    "posedge",
+    "primitive",
+    "priority",
+    "program",
+    "property",
+    "protected",
+    "pull0",
+    "pull1",
+    "pulldown",
+    "pullup",
+    "pulsestyle_ondetect",
+    "pulsestyle_onevent",
+    "pure",
+    "rand",
+    "randc",
+    "randcase",
+    "randsequence",
+    "rcmos",
+    "real",
+    "realtime",
+    "ref",
+    "reg",
+    "reject_on",
+    "release",
+    "repeat",
+    "restrict",
+    "return",
+    "rnmos",
+    "rpmos",
+    "rtran",
+    "rtranif0",
+    "rtranif1",
+    "s_always",
+    "s_eventually",
+    "s_nexttime",
+    "s_until",
+    "s_until_with",
+    "scalared",
+    "sequence",
+    "shortint",
+    "shortreal",
+    "showcancelled",
+    "signed",
+    "small",
+    "soft",
+    "solve",
+    "specify",
+    "specparam",
+    "static",
+    "string",
+    "strong",
+    "strong0",
+    "strong1",
+    "struct",
+    "super",
+    "supply0",
+    "supply1",
+    "sync_accept_on",
+    "sync_reject_on",
+    "table",
+    "tagged",
+    "task",
+    "this",
+    "throughout",
+    "time",
+    "timeprecision",
+    "timeunit",
+    "tran",
+    "tranif0",
+    "tranif1",
+    "tri",
+    "tri0",
+    "tri1",
+    "triand",
+    "trior",
+    "trireg",
+    "type",
+    "typedef",
+    "union",
+    "unique",
+    "unique0",
+    "unsigned",
+    "until",
+    "until_with",
+    "untyped",
+    "use",
+    "uwire",
+    "var",
+    "vectored",
+    "virtual",
+    "void",
+    "wait",
+    "wait_order",
+    "wand",
+    "weak",
+    "weak0",
+    "weak1",
+    "while",
+    "wildcard",
+    "wire",
+    "with",
+    "within",
+    "wor",
+    "xnor",
+    "xor",
+];

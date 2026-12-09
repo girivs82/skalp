@@ -989,3 +989,58 @@ impl Adder {
     assert!(vhdl.contains("+"), "VHDL should have addition");
     assert!(sk.contains("+"), "Skalp should have addition");
 }
+
+// ============================================================================
+// Operator widths: `+`, `-` keep the operand width, `*` gives 2N bits and
+// `+:` one bit more, whatever width SystemVerilog's context would give
+// ============================================================================
+
+#[test]
+fn test_arithmetic_keeps_operand_width() {
+    let sv = compile_hir_to_sv(
+        r#"
+entity W {
+    in a: bit[8]
+    in b: bit[8]
+    in c: bit
+    out s: bit[9]
+    out d: bit[9]
+    out w: bit[10]
+    out p: bit[16]
+}
+
+impl W {
+    s = a + b
+    d = a - b
+    w = (a +: b) + c
+    p = a * b
+}
+"#,
+    );
+    assert!(sv.contains("assign s = 8'(a + b);"), "{sv}");
+    assert!(sv.contains("assign d = 8'(a - b);"), "{sv}");
+    assert!(sv.contains("assign w = 9'(9'(a + b) + c);"), "{sv}");
+    assert!(sv.contains("assign p = 16'(a * 8'(b));"), "{sv}");
+}
+
+#[test]
+fn test_assertion_arithmetic_stays_plain() {
+    // Verification conditions don't stand for adder hardware: MIR lowers
+    // them without the operator traits, so their width is SystemVerilog's
+    let sv = compile_hir_to_sv(
+        r#"
+entity W {
+    in a: bit[8]
+    in b: bit[8]
+    out s: bit[9]
+}
+
+impl W {
+    s = a +: b
+    assert!(a + b == s, "sum")
+}
+"#,
+    );
+    assert!(sv.contains("assign s = 9'(a + b);"), "{sv}");
+    assert!(sv.contains("((a + b) == s)"), "{sv}");
+}

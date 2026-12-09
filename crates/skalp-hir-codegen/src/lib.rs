@@ -6,7 +6,9 @@
 
 mod skalp_emit;
 mod sv_emit;
+mod sv_types;
 mod vhdl_emit;
+mod walk;
 
 use anyhow::Result;
 use skalp_frontend::hir::*;
@@ -129,6 +131,7 @@ fn filter_entities(hir: &Hir) -> Vec<&HirEntity> {
 }
 
 /// Maps numeric IDs back to names and types for readable emission
+#[derive(Clone)]
 pub(crate) struct NameResolver {
     pub ports: HashMap<PortId, (String, HirType)>,
     pub signals: HashMap<SignalId, (String, HirType)>,
@@ -136,6 +139,27 @@ pub(crate) struct NameResolver {
     pub constants: HashMap<ConstantId, (String, HirType)>,
     pub entities: HashMap<EntityId, String>,
     pub functions: HashMap<FunctionId, String>,
+    /// Instances by the variable their name is bound to (`inst.port` reads
+    /// refer to that variable)
+    pub instances: HashMap<VariableId, String>,
+    /// Each entity's ports, in declaration order
+    pub entity_ports: HashMap<EntityId, Vec<HirPort>>,
+    /// Inside one module: the net that carries each (instance, output port)
+    /// the port map leaves open, named so it clashes with nothing declared
+    pub instance_nets: HashMap<(String, String), String>,
+    /// Inside one module: variables bound by `let` in its event blocks,
+    /// in order. They are declared once at module level (a procedural
+    /// block cannot declare after a statement) and assigned where bound.
+    pub block_lets: Vec<(VariableId, String, HirType)>,
+    /// Enums by name (SystemVerilog output)
+    pub enums: HashMap<String, HirEnumType>,
+    /// SystemVerilog name of each (enum, variant) of a plain enum
+    pub enum_members: HashMap<(String, String), String>,
+    /// Set while emitting an assertion, assumption or cover condition, whose
+    /// operators stay primitive (they must not stand for adder hardware)
+    pub in_assertion: std::cell::Cell<bool>,
+    /// Return type of each function, by name
+    pub function_returns: HashMap<String, HirType>,
 }
 
 impl NameResolver {
@@ -147,10 +171,21 @@ impl NameResolver {
             constants: HashMap::new(),
             entities: HashMap::new(),
             functions: HashMap::new(),
+            instances: HashMap::new(),
+            entity_ports: HashMap::new(),
+            instance_nets: HashMap::new(),
+            block_lets: Vec::new(),
+            enums: HashMap::new(),
+            enum_members: HashMap::new(),
+            in_assertion: std::cell::Cell::new(false),
+            function_returns: HashMap::new(),
         };
 
         for entity in &hir.entities {
             resolver.entities.insert(entity.id, entity.name.clone());
+            resolver
+                .entity_ports
+                .insert(entity.id, entity.ports.clone());
             for port in &entity.ports {
                 resolver
                     .ports
@@ -183,11 +218,26 @@ impl NameResolver {
             }
             for func in &imp.functions {
                 resolver.functions.insert(func.id, func.name.clone());
+                if let Some(ret) = &func.return_type {
+                    resolver
+                        .function_returns
+                        .insert(func.name.clone(), ret.clone());
+                }
+            }
+            for inst in &imp.instances {
+                if let Some(var) = inst.variable_id {
+                    resolver.instances.insert(var, inst.name.clone());
+                }
             }
         }
 
         for func in &hir.functions {
             resolver.functions.insert(func.id, func.name.clone());
+            if let Some(ret) = &func.return_type {
+                resolver
+                    .function_returns
+                    .insert(func.name.clone(), ret.clone());
+            }
         }
 
         resolver
@@ -211,7 +261,120 @@ impl NameResolver {
         self.variables
             .get(&id)
             .map(|(n, _)| n.as_str())
+            .or_else(|| self.instances.get(&id).map(String::as_str))
             .unwrap_or("unknown_var")
+    }
+
+    /// This resolver with `entity`'s own ports, signals, variables and
+    /// instances taking precedence. IDs are allocated per source file, so
+    /// a design built from several files can reuse one; inside a module
+    /// the module's own declarations are the ones meant.
+    pub fn scoped(&self, entity: &HirEntity, imp: Option<&HirImplementation>) -> Self {
+        let mut r = self.clone();
+        for port in &entity.ports {
+            r.ports
+                .insert(port.id, (port.name.clone(), port.port_type.clone()));
+        }
+        for signal in &entity.signals {
+            r.signals
+                .insert(signal.id, (signal.name.clone(), signal.signal_type.clone()));
+        }
+        if let Some(imp) = imp {
+            for signal in &imp.signals {
+                r.signals
+                    .insert(signal.id, (signal.name.clone(), signal.signal_type.clone()));
+            }
+            for variable in &imp.variables {
+                r.instances.remove(&variable.id);
+                r.variables.insert(
+                    variable.id,
+                    (variable.name.clone(), variable.var_type.clone()),
+                );
+            }
+            for constant in &imp.constants {
+                r.constants.insert(
+                    constant.id,
+                    (constant.name.clone(), constant.const_type.clone()),
+                );
+            }
+            for inst in &imp.instances {
+                if let Some(var) = inst.variable_id {
+                    r.variables.remove(&var);
+                    r.instances.insert(var, inst.name.clone());
+                }
+            }
+
+            // Name the nets of open instance outputs `<inst>_<port>`,
+            // avoiding every name the module declares
+            let mut used: std::collections::HashSet<String> = entity
+                .ports
+                .iter()
+                .map(|p| p.name.clone())
+                .chain(entity.signals.iter().map(|s| s.name.clone()))
+                .chain(imp.signals.iter().map(|s| s.name.clone()))
+                .chain(imp.variables.iter().map(|v| v.name.clone()))
+                .chain(imp.constants.iter().map(|c| c.name.clone()))
+                .chain(imp.instances.iter().map(|i| i.name.clone()))
+                .collect();
+            // `let` bindings in event blocks: one module-level variable
+            // each, renamed where two blocks bind the same name
+            let mut lets = Vec::new();
+            for eb in &imp.event_blocks {
+                collect_block_bindings(&eb.statements, &mut lets);
+            }
+            let mut seen = std::collections::HashSet::new();
+            for binding in lets {
+                match binding {
+                    Binding::Let(l) => {
+                        if !seen.insert(l.id) {
+                            continue;
+                        }
+                        let mut name = l.name.clone();
+                        let mut n = 1;
+                        while used.contains(&name) {
+                            name = format!("{}_{n}", l.name);
+                            n += 1;
+                        }
+                        used.insert(name.clone());
+                        r.instances.remove(&l.id);
+                        r.variables.insert(l.id, (name.clone(), l.var_type.clone()));
+                        r.block_lets.push((l.id, name, l.var_type.clone()));
+                    }
+                    Binding::ForIterator(id, name) => {
+                        r.variables.insert(id, (name, HirType::Int(32)));
+                    }
+                }
+            }
+
+            for inst in &imp.instances {
+                let Some(ports) = r.entity_ports.get(&inst.entity) else {
+                    continue;
+                };
+                let open: Vec<String> = ports
+                    .iter()
+                    .filter(|p| matches!(p.direction, HirPortDirection::Output))
+                    .filter(|p| !inst.connections.iter().any(|c| c.port == p.name))
+                    .map(|p| p.name.clone())
+                    .collect();
+                for port in open {
+                    let base = format!("{}_{}", inst.name, port);
+                    let mut name = base.clone();
+                    let mut n = 1;
+                    while used.contains(&name) {
+                        name = format!("{base}_{n}");
+                        n += 1;
+                    }
+                    used.insert(name.clone());
+                    r.instance_nets.insert((inst.name.clone(), port), name);
+                }
+            }
+        }
+        r
+    }
+
+    /// The instance whose name `id` is bound to, if it is one
+    pub fn instance_name(&self, id: VariableId) -> Option<&str> {
+        self.instances.get(&id).map(String::as_str)
     }
 
     pub fn constant_name(&self, id: ConstantId) -> &str {
@@ -244,6 +407,47 @@ impl NameResolver {
             constants: HashMap::new(),
             entities: HashMap::new(),
             functions: HashMap::new(),
+            instances: HashMap::new(),
+            entity_ports: HashMap::new(),
+            instance_nets: HashMap::new(),
+            block_lets: Vec::new(),
+            enums: HashMap::new(),
+            in_assertion: std::cell::Cell::new(false),
+            function_returns: HashMap::new(),
+            enum_members: HashMap::new(),
+        }
+    }
+}
+
+/// A name bound inside procedural statements
+pub(crate) enum Binding<'a> {
+    Let(&'a HirLetStatement),
+    ForIterator(VariableId, String),
+}
+
+/// Every `let` and loop iterator bound in `stmts`, nested ones included
+pub(crate) fn collect_block_bindings<'a>(stmts: &'a [HirStatement], out: &mut Vec<Binding<'a>>) {
+    for stmt in stmts {
+        match stmt {
+            HirStatement::Let(l) => out.push(Binding::Let(l)),
+            HirStatement::If(i) => {
+                collect_block_bindings(&i.then_statements, out);
+                if let Some(e) = &i.else_statements {
+                    collect_block_bindings(e, out);
+                }
+            }
+            HirStatement::Match(m) => {
+                for arm in &m.arms {
+                    collect_block_bindings(&arm.statements, out);
+                }
+            }
+            HirStatement::Block(b) => collect_block_bindings(b, out),
+            HirStatement::For(f) => {
+                out.push(Binding::ForIterator(f.iterator_var_id, f.iterator.clone()));
+                collect_block_bindings(&f.body, out);
+            }
+            HirStatement::While(w) => collect_block_bindings(&w.body, out),
+            _ => {}
         }
     }
 }
