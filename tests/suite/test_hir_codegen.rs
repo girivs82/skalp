@@ -1139,3 +1139,42 @@ fn test_fp32_operator_emitted_from_hir() {
     assert!(!top.code.contains("a_fp * b_fp"), "{}", top.code);
     assert!(files.iter().any(|f| f.name == "FpMul_fp32"));
 }
+
+/// `x.add(y)`, `x.mul(y)` and `x >= y` on fp32 become instances of the
+/// impls' specialized entities on HIR, so sv-hir needs no MIR fallback
+#[test]
+fn test_fp32_calls_and_comparisons_emitted_from_hir() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fp_calls_on_hir.sk");
+    let ctx = skalp_frontend::parse_and_build_compilation_context(&path).unwrap();
+    let compiler = skalp_mir::MirCompiler::new();
+    compiler
+        .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
+        .unwrap();
+    assert_eq!(compiler.hardware_passes(), vec![]);
+    let files = skalp_hir_codegen::generate_systemverilog_files_for(
+        &compiler.prepared_hir().unwrap(),
+        &compiler.reachable_modules(),
+    )
+    .unwrap();
+    let top = files.iter().find(|f| f.name == "FpCallsOnHir").unwrap();
+    for instance in [
+        "FpCompare_fp32 __ge0___cmp_result (",
+        "FpAdd_fp32 __add1___adder_result (",
+        "FpMul_fp32 __mul2___multiplier_result (",
+    ] {
+        assert!(top.code.contains(instance), "{instance}\n{}", top.code);
+    }
+    assert!(
+        top.code
+            .contains("assign ge = (__ge0_gt_out || __ge0_eq_out);"),
+        "{}",
+        top.code
+    );
+    for entity in ["FpCompare_fp32", "FpAdd_fp32", "FpMul_fp32"] {
+        assert!(
+            files.iter().any(|f| f.name == entity),
+            "{entity} not emitted"
+        );
+    }
+}
