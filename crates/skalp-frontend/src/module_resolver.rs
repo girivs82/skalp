@@ -1397,7 +1397,19 @@ mod tests {
         )
         .unwrap();
 
-        let resolver = ModuleResolver::new(root);
-        assert_eq!(resolver.search_paths.len(), 1);
+        let resolver = ModuleResolver::new(root.clone());
+        // The project root comes first; with no sibling lib/ and no
+        // skalp.toml it is the only project path. Every later entry is a
+        // standard library directory (SKALP_STDLIB_PATH, an installed copy
+        // or the one built into the compiler), so the count depends on the
+        // environment, but a standard library is always found.
+        assert_eq!(resolver.search_paths[0], root);
+        assert!(resolver.search_paths[1..]
+            .iter()
+            .all(|p| !p.starts_with(&root)));
+        assert!(resolver
+            .search_paths
+            .iter()
+            .any(|p| p.join("skalp/numeric/fp.sk").is_file()));
     }
 }
