@@ -14,3 +14,4 @@ safety_collaterals/
 
 # Per-user Claude Code settings
 .claude/settings.local.json
+__pycache__/
