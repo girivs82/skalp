@@ -2382,9 +2382,10 @@ impl<'hir> HirToMir<'hir> {
                     for stmt in &impl_block.statements {
                         match stmt {
                             hir::HirStatement::Assert(assert_stmt) => {
-                                if let Some(condition) =
-                                    self.convert_assertion_expression(&assert_stmt.condition, 0)
-                                {
+                                if let Some(condition) = self.convert_verification_expression(
+                                    &assert_stmt.condition,
+                                    "assert",
+                                ) {
                                     module.assertions.push(Assertion {
                                         kind: AssertionKind::Assert,
                                         condition,
@@ -2394,9 +2395,10 @@ impl<'hir> HirToMir<'hir> {
                                 }
                             }
                             hir::HirStatement::Assume(assume_stmt) => {
-                                if let Some(condition) =
-                                    self.convert_assertion_expression(&assume_stmt.condition, 0)
-                                {
+                                if let Some(condition) = self.convert_verification_expression(
+                                    &assume_stmt.condition,
+                                    "assume",
+                                ) {
                                     module.assertions.push(Assertion {
                                         kind: AssertionKind::Assume,
                                         condition,
@@ -2406,18 +2408,15 @@ impl<'hir> HirToMir<'hir> {
                                 }
                             }
                             hir::HirStatement::Cover(cover_stmt) => {
-                                // For cover, extract the condition from the property
-                                if let hir::HirProperty::Expression(expr) = &cover_stmt.property {
-                                    if let Some(condition) =
-                                        self.convert_assertion_expression(expr, 0)
-                                    {
-                                        module.assertions.push(Assertion {
-                                            kind: AssertionKind::Cover,
-                                            condition,
-                                            message: cover_stmt.name.clone(),
-                                            span: None,
-                                        });
-                                    }
+                                if let Some(condition) = self
+                                    .convert_verification_expression(&cover_stmt.condition, "cover")
+                                {
+                                    module.assertions.push(Assertion {
+                                        kind: AssertionKind::Cover,
+                                        condition,
+                                        message: cover_stmt.message.clone(),
+                                        span: None,
+                                    });
                                 }
                             }
                             hir::HirStatement::Let(let_stmt) => {
@@ -2458,6 +2457,22 @@ impl<'hir> HirToMir<'hir> {
                     // the statements loop
                     self.drain_pending_entity_instances(module);
                     self.drain_pending_module_instances(module);
+
+                    // Concurrent assertions and covergroups
+                    for block in &impl_block.formal_blocks {
+                        for property in &block.properties {
+                            if let Some(property) =
+                                self.convert_formal_property(property, block.name.as_deref())
+                            {
+                                module.properties.push(property);
+                            }
+                        }
+                    }
+                    for group in &impl_block.covergroups {
+                        if let Some(group) = self.convert_covergroup(group) {
+                            module.covergroups.push(group);
+                        }
+                    }
 
                     // Clean up generic parameter bindings for this impl block
                     for name in &bound_generic_names {
@@ -2711,26 +2726,15 @@ impl<'hir> HirToMir<'hir> {
                     None
                 }
             }
-            hir::HirStatement::Property(_property_stmt) => {
-                // Property statements are structural - used for named properties
-                // They don't directly become statements but are referenced by assertions
-                // Skip standalone property declarations in MIR generation
-                None
-            }
-            hir::HirStatement::Cover(cover_stmt) => {
-                // Convert HIR cover to MIR for SVA generation
-                // Extract condition from property (only simple expressions supported for now)
-                if let Some(condition) = self.convert_property_to_expression(&cover_stmt.property) {
-                    Some(Statement::Cover(CoverStatement {
+            hir::HirStatement::Cover(cover_stmt) => self
+                .convert_verification_expression(&cover_stmt.condition, "cover")
+                .map(|condition| {
+                    Statement::Cover(CoverStatement {
                         condition,
-                        label: cover_stmt.name.clone(),
+                        label: cover_stmt.message.clone(),
                         span: None,
-                    }))
-                } else {
-                    trace!("[WARN] Failed to convert cover property, skipping cover statement");
-                    None
-                }
-            }
+                    })
+                }),
             hir::HirStatement::Assume(assume_stmt) => {
                 // Convert HIR assume to MIR for SVA generation
                 if let Some(condition) =
@@ -8034,61 +8038,290 @@ impl<'hir> HirToMir<'hir> {
         }
     }
 
-    /// Convert HIR property to MIR expression (for cover statements)
-    /// Only simple Expression properties are currently supported
-    fn convert_property_to_expression(
+    /// Lower an expression of an assertion or covergroup (`what` names the
+    /// construct). One that cannot be lowered is an error, not a dropped check
+    fn convert_verification_expression(
+        &mut self,
+        expr: &hir::HirExpression,
+        what: &str,
+    ) -> Option<Expression> {
+        let converted = self.convert_assertion_expression(expr, 0);
+        if converted.is_none() {
+            let entity = self.current_entity_name();
+            self.conversion_errors.push((
+                entity,
+                format!(
+                    "`{}` in {} could not be lowered, so the check would have been dropped",
+                    Self::describe_hir_expr(expr),
+                    what
+                ),
+            ));
+        }
+        converted
+    }
+
+    /// Lower a clock edge to the clock and its edge
+    fn convert_clock_edge(
+        &mut self,
+        edge: &hir::HirClockEdge,
+        what: &str,
+    ) -> Option<(Expression, EdgeType)> {
+        let (clock, edge) = match edge {
+            hir::HirClockEdge::Posedge(c) => (c, EdgeType::Rising),
+            hir::HirClockEdge::Negedge(c) => (c, EdgeType::Falling),
+            hir::HirClockEdge::Edge(c) => (c, EdgeType::Both),
+        };
+        Some((self.convert_verification_expression(clock, what)?, edge))
+    }
+
+    /// Lower a concurrent assertion of the formal block `block` (`None`: the
+    /// assertions written directly in the implementation)
+    fn convert_formal_property(
+        &mut self,
+        property: &hir::HirFormalProperty,
+        block: Option<&str>,
+    ) -> Option<Property> {
+        let what = match &property.name {
+            Some(name) => format!("property `{name}`"),
+            None => "a concurrent assertion".to_string(),
+        };
+        let clock = self.convert_clock_edge(&property.clock, &what);
+        let disable_iff = match &property.disable_iff {
+            Some(condition) => Some(self.convert_verification_expression(condition, &what)?),
+            None => None,
+        };
+        let body = self.convert_property_expr(&property.property, &what);
+        let (clock, edge) = clock?;
+        Some(Property {
+            name: property.name.clone(),
+            block: block.map(str::to_string),
+            kind: match property.kind {
+                hir::HirAssertionKind::Assert => AssertionKind::Assert,
+                hir::HirAssertionKind::Assume => AssertionKind::Assume,
+                hir::HirAssertionKind::Cover => AssertionKind::Cover,
+            },
+            class: match property.class {
+                hir::HirFormalPropertyType::Assertion => PropertyClass::Assertion,
+                hir::HirFormalPropertyType::Invariant => PropertyClass::Invariant,
+                hir::HirFormalPropertyType::Safety => PropertyClass::Safety,
+                hir::HirFormalPropertyType::Liveness => PropertyClass::Liveness,
+            },
+            clock,
+            edge,
+            disable_iff,
+            body: body?,
+            bounds: property.bounds.map(|b| VerificationBounds {
+                min_depth: b.min_depth,
+                max_depth: b.max_depth,
+            }),
+            message: property.message.clone(),
+        })
+    }
+
+    fn convert_cycle_range(range: hir::HirCycleRange) -> CycleRange {
+        CycleRange {
+            min: range.min,
+            max: range.max,
+        }
+    }
+
+    /// Lower a property
+    fn convert_property_expr(
         &mut self,
         property: &hir::HirProperty,
-    ) -> Option<Expression> {
-        match property {
-            hir::HirProperty::Expression(expr) => self.convert_assertion_expression(expr, 0),
-            hir::HirProperty::Sequence(_) => {
-                trace!("[WARN] Sequence properties not yet supported in SVA generation");
-                None
+        what: &str,
+    ) -> Option<PropertyExpr> {
+        let boxed = |p: Option<PropertyExpr>| p.map(Box::new);
+        Some(match property {
+            hir::HirProperty::Sequence(s) => {
+                PropertyExpr::Sequence(self.convert_sequence_expr(s, what)?)
             }
-            hir::HirProperty::Implication { .. } => {
-                trace!("[WARN] Implication properties not yet supported in SVA generation");
-                None
+            hir::HirProperty::Implication {
+                antecedent,
+                consequent,
+                overlapping,
+            } => {
+                let antecedent = self.convert_sequence_expr(antecedent, what);
+                let consequent = self.convert_property_expr(consequent, what);
+                PropertyExpr::Implication {
+                    antecedent: antecedent?,
+                    consequent: Box::new(consequent?),
+                    overlapping: *overlapping,
+                }
             }
-            hir::HirProperty::OverlappingImplication { .. } => {
-                trace!(
-                    "[WARN] Overlapping implication properties not yet supported in SVA generation"
-                );
-                None
+            hir::HirProperty::And(a, b) => {
+                let a = boxed(self.convert_property_expr(a, what));
+                let b = boxed(self.convert_property_expr(b, what));
+                PropertyExpr::And(a?, b?)
             }
-            hir::HirProperty::And(_, _) => {
-                trace!("[WARN] And property types not yet supported in SVA generation");
-                None
+            hir::HirProperty::Or(a, b) => {
+                let a = boxed(self.convert_property_expr(a, what));
+                let b = boxed(self.convert_property_expr(b, what));
+                PropertyExpr::Or(a?, b?)
             }
-            hir::HirProperty::Or(_, _) => {
-                trace!("[WARN] Or property types not yet supported in SVA generation");
-                None
+            hir::HirProperty::Not(p) => {
+                PropertyExpr::Not(boxed(self.convert_property_expr(p, what))?)
             }
-            hir::HirProperty::Not(_) => {
-                trace!("[WARN] Not property types not yet supported in SVA generation");
-                None
+            hir::HirProperty::Always(p) => {
+                PropertyExpr::Always(boxed(self.convert_property_expr(p, what))?)
             }
-            hir::HirProperty::Always(_) => {
-                trace!("[WARN] Always property types not yet supported in SVA generation");
-                None
+            hir::HirProperty::Eventually(p) => {
+                PropertyExpr::Eventually(boxed(self.convert_property_expr(p, what))?)
             }
-            hir::HirProperty::Eventually(_) => {
-                trace!("[WARN] Eventually property types not yet supported in SVA generation");
-                None
+            hir::HirProperty::Until {
+                left,
+                right,
+                strong,
+            } => {
+                let left = boxed(self.convert_property_expr(left, what));
+                let right = boxed(self.convert_property_expr(right, what));
+                PropertyExpr::Until {
+                    left: left?,
+                    right: right?,
+                    strong: *strong,
+                }
             }
-            hir::HirProperty::Until { .. } => {
-                trace!("[WARN] Until property types not yet supported in SVA generation");
-                None
+        })
+    }
+
+    /// Lower a sequence
+    fn convert_sequence_expr(
+        &mut self,
+        sequence: &hir::HirSequence,
+        what: &str,
+    ) -> Option<SequenceExpr> {
+        Some(match sequence {
+            hir::HirSequence::Boolean(e) => {
+                SequenceExpr::Boolean(self.convert_verification_expression(e, what)?)
             }
-            hir::HirProperty::Throughout { .. } => {
-                trace!("[WARN] Throughout property types not yet supported in SVA generation");
-                None
+            hir::HirSequence::Delay {
+                before,
+                delay,
+                after,
+            } => {
+                let before = before
+                    .as_ref()
+                    .map(|before| self.convert_sequence_expr(before, what));
+                let after = self.convert_sequence_expr(after, what);
+                let before = match before {
+                    Some(before) => Some(Box::new(before?)),
+                    None => None,
+                };
+                SequenceExpr::Delay {
+                    before,
+                    delay: Self::convert_cycle_range(*delay),
+                    after: Box::new(after?),
+                }
             }
-            hir::HirProperty::Clocked { property, .. } => {
-                // For clocked properties, extract the inner property
-                self.convert_property_to_expression(property)
+            hir::HirSequence::Repetition {
+                sequence,
+                kind,
+                count,
+            } => SequenceExpr::Repetition {
+                sequence: Box::new(self.convert_sequence_expr(sequence, what)?),
+                kind: match kind {
+                    hir::HirRepetitionKind::Consecutive => RepetitionKind::Consecutive,
+                    hir::HirRepetitionKind::Goto => RepetitionKind::Goto,
+                    hir::HirRepetitionKind::NonConsecutive => RepetitionKind::NonConsecutive,
+                },
+                count: Self::convert_cycle_range(*count),
+            },
+            hir::HirSequence::Intersect(a, b) => {
+                let a = self.convert_sequence_expr(a, what);
+                let b = self.convert_sequence_expr(b, what);
+                SequenceExpr::Intersect(Box::new(a?), Box::new(b?))
+            }
+            hir::HirSequence::Throughout {
+                condition,
+                sequence,
+            } => {
+                let condition = self.convert_verification_expression(condition, what);
+                let sequence = self.convert_sequence_expr(sequence, what);
+                SequenceExpr::Throughout {
+                    condition: condition?,
+                    sequence: Box::new(sequence?),
+                }
+            }
+        })
+    }
+
+    /// Lower a covergroup
+    fn convert_covergroup(&mut self, group: &hir::HirCovergroup) -> Option<Covergroup> {
+        let what = format!("covergroup `{}`", group.name);
+        let clock = self.convert_clock_edge(&group.sampling_event, &what);
+        let mut coverpoints = Vec::new();
+        let mut ok = true;
+        for point in &group.coverpoints {
+            let expression = self.convert_verification_expression(&point.expression, &what);
+            let mut bins = Vec::new();
+            for hir_bins in &point.bins {
+                let mut values = Vec::new();
+                for value in &hir_bins.values {
+                    let value = match value {
+                        hir::HirBinsValue::Value(v) => self
+                            .convert_verification_expression(v, &what)
+                            .map(|v| BinsValue::Value(Box::new(v))),
+                        hir::HirBinsValue::Range(low, high) => {
+                            let low = self.convert_verification_expression(low, &what);
+                            let high = self.convert_verification_expression(high, &what);
+                            low.zip(high)
+                                .map(|(low, high)| BinsValue::Range(Box::new(low), Box::new(high)))
+                        }
+                        hir::HirBinsValue::Default => Some(BinsValue::Default),
+                    };
+                    match value {
+                        Some(value) => values.push(value),
+                        None => ok = false,
+                    }
+                }
+                let shape = match &hir_bins.shape {
+                    hir::HirBinsShape::Single => BinsShape::Single,
+                    hir::HirBinsShape::PerValue => BinsShape::PerValue,
+                    hir::HirBinsShape::Split(count) => {
+                        match self.convert_verification_expression(count, &what) {
+                            Some(count) => BinsShape::Split(Box::new(count)),
+                            None => {
+                                ok = false;
+                                BinsShape::Single
+                            }
+                        }
+                    }
+                };
+                bins.push(Bins {
+                    name: hir_bins.name.clone(),
+                    shape,
+                    kind: match hir_bins.bins_type {
+                        hir::HirBinsType::Regular => BinsKind::Regular,
+                        hir::HirBinsType::Ignore => BinsKind::Ignore,
+                        hir::HirBinsType::Illegal => BinsKind::Illegal,
+                    },
+                    values,
+                });
+            }
+            match expression {
+                Some(expression) => coverpoints.push(Coverpoint {
+                    name: point.name.clone(),
+                    expression,
+                    bins,
+                }),
+                None => ok = false,
             }
         }
+        let (clock, edge) = clock?;
+        ok.then(|| Covergroup {
+            name: group.name.clone(),
+            clock,
+            edge,
+            coverpoints,
+            crosses: group
+                .crosses
+                .iter()
+                .map(|c| Cross {
+                    name: c.name.clone(),
+                    coverpoints: c.coverpoints.clone(),
+                })
+                .collect(),
+        })
     }
 
     /// Convert HIR expression to MIR

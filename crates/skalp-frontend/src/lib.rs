@@ -1349,6 +1349,11 @@ fn remap_impl_ports(
         }
     }
 
+    // Remap ports in formal blocks and covergroups
+    impl_block.for_each_verification_expression_mut(&mut |expr| {
+        *expr = remap_expr_ports(expr, port_id_map);
+    });
+
     // Remap ports in impl-level statements. A `generate for` whose bounds are
     // generic is preserved HERE as a template and elaborated later, during
     // specialisation. Skipping it left the template holding the port ids of the

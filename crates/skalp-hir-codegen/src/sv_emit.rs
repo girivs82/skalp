@@ -296,9 +296,31 @@ fn emit_module(
             emit_always_block(out, eb, resolver, 1);
         }
 
-        // Formal verification blocks
-        for fb in &imp.formal_blocks {
-            emit_sv_formal_block(out, fb, resolver, 1);
+        // Assertions and covergroups, which synthesis ignores. Immediate
+        // assertions at the top level check the combinational logic once
+        // its values settle in a time step (deferred, `final`)
+        let immediate: Vec<&HirStatement> = imp
+            .statements
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    HirStatement::Assert(_) | HirStatement::Assume(_) | HirStatement::Cover(_)
+                )
+            })
+            .collect();
+        if !immediate.is_empty() || !imp.formal_blocks.is_empty() || !imp.covergroups.is_empty() {
+            writeln!(out, "`ifndef SYNTHESIS").unwrap();
+            for stmt in immediate {
+                emit_sv_deferred_check(out, stmt, resolver, 1);
+            }
+            for fb in &imp.formal_blocks {
+                emit_sv_formal_block(out, fb, resolver, 1);
+            }
+            for cg in &imp.covergroups {
+                emit_sv_covergroup(out, cg, resolver, 1);
+            }
+            writeln!(out, "`endif").unwrap();
         }
     }
 
@@ -566,25 +588,11 @@ fn emit_sv_statement(
             }
         }
         HirStatement::Cover(cover_stmt) => {
-            let prop = emit_sv_property(&cover_stmt.property, resolver);
-            if let Some(ref name) = cover_stmt.name {
-                writeln!(out, "{ind}{name}: cover property ({prop});").unwrap();
+            let cond = emit_expr(&cover_stmt.condition, resolver);
+            if let Some(ref msg) = cover_stmt.message {
+                writeln!(out, "{ind}cover({cond}); // {msg}").unwrap();
             } else {
-                writeln!(out, "{ind}cover property ({prop});").unwrap();
-            }
-        }
-        HirStatement::Property(prop_stmt) => {
-            let prop = emit_sv_property(&prop_stmt.property, resolver);
-            if let Some(ref clk) = prop_stmt.clock {
-                let clk_expr = emit_expr(clk, resolver);
-                writeln!(
-                    out,
-                    "{ind}{}: assert property (@(posedge {clk_expr}) {prop});",
-                    prop_stmt.name
-                )
-                .unwrap();
-            } else {
-                writeln!(out, "{ind}{}: assert property ({prop});", prop_stmt.name).unwrap();
+                writeln!(out, "{ind}cover({cond});").unwrap();
             }
         }
         _ => {
@@ -593,135 +601,157 @@ fn emit_sv_statement(
     }
 }
 
+/// Emit a top-level immediate assertion, assumption or cover as a deferred
+/// immediate check (`assert final (c) else $error("msg");`)
+fn emit_sv_deferred_check(
+    out: &mut String,
+    stmt: &HirStatement,
+    resolver: &NameResolver,
+    level: usize,
+) {
+    let ind = indent(level);
+    // Messages keep the escapes of their source string literal, which
+    // SystemVerilog strings share
+    match stmt {
+        HirStatement::Assert(assert_stmt) => {
+            let cond = emit_expr(&assert_stmt.condition, resolver);
+            let severity_fn = match assert_stmt.severity {
+                HirAssertionSeverity::Info => "$info",
+                HirAssertionSeverity::Warning => "$warning",
+                HirAssertionSeverity::Error => "$error",
+                HirAssertionSeverity::Fatal => "$fatal",
+            };
+            match &assert_stmt.message {
+                Some(msg) => {
+                    writeln!(
+                        out,
+                        "{ind}assert final ({cond}) else {severity_fn}(\"{msg}\");"
+                    )
+                }
+                None => writeln!(out, "{ind}assert final ({cond});"),
+            }
+            .unwrap();
+        }
+        HirStatement::Assume(assume_stmt) => {
+            let cond = emit_expr(&assume_stmt.condition, resolver);
+            match &assume_stmt.message {
+                Some(msg) => writeln!(out, "{ind}assume final ({cond}) else $error(\"{msg}\");"),
+                None => writeln!(out, "{ind}assume final ({cond});"),
+            }
+            .unwrap();
+        }
+        HirStatement::Cover(cover_stmt) => {
+            let cond = emit_expr(&cover_stmt.condition, resolver);
+            match &cover_stmt.message {
+                Some(msg) => writeln!(out, "{ind}cover final ({cond}) $info(\"{msg}\");"),
+                None => writeln!(out, "{ind}cover final ({cond});"),
+            }
+            .unwrap();
+        }
+        _ => {}
+    }
+}
+
 /// Emit an SVA property expression.
 fn emit_sv_property(prop: &HirProperty, resolver: &NameResolver) -> String {
+    let group = |p: &HirProperty| match p {
+        HirProperty::Sequence(seq) => emit_sv_sequence_operand(seq, resolver),
+        _ => format!("({})", emit_sv_property(p, resolver)),
+    };
     match prop {
-        HirProperty::Expression(expr) => emit_expr(expr, resolver),
         HirProperty::Sequence(seq) => emit_sv_sequence(seq, resolver),
         HirProperty::Implication {
             antecedent,
             consequent,
+            overlapping,
         } => {
+            let op = if *overlapping { "|->" } else { "|=>" };
             format!(
-                "{} |-> {}",
-                emit_sv_property(antecedent, resolver),
-                emit_sv_property(consequent, resolver)
+                "{} {op} {}",
+                emit_sv_sequence_operand(antecedent, resolver),
+                group(consequent)
             )
         }
-        HirProperty::OverlappingImplication {
-            antecedent,
-            consequent,
-        } => {
-            format!(
-                "{} |=> {}",
-                emit_sv_property(antecedent, resolver),
-                emit_sv_property(consequent, resolver)
-            )
-        }
-        HirProperty::And(a, b) => {
-            format!(
-                "({} and {})",
-                emit_sv_property(a, resolver),
-                emit_sv_property(b, resolver)
-            )
-        }
-        HirProperty::Or(a, b) => {
-            format!(
-                "({} or {})",
-                emit_sv_property(a, resolver),
-                emit_sv_property(b, resolver)
-            )
-        }
-        HirProperty::Not(p) => format!("not ({})", emit_sv_property(p, resolver)),
-        HirProperty::Always(p) => format!("always ({})", emit_sv_property(p, resolver)),
-        HirProperty::Eventually(p) => {
-            format!("s_eventually ({})", emit_sv_property(p, resolver))
-        }
+        HirProperty::And(a, b) => format!("{} and {}", group(a), group(b)),
+        HirProperty::Or(a, b) => format!("{} or {}", group(a), group(b)),
+        HirProperty::Not(p) => format!("not {}", group(p)),
+        HirProperty::Always(p) => format!("always {}", group(p)),
+        HirProperty::Eventually(p) => format!("s_eventually {}", group(p)),
         HirProperty::Until {
             left,
             right,
             strong,
         } => {
-            let kw = if *strong { "s_until" } else { "until" };
-            format!(
-                "{} {kw} {}",
-                emit_sv_property(left, resolver),
-                emit_sv_property(right, resolver)
-            )
+            let op = if *strong { "s_until" } else { "until" };
+            format!("{} {op} {}", group(left), group(right))
         }
-        HirProperty::Throughout { left, right } => {
-            format!(
-                "{} throughout {}",
-                emit_sv_property(left, resolver),
-                emit_sv_property(right, resolver)
-            )
-        }
-        HirProperty::Clocked {
-            clock_edge,
-            property,
-        } => {
-            let edge = emit_sv_clock_edge(clock_edge, resolver);
-            format!("@({edge}) {}", emit_sv_property(property, resolver))
-        }
+    }
+}
+
+/// An SVA cycle range: `3`, `[1:4]`, `[1:$]`
+fn emit_sv_cycle_range(range: &HirCycleRange) -> String {
+    match range.max {
+        Some(max) if max == range.min => format!("{max}"),
+        Some(max) => format!("[{}:{max}]", range.min),
+        None => format!("[{}:$]", range.min),
     }
 }
 
 /// Emit an SVA sequence.
 fn emit_sv_sequence(seq: &HirSequence, resolver: &NameResolver) -> String {
-    let parts: Vec<_> = seq
-        .elements
-        .iter()
-        .map(|e| emit_sv_sequence_element(e, resolver))
-        .collect();
-    parts.join(" ")
+    match seq {
+        HirSequence::Boolean(expr) => emit_expr(expr, resolver),
+        HirSequence::Delay {
+            before,
+            delay,
+            after,
+        } => {
+            let after = emit_sv_sequence_operand(after, resolver);
+            let delay = emit_sv_cycle_range(delay);
+            match before {
+                Some(before) => format!("{} ##{delay} {after}", emit_sv_sequence(before, resolver)),
+                None => format!("##{delay} {after}"),
+            }
+        }
+        HirSequence::Repetition {
+            sequence,
+            kind,
+            count,
+        } => {
+            let op = match kind {
+                HirRepetitionKind::Consecutive => "*",
+                HirRepetitionKind::Goto => "->",
+                HirRepetitionKind::NonConsecutive => "=",
+            };
+            let count = match count.max {
+                Some(max) if max == count.min => format!("{max}"),
+                Some(max) => format!("{}:{max}", count.min),
+                None => format!("{}:$", count.min),
+            };
+            format!(
+                "{}[{op}{count}]",
+                emit_sv_sequence_operand(sequence, resolver)
+            )
+        }
+        HirSequence::Intersect(a, b) => format!(
+            "{} intersect {}",
+            emit_sv_sequence_operand(a, resolver),
+            emit_sv_sequence_operand(b, resolver)
+        ),
+        HirSequence::Throughout {
+            condition,
+            sequence,
+        } => format!(
+            "({}) throughout {}",
+            emit_expr(condition, resolver),
+            emit_sv_sequence_operand(sequence, resolver)
+        ),
+    }
 }
 
-/// Emit an SVA sequence element.
-fn emit_sv_sequence_element(elem: &HirSequenceElement, resolver: &NameResolver) -> String {
-    match elem {
-        HirSequenceElement::Expression(expr) => emit_expr(expr, resolver),
-        HirSequenceElement::Delay(n) => format!("##{n}"),
-        HirSequenceElement::DelayRange(m, n) => format!("##[{m}:{n}]"),
-        HirSequenceElement::Repetition(e, n) => {
-            format!("{}[*{n}]", emit_sv_sequence_element(e, resolver))
-        }
-        HirSequenceElement::RepetitionRange(e, m, n) => {
-            format!("{}[*{m}:{n}]", emit_sv_sequence_element(e, resolver))
-        }
-        HirSequenceElement::ConsecutiveRepetition(e, n) => {
-            format!("{}[*{n}]", emit_sv_sequence_element(e, resolver))
-        }
-        HirSequenceElement::ConsecutiveRepetitionRange(e, m, n) => {
-            format!("{}[*{m}:{n}]", emit_sv_sequence_element(e, resolver))
-        }
-        HirSequenceElement::GotoRepetition(e, n) => {
-            format!("{}[->{n}]", emit_sv_sequence_element(e, resolver))
-        }
-        HirSequenceElement::GotoRepetitionRange(e, m, n) => {
-            format!("{}[->{m}:{n}]", emit_sv_sequence_element(e, resolver))
-        }
-        HirSequenceElement::Concatenation(elems) => {
-            let parts: Vec<_> = elems
-                .iter()
-                .map(|e| emit_sv_sequence_element(e, resolver))
-                .collect();
-            parts.join(" ##0 ")
-        }
-        HirSequenceElement::Intersection(a, b) => {
-            format!(
-                "({} intersect {})",
-                emit_sv_sequence_element(a, resolver),
-                emit_sv_sequence_element(b, resolver)
-            )
-        }
-        HirSequenceElement::Union(a, b) => {
-            format!(
-                "({} or {})",
-                emit_sv_sequence_element(a, resolver),
-                emit_sv_sequence_element(b, resolver)
-            )
-        }
-    }
+/// Emit an SVA sequence as an operand of another operator: in parentheses
+fn emit_sv_sequence_operand(seq: &HirSequence, resolver: &NameResolver) -> String {
+    format!("({})", emit_sv_sequence(seq, resolver))
 }
 
 /// Emit a clock edge specification for SVA.
@@ -1007,33 +1037,92 @@ fn emit_sv_formal_block(
     if let Some(ref name) = fb.name {
         writeln!(out, "{ind}// Formal verification block: {name}").unwrap();
     }
-
-    // Emit assumptions
-    for assumption in &fb.assumptions {
-        let prop = emit_sv_property(assumption, resolver);
-        writeln!(out, "{ind}assume property ({prop});").unwrap();
-    }
-
-    // Emit properties
     for fp in &fb.properties {
-        let prop = emit_sv_property(&fp.property, resolver);
-        let kw = match fp.property_type {
-            HirFormalPropertyType::Safety | HirFormalPropertyType::Invariant => "assert",
-            HirFormalPropertyType::Liveness => "assert",
-            HirFormalPropertyType::Bounded => "assert",
-        };
-        if let Some(ref clock) = fp.clock_domain {
-            let edge = emit_sv_clock_edge(clock, resolver);
-            writeln!(
-                out,
-                "{ind}{}_prop: {kw} property (@({edge}) {prop});",
-                fp.name
-            )
-            .unwrap();
-        } else {
-            writeln!(out, "{ind}{}_prop: {kw} property ({prop});", fp.name).unwrap();
+        let mut body = format!("@({})", emit_sv_clock_edge(&fp.clock, resolver));
+        if let Some(disable) = &fp.disable_iff {
+            write!(body, " disable iff ({})", emit_expr(disable, resolver)).unwrap();
         }
+        write!(body, " {}", emit_sv_property(&fp.property, resolver)).unwrap();
+        let kw = match fp.kind {
+            HirAssertionKind::Assert => "assert",
+            HirAssertionKind::Assume => "assume",
+            HirAssertionKind::Cover => "cover",
+        };
+        let label = fp
+            .name
+            .as_ref()
+            .map(|name| format!("{name}: "))
+            .unwrap_or_default();
+        let action = match (&fp.message, fp.kind) {
+            (Some(msg), HirAssertionKind::Assert) => format!(" else $error(\"{msg}\")"),
+            _ => String::new(),
+        };
+        writeln!(out, "{ind}{label}{kw} property ({body}){action};").unwrap();
     }
+}
+
+/// Emit a covergroup and its instance.
+fn emit_sv_covergroup(out: &mut String, cg: &HirCovergroup, resolver: &NameResolver, level: usize) {
+    let ind = indent(level);
+    let inner = indent(level + 1);
+    writeln!(
+        out,
+        "{ind}covergroup {}_cg @({});",
+        cg.name,
+        emit_sv_clock_edge(&cg.sampling_event, resolver)
+    )
+    .unwrap();
+    for cp in &cg.coverpoints {
+        let expr = emit_expr(&cp.expression, resolver);
+        if cp.bins.is_empty() {
+            writeln!(out, "{inner}{}: coverpoint {expr};", cp.name).unwrap();
+            continue;
+        }
+        writeln!(out, "{inner}{}: coverpoint {expr} {{", cp.name).unwrap();
+        for bins in &cp.bins {
+            let kw = match bins.bins_type {
+                HirBinsType::Regular => "bins",
+                HirBinsType::Ignore => "ignore_bins",
+                HirBinsType::Illegal => "illegal_bins",
+            };
+            let values = match bins.values.as_slice() {
+                [HirBinsValue::Default] => "default".to_string(),
+                values => {
+                    let items: Vec<_> = values
+                        .iter()
+                        .map(|v| match v {
+                            HirBinsValue::Value(v) => emit_expr(v, resolver),
+                            HirBinsValue::Range(low, high) => format!(
+                                "[{}:{}]",
+                                emit_expr(low, resolver),
+                                emit_expr(high, resolver)
+                            ),
+                            HirBinsValue::Default => "default".to_string(),
+                        })
+                        .collect();
+                    format!("{{{}}}", items.join(", "))
+                }
+            };
+            let shape = match &bins.shape {
+                HirBinsShape::Single => String::new(),
+                HirBinsShape::PerValue => "[]".to_string(),
+                HirBinsShape::Split(count) => format!("[{}]", emit_expr(count, resolver)),
+            };
+            writeln!(out, "{inner}    {kw} {}{shape} = {values};", bins.name).unwrap();
+        }
+        writeln!(out, "{inner}}}").unwrap();
+    }
+    for cross in &cg.crosses {
+        writeln!(
+            out,
+            "{inner}{}: cross {};",
+            cross.name,
+            cross.coverpoints.join(", ")
+        )
+        .unwrap();
+    }
+    writeln!(out, "{ind}endgroup").unwrap();
+    writeln!(out, "{ind}{0}_cg {0} = new();", cg.name).unwrap();
 }
 
 fn emit_sv_generate_body(

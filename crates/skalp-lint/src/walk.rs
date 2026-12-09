@@ -191,16 +191,7 @@ impl Uses {
             HirStatement::Block(b) => self.statements(b, entities),
             HirStatement::Assert(a) => self.expr(&a.condition),
             HirStatement::Assume(a) => self.expr(&a.condition),
-            HirStatement::Property(p) => {
-                self.property(&p.property);
-                if let Some(c) = &p.clock {
-                    self.expr(c);
-                }
-                if let Some(d) = &p.disable {
-                    self.expr(d);
-                }
-            }
-            HirStatement::Cover(c) => self.property(&c.property),
+            HirStatement::Cover(c) => self.expr(&c.condition),
             HirStatement::Let(l) => self.expr(&l.value),
             HirStatement::Return(r) => {
                 if let Some(e) = r {
@@ -351,76 +342,6 @@ impl Uses {
         }
     }
 
-    pub fn property(&mut self, p: &HirProperty) {
-        match p {
-            HirProperty::Expression(e) => self.expr(e),
-            HirProperty::Sequence(s) => {
-                for el in &s.elements {
-                    self.sequence_element(el);
-                }
-            }
-            HirProperty::Implication {
-                antecedent,
-                consequent,
-            }
-            | HirProperty::OverlappingImplication {
-                antecedent,
-                consequent,
-            } => {
-                self.property(antecedent);
-                self.property(consequent);
-            }
-            HirProperty::And(a, b) | HirProperty::Or(a, b) => {
-                self.property(a);
-                self.property(b);
-            }
-            HirProperty::Not(a) | HirProperty::Always(a) | HirProperty::Eventually(a) => {
-                self.property(a)
-            }
-            HirProperty::Until { left, right, .. } | HirProperty::Throughout { left, right } => {
-                self.property(left);
-                self.property(right);
-            }
-            HirProperty::Clocked {
-                clock_edge,
-                property,
-            } => {
-                self.clock_edge(clock_edge);
-                self.property(property);
-            }
-        }
-    }
-
-    fn sequence_element(&mut self, el: &HirSequenceElement) {
-        match el {
-            HirSequenceElement::Expression(e) => self.expr(e),
-            HirSequenceElement::Delay(_) | HirSequenceElement::DelayRange(_, _) => {}
-            HirSequenceElement::Repetition(inner, _)
-            | HirSequenceElement::RepetitionRange(inner, _, _)
-            | HirSequenceElement::ConsecutiveRepetition(inner, _)
-            | HirSequenceElement::ConsecutiveRepetitionRange(inner, _, _)
-            | HirSequenceElement::GotoRepetition(inner, _)
-            | HirSequenceElement::GotoRepetitionRange(inner, _, _) => self.sequence_element(inner),
-            HirSequenceElement::Concatenation(items) => {
-                for i in items {
-                    self.sequence_element(i);
-                }
-            }
-            HirSequenceElement::Intersection(a, b) | HirSequenceElement::Union(a, b) => {
-                self.sequence_element(a);
-                self.sequence_element(b);
-            }
-        }
-    }
-
-    pub fn clock_edge(&mut self, edge: &HirClockEdge) {
-        match edge {
-            HirClockEdge::Posedge(e) | HirClockEdge::Negedge(e) | HirClockEdge::Edge(e) => {
-                self.expr(e)
-            }
-        }
-    }
-
     /// Everything an implementation reads, writes through instances and
     /// calls. Functions declared in it are walked too, for the signals and
     /// ports they read and the functions they call (their own variables are
@@ -470,25 +391,7 @@ impl Uses {
         for inst in &imp.instances {
             self.instance(inst, Some(entities));
         }
-        for cg in &imp.covergroups {
-            if let Some(edge) = &cg.sampling_event {
-                self.clock_edge(edge);
-            }
-            for cp in &cg.coverpoints {
-                self.expr(&cp.expression);
-            }
-        }
-        for fb in &imp.formal_blocks {
-            for p in &fb.properties {
-                self.property(&p.property);
-                if let Some(edge) = &p.clock_domain {
-                    self.clock_edge(edge);
-                }
-            }
-            for a in &fb.assumptions {
-                self.property(a);
-            }
-        }
+        imp.for_each_verification_expression(&mut |e| self.expr(e));
         self.statements(&imp.statements, Some(entities));
     }
 }
@@ -584,7 +487,6 @@ pub fn assignments<'a>(stmts: &'a [HirStatement], out: &mut Vec<&'a HirAssignmen
             }
             HirStatement::Assert(_)
             | HirStatement::Assume(_)
-            | HirStatement::Property(_)
             | HirStatement::Cover(_)
             | HirStatement::Let(_)
             | HirStatement::Return(_)
@@ -638,7 +540,6 @@ pub fn lets<'a>(stmts: &'a [HirStatement], out: &mut Vec<&'a HirLetStatement>) {
             | HirStatement::GenerateMatch(_)
             | HirStatement::Assert(_)
             | HirStatement::Assume(_)
-            | HirStatement::Property(_)
             | HirStatement::Cover(_)
             | HirStatement::Return(None)
             | HirStatement::Barrier(_) => {}

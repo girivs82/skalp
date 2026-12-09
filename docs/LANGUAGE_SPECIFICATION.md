@@ -2155,18 +2155,123 @@ impl Checked {
 }
 ```
 
-`assume(...)` and `cover(...)` take the same form.
+`assume!(...)` and `cover!(...)` take the same form. At the top level of an
+`impl` they check the combinational logic: SystemVerilog output gets deferred
+immediate assertions (`assert final (c) else $error("msg");`), VHDL output
+gets concurrent `assert` statements. Inside `on(...)` they are procedural
+checks in the clocked block.
 
 ### 20.3 Temporal and Formal Layer
 
-The parser accepts an SVA-style temporal layer — `property`, `sequence`,
-`##N` delays, `[*N]` repetition, `|->` / `|=>` implication, `covergroup` /
-`coverpoint` / `bins`, and `formal { invariant ... prove ... }` blocks —
-used for SVA generation and the SAT-based formal backend (`skalp ec`,
-bounded model checking). The synthesizable subset of the language is
-unaffected by these constructs. Consult `docs/` verification guides and
-`tests/` for currently supported forms before relying on a specific
-temporal idiom.
+Concurrent assertions check properties over clock cycles. They go at the
+top level of an `impl` or inside a `formal` block; inside `on(...)`,
+functions and generate bodies, use `assert(condition)`. All of them, and
+covergroups, are emitted to SystemVerilog Assertions inside
+`` `ifndef SYNTHESIS `` and are ignored by synthesis.
+
+```skalp
+impl Handshake {
+    sequence handshake { req ##[1:3] ack }
+    property served { @(posedge clk) disable iff (rst) handshake |=> !req }
+
+    assert property (served, "request not served");
+    assert property (req && !ack |-> ##1 req[*2] ##[1:$] ack);
+    assume property (@(clk.rise) not (req and ack));
+    cover property (req ##1 ack[->2]);
+    expect property (always eventually ack);   // `expect` asserts
+}
+```
+
+**Clocks.** A property samples on its clocking event: `@(posedge clk)`,
+`@(negedge clk)`, `@(clk.rise)`, `@(clk.fall)`, or `@(clk)` for both edges,
+optionally followed by `disable iff (condition)`. With no clocking event it
+samples on the rising edge of the entity's only clock port. An entity with
+several clock ports must name one; a property has one clock (multi-clock
+sequences are an error).
+
+In an entity with **no** clock port, an unclocked `assert property`,
+`assume property`, `cover property` or `expect` whose property is decided
+in one evaluation (a boolean, or `a |-> b` of booleans, which checks
+`!a || b`) is an immediate check of the combinational logic, as in 20.2.
+Any other property there needs an explicit clock.
+
+**Sequences**, tightest first:
+
+| Form | Meaning |
+|------|---------|
+| `b` | the boolean `b` holds (`&&`, `\|\|`, `!` are boolean operators) |
+| `s[*n]`, `s[*m:n]`, `s[*]`, `s[+]` | `s` repeated in consecutive cycles (`[*]` is `[*0:$]`, `[+]` is `[*1:$]`) |
+| `b[->n]`, `b[->m:n]` | goto repetition: up to and ending at the `n`th cycle where `b` holds |
+| `b[=n]`, `b[=m:n]` | `b` holds in `n` cycles, not necessarily consecutive |
+| `a ##n b`, `a ##[m:n] b`, `a ##[m:$] b`, `##n b` | `b` starts `n` (or `m` to `n`, or `m` or more) cycles after `a` ends |
+| `c throughout s` | `c` holds in every cycle of `s` |
+| `a intersect b` | both match, starting and ending together |
+
+**Properties**, tightest first: `not p`, `strong(p until q)` /
+`weak(p until q)` and `( p )`; then `p and q`; `p or q`; `p until q` and
+`p s_until q`; `s |-> p` (overlapping implication) and `s |=> p` (the
+consequent starts the cycle after); and loosest the prefixes `always p`,
+`eventually p` (strong: emitted as `s_eventually`) and the clocking event.
+Implication and `until` associate to the right.
+
+**Named declarations.** `sequence name { s }` and `property name { p }`
+declare a sequence or property, expanded wherever an assertion or another
+declaration names it. A declaration may not name itself, and a name may
+not be both a declaration and a signal.
+
+**Formal blocks** group properties for formal tools, with a class and an
+optional label:
+
+```skalp
+formal handshake_rules {
+    invariant reset_clears: reset |=> count == 0
+    safety no_overflow: count != 255 |-> ##1 count != 0;
+    liveness served: req |-> eventually ack
+    bounded[50] quick: req |-> ##[1:10] ack;
+    prove ordered: strong(req until ack) bounded[10];
+    assume property (!reset || !req);
+    assume!(!(req && reset), "no request in reset");
+}
+```
+
+`invariant`, `safety`, `liveness` and `prove` assert their property; the
+class records what it is meant to establish. `bounded[max]` or
+`bounded[min:max]`, before the property or after it, gives a depth for
+bounded model checking. `assume!(c)` in a formal block assumes `c` in every
+cycle. Labels of properties and covergroups in one `impl` must differ;
+labelled properties are emitted as `label: assert property (...)`.
+Assertions written directly in the `impl` form an unnamed block.
+
+### 20.3.1 Functional Coverage
+
+```skalp
+covergroup mem_cg @(posedge clk) {
+    coverpoint addr {
+        bins low = [0:63];
+        bins high = {[64:239], 255};
+        bins each[] = [240:249];       // a bin for each value
+        bins quarters[4] = [0:255];    // values spread over 4 bins
+        ignore_bins reserved = {240, 241, 242};
+        illegal_bins rest = default;
+    }
+    coverpoint access: valid && write  // a labelled expression
+    cross addr_x_access = addr, access;
+}
+```
+
+A covergroup samples on its clocking event, or the rising edge of the
+entity's only clock. A coverpoint with no bins gets one bin for each value.
+Bins values are values, `[low:high]` ranges, sets `{...}` of both, or
+`default` (every value no other bin counts; not in an array of bins).
+`ignore_bins` cannot be an array. A cross names two or more coverpoints
+declared before it; bins of a cross are not supported. The SystemVerilog
+output declares `covergroup NAME_cg` and one instance `NAME`. VHDL has no
+covergroups, and its output says so in a comment; VHDL output carries
+concurrent assertions as PSL comments.
+
+The SAT-based formal backend (`skalp ec`, bounded model checking) does not
+yet check these properties itself; use the SystemVerilog output with an SVA
+formal tool or simulator.
 
 ### 20.4 Testbenches
 

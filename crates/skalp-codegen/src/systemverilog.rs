@@ -8,7 +8,10 @@ use skalp_frontend::hir::{
     CdcConfig, CdcType, IsolationClamp, MemoryStyle, PowerConfig, VendorIpConfig, VendorType,
 };
 use skalp_mir::mir::PriorityMux;
-use skalp_mir::mir::{Assertion, AssertionKind};
+use skalp_mir::mir::{
+    Assertion, AssertionKind, BinsKind, BinsShape, BinsValue, Covergroup, CycleRange, Property,
+    PropertyClass, PropertyExpr, RepetitionKind, SequenceExpr,
+};
 use skalp_mir::type_width; // Use shared type width calculations
 use skalp_mir::{
     Assignment, AssignmentKind, DataType, EdgeType, EnumType, Mir, Module, Process, ProcessKind,
@@ -1028,12 +1031,35 @@ fn generate_module(mir_module: &Module, mir: &Mir) -> Result<String> {
         }
     }
 
-    // Generate formal verification assertions (SVA)
-    if !mir_module.assertions.is_empty() {
-        sv.push_str("\n    // Formal Verification Assertions\n");
-        for assertion in &mir_module.assertions {
-            sv.push_str(&generate_assertion(assertion, mir_module));
+    // Assertions and covergroups, which synthesis ignores
+    if !mir_module.assertions.is_empty()
+        || !mir_module.properties.is_empty()
+        || !mir_module.covergroups.is_empty()
+    {
+        sv.push_str("\n`ifndef SYNTHESIS\n");
+        if !mir_module.assertions.is_empty() {
+            sv.push_str("    // Immediate Assertions\n");
+            for assertion in &mir_module.assertions {
+                sv.push_str(&generate_assertion(assertion, mir_module));
+            }
         }
+        if !mir_module.properties.is_empty() {
+            sv.push_str("    // Concurrent Assertions\n");
+            let mut block: Option<&str> = None;
+            for property in &mir_module.properties {
+                if property.block.as_deref() != block {
+                    block = property.block.as_deref();
+                    if let Some(name) = block {
+                        sv.push_str(&format!("    // Formal block: {name}\n"));
+                    }
+                }
+                sv.push_str(&generate_property(property, mir_module));
+            }
+        }
+        for group in &mir_module.covergroups {
+            sv.push_str(&generate_covergroup(group, mir_module));
+        }
+        sv.push_str("`endif\n");
     }
 
     sv.push_str("endmodule\n");
@@ -3119,37 +3145,256 @@ fn convert_mir_expr_to_sv(expr: &skalp_mir::Expression) -> String {
     }
 }
 
-/// Generate a formal verification assertion (SVA)
-/// Outputs SystemVerilog Assertions for assert!, assume!, and cover! statements
+/// Generate an immediate assertion, assumption or cover written at the top
+/// level of an implementation (`assert(c)`, `assume!(c)`, `cover!(c)`, or an
+/// unclocked property of an entity with no clock): a deferred immediate
+/// check of the combinational logic, evaluated once the values settle in a
+/// time step. `final` keeps glitches during the step from reporting
 fn generate_assertion(assertion: &Assertion, module: &Module) -> String {
     let condition = format_expression_with_context(&assertion.condition, module);
+    // The message keeps the escapes of its source string literal, which
+    // SystemVerilog strings share
+    match (assertion.kind, assertion.message.as_deref()) {
+        (AssertionKind::Assert, Some(msg)) => {
+            format!("    assert final ({condition}) else $error(\"{msg}\");\n")
+        }
+        (AssertionKind::Assert, None) => format!("    assert final ({condition});\n"),
+        (AssertionKind::Assume, Some(msg)) => {
+            format!("    assume final ({condition}) else $error(\"{msg}\");\n")
+        }
+        (AssertionKind::Assume, None) => format!("    assume final ({condition});\n"),
+        (AssertionKind::Cover, Some(msg)) => {
+            format!("    cover final ({condition}) $info(\"{msg}\");\n")
+        }
+        (AssertionKind::Cover, None) => format!("    cover final ({condition});\n"),
+    }
+}
 
-    match assertion.kind {
-        AssertionKind::Assert => {
-            if let Some(ref msg) = assertion.message {
-                format!(
-                    "    assert property ({}) else $error(\"{}\");\n",
-                    condition, msg
-                )
-            } else {
-                format!("    assert property ({});\n", condition)
+/// An SVA clocking event: `posedge clk`, `negedge clk`, or `clk` for any
+/// edge
+fn sva_clock(clock: &skalp_mir::Expression, edge: skalp_mir::EdgeType, module: &Module) -> String {
+    let clock = format_expression_with_context(clock, module);
+    match edge {
+        skalp_mir::EdgeType::Rising => format!("posedge {clock}"),
+        skalp_mir::EdgeType::Falling => format!("negedge {clock}"),
+        _ => clock,
+    }
+}
+
+/// An SVA cycle count or range: `3`, `[1:4]`, `[1:$]`
+fn sva_cycles(range: &CycleRange) -> String {
+    match range.max {
+        Some(max) if max == range.min => format!("{max}"),
+        Some(max) => format!("[{}:{max}]", range.min),
+        None => format!("[{}:$]", range.min),
+    }
+}
+
+/// Generate an SVA sequence
+fn sva_sequence(seq: &SequenceExpr, module: &Module) -> String {
+    match seq {
+        SequenceExpr::Boolean(expr) => format_expression_with_context(expr, module),
+        SequenceExpr::Delay {
+            before,
+            delay,
+            after,
+        } => {
+            let after = sva_sequence_operand(after, module);
+            let delay = sva_cycles(delay);
+            match before {
+                Some(before) => format!("{} ##{delay} {after}", sva_sequence(before, module)),
+                None => format!("##{delay} {after}"),
             }
         }
-        AssertionKind::Assume => {
-            if let Some(ref msg) = assertion.message {
-                format!("    assume property ({}); // {}\n", condition, msg)
-            } else {
-                format!("    assume property ({});\n", condition)
-            }
+        SequenceExpr::Repetition {
+            sequence,
+            kind,
+            count,
+        } => {
+            let op = match kind {
+                RepetitionKind::Consecutive => "*",
+                RepetitionKind::Goto => "->",
+                RepetitionKind::NonConsecutive => "=",
+            };
+            let count = match count.max {
+                Some(max) if max == count.min => format!("{max}"),
+                Some(max) => format!("{}:{max}", count.min),
+                None => format!("{}:$", count.min),
+            };
+            format!("{}[{op}{count}]", sva_sequence_operand(sequence, module))
         }
-        AssertionKind::Cover => {
-            if let Some(ref name) = assertion.message {
-                format!("    cover property ({}) $info(\"{}\");\n", condition, name)
-            } else {
-                format!("    cover property ({});\n", condition)
-            }
+        SequenceExpr::Intersect(a, b) => format!(
+            "{} intersect {}",
+            sva_sequence_operand(a, module),
+            sva_sequence_operand(b, module)
+        ),
+        SequenceExpr::Throughout {
+            condition,
+            sequence,
+        } => format!(
+            "({}) throughout {}",
+            format_expression_with_context(condition, module),
+            sva_sequence_operand(sequence, module)
+        ),
+    }
+}
+
+/// A sequence as an operand of another operator: in parentheses
+fn sva_sequence_operand(seq: &SequenceExpr, module: &Module) -> String {
+    format!("({})", sva_sequence(seq, module))
+}
+
+/// Generate an SVA property
+fn sva_property(prop: &PropertyExpr, module: &Module) -> String {
+    let group = |p: &PropertyExpr| match p {
+        PropertyExpr::Sequence(seq) => sva_sequence_operand(seq, module),
+        _ => format!("({})", sva_property(p, module)),
+    };
+    match prop {
+        PropertyExpr::Sequence(seq) => sva_sequence(seq, module),
+        PropertyExpr::Implication {
+            antecedent,
+            consequent,
+            overlapping,
+        } => {
+            let op = if *overlapping { "|->" } else { "|=>" };
+            format!(
+                "{} {op} {}",
+                sva_sequence_operand(antecedent, module),
+                group(consequent)
+            )
+        }
+        PropertyExpr::And(a, b) => format!("{} and {}", group(a), group(b)),
+        PropertyExpr::Or(a, b) => format!("{} or {}", group(a), group(b)),
+        PropertyExpr::Not(p) => format!("not {}", group(p)),
+        PropertyExpr::Always(p) => format!("always {}", group(p)),
+        PropertyExpr::Eventually(p) => format!("s_eventually {}", group(p)),
+        PropertyExpr::Until {
+            left,
+            right,
+            strong,
+        } => {
+            let op = if *strong { "s_until" } else { "until" };
+            format!("{} {op} {}", group(left), group(right))
         }
     }
+}
+
+/// Generate a concurrent assertion:
+/// `label: assert property (@(posedge clk) disable iff (rst) p) else $error("msg");`
+fn generate_property(property: &Property, module: &Module) -> String {
+    let mut body = format!("@({})", sva_clock(&property.clock, property.edge, module));
+    if let Some(disable) = &property.disable_iff {
+        body.push_str(&format!(
+            " disable iff ({})",
+            format_expression_with_context(disable, module)
+        ));
+    }
+    body.push(' ');
+    body.push_str(&sva_property(&property.body, module));
+
+    let mut sv = String::new();
+    let class = match property.class {
+        PropertyClass::Assertion => None,
+        PropertyClass::Invariant => Some("invariant"),
+        PropertyClass::Safety => Some("safety"),
+        PropertyClass::Liveness => Some("liveness"),
+    };
+    let bounds = property.bounds.map(|b| match b.min_depth {
+        Some(min) => format!("bounded depth {min}..{}", b.max_depth),
+        None => format!("bounded depth {}", b.max_depth),
+    });
+    let notes: Vec<&str> = class.into_iter().chain(bounds.as_deref()).collect();
+    if !notes.is_empty() {
+        sv.push_str(&format!("    // {}\n", notes.join(", ")));
+    }
+    let label = property
+        .name
+        .as_ref()
+        .map(|name| format!("{name}: "))
+        .unwrap_or_default();
+    let keyword = match property.kind {
+        AssertionKind::Assert => "assert",
+        AssertionKind::Assume => "assume",
+        AssertionKind::Cover => "cover",
+    };
+    // The message keeps the escapes of its source string literal, which
+    // SystemVerilog strings share
+    let action = match (property.message.as_deref(), property.kind) {
+        (Some(message), AssertionKind::Assert | AssertionKind::Assume) => {
+            format!(" else $error(\"{message}\")")
+        }
+        (Some(message), AssertionKind::Cover) => format!(" $info(\"{message}\")"),
+        (None, _) => String::new(),
+    };
+    sv.push_str(&format!(
+        "    {label}{keyword} property ({body}){action};\n"
+    ));
+    sv
+}
+
+/// Generate a covergroup and the instance that samples it
+fn generate_covergroup(group: &Covergroup, module: &Module) -> String {
+    let mut sv = format!(
+        "    covergroup {}_cg @({});\n",
+        group.name,
+        sva_clock(&group.clock, group.edge, module)
+    );
+    for point in &group.coverpoints {
+        let expr = format_expression_with_context(&point.expression, module);
+        if point.bins.is_empty() {
+            sv.push_str(&format!("        {}: coverpoint {expr};\n", point.name));
+            continue;
+        }
+        sv.push_str(&format!("        {}: coverpoint {expr} {{\n", point.name));
+        for bins in &point.bins {
+            let keyword = match bins.kind {
+                BinsKind::Regular => "bins",
+                BinsKind::Ignore => "ignore_bins",
+                BinsKind::Illegal => "illegal_bins",
+            };
+            let values = match bins.values.as_slice() {
+                [BinsValue::Default] => "default".to_string(),
+                values => {
+                    let items: Vec<_> = values
+                        .iter()
+                        .map(|value| match value {
+                            BinsValue::Value(v) => format_expression_with_context(v, module),
+                            BinsValue::Range(low, high) => format!(
+                                "[{}:{}]",
+                                format_expression_with_context(low, module),
+                                format_expression_with_context(high, module)
+                            ),
+                            BinsValue::Default => "default".to_string(),
+                        })
+                        .collect();
+                    format!("{{{}}}", items.join(", "))
+                }
+            };
+            let shape = match &bins.shape {
+                BinsShape::Single => String::new(),
+                BinsShape::PerValue => "[]".to_string(),
+                BinsShape::Split(count) => {
+                    format!("[{}]", format_expression_with_context(count, module))
+                }
+            };
+            sv.push_str(&format!(
+                "            {keyword} {}{shape} = {values};\n",
+                bins.name
+            ));
+        }
+        sv.push_str("        }\n");
+    }
+    for cross in &group.crosses {
+        sv.push_str(&format!(
+            "        {}: cross {};\n",
+            cross.name,
+            cross.coverpoints.join(", ")
+        ));
+    }
+    sv.push_str("    endgroup\n");
+    sv.push_str(&format!("    {0}_cg {0} = new();\n", group.name));
+    sv
 }
 
 /// Generate a breakpoint assertion for debugging

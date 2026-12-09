@@ -104,6 +104,13 @@ pub struct Module {
     pub generate_blocks: Vec<GenerateBlock>,
     /// Formal verification assertions (assert!, assume!, cover!)
     pub assertions: Vec<Assertion>,
+    /// Concurrent assertions: clocked properties from `assert property`,
+    /// formal blocks and the like
+    #[serde(default)]
+    pub properties: Vec<Property>,
+    /// Functional coverage groups
+    #[serde(default)]
+    pub covergroups: Vec<Covergroup>,
     /// Source location for error reporting
     #[serde(skip_serializing_if = "Option::is_none")]
     pub span: Option<SourceSpan>,
@@ -1199,6 +1206,400 @@ pub enum AssertionSeverity {
 }
 
 // ============================================================================
+// Temporal layer: concurrent assertions and functional coverage
+// ============================================================================
+
+/// A number of clock cycles, or a range of them: `##3` is 3..=3,
+/// `##[1:$]` is one or more (`max: None`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CycleRange {
+    pub min: u32,
+    /// `None` for no upper bound
+    pub max: Option<u32>,
+}
+
+/// Kind of a sequence repetition
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RepetitionKind {
+    /// `s[*n]`
+    Consecutive,
+    /// `b[->n]`
+    Goto,
+    /// `b[=n]`
+    NonConsecutive,
+}
+
+/// A sequence of boolean conditions over clock cycles
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SequenceExpr {
+    /// A condition, matched in one cycle
+    Boolean(Expression),
+    /// `before ##delay after`, or `##delay after`
+    Delay {
+        before: Option<Box<SequenceExpr>>,
+        delay: CycleRange,
+        after: Box<SequenceExpr>,
+    },
+    /// `sequence[*n]`, `[->n]`, `[=n]`
+    Repetition {
+        sequence: Box<SequenceExpr>,
+        kind: RepetitionKind,
+        count: CycleRange,
+    },
+    /// `a intersect b`
+    Intersect(Box<SequenceExpr>, Box<SequenceExpr>),
+    /// `condition throughout sequence`
+    Throughout {
+        condition: Expression,
+        sequence: Box<SequenceExpr>,
+    },
+}
+
+/// A property over clock cycles
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PropertyExpr {
+    /// The sequence matches
+    Sequence(SequenceExpr),
+    /// `antecedent |-> consequent` (`overlapping`) or `antecedent |=> consequent`
+    Implication {
+        antecedent: SequenceExpr,
+        consequent: Box<PropertyExpr>,
+        overlapping: bool,
+    },
+    And(Box<PropertyExpr>, Box<PropertyExpr>),
+    Or(Box<PropertyExpr>, Box<PropertyExpr>),
+    Not(Box<PropertyExpr>),
+    /// `p` holds from every cycle on
+    Always(Box<PropertyExpr>),
+    /// `p` holds in some later cycle (strong)
+    Eventually(Box<PropertyExpr>),
+    /// `left until right`; `strong` also requires that `right` eventually holds
+    Until {
+        left: Box<PropertyExpr>,
+        right: Box<PropertyExpr>,
+        strong: bool,
+    },
+}
+
+/// The class a formal block gives a property
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PropertyClass {
+    /// A plain concurrent assertion
+    Assertion,
+    /// Holds in every reachable state
+    Invariant,
+    /// Something bad never happens
+    Safety,
+    /// Something good eventually happens
+    Liveness,
+}
+
+/// Depth for bounded model checking (`bounded[max]`, `bounded[min:max]`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationBounds {
+    pub min_depth: Option<u32>,
+    pub max_depth: u32,
+}
+
+/// A concurrent assertion: a property sampled on a clock edge, asserted,
+/// assumed or covered. Generates `assert property (@(posedge clk) ...)`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Property {
+    /// Label of the property, if it has one
+    pub name: Option<String>,
+    /// Name of the formal block the property belongs to, if any
+    pub block: Option<String>,
+    /// Assert, assume or cover
+    pub kind: AssertionKind,
+    /// Class in its formal block
+    pub class: PropertyClass,
+    /// Clock the property is sampled on
+    pub clock: Expression,
+    /// Edge of the clock: `Rising`, `Falling` or `Both`
+    pub edge: EdgeType,
+    /// While this holds, the property is not checked
+    pub disable_iff: Option<Expression>,
+    /// The property
+    pub body: PropertyExpr,
+    /// Depth for bounded model checking
+    pub bounds: Option<VerificationBounds>,
+    /// Message reported when an assertion fails
+    pub message: Option<String>,
+}
+
+/// Kind of a coverage bin
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BinsKind {
+    /// Counted bins
+    Regular,
+    /// Values not counted
+    Ignore,
+    /// Values that must never occur
+    Illegal,
+}
+
+/// A value or values of a coverage bin
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum BinsValue {
+    Value(Box<Expression>),
+    /// `[low:high]`, both included
+    Range(Box<Expression>, Box<Expression>),
+    /// Every value no other bin counts
+    Default,
+}
+
+/// A coverage bin
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bins {
+    pub name: String,
+    pub kind: BinsKind,
+    /// How the values are spread over bins
+    pub shape: BinsShape,
+    pub values: Vec<BinsValue>,
+}
+
+/// How the values of a bins declaration are spread over bins
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum BinsShape {
+    /// One bin counts every value
+    Single,
+    /// A bin for each value (`name[]`)
+    PerValue,
+    /// The values spread evenly over this many bins (`name[n]`)
+    Split(Box<Expression>),
+}
+
+/// A coverage point: an expression whose values are counted
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Coverpoint {
+    pub name: String,
+    pub expression: Expression,
+    /// Bins (none: one bin per value)
+    pub bins: Vec<Bins>,
+}
+
+/// Cross coverage of coverpoints, named
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Cross {
+    pub name: String,
+    pub coverpoints: Vec<String>,
+}
+
+/// A covergroup sampled on a clock edge
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Covergroup {
+    pub name: String,
+    pub clock: Expression,
+    pub edge: EdgeType,
+    pub coverpoints: Vec<Coverpoint>,
+    pub crosses: Vec<Cross>,
+}
+
+impl SequenceExpr {
+    /// Call `f` on every expression of the sequence
+    pub fn for_each_expression<'a>(&'a self, f: &mut dyn FnMut(&'a Expression)) {
+        match self {
+            SequenceExpr::Boolean(e) => f(e),
+            SequenceExpr::Delay { before, after, .. } => {
+                if let Some(before) = before {
+                    before.for_each_expression(f);
+                }
+                after.for_each_expression(f);
+            }
+            SequenceExpr::Repetition { sequence, .. } => sequence.for_each_expression(f),
+            SequenceExpr::Intersect(a, b) => {
+                a.for_each_expression(f);
+                b.for_each_expression(f);
+            }
+            SequenceExpr::Throughout {
+                condition,
+                sequence,
+            } => {
+                f(condition);
+                sequence.for_each_expression(f);
+            }
+        }
+    }
+
+    /// Call `f` on every expression of the sequence, to change it
+    pub fn for_each_expression_mut(&mut self, f: &mut dyn FnMut(&mut Expression)) {
+        match self {
+            SequenceExpr::Boolean(e) => f(e),
+            SequenceExpr::Delay { before, after, .. } => {
+                if let Some(before) = before {
+                    before.for_each_expression_mut(f);
+                }
+                after.for_each_expression_mut(f);
+            }
+            SequenceExpr::Repetition { sequence, .. } => sequence.for_each_expression_mut(f),
+            SequenceExpr::Intersect(a, b) => {
+                a.for_each_expression_mut(f);
+                b.for_each_expression_mut(f);
+            }
+            SequenceExpr::Throughout {
+                condition,
+                sequence,
+            } => {
+                f(condition);
+                sequence.for_each_expression_mut(f);
+            }
+        }
+    }
+}
+
+impl PropertyExpr {
+    /// Call `f` on every expression of the property
+    pub fn for_each_expression<'a>(&'a self, f: &mut dyn FnMut(&'a Expression)) {
+        match self {
+            PropertyExpr::Sequence(s) => s.for_each_expression(f),
+            PropertyExpr::Implication {
+                antecedent,
+                consequent,
+                ..
+            } => {
+                antecedent.for_each_expression(f);
+                consequent.for_each_expression(f);
+            }
+            PropertyExpr::And(a, b) | PropertyExpr::Or(a, b) => {
+                a.for_each_expression(f);
+                b.for_each_expression(f);
+            }
+            PropertyExpr::Not(p) | PropertyExpr::Always(p) | PropertyExpr::Eventually(p) => {
+                p.for_each_expression(f)
+            }
+            PropertyExpr::Until { left, right, .. } => {
+                left.for_each_expression(f);
+                right.for_each_expression(f);
+            }
+        }
+    }
+
+    /// Call `f` on every expression of the property, to change it
+    pub fn for_each_expression_mut(&mut self, f: &mut dyn FnMut(&mut Expression)) {
+        match self {
+            PropertyExpr::Sequence(s) => s.for_each_expression_mut(f),
+            PropertyExpr::Implication {
+                antecedent,
+                consequent,
+                ..
+            } => {
+                antecedent.for_each_expression_mut(f);
+                consequent.for_each_expression_mut(f);
+            }
+            PropertyExpr::And(a, b) | PropertyExpr::Or(a, b) => {
+                a.for_each_expression_mut(f);
+                b.for_each_expression_mut(f);
+            }
+            PropertyExpr::Not(p) | PropertyExpr::Always(p) | PropertyExpr::Eventually(p) => {
+                p.for_each_expression_mut(f)
+            }
+            PropertyExpr::Until { left, right, .. } => {
+                left.for_each_expression_mut(f);
+                right.for_each_expression_mut(f);
+            }
+        }
+    }
+}
+
+impl Property {
+    /// Call `f` on every expression of the assertion
+    pub fn for_each_expression<'a>(&'a self, f: &mut dyn FnMut(&'a Expression)) {
+        f(&self.clock);
+        if let Some(disable) = &self.disable_iff {
+            f(disable);
+        }
+        self.body.for_each_expression(f);
+    }
+
+    /// Call `f` on every expression of the assertion, to change it
+    pub fn for_each_expression_mut(&mut self, f: &mut dyn FnMut(&mut Expression)) {
+        f(&mut self.clock);
+        if let Some(disable) = &mut self.disable_iff {
+            f(disable);
+        }
+        self.body.for_each_expression_mut(f);
+    }
+}
+
+impl Covergroup {
+    /// Call `f` on every expression of the covergroup
+    pub fn for_each_expression<'a>(&'a self, f: &mut dyn FnMut(&'a Expression)) {
+        f(&self.clock);
+        for point in &self.coverpoints {
+            f(&point.expression);
+            for bins in &point.bins {
+                if let BinsShape::Split(count) = &bins.shape {
+                    f(count);
+                }
+                for value in &bins.values {
+                    match value {
+                        BinsValue::Value(v) => f(v),
+                        BinsValue::Range(low, high) => {
+                            f(low);
+                            f(high);
+                        }
+                        BinsValue::Default => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Call `f` on every expression of the covergroup, to change it
+    pub fn for_each_expression_mut(&mut self, f: &mut dyn FnMut(&mut Expression)) {
+        f(&mut self.clock);
+        for point in &mut self.coverpoints {
+            f(&mut point.expression);
+            for bins in &mut point.bins {
+                if let BinsShape::Split(count) = &mut bins.shape {
+                    f(count);
+                }
+                for value in &mut bins.values {
+                    match value {
+                        BinsValue::Value(v) => f(v),
+                        BinsValue::Range(low, high) => {
+                            f(low);
+                            f(high);
+                        }
+                        BinsValue::Default => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Module {
+    /// Call `f` on every expression of the module's assertions (immediate
+    /// and concurrent) and covergroups
+    pub fn for_each_verification_expression<'a>(&'a self, f: &mut dyn FnMut(&'a Expression)) {
+        for assertion in &self.assertions {
+            f(&assertion.condition);
+        }
+        for property in &self.properties {
+            property.for_each_expression(f);
+        }
+        for group in &self.covergroups {
+            group.for_each_expression(f);
+        }
+    }
+
+    /// Call `f` on every expression of the module's assertions and
+    /// covergroups, to change it
+    pub fn for_each_verification_expression_mut(&mut self, f: &mut dyn FnMut(&mut Expression)) {
+        for assertion in &mut self.assertions {
+            f(&mut assertion.condition);
+        }
+        for property in &mut self.properties {
+            property.for_each_expression_mut(f);
+        }
+        for group in &mut self.covergroups {
+            group.for_each_expression_mut(f);
+        }
+    }
+}
+
+// ============================================================================
 // Generate Block Types (for #[preserve_generate] mode)
 // ============================================================================
 
@@ -1466,6 +1867,8 @@ impl Module {
             clock_domains: Vec::new(),
             generate_blocks: Vec::new(),
             assertions: Vec::new(),
+            properties: Vec::new(),
+            covergroups: Vec::new(),
             span: None,
             pipeline_config: None,
             vendor_ip_config: None,
