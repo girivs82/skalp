@@ -5,6 +5,72 @@ All notable changes to SKALP will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Lattice Nexus (CertusPro-NX) backend** — native synthesis,
+  place and route, bitstream and JTAG programming, verified on silicon
+  - CCU2 carry chains, 5-input LUTs, clock-enable flip-flops, DSP tiling for
+    wide multiplies, distributed RAM (DPR16X4), block RAM and large RAM (LRAM)
+  - I/O from the device's own data: bank voltages, VREF rails and generators,
+    on-die termination, LVSTL and differential pads, DDR hard blocks, edge
+    clocks and PLL placement, ADC
+  - Hard PCIe controller and SERDES quads
+  - On-chip logic analyzer (`synth --debug`, `skalp debug`), debug scan of
+    async blocks (`skalp scan`) and host UART (`skalp uart`)
+- **Place and route** — deterministic, timing-driven and routability-driven
+  placement (measured connection delays, congestion-aware annealing,
+  high-fanout and wide-LUT replication, floorplan regions), a timing-driven
+  router with measured lookahead and kept routes across restarts, a balanced
+  preset, and large designs placed and routed in minutes
+- **Static timing** — per-clock frequencies, clock skew and uncertainty, a
+  fast-corner hold check, DDR-aware paths, and quasi-static registers and
+  synchronizer stages as timing exceptions
+- **LPDDR4** — DFI controller, write training and a Nexus PHY that run at
+  1066 Mbps on silicon, with a behavioural PHY and channel model
+- **Self-timed (NCL / bundled-data) blocks** — async instances under clocked
+  parents, stream channels with arbiters and clocked endpoints, `taken`/`ready`,
+  registered wants, LUT latches for block state, matched delays fitted to
+  routing across corners, late-arrival detectors, and per-die calibration
+  with path rings (`skalp path-rings`), delay taps and power-up tap selection
+- **Timed simulation** — event-driven gate simulation with routed delays from
+  every FPGA family (`skalp timed-sim`), `--skew`/`--jitter` sensitivity
+  runs, a switching-energy estimate, vendor primitive models for gate-level
+  simulation, and one front end shared with the cycle simulator
+- **`#[pipeline]`** — pipelines entities with retiming, across entity
+  boundaries and again after placement, with a lock file for the chosen
+  latencies
+- **Board declarations** — bind ports to board pins in the source
+- **Associated constants** on traits and impls
+- **`skalp lint`** — unused and undriven signals, multiple drivers, silent
+  truncation and long logic paths
+- **Renamed imports** — `use module::Name as Alias`
+- **Verification layer** — SVA sequences and properties, `formal` blocks and
+  covergroups (with array bins) emitted as SystemVerilog, sv-hir, VHDL (PSL
+  comments) and skalp; top-level immediate checks become `assert final`
+- **Git dependencies** — git and path packages resolve transitively, commits
+  are pinned in `skalp.lock`, `use dep::Name` imports from them,
+  `skalp add --git/--path` and `skalp update` manage them, and
+  `SKALP_OFFLINE=1` builds from the cache only
+- The standard library is embedded in the compiler
+
+### Fixed
+
+- Silent miscompiles in stdlib operators, concatenation and `match`, wide
+  compiled simulation and gate-level stitching
+- Replication, call-result indexing, instance-slice indexing, operator
+  precedence, parenthesized postfix operands, sized-`let` widths and generic
+  match arms
+- Flip-flop reset polarity, computed clocks and read-modify-write memories in
+  synthesis
+- Same-named entities from different files kept apart
+- Floating-point min/max and fp32 add in async (NCL) entities: constant
+  child ports were left dual-rail undriven
+- Imported constants dropped when a design is rebuilt
+- Floating-point operators with no trait implementation are compile errors
+  instead of silent miscompiles
+
 ## [0.2.0] - 2026-03-04
 
 ### Added
