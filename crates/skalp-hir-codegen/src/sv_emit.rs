@@ -501,6 +501,17 @@ fn async_step(
             .find(|p| p.name == name && matches!(p.direction, HirPortDirection::Input))
             .map(|p| sv_id(resolver.port_name(p.id)))
     };
+    // An async child coalesced into a self-timed block steps with it
+    // (skalp_frontend::ncl_bridge::step_coalesced_children)
+    if let (Some(tick), Some(en)) = (
+        input(skalp_frontend::ncl_bridge::NCL_STEP_TICK_PORT),
+        input(skalp_frontend::ncl_bridge::NCL_STEP_EN_PORT),
+    ) {
+        return Some(AsyncStep {
+            clock: tick,
+            enable: Some(en),
+        });
+    }
     let req = input(NCL_REQ_PORT)?;
     let ready = imp
         .signals

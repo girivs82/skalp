@@ -30,14 +30,32 @@ fn ncl_handshake_bridge_is_not_a_mir_pass() {
 }
 
 #[test]
-fn coalesced_step_clock_is_reported() {
-    let found = passes("tests/fixtures/ncl_streams_child_condition.sk");
-    assert!(
-        found
-            .iter()
-            .any(|p| matches!(p, HardwarePass::NclStepCoalesced { .. })),
-        "{found:?}"
-    );
+fn coalesced_step_clock_is_added_on_hir() {
+    let ctx = skalp_frontend::parse_and_build_compilation_context(&root(
+        "tests/fixtures/ncl_streams_child_condition.sk",
+    ))
+    .unwrap();
+    let compiler = MirCompiler::new();
+    compiler
+        .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
+        .unwrap();
+    assert_eq!(compiler.hardware_passes(), vec![]);
+    let prepared = compiler.prepared_hir().unwrap();
+    // CcToggle is coalesced into the self-timed CcProducer
+    let toggle = prepared
+        .entities
+        .iter()
+        .find(|e| e.name == "CcToggle")
+        .unwrap();
+    for port in [
+        skalp_frontend::ncl_bridge::NCL_STEP_TICK_PORT,
+        skalp_frontend::ncl_bridge::NCL_STEP_EN_PORT,
+    ] {
+        assert!(
+            toggle.ports.iter().any(|p| p.name == port),
+            "CcToggle lacks {port}"
+        );
+    }
 }
 
 #[test]
@@ -114,10 +132,9 @@ fn bit_operators_through_traits_are_not_reported() {
 
 #[test]
 fn passes_are_reset_for_each_compile() {
-    let ncl = skalp_frontend::parse_and_build_compilation_context(&root(
-        "tests/fixtures/ncl_streams_child_condition.sk",
-    ))
-    .unwrap();
+    let ncl =
+        skalp_frontend::parse_and_build_compilation_context(&root("tests/fixtures/fpmul_debug.sk"))
+            .unwrap();
     let plain =
         skalp_frontend::parse_and_build_compilation_context(&root("examples/counter.sk")).unwrap();
     let compiler = MirCompiler::new();

@@ -27,8 +27,8 @@
 //! the parent's request (it coalesces into the parent's block).
 
 use crate::hir::*;
-use crate::ncl_streams::NCL_TICK_PORT;
 use crate::ncl_streams::{map_expr_mut, map_statements_mut, new_port, new_signal, Ids};
+use crate::ncl_streams::{NCL_READY_SIGNAL, NCL_TICK_PORT};
 use std::collections::{HashMap, HashSet};
 
 /// Signal name suffixes of the bridge registers added to a clocked parent
@@ -40,6 +40,11 @@ const RST_B_SUFFIX: &str = "__ncl_rst_b";
 const RST_ACK_S1_SUFFIX: &str = "__ncl_rst_ack_s1";
 const RST_ACK_S2_SUFFIX: &str = "__ncl_rst_ack_s2";
 const RST_SUFFIX: &str = "__ncl_rst";
+
+/// Behavioural step clock of an async entity coalesced into a self-timed block
+pub const NCL_STEP_TICK_PORT: &str = "__ncl_step_tick";
+/// Behavioural step enable of an async entity coalesced into a self-timed block
+pub const NCL_STEP_EN_PORT: &str = "__ncl_step_en";
 
 /// A problem the bridge found: the entity it is in, and the message
 pub type BridgeError = (String, String);
@@ -94,7 +99,219 @@ pub fn apply_ncl_bridges(hir: &mut Hir) -> Vec<BridgeError> {
             Err(e) => errors.extend(e.into_iter().map(|m| (name.clone(), m))),
         }
     }
+    step_coalesced_children(hir, &mut ids);
     errors
+}
+
+/// Whether `entity` is a self-timed block: async, with stream ports (its
+/// tick input and ready signal)
+fn is_self_timed(entity: &HirEntity, imp: Option<&HirImplementation>) -> bool {
+    entity.is_async
+        && entity.ports.iter().any(|p| p.name == NCL_TICK_PORT)
+        && imp.is_some_and(|i| i.signals.iter().any(|s| s.name == NCL_READY_SIGNAL))
+}
+
+/// A self-timed block (stream ports) takes many steps while its request
+/// stays high, so an async child coalesced into it must step with it on
+/// every step, not on the request's rising edge. Give each such child (and
+/// its own async children, recursively) a behavioural step clock and enable
+/// ([`NCL_STEP_TICK_PORT`], [`NCL_STEP_EN_PORT`]), driven by the self-timed
+/// parent's tick and `ncl_req && __ncl_ready`. An entity that is also
+/// instantiated where it steps by request is cloned (`<name>__stepped`).
+/// Synthesis leaves these ports unread: there the child's registers are
+/// clocked by the parent's `go` strobe (see `skalp_lir::ncl_expand`).
+///
+/// Returns the names of the entities whose instances it changed.
+fn step_coalesced_children(hir: &mut Hir, ids: &mut Ids) -> Vec<String> {
+    let impl_of: HashMap<EntityId, usize> = hir
+        .implementations
+        .iter()
+        .enumerate()
+        .map(|(i, imp)| (imp.entity, i))
+        .collect();
+    let self_timed: HashSet<EntityId> = hir
+        .entities
+        .iter()
+        .filter(|e| is_self_timed(e, impl_of.get(&e.id).map(|&i| &hir.implementations[i])))
+        .map(|e| e.id)
+        .collect();
+    // A child that would take the step ports: async, not itself self-timed
+    let candidates: HashSet<EntityId> = hir
+        .entities
+        .iter()
+        .filter(|e| e.is_async && !self_timed.contains(&e.id))
+        .map(|e| e.id)
+        .collect();
+    let is_async: HashSet<EntityId> = hir
+        .entities
+        .iter()
+        .filter(|e| e.is_async)
+        .map(|e| e.id)
+        .collect();
+
+    // Which versions of each candidate are needed: stepped (under a
+    // self-timed block) and/or plain (stepped by its own request)
+    let mut stepped: HashSet<EntityId> = HashSet::new();
+    let mut plain: HashSet<EntityId> = HashSet::new();
+    let instantiated: HashSet<EntityId> = hir
+        .implementations
+        .iter()
+        .flat_map(|i| i.instances.iter().map(|inst| inst.entity))
+        .collect();
+    for id in &candidates {
+        if !instantiated.contains(id) {
+            plain.insert(*id);
+        }
+    }
+    loop {
+        let mut changed = false;
+        for imp in &hir.implementations {
+            let (gives_step, gives_plain) = if !is_async.contains(&imp.entity) {
+                (false, true)
+            } else if self_timed.contains(&imp.entity) {
+                (true, false)
+            } else {
+                (stepped.contains(&imp.entity), plain.contains(&imp.entity))
+            };
+            for inst in imp
+                .instances
+                .iter()
+                .filter(|i| candidates.contains(&i.entity))
+            {
+                if gives_step {
+                    changed |= stepped.insert(inst.entity);
+                }
+                if gives_plain {
+                    changed |= plain.insert(inst.entity);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    if stepped.is_empty() {
+        return Vec::new();
+    }
+
+    // The stepped version of each entity: converted in place, or a clone
+    // when the plain version is needed too
+    let mut next_entity = hir.entities.iter().map(|e| e.id.0 + 1).max().unwrap_or(0);
+    let mut stepped_version: HashMap<EntityId, EntityId> = HashMap::new();
+    let mut ordered: Vec<EntityId> = stepped.iter().copied().collect();
+    ordered.sort_by_key(|id| id.0);
+    for id in ordered {
+        if plain.contains(&id) {
+            let Some(entity) = hir.entities.iter().find(|e| e.id == id).cloned() else {
+                continue;
+            };
+            let mut clone = entity;
+            clone.id = EntityId(next_entity);
+            next_entity += 1;
+            clone.name = format!("{}__stepped", clone.name);
+            if let Some(&i) = impl_of.get(&id) {
+                let mut imp = hir.implementations[i].clone();
+                imp.entity = clone.id;
+                hir.implementations.push(imp);
+            }
+            stepped_version.insert(id, clone.id);
+            hir.entities.push(clone);
+        } else {
+            stepped_version.insert(id, id);
+        }
+    }
+
+    // Step ports on each stepped version
+    let mut step_ports: HashMap<EntityId, (PortId, PortId)> = HashMap::new();
+    for entity in hir.entities.iter_mut() {
+        if !stepped_version.values().any(|&v| v == entity.id) {
+            continue;
+        }
+        let mut port = |name: &str, entity: &mut HirEntity| -> PortId {
+            if let Some(p) = entity.ports.iter().find(|p| p.name == name) {
+                return p.id;
+            }
+            let id = ids.port();
+            entity.ports.push(new_port(
+                id,
+                name.to_string(),
+                HirPortDirection::Input,
+                HirType::Bit(1),
+            ));
+            id
+        };
+        let tick = port(NCL_STEP_TICK_PORT, entity);
+        let en = port(NCL_STEP_EN_PORT, entity);
+        step_ports.insert(entity.id, (tick, en));
+    }
+
+    // Connect them: from a self-timed parent's tick and enable, or from a
+    // stepped parent's own step ports
+    let entity_ports: HashMap<EntityId, Vec<HirPort>> = hir
+        .entities
+        .iter()
+        .map(|e| (e.id, e.ports.clone()))
+        .collect();
+    let input = |entity: EntityId, name: &str| {
+        entity_ports.get(&entity).and_then(|ports| {
+            ports
+                .iter()
+                .find(|p| p.name == name && matches!(p.direction, HirPortDirection::Input))
+                .map(|p| p.id)
+        })
+    };
+    let mut changed = Vec::new();
+    for imp in hir.implementations.iter_mut() {
+        let parent = imp.entity;
+        let (tick, en) = if let Some(&(tick, en)) = step_ports.get(&parent) {
+            (HirExpression::Port(tick), HirExpression::Port(en))
+        } else if self_timed.contains(&parent) {
+            let (Some(tick), Some(req), Some(ready)) = (
+                input(parent, NCL_TICK_PORT),
+                input(parent, NCL_REQ_PORT),
+                imp.signals
+                    .iter()
+                    .find(|s| s.name == NCL_READY_SIGNAL)
+                    .map(|s| s.id),
+            ) else {
+                continue;
+            };
+            (
+                HirExpression::Port(tick),
+                binary(
+                    HirExpression::Port(req),
+                    HirBinaryOp::LogicalAnd,
+                    HirExpression::Signal(ready),
+                ),
+            )
+        } else {
+            continue;
+        };
+        let mut touched = false;
+        for inst in imp.instances.iter_mut() {
+            let Some(&target) = stepped_version.get(&inst.entity) else {
+                continue;
+            };
+            inst.entity = target;
+            set_connection(inst, NCL_STEP_TICK_PORT, tick.clone());
+            set_connection(inst, NCL_STEP_EN_PORT, en.clone());
+            touched = true;
+        }
+        if touched {
+            if let Some(e) = entity_ports.keys().find(|&&id| id == parent) {
+                changed.push(*e);
+            }
+        }
+    }
+    changed
+        .into_iter()
+        .filter_map(|id| {
+            hir.entities
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.name.clone())
+        })
+        .collect()
 }
 
 fn port_id(entity: &HirEntity, name: &str, output: bool) -> Option<PortId> {

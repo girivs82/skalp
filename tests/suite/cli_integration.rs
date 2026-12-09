@@ -273,14 +273,12 @@ fn test_sv_hir_emits_from_hir() {
     assert!(!out.join("design.sv").exists());
 }
 
-/// A design a MIR-only pass changes (here the step clock of an async block
-/// coalesced into a self-timed one) is emitted from MIR, and says why
-/// (issue #24)
+/// A design a MIR-only pass changes (here `fp32` operators, lowered through
+/// their operator traits) is emitted from MIR, and says why (issue #24)
 #[test]
 fn test_sv_hir_falls_back_to_mir_for_mir_only_hardware() {
     let temp_dir = TempDir::new().unwrap();
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/ncl_streams_child_condition.sk");
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fpmul_debug.sk");
     let out = temp_dir.path().join("out");
     let output = build_sv_hir(&source, &out);
     assert!(
@@ -295,7 +293,7 @@ fn test_sv_hir_falls_back_to_mir_for_mir_only_hardware() {
         "{}",
         &sv[..200.min(sv.len())]
     );
-    assert!(sv.contains("NCL step clock for async `CcProducer`"), "{sv}");
+    assert!(sv.contains("operators on `fp32` in `TestMul`"), "{sv}");
 }
 
 /// sv-hir runs the design checks every flow runs: an unconnected instance

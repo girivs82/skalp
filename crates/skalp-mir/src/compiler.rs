@@ -68,10 +68,6 @@ pub struct MirCompiler {
 /// on HIR (issue #24).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HardwarePass {
-    /// The behavioural step clock and enable of async modules coalesced
-    /// into a self-timed block (`crate::ncl_bridge::step_coalesced_children`),
-    /// for the named modules
-    NclStepCoalesced { modules: Vec<String> },
     /// Stages added for `#[pipeline(stages = N)]` (`crate::pipelining`):
     /// the entity, its latency before and after
     PipelineStages {
@@ -87,15 +83,6 @@ pub enum HardwarePass {
 impl std::fmt::Display for HardwarePass {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            HardwarePass::NclStepCoalesced { modules } => write!(
-                f,
-                "NCL step clock for async {} coalesced into a self-timed block",
-                modules
-                    .iter()
-                    .map(|m| format!("`{m}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
             HardwarePass::PipelineStages {
                 entity,
                 before,
@@ -619,16 +606,6 @@ impl MirCompiler {
                         .collect()
                 })
                 .unwrap_or_default();
-            let stepped = crate::ncl_bridge::step_coalesced_children(&mut mir);
-            let stepped: Vec<String> = stepped
-                .into_iter()
-                .filter(|name| reachable_names.contains(name))
-                .collect();
-            if !stepped.is_empty() {
-                if let Ok(mut passes) = self.hardware_passes.lock() {
-                    passes.push(HardwarePass::NclStepCoalesced { modules: stepped });
-                }
-            }
             ncl_errors.dedup();
             if !ncl_errors.is_empty() {
                 return Err(format!(
