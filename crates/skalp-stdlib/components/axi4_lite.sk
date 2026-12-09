@@ -140,7 +140,7 @@ impl axi4_lite_master {
     resp = resp_reg;
     
     // Verification properties
-    assert property (write_req && ready |=> !ready) @(posedge clk);
-    assert property (read_req && ready |=> !ready) @(posedge clk);
-    assert property (axi.awvalid && axi.awready |=> !axi.awvalid) @(posedge clk);
+    assert property (@(posedge clk) write_req && ready |=> !ready);
+    assert property (@(posedge clk) read_req && ready |=> !ready);
+    assert property (@(posedge clk) axi.awvalid && axi.awready |=> !axi.awvalid);
 }

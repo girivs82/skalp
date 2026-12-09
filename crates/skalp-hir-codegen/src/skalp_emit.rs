@@ -154,9 +154,20 @@ fn emit_impl(out: &mut String, imp: &HirImplementation, resolver: &NameResolver)
         emit_event_block(out, eb, resolver, 1);
     }
 
-    // Formal verification blocks
+    // Immediate assertions, formal verification blocks and covergroups
+    for stmt in &imp.statements {
+        if matches!(
+            stmt,
+            HirStatement::Assert(_) | HirStatement::Assume(_) | HirStatement::Cover(_)
+        ) {
+            emit_statement(out, stmt, resolver, 1);
+        }
+    }
     for fb in &imp.formal_blocks {
         emit_skalp_formal_block(out, fb, resolver, 1);
+    }
+    for cg in &imp.covergroups {
+        emit_skalp_covergroup(out, cg, resolver, 1);
     }
 
     out.push_str("}\n");
@@ -614,16 +625,12 @@ fn emit_statement(out: &mut String, stmt: &HirStatement, resolver: &NameResolver
             }
         }
         HirStatement::Cover(cover_stmt) => {
-            let prop = emit_skalp_property(&cover_stmt.property, resolver);
-            if let Some(ref name) = cover_stmt.name {
-                writeln!(out, "{ind}cover!({prop}) // {name}").unwrap();
+            let cond = emit_expression_inline(&cover_stmt.condition, resolver);
+            if let Some(ref msg) = cover_stmt.message {
+                writeln!(out, "{ind}cover!({cond}, \"{msg}\")").unwrap();
             } else {
-                writeln!(out, "{ind}cover!({prop})").unwrap();
+                writeln!(out, "{ind}cover!({cond})").unwrap();
             }
-        }
-        HirStatement::Property(prop_stmt) => {
-            let prop = emit_skalp_property(&prop_stmt.property, resolver);
-            writeln!(out, "{ind}property {} = {prop}", prop_stmt.name).unwrap();
         }
         _ => {
             writeln!(out, "{ind}// unsupported statement").unwrap();
@@ -639,98 +646,246 @@ fn emit_skalp_formal_block(
     level: usize,
 ) {
     let ind = indent(level);
-    if let Some(ref name) = fb.name {
-        writeln!(out, "{ind}formal \"{name}\" {{").unwrap();
-    } else {
-        writeln!(out, "{ind}formal {{").unwrap();
+    let ind2 = indent(level + 1);
+    match &fb.name {
+        Some(name) => writeln!(out, "{ind}formal {name} {{").unwrap(),
+        None => writeln!(out, "{ind}formal {{").unwrap(),
     }
-
-    // Emit assumptions
-    for assumption in &fb.assumptions {
-        let prop = emit_skalp_property(assumption, resolver);
-        let ind2 = indent(level + 1);
-        writeln!(out, "{ind2}assume!({prop})").unwrap();
-    }
-
-    // Emit properties
     for fp in &fb.properties {
-        let prop = emit_skalp_property(&fp.property, resolver);
-        let ind2 = indent(level + 1);
-        let kw = match fp.property_type {
-            HirFormalPropertyType::Safety | HirFormalPropertyType::Invariant => "assert",
-            HirFormalPropertyType::Liveness => "assert",
-            HirFormalPropertyType::Bounded => "assert",
-        };
-        writeln!(out, "{ind2}{kw}!({prop}) // {}", fp.name).unwrap();
+        writeln!(out, "{ind2}{}", emit_skalp_formal_property(fp, resolver)).unwrap();
     }
-
     writeln!(out, "{ind}}}").unwrap();
+}
+
+/// Emit one property of a formal block in skalp syntax
+fn emit_skalp_formal_property(fp: &HirFormalProperty, resolver: &NameResolver) -> String {
+    let mut body = format!("@({})", emit_skalp_clock_edge(&fp.clock, resolver));
+    if let Some(disable) = &fp.disable_iff {
+        write!(
+            body,
+            " disable iff ({})",
+            emit_expression_inline(disable, resolver)
+        )
+        .unwrap();
+    }
+    write!(body, " {}", emit_skalp_property(&fp.property, resolver)).unwrap();
+
+    let label = fp
+        .name
+        .as_ref()
+        .map(|name| format!("{name}: "))
+        .unwrap_or_default();
+    let bounds = fp.bounds.map(|b| match b.min_depth {
+        Some(min) => format!("bounded[{min}:{}]", b.max_depth),
+        None => format!("bounded[{}]", b.max_depth),
+    });
+    let message = fp
+        .message
+        .as_ref()
+        .map(|m| format!(", \"{m}\""))
+        .unwrap_or_default();
+    let class_keyword = match fp.class {
+        HirFormalPropertyType::Invariant => Some("invariant"),
+        HirFormalPropertyType::Safety => Some("safety"),
+        HirFormalPropertyType::Liveness => Some("liveness"),
+        HirFormalPropertyType::Assertion => None,
+    };
+    match (fp.kind, class_keyword) {
+        (HirAssertionKind::Assume, _) => format!("assume property ({body}{message});"),
+        (HirAssertionKind::Cover, _) => format!("cover property ({body}{message});"),
+        (HirAssertionKind::Assert, Some(keyword)) => match bounds {
+            Some(bounds) => format!("{keyword} {label}{body} {bounds};"),
+            None => format!("{keyword} {label}{body};"),
+        },
+        (HirAssertionKind::Assert, None) => match (bounds, &fp.name) {
+            (Some(bounds), _) => format!("{bounds} {label}{body};"),
+            (None, Some(_)) => format!("prove {label}{body};"),
+            (None, None) => format!("assert property ({body}{message});"),
+        },
+    }
+}
+
+fn emit_skalp_clock_edge(edge: &HirClockEdge, resolver: &NameResolver) -> String {
+    match edge {
+        HirClockEdge::Posedge(e) => format!("posedge {}", emit_expression_inline(e, resolver)),
+        HirClockEdge::Negedge(e) => format!("negedge {}", emit_expression_inline(e, resolver)),
+        HirClockEdge::Edge(e) => emit_expression_inline(e, resolver),
+    }
 }
 
 /// Emit a skalp property expression.
 fn emit_skalp_property(prop: &HirProperty, resolver: &NameResolver) -> String {
+    let group = |p: &HirProperty| match p {
+        HirProperty::Sequence(seq) => emit_skalp_sequence_operand(seq, resolver),
+        _ => format!("({})", emit_skalp_property(p, resolver)),
+    };
     match prop {
-        HirProperty::Expression(expr) => emit_expression_inline(expr, resolver),
+        HirProperty::Sequence(seq) => emit_skalp_sequence(seq, resolver),
         HirProperty::Implication {
             antecedent,
             consequent,
+            overlapping,
         } => {
+            let op = if *overlapping { "|->" } else { "|=>" };
             format!(
-                "{} |-> {}",
-                emit_skalp_property(antecedent, resolver),
-                emit_skalp_property(consequent, resolver)
+                "{} {op} {}",
+                emit_skalp_sequence_operand(antecedent, resolver),
+                group(consequent)
             )
         }
-        HirProperty::OverlappingImplication {
-            antecedent,
-            consequent,
-        } => {
-            format!(
-                "{} |=> {}",
-                emit_skalp_property(antecedent, resolver),
-                emit_skalp_property(consequent, resolver)
-            )
-        }
-        HirProperty::And(a, b) => {
-            format!(
-                "({} && {})",
-                emit_skalp_property(a, resolver),
-                emit_skalp_property(b, resolver)
-            )
-        }
-        HirProperty::Or(a, b) => {
-            format!(
-                "({} || {})",
-                emit_skalp_property(a, resolver),
-                emit_skalp_property(b, resolver)
-            )
-        }
-        HirProperty::Not(p) => format!("!{}", emit_skalp_property(p, resolver)),
-        HirProperty::Always(p) => format!("always({})", emit_skalp_property(p, resolver)),
-        HirProperty::Eventually(p) => {
-            format!("eventually({})", emit_skalp_property(p, resolver))
-        }
+        HirProperty::And(a, b) => format!("{} and {}", group(a), group(b)),
+        HirProperty::Or(a, b) => format!("{} or {}", group(a), group(b)),
+        HirProperty::Not(p) => format!("not {}", group(p)),
+        HirProperty::Always(p) => format!("always {}", group(p)),
+        HirProperty::Eventually(p) => format!("eventually {}", group(p)),
         HirProperty::Until {
             left,
             right,
             strong,
         } => {
-            let kw = if *strong { "s_until" } else { "until" };
-            format!(
-                "{} {kw} {}",
-                emit_skalp_property(left, resolver),
-                emit_skalp_property(right, resolver)
-            )
+            let op = if *strong { "s_until" } else { "until" };
+            format!("{} {op} {}", group(left), group(right))
         }
-        HirProperty::Throughout { left, right } => {
-            format!(
-                "{} throughout {}",
-                emit_skalp_property(left, resolver),
-                emit_skalp_property(right, resolver)
-            )
-        }
-        _ => "/* unsupported property */".to_string(),
     }
+}
+
+/// A cycle range: `3`, `[1:4]`, `[1:$]`
+fn emit_skalp_cycle_range(range: &HirCycleRange) -> String {
+    match range.max {
+        Some(max) if max == range.min => format!("{max}"),
+        Some(max) => format!("[{}:{max}]", range.min),
+        None => format!("[{}:$]", range.min),
+    }
+}
+
+/// Emit a skalp sequence.
+fn emit_skalp_sequence(seq: &HirSequence, resolver: &NameResolver) -> String {
+    match seq {
+        HirSequence::Boolean(expr) => emit_expression_inline(expr, resolver),
+        HirSequence::Delay {
+            before,
+            delay,
+            after,
+        } => {
+            let after = emit_skalp_sequence_operand(after, resolver);
+            let delay = emit_skalp_cycle_range(delay);
+            match before {
+                Some(before) => format!(
+                    "{} ##{delay} {after}",
+                    emit_skalp_sequence(before, resolver)
+                ),
+                None => format!("##{delay} {after}"),
+            }
+        }
+        HirSequence::Repetition {
+            sequence,
+            kind,
+            count,
+        } => {
+            let op = match kind {
+                HirRepetitionKind::Consecutive => "[*",
+                HirRepetitionKind::Goto => "[->",
+                HirRepetitionKind::NonConsecutive => "[=",
+            };
+            let count = match count.max {
+                Some(max) if max == count.min => format!("{max}"),
+                Some(max) => format!("{}:{max}", count.min),
+                None => format!("{}:$", count.min),
+            };
+            format!(
+                "{}{op}{count}]",
+                emit_skalp_sequence_operand(sequence, resolver)
+            )
+        }
+        HirSequence::Intersect(a, b) => format!(
+            "{} intersect {}",
+            emit_skalp_sequence_operand(a, resolver),
+            emit_skalp_sequence_operand(b, resolver)
+        ),
+        HirSequence::Throughout {
+            condition,
+            sequence,
+        } => format!(
+            "({}) throughout {}",
+            emit_expression_inline(condition, resolver),
+            emit_skalp_sequence_operand(sequence, resolver)
+        ),
+    }
+}
+
+/// Emit a sequence as an operand of another operator: in parentheses
+fn emit_skalp_sequence_operand(seq: &HirSequence, resolver: &NameResolver) -> String {
+    format!("({})", emit_skalp_sequence(seq, resolver))
+}
+
+/// Emit a covergroup in skalp syntax
+fn emit_skalp_covergroup(
+    out: &mut String,
+    cg: &HirCovergroup,
+    resolver: &NameResolver,
+    level: usize,
+) {
+    let ind = indent(level);
+    let inner = indent(level + 1);
+    writeln!(
+        out,
+        "{ind}covergroup {} @({}) {{",
+        cg.name,
+        emit_skalp_clock_edge(&cg.sampling_event, resolver)
+    )
+    .unwrap();
+    for cp in &cg.coverpoints {
+        let expr = emit_expression_inline(&cp.expression, resolver);
+        if cp.bins.is_empty() {
+            writeln!(out, "{inner}coverpoint {}: {expr};", cp.name).unwrap();
+            continue;
+        }
+        writeln!(out, "{inner}coverpoint {}: {expr} {{", cp.name).unwrap();
+        for bins in &cp.bins {
+            let kw = match bins.bins_type {
+                HirBinsType::Regular => "bins",
+                HirBinsType::Ignore => "ignore_bins",
+                HirBinsType::Illegal => "illegal_bins",
+            };
+            let values = match bins.values.as_slice() {
+                [HirBinsValue::Default] => "default".to_string(),
+                values => {
+                    let items: Vec<_> = values
+                        .iter()
+                        .map(|v| match v {
+                            HirBinsValue::Value(v) => emit_expression_inline(v, resolver),
+                            HirBinsValue::Range(low, high) => format!(
+                                "[{}:{}]",
+                                emit_expression_inline(low, resolver),
+                                emit_expression_inline(high, resolver)
+                            ),
+                            HirBinsValue::Default => "default".to_string(),
+                        })
+                        .collect();
+                    format!("{{{}}}", items.join(", "))
+                }
+            };
+            let shape = match &bins.shape {
+                HirBinsShape::Single => String::new(),
+                HirBinsShape::PerValue => "[]".to_string(),
+                HirBinsShape::Split(count) => {
+                    format!("[{}]", emit_expression_inline(count, resolver))
+                }
+            };
+            writeln!(out, "{inner}    {kw} {}{shape} = {values};", bins.name).unwrap();
+        }
+        writeln!(out, "{inner}}}").unwrap();
+    }
+    for cross in &cg.crosses {
+        writeln!(
+            out,
+            "{inner}cross {} = {};",
+            cross.name,
+            cross.coverpoints.join(", ")
+        )
+        .unwrap();
+    }
+    writeln!(out, "{ind}}}").unwrap();
 }
 
 fn emit_generate_body(

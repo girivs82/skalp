@@ -800,6 +800,21 @@ impl<'hir> MonomorphizationEngine<'hir> {
             &mut specialized_instances,
         );
 
+        // Formal blocks and covergroups read ports and generic parameters
+        // like the rest of the implementation
+        let mut specialize = |expr: &mut HirExpression| {
+            let substituted = self.substitute_expr(expr, &instantiation.const_args);
+            *expr = self.remap_expr_ports(&substituted, port_id_map);
+        };
+        let mut formal_blocks = impl_block.formal_blocks.clone();
+        for property in formal_blocks.iter_mut().flat_map(|b| &mut b.properties) {
+            property.for_each_expression_mut(&mut specialize);
+        }
+        let mut covergroups = impl_block.covergroups.clone();
+        for group in &mut covergroups {
+            group.for_each_expression_mut(&mut specialize);
+        }
+
         // Create specialized implementation
         // BUG #127 FIX: Use the specialized constants from self.current_constants, NOT
         // the original impl_block.constants. The specialized constants have generic params
@@ -814,8 +829,8 @@ impl<'hir> MonomorphizationEngine<'hir> {
             event_blocks: specialized_event_blocks,
             assignments: specialized_assignments,
             instances: specialized_instances,
-            covergroups: impl_block.covergroups.clone(),
-            formal_blocks: impl_block.formal_blocks.clone(),
+            covergroups,
+            formal_blocks,
             statements: specialized_statements,
         }
     }
@@ -899,7 +914,18 @@ impl<'hir> MonomorphizationEngine<'hir> {
         let mut out = Vec::new();
         'stmts: for stmt in statements {
             let HirStatement::GenerateFor(gf) = stmt else {
-                out.push(stmt.clone());
+                // Immediate assertions at the top level of the implementation
+                // read ports and generic parameters like its assignments
+                out.push(match stmt {
+                    HirStatement::Assert(_) | HirStatement::Assume(_) | HirStatement::Cover(_) => {
+                        self.substitute_statement_with_ports(
+                            stmt,
+                            &instantiation.const_args,
+                            port_id_map,
+                        )
+                    }
+                    _ => stmt.clone(),
+                });
                 continue;
             };
             if gf.mode != GenerateMode::Elaborate
@@ -1399,6 +1425,24 @@ impl<'hir> MonomorphizationEngine<'hir> {
                 let mut new_expr = self.substitute_expr(expr, const_args);
                 new_expr = self.remap_expr_ports(&new_expr, port_id_map);
                 HirStatement::Expression(new_expr)
+            }
+            HirStatement::Assert(assert_stmt) => {
+                let mut new_assert = assert_stmt.clone();
+                let condition = self.substitute_expr(&assert_stmt.condition, const_args);
+                new_assert.condition = self.remap_expr_ports(&condition, port_id_map);
+                HirStatement::Assert(new_assert)
+            }
+            HirStatement::Assume(assume_stmt) => {
+                let mut new_assume = assume_stmt.clone();
+                let condition = self.substitute_expr(&assume_stmt.condition, const_args);
+                new_assume.condition = self.remap_expr_ports(&condition, port_id_map);
+                HirStatement::Assume(new_assume)
+            }
+            HirStatement::Cover(cover_stmt) => {
+                let mut new_cover = cover_stmt.clone();
+                let condition = self.substitute_expr(&cover_stmt.condition, const_args);
+                new_cover.condition = self.remap_expr_ports(&condition, port_id_map);
+                HirStatement::Cover(new_cover)
             }
             // Other statement types pass through (for now)
             _ => stmt.clone(),

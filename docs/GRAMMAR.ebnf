@@ -219,8 +219,9 @@ impl_item = { attribute }
           | event_block | assignment | tuple_assignment
           | if_statement | match_statement | for_stmt
           | generate_stmt | with_intent_block | barrier_stmt
-          | assert_stmt | assume_stmt | cover_stmt
-          | covergroup_decl | formal_block | invariant_decl | prove_stmt
+          | assert_stmt | assume_stmt | cover_stmt | expect_stmt
+          | sequence_decl | property_decl | formal_item
+          | covergroup_decl | formal_block
           | block_stmt ) ;
 
 signal_decl   = "signal" identifier [ domain_spec ] ":" type [ "=" expression ] [ ";" ] ;
@@ -436,29 +437,76 @@ trait_impl_item = trait_type | trait_const | trait_method ;
 (*          Verification Constructs             *)
 (* ============================================ *)
 
-assert_stmt = "assert" "(" expression [ "," string_literal ] ")" [ ";" ]
-            | "assert" temporal_block ;
-assume_stmt = "assume" "(" expression [ "," string_literal ] ")" [ ";" ] ;
-cover_stmt  = "cover"  "(" expression [ "," string_literal ] ")" [ ";" ] ;
-prove_stmt  = "prove" identifier "{" temporal_expression "}" ;
-temporal_block = "{" temporal_expression "}" ;
+(* Immediate checks. Inside on(...) they are procedural; at the top level
+   of an impl they check the combinational logic. *)
+assert_stmt = "assert" [ "!" ] "(" expression [ "," assert_option ] ")" [ ";" ]
+            | "assert" [ "!" ] "property" concurrent_body ;
+assert_option = string_literal | "severity" ":" identifier [ "," string_literal ] ;
+assume_stmt = "assume" "!" "(" expression [ "," string_literal ] ")" [ ";" ]
+            | "assume" "property" concurrent_body ;
+cover_stmt  = "cover" "!" "(" expression [ "," string_literal ] ")" [ ";" ]
+            | "cover" "property" concurrent_body ;
+expect_stmt = "expect" [ "property" ] concurrent_body ;
 
-(* SVA-style temporal layer (property / sequence / covergroup / formal
-   blocks) is accepted by the parser; see the language specification for
-   the currently supported surface. *)
-temporal_expression = ? SVA-style property expression:
-                        |->  |=>  ##N  [*N]  [+]  always  eventually
-                        until  throughout  ? ;
+(* Concurrent assertions: at the top level of an impl or in a formal
+   block, never inside on(...), functions or generate bodies *)
+concurrent_body = "(" property [ "," string_literal ] ")" [ ";" ] ;
 
-covergroup_decl = "covergroup" identifier "{" { coverpoint_decl | cross_decl } "}" ;
-coverpoint_decl = "coverpoint" identifier "{" { bins_decl } "}" ;
+sequence_decl = "sequence" identifier "{" property "}" ;
+property_decl = "property" identifier "{" property "}" ;
+
+(* Temporal layer, loosest first. `always`, `eventually`, `s_eventually`,
+   `until`, `s_until`, `and`, `or`, `not`, `intersect`, `throughout`,
+   `strong`, `weak`, `disable`, `iff`, `posedge`, `negedge` are contextual
+   keywords. An identifier naming a sequence_decl or property_decl
+   stands for its body. *)
+property = clocking_event [ disable_iff ] property
+         | ( "always" | "eventually" | "s_eventually" ) property
+         | implication ;
+clocking_event = "@" "(" ( [ "posedge" | "negedge" ] expression ) ")" ;
+                 (* also @(clk.rise) and @(clk.fall) *)
+disable_iff = "disable" "iff" "(" expression ")" ;
+implication = until_prop [ ( "|->" | "|=>" ) implication ] ;
+until_prop = or_prop [ ( "until" | "s_until" ) until_prop ] ;
+or_prop  = and_prop { ( "or" | "||" ) and_prop } ;
+and_prop = unary_prop { ( "and" | "&&" ) unary_prop } ;
+unary_prop = "not" unary_prop
+           | ( "strong" | "weak" ) "(" property ")"
+           | sequence ;
+sequence = intersect_seq ;
+intersect_seq = throughout_seq { "intersect" throughout_seq } ;
+throughout_seq = expression "throughout" throughout_seq | delay_seq ;
+delay_seq = [ cycle_delay ] repeated_seq { cycle_delay repeated_seq } ;
+cycle_delay = "##" ( int_literal | "[" int_literal ":" ( int_literal | "$" ) "]" ) ;
+repeated_seq = seq_operand { repetition } ;
+repetition = "[" ( "*" | "->" | "=" ) count "]" | "[" ( "*" | "+" ) "]" ;
+count = int_literal [ ":" ( int_literal | "$" ) ] ;
+seq_operand = "(" property ")" | expression ;
+
+(* Formal blocks group properties for formal tools *)
+formal_block = "formal" [ identifier ] "{"
+               { formal_item | assume_stmt | cover_stmt
+               | sequence_decl | property_decl
+               | "assert" "property" concurrent_body } "}" ;
+formal_item = ( "invariant" | "safety" | "liveness" | "prove" )
+              [ label ] property [ bounds ] [ ";" ]
+            | bounds [ label ] property [ ";" ] ;
+label = identifier ":" ;
+bounds = "bounded" "[" int_literal [ ":" int_literal ] "]" ;
+
+(* Functional coverage *)
+covergroup_decl = "covergroup" identifier [ clocking_event ]
+                  "{" { coverpoint_decl | cross_decl } "}" ;
+coverpoint_decl = "coverpoint" [ identifier ":" ] expression
+                  [ "{" { bins_decl } "}" ] [ ";" ] ;
 bins_decl = ( "bins" | "ignore_bins" | "illegal_bins" ) identifier
-            "=" bins_values [ ";" ] ;
-bins_values = ? value list or range ? ;
-cross_decl = "cross" identifier { "," identifier } [ ";" ] ;
-
-formal_block = "formal" "{" { invariant_decl | prove_stmt } "}" ;
-invariant_decl = "invariant" identifier "{" expression "}" ;
+            [ "[" [ expression ] "]" ] "=" bins_values ";" ;
+bins_values = "default"
+            | "{" bins_item { "," bins_item } "}"
+            | bins_item ;
+bins_item = "[" expression ":" expression "]" | expression ;
+cross_decl = "cross" identifier "=" identifier "," identifier
+             { "," identifier } ";" ;
 
 (* ============================================ *)
 (*          Requirements (safety flow)          *)
