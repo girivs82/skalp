@@ -8,7 +8,7 @@
 
 use crate::hir::{
     HirAssignment, HirEventBlock, HirExpression, HirFunction, HirGenerateBody, HirImplementation,
-    HirInstance, HirLValue, HirPipelineStage, HirProperty, HirStatement,
+    HirInstance, HirLValue, HirPipelineStage, HirStatement,
 };
 use indexmap::IndexSet;
 
@@ -42,6 +42,7 @@ pub fn called_in_implementation(implementation: &HirImplementation) -> IndexSet<
         calls.instance(instance);
     }
     calls.statements(&implementation.statements);
+    implementation.for_each_verification_expression(&mut |e| calls.expression(e));
     calls.names
 }
 
@@ -161,12 +162,8 @@ impl CallCollector {
             HirStatement::Block(statements) => self.statements(statements),
             HirStatement::Assert(assert) => self.expression(&assert.condition),
             HirStatement::Assume(assume) => self.expression(&assume.condition),
-            HirStatement::Cover(cover) => {
-                if let HirProperty::Expression(expr) = &cover.property {
-                    self.expression(expr);
-                }
-            }
-            HirStatement::Property(_) | HirStatement::Barrier(_) => {}
+            HirStatement::Cover(cover) => self.expression(&cover.condition),
+            HirStatement::Barrier(_) => {}
             HirStatement::Let(let_stmt) => self.expression(&let_stmt.value),
             HirStatement::Return(value) => {
                 if let Some(expr) = value {

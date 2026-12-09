@@ -242,7 +242,7 @@ It writes:
 | File | Contents |
 |------|----------|
 | `design_gates.v` | Structural Verilog on the PDK's cells |
-| `design.sdc` | A `create_clock` for each clock port; with several, a `set_clock_groups -asynchronous` over them, each clock port being its own domain |
+| `design.sdc` | A `create_clock` for each clock port; with several, a `set_clock_groups -asynchronous` over them, each clock port being its own domain. Every other port gets a `set_input_delay` or `set_output_delay` of a fifth of the period, against the clock of the registers it reaches: what lies outside the design is not known, and a port without a delay is a path no tool checks. Edit the file where the real delays are known |
 | `liberty_cells_left_out.txt` | Each library cell not used for mapping, with the reason (a scan flip-flop, a tristate buffer, an excluded cell) |
 
 Every combinational cell with one output and at most six inputs is used:
@@ -261,6 +261,11 @@ value read only inverted comes from a NAND, not an AND and an inverter, and
 a chain of multiplexers is one `mux2` a stage. A value read both ways is
 one cell and an inverter (two cells where the inverter would miss the
 clock period).
+
+A design of several entities is synthesized as one netlist, so logic is
+shared and simplified across entity boundaries and an output of a
+sub-entity that nothing reads costs no cells. (On an FPGA library each
+entity is still synthesized on its own.)
 
 An addition and a subtraction of the same operands, of which a select
 picks one (`if sub { a - b } else { a + b }`, or two arms of a `match`),

@@ -1,5 +1,9 @@
 # Parametric Types Implementation Status
 
+> **Historical snapshot (October 2025).** For current status see
+> [REMAINING_WORK.md](REMAINING_WORK.md) and the `[Unreleased]` section of
+> [CHANGELOG.md](../CHANGELOG.md).
+
 **Last Updated:** 2025-10-13
 
 ## Overview

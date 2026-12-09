@@ -249,8 +249,9 @@ fn build_compilation_context(
             .to_path_buf()
     });
 
-    // Create module resolver
+    // Create module resolver, with the project's dependencies
     let mut resolver = ModuleResolver::new(root_dir);
+    resolver.load_packages()?;
 
     // Parse source to syntax tree
     let (syntax_tree, parse_errors) = parse::parse_with_errors(&source);
@@ -1164,21 +1165,15 @@ fn merge_imports(hir: &Hir, dependencies: &[PathBuf], resolver: &ModuleResolver)
                 }
             }
             HirImportPath::Renamed { segments, alias } => {
-                // Import a specific symbol with an alias. An entity with a
-                // design-wide name of its own keeps it: the importer's
-                // builder maps the alias to that name.
                 if let Some(symbol_name) = segments.last() {
-                    match resolver.design_entity_name(&module_path, symbol_name) {
-                        Some(design_name) => {
-                            merge_symbol(&mut merged_hir, loaded_module, design_name)?
-                        }
-                        None => merge_symbol_with_rename(
-                            &mut merged_hir,
-                            loaded_module,
-                            symbol_name,
-                            alias,
-                        )?,
-                    }
+                    merge_renamed_import(
+                        &mut merged_hir,
+                        loaded_module,
+                        resolver,
+                        &module_path,
+                        symbol_name,
+                        alias,
+                    )?;
                 }
             }
             HirImportPath::Glob { segments: _ } => {
@@ -1199,17 +1194,14 @@ fn merge_imports(hir: &Hir, dependencies: &[PathBuf], resolver: &ModuleResolver)
                         }
                         HirImportPath::Renamed { segments, alias } => {
                             if let Some(symbol_name) = segments.last() {
-                                match resolver.design_entity_name(&module_path, symbol_name) {
-                                    Some(design_name) => {
-                                        merge_symbol(&mut merged_hir, loaded_module, design_name)?
-                                    }
-                                    None => merge_symbol_with_rename(
-                                        &mut merged_hir,
-                                        loaded_module,
-                                        symbol_name,
-                                        alias,
-                                    )?,
-                                }
+                                merge_renamed_import(
+                                    &mut merged_hir,
+                                    loaded_module,
+                                    resolver,
+                                    &module_path,
+                                    symbol_name,
+                                    alias,
+                                )?;
                             }
                         }
                         _ => {}
@@ -1357,6 +1349,11 @@ fn remap_impl_ports(
             signal.initial_value = Some(remap_expr_ports(init, port_id_map));
         }
     }
+
+    // Remap ports in formal blocks and covergroups
+    impl_block.for_each_verification_expression_mut(&mut |expr| {
+        *expr = remap_expr_ports(expr, port_id_map);
+    });
 
     // Remap ports in impl-level statements. A `generate for` whose bounds are
     // generic is preserved HERE as a template and elaborated later, during
@@ -1984,6 +1981,48 @@ fn rewrite_trait_impl_generic_params(
     trait_impl
 }
 
+/// Add an imported `constant` to the global implementation block of
+/// `target`, creating the block if there is none yet, unless a constant of
+/// that name is already there.
+///
+/// Imported constants must go in that block: when the importing file is
+/// rebuilt, the implementations of its own entities are replaced, and only
+/// the constants of the global block are carried over
+fn add_global_constant(target: &mut Hir, constant: hir::HirConstant) {
+    let index = match target
+        .implementations
+        .iter()
+        .position(|i| i.entity == hir::EntityId::GLOBAL_IMPL)
+    {
+        Some(index) => index,
+        None => {
+            target.implementations.push(hir::HirImplementation {
+                name: None,
+                entity: hir::EntityId::GLOBAL_IMPL,
+                signals: Vec::new(),
+                variables: Vec::new(),
+                constants: Vec::new(),
+                functions: Vec::new(),
+                event_blocks: Vec::new(),
+                assignments: Vec::new(),
+                instances: Vec::new(),
+                covergroups: Vec::new(),
+                formal_blocks: Vec::new(),
+                statements: Vec::new(),
+            });
+            target.implementations.len() - 1
+        }
+    };
+    let global_impl = &mut target.implementations[index];
+    if !global_impl
+        .constants
+        .iter()
+        .any(|c| c.name == constant.name)
+    {
+        global_impl.constants.push(constant);
+    }
+}
+
 /// Merge a specific symbol from a module into the current HIR
 fn merge_symbol(target: &mut Hir, source: &Hir, symbol_name: &str) -> Result<()> {
     if let Some(board) = source.boards.iter().find(|b| b.name == symbol_name) {
@@ -2101,40 +2140,7 @@ fn merge_symbol(target: &mut Hir, source: &Hir, symbol_name: &str) -> Result<()>
         for src_impl in &source.implementations {
             if src_impl.entity == hir::EntityId::GLOBAL_IMPL {
                 for constant in &src_impl.constants {
-                    // Ensure target has a GLOBAL_IMPL block
-                    if !target
-                        .implementations
-                        .iter()
-                        .any(|i| i.entity == hir::EntityId::GLOBAL_IMPL)
-                    {
-                        target.implementations.push(hir::HirImplementation {
-                            name: None,
-                            entity: hir::EntityId::GLOBAL_IMPL,
-                            signals: Vec::new(),
-                            variables: Vec::new(),
-                            constants: Vec::new(),
-                            functions: Vec::new(),
-                            event_blocks: Vec::new(),
-                            assignments: Vec::new(),
-                            instances: Vec::new(),
-                            covergroups: Vec::new(),
-                            formal_blocks: Vec::new(),
-                            statements: Vec::new(),
-                        });
-                    }
-                    if let Some(global_impl) = target
-                        .implementations
-                        .iter_mut()
-                        .find(|i| i.entity == hir::EntityId::GLOBAL_IMPL)
-                    {
-                        if !global_impl
-                            .constants
-                            .iter()
-                            .any(|c| c.name == constant.name)
-                        {
-                            global_impl.constants.push(constant.clone());
-                        }
-                    }
+                    add_global_constant(target, constant.clone());
                 }
             }
         }
@@ -2254,34 +2260,11 @@ fn merge_symbol(target: &mut Hir, source: &Hir, symbol_name: &str) -> Result<()>
     // BUG #34 FIX: Try to find the symbol in constants (from implementation blocks)
     for impl_block in &source.implementations {
         if let Some(constant) = impl_block.constants.iter().find(|c| c.name == symbol_name) {
-            // Add the constant to the target's global implementation block
-            // Create one if it doesn't exist
-            if target.implementations.is_empty() {
-                target.implementations.push(hir::HirImplementation {
-                    name: None,
-                    entity: hir::EntityId::GLOBAL_IMPL, // Dummy entity ID for global scope
-                    signals: Vec::new(),
-                    variables: Vec::new(),
-                    constants: Vec::new(),
-                    functions: Vec::new(),
-                    event_blocks: Vec::new(),
-                    assignments: Vec::new(),
-                    instances: Vec::new(),
-                    covergroups: Vec::new(),
-                    formal_blocks: Vec::new(),
-                    statements: Vec::new(),
-                });
-            }
-            // Add constant to the first implementation (global scope)
             // BUG #234 FIX: Preserve original constant ID instead of remapping.
             // The hash-based ID generation (using qualified names like "global::CONST_NAME")
             // already ensures uniqueness. Remapping IDs breaks expression references
             // because HirExpression::Constant(id) still has the original ID.
-            // The previous BUG #179 FIX that remapped IDs was incomplete - it didn't
-            // update expression references, causing "constant not found" errors.
-            if let Some(impl_block) = target.implementations.first_mut() {
-                impl_block.constants.push(constant.clone());
-            }
+            add_global_constant(target, constant.clone());
             return Ok(());
         }
     }
@@ -2352,6 +2335,101 @@ fn merge_called_functions(
         .into_iter()
         .filter(|name| !local.contains(name.as_str()))
         .collect();
+    let mut visited = IndexSet::new();
+    while let Some(name) = pending.pop() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        let Some(function) = find_free_function(source, &name) else {
+            continue;
+        };
+        if find_free_function(target, &name).is_none() {
+            merge_symbol(target, source, &name)?;
+        }
+        pending.extend(hir_calls::called_in_function(function));
+    }
+    Ok(())
+}
+
+/// Merge `use module::symbol_name as alias` into `target`.
+///
+/// The imported thing keeps its own identity; only the importing file
+/// calls it `alias`:
+/// - an entity is merged under its own (design-wide) name, and the
+///   importer's builder maps `alias` to it (see
+///   [`ModuleResolver::plan_entity_names`]), so its ports, implementation
+///   and dependencies are the same as for a plain import;
+/// - a type is merged under its own name, and `alias` becomes a type alias
+///   of it, so values of the two names are one type;
+/// - a function is merged with the functions it calls, and `alias` is a
+///   copy of it (calls are resolved by name);
+/// - anything else (a constant, a trait) is merged as a renamed copy.
+fn merge_renamed_import(
+    target: &mut Hir,
+    source: &Hir,
+    resolver: &ModuleResolver,
+    module_path: &Path,
+    symbol_name: &str,
+    alias: &str,
+) -> Result<()> {
+    // The module's entity goes by its design-wide name when another file
+    // defines one of the same name
+    let entity_name = resolver
+        .design_entity_name(module_path, symbol_name)
+        .unwrap_or(symbol_name);
+    if source.entities.iter().any(|e| e.name == entity_name) {
+        return merge_symbol(target, source, entity_name);
+    }
+
+    if let Some(function) = find_free_function(source, symbol_name) {
+        merge_function_with_callees(target, source, symbol_name)?;
+        if find_free_function(target, alias).is_none() {
+            let mut renamed = function.clone();
+            renamed.name = alias.to_string();
+            target.functions.push(renamed);
+        }
+        return Ok(());
+    }
+
+    let generic_type = source
+        .type_aliases
+        .iter()
+        .find(|t| t.name == symbol_name)
+        .map(|t| !t.generics.is_empty())
+        .or_else(|| {
+            source
+                .distinct_types
+                .iter()
+                .find(|t| t.name == symbol_name)
+                .map(|t| !t.generics.is_empty())
+        })
+        .or_else(|| {
+            source
+                .user_defined_types
+                .iter()
+                .find(|t| t.name == symbol_name)
+                .map(|_| false)
+        });
+    if generic_type == Some(false) {
+        merge_symbol(target, source, symbol_name)?;
+        if !target.type_aliases.iter().any(|t| t.name == alias) {
+            target.type_aliases.push(hir::HirTypeAlias {
+                name: alias.to_string(),
+                visibility: hir::HirVisibility::Private,
+                generics: Vec::new(),
+                target_type: hir::HirType::Custom(symbol_name.to_string()),
+            });
+        }
+        return Ok(());
+    }
+
+    merge_symbol_with_rename(target, source, symbol_name, alias)
+}
+
+/// Merge the free function `name` of `source`, and every free function of
+/// `source` it calls, directly or through others, into `target`
+fn merge_function_with_callees(target: &mut Hir, source: &Hir, name: &str) -> Result<()> {
+    let mut pending = vec![name.to_string()];
     let mut visited = IndexSet::new();
     while let Some(name) = pending.pop() {
         if !visited.insert(name.clone()) {
@@ -2488,42 +2566,12 @@ fn merge_symbol_with_rename(
     // BUG #34 FIX: Try to find the symbol in constants (from implementation blocks)
     for impl_block in &source.implementations {
         if let Some(constant) = impl_block.constants.iter().find(|c| c.name == symbol_name) {
-            // Add the constant to the target's global implementation block with the renamed alias
-            // Create one if it doesn't exist
-            if target.implementations.is_empty() {
-                target.implementations.push(hir::HirImplementation {
-                    name: None,
-                    entity: hir::EntityId::GLOBAL_IMPL, // Dummy entity ID for global scope
-                    signals: Vec::new(),
-                    variables: Vec::new(),
-                    constants: Vec::new(),
-                    functions: Vec::new(),
-                    event_blocks: Vec::new(),
-                    assignments: Vec::new(),
-                    instances: Vec::new(),
-                    covergroups: Vec::new(),
-                    formal_blocks: Vec::new(),
-                    statements: Vec::new(),
-                });
-            }
-            // Add renamed constant to the first implementation (global scope)
-            // BUG #179 FIX: Remap constant ID to avoid collisions
-            let next_const_id = target
-                .implementations
-                .iter()
-                .flat_map(|i| i.constants.iter())
-                .map(|c| c.id.0)
-                .max()
-                .unwrap_or(0)
-                + 1;
-
+            // The renamed copy takes the ID the builder gives a global
+            // constant of that name, like every other constant
             let mut renamed_constant = constant.clone();
             renamed_constant.name = alias.to_string();
-            renamed_constant.id = hir::ConstantId(next_const_id);
-
-            if let Some(impl_block) = target.implementations.first_mut() {
-                impl_block.constants.push(renamed_constant);
-            }
+            renamed_constant.id = hir_builder::constant_id_for(&format!("global::{alias}"));
+            add_global_constant(target, renamed_constant);
             return Ok(());
         }
     }

@@ -274,9 +274,30 @@ fn emit_architecture(
         }
     }
 
+    // Immediate assertions at the top level: concurrent assertion
+    // statements, checked whenever a signal they read changes
+    for stmt in &imp.statements {
+        if matches!(
+            stmt,
+            HirStatement::Assert(_) | HirStatement::Assume(_) | HirStatement::Cover(_)
+        ) {
+            emit_vhdl_statement(out, stmt, resolver, 1);
+        }
+    }
+
     // Formal verification blocks (as PSL comments)
     for fb in &imp.formal_blocks {
         emit_vhdl_formal_block(out, fb, resolver, 1);
+    }
+    // VHDL has no covergroups: say where they went
+    for cg in &imp.covergroups {
+        writeln!(
+            out,
+            "    -- covergroup {}: functional coverage has no VHDL form; \
+             use the SystemVerilog output to collect it",
+            cg.name
+        )
+        .unwrap();
     }
 
     writeln!(out, "end architecture rtl;").unwrap();
@@ -719,22 +740,13 @@ fn emit_vhdl_statement(
             .unwrap();
         }
         HirStatement::Cover(cover_stmt) => {
-            // VHDL doesn't have native cover; emit as comment + PSL pragma
-            let prop = emit_vhdl_property(&cover_stmt.property, resolver);
-            if let Some(ref name) = cover_stmt.name {
-                writeln!(out, "{ind}-- psl cover {{{prop}}}; -- {name}").unwrap();
+            // VHDL doesn't have native cover; emit as a PSL pragma comment
+            let cond = emit_expr(&cover_stmt.condition, resolver);
+            if let Some(ref msg) = cover_stmt.message {
+                writeln!(out, "{ind}-- psl cover {{{cond}}}; -- {msg}").unwrap();
             } else {
-                writeln!(out, "{ind}-- psl cover {{{prop}}};").unwrap();
+                writeln!(out, "{ind}-- psl cover {{{cond}}};").unwrap();
             }
-        }
-        HirStatement::Property(prop_stmt) => {
-            let prop = emit_vhdl_property(&prop_stmt.property, resolver);
-            writeln!(
-                out,
-                "{ind}-- psl {}: assert always ({prop});",
-                prop_stmt.name
-            )
-            .unwrap();
         }
         _ => {
             writeln!(out, "{ind}-- unsupported statement").unwrap();
@@ -753,52 +765,155 @@ fn emit_vhdl_formal_block(
     if let Some(ref name) = fb.name {
         writeln!(out, "{ind}-- Formal verification: {name}").unwrap();
     }
-
-    for assumption in &fb.assumptions {
-        let prop = emit_vhdl_property(assumption, resolver);
-        writeln!(out, "{ind}-- psl assume always ({prop});").unwrap();
-    }
-
     for fp in &fb.properties {
-        let prop = emit_vhdl_property(&fp.property, resolver);
-        writeln!(out, "{ind}-- psl {}: assert always ({prop});", fp.name).unwrap();
+        let clock = match &fp.clock {
+            HirClockEdge::Posedge(c) => format!("rising_edge({})", emit_expr(c, resolver)),
+            HirClockEdge::Negedge(c) => format!("falling_edge({})", emit_expr(c, resolver)),
+            HirClockEdge::Edge(c) => format!("({}'event)", emit_expr(c, resolver)),
+        };
+        let mut property = emit_psl_property(&fp.property, resolver);
+        if let Some(disable) = &fp.disable_iff {
+            property = format!("({property}) abort {}", emit_expr(disable, resolver));
+        }
+        let label = fp
+            .name
+            .as_ref()
+            .map(|name| format!("{name}: "))
+            .unwrap_or_default();
+        match fp.kind {
+            HirAssertionKind::Assert => writeln!(
+                out,
+                "{ind}-- psl {label}assert always ({property}) @{clock};"
+            )
+            .unwrap(),
+            HirAssertionKind::Assume => writeln!(
+                out,
+                "{ind}-- psl {label}assume always ({property}) @{clock};"
+            )
+            .unwrap(),
+            HirAssertionKind::Cover => match &fp.property {
+                HirProperty::Sequence(seq) => writeln!(
+                    out,
+                    "{ind}-- psl {label}cover {} @{clock};",
+                    emit_psl_sere(seq, resolver)
+                )
+                .unwrap(),
+                _ => writeln!(
+                    out,
+                    "{ind}-- cover of a property has no PSL form: {property}"
+                )
+                .unwrap(),
+            },
+        }
     }
 }
 
-/// Emit a PSL/VHDL-2008 property expression.
-fn emit_vhdl_property(prop: &HirProperty, resolver: &NameResolver) -> String {
+/// Emit a PSL property
+fn emit_psl_property(prop: &HirProperty, resolver: &NameResolver) -> String {
+    let group = |p: &HirProperty| format!("({})", emit_psl_property(p, resolver));
     match prop {
-        HirProperty::Expression(expr) => emit_expr(expr, resolver),
+        HirProperty::Sequence(HirSequence::Boolean(expr)) => emit_expr(expr, resolver),
+        HirProperty::Sequence(seq) => emit_psl_sere(seq, resolver),
         HirProperty::Implication {
             antecedent,
             consequent,
+            overlapping,
         } => {
+            let op = if *overlapping { "|->" } else { "|=>" };
             format!(
-                "{} -> {}",
-                emit_vhdl_property(antecedent, resolver),
-                emit_vhdl_property(consequent, resolver)
+                "{} {op} {}",
+                emit_psl_sere(antecedent, resolver),
+                group(consequent)
             )
         }
-        HirProperty::And(a, b) => {
+        HirProperty::And(a, b) => format!("{} and {}", group(a), group(b)),
+        HirProperty::Or(a, b) => format!("{} or {}", group(a), group(b)),
+        HirProperty::Not(p) => match p.as_ref() {
+            HirProperty::Sequence(seq) => format!("never {}", emit_psl_sere(seq, resolver)),
+            other => format!("not {}", group(other)),
+        },
+        HirProperty::Always(p) => format!("always {}", group(p)),
+        HirProperty::Eventually(p) => format!("eventually! {}", group(p)),
+        HirProperty::Until {
+            left,
+            right,
+            strong,
+        } => {
+            let op = if *strong { "until!" } else { "until" };
+            format!("{} {op} {}", group(left), group(right))
+        }
+    }
+}
+
+/// A PSL repetition count: `n`, `m to n`, `m to inf`
+fn psl_count(range: &HirCycleRange, offset: u32) -> String {
+    let min = range.min.saturating_sub(offset);
+    match range.max {
+        Some(max) if max == range.min => format!("{min}"),
+        Some(max) => format!("{min} to {}", max.saturating_sub(offset)),
+        None => format!("{min} to inf"),
+    }
+}
+
+/// Emit a sequence as a PSL SERE in braces
+fn emit_psl_sere(seq: &HirSequence, resolver: &NameResolver) -> String {
+    format!("{{{}}}", emit_psl_sere_body(seq, resolver))
+}
+
+/// The body of a PSL SERE: `a ##n b` is `a; [*n-1]; b`, and `a ##0 b` is
+/// the fusion `a : b`
+fn emit_psl_sere_body(seq: &HirSequence, resolver: &NameResolver) -> String {
+    match seq {
+        HirSequence::Boolean(expr) => emit_expr(expr, resolver),
+        HirSequence::Delay {
+            before,
+            delay,
+            after,
+        } => {
+            let after = emit_psl_sere_body(after, resolver);
+            let gap = if delay.max == Some(1) && delay.min == 1 {
+                String::new()
+            } else {
+                format!("[*{}]; ", psl_count(delay, 1))
+            };
+            match before {
+                Some(before) if delay.max == Some(0) => {
+                    format!("{} : {after}", emit_psl_sere_body(before, resolver))
+                }
+                Some(before) => format!("{}; {gap}{after}", emit_psl_sere_body(before, resolver)),
+                None if delay.max == Some(0) => after,
+                None => format!("[*{}]; {after}", psl_count(delay, 0)),
+            }
+        }
+        HirSequence::Repetition {
+            sequence,
+            kind,
+            count,
+        } => {
+            let op = match kind {
+                HirRepetitionKind::Consecutive => "*",
+                HirRepetitionKind::Goto => "->",
+                HirRepetitionKind::NonConsecutive => "=",
+            };
             format!(
-                "({} and {})",
-                emit_vhdl_property(a, resolver),
-                emit_vhdl_property(b, resolver)
+                "{}[{op}{}]",
+                emit_psl_sere(sequence, resolver),
+                psl_count(count, 0)
             )
         }
-        HirProperty::Or(a, b) => {
-            format!(
-                "({} or {})",
-                emit_vhdl_property(a, resolver),
-                emit_vhdl_property(b, resolver)
-            )
-        }
-        HirProperty::Not(p) => format!("not ({})", emit_vhdl_property(p, resolver)),
-        HirProperty::Always(p) => format!("always ({})", emit_vhdl_property(p, resolver)),
-        HirProperty::Eventually(p) => {
-            format!("eventually! ({})", emit_vhdl_property(p, resolver))
-        }
-        _ => "/* unsupported property */".to_string(),
+        HirSequence::Intersect(a, b) => format!(
+            "{} && {}",
+            emit_psl_sere(a, resolver),
+            emit_psl_sere(b, resolver)
+        ),
+        HirSequence::Throughout {
+            condition,
+            sequence,
+        } => format!(
+            "{{({})[*]}} && {}",
+            emit_expr(condition, resolver),
+            emit_psl_sere(sequence, resolver)
+        ),
     }
 }
 
