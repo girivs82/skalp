@@ -5110,10 +5110,14 @@ fn create_blackbox_netlist(
         failure_modes: Vec::new(),
         inputs: input_nets.clone(),
         outputs: output_nets.clone(),
-        path: format!("{}.{}", module_name, blackbox_info.cell_name),
+        path: crate::gate_netlist::blackbox_cell_path(module_name, &blackbox_info.cell_name),
         clock: None,
         reset: None,
-        source_op: Some(format!("blackbox:{}", blackbox_info.cell_name)),
+        source_op: Some(format!(
+            "{}{}",
+            crate::gate_netlist::BLACKBOX_SOURCE_OP_PREFIX,
+            blackbox_info.cell_name
+        )),
         safety_classification: CellSafetyClassification::Functional,
         lut_init: None,
         parameters: blackbox_parameters(blackbox_info),

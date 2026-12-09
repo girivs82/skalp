@@ -6598,6 +6598,16 @@ impl HierarchicalMirToLirResult {
                 for (old_id, signal) in lir.signals.iter().enumerate() {
                     let new_name = format!("{}{}", prefix, signal.name);
                     let new_id = flat_lir.add_signal(new_name.clone(), signal.width);
+                    // What the signal says about its register: its power-up
+                    // value, a `#[cdc]` timing exception, a detection port.
+                    // (Lost here, a flattened netlist powered every register
+                    // up at 0 and dropped its CDC exceptions.) `ncl_info`
+                    // names signals of its own instance and stays behind:
+                    // NCL designs synthesize hierarchically, not flattened.
+                    let flat_signal = &mut flat_lir.signals[new_id.0 as usize];
+                    flat_signal.initial = signal.initial;
+                    flat_signal.timing_exception = signal.timing_exception;
+                    flat_signal.is_detection = signal.is_detection;
                     signal_id_map.insert((inst_path.clone(), LirSignalId(old_id as u32)), new_id);
                     name_to_signal.insert(new_name, new_id);
                 }

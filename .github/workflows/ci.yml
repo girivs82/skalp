@@ -87,7 +87,9 @@ jobs:
       # features need z3); these keep the coverage the Quick Check workflow
       # gave them
       - name: Run Clippy (verification crates)
-        run: cargo clippy -p skalp-verify -p skalp-formal -- -D warnings
+        run: |
+          cargo clippy -p skalp-verify -- -D warnings
+          cargo clippy -p skalp-formal --lib --tests -- -D warnings
 
       - name: Check verification crates (all features)
         run: cargo check -p skalp-verify -p skalp-formal --all-features

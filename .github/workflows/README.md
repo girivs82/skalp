@@ -90,7 +90,10 @@ is given a shard. The workflow takes the shard list from the script.
 The two gate-level LPDDR4 simulations (the PHY and controller as synthesized
 for the Nexus device, 20 to 30 minutes each) run in `nightly.yml` (daily, and
 on demand from the Actions tab), with the `full-tests` label, and before a
-release, not on every pull request.
+release, not on every pull request. Every pull request instead checks those
+same two netlists against their RTL with the equivalence checker
+(`tests/suite/test_lpddr4_formal.rs`, the `lpddr4-formal` shard, 5 to 10
+minutes each): a synthesis change that alters what they compute fails there.
 
 ```bash
 scripts/select_tests.py --list-shards               # shards of every run

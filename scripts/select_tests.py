@@ -50,12 +50,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SUITE = os.path.join(ROOT, "tests", "suite")
 
 # Crates never tested in CI (see .github/workflows/test-suite.yml)
-EXCLUDED = {"skalp-verify", "skalp-formal"}
+EXCLUDED = {"skalp-verify"}
+
+# Crates tested with their default features only: skalp-formal's
+# `z3-solver` feature needs the Z3 library, which CI does not install
+DEFAULT_FEATURES = {"skalp-formal"}
 
 FULL_CMD = (
     "cargo test --workspace --exclude skalp-verify --exclude skalp-formal "
     "--all-targets --all-features --no-fail-fast"
 )
+FORMAL_CMD = "cargo test -p skalp-formal --all-targets --no-fail-fast"
 FULL_DOC_CMD = (
     "cargo test --doc --workspace --all-features --exclude skalp "
     "--exclude skalp-verify --exclude skalp-formal"
@@ -74,7 +79,8 @@ FULL_DOC_CMD = (
 # The two gate-level simulations (each 20-30 minutes, most of it simulating a
 # synthesized netlist) run nightly and on demand, not on every pull request:
 # NIGHTLY_SHARDS. They check that synthesis keeps the PHY's and controller's
-# behaviour, which an equivalence check covers faster.
+# behaviour, which the `lpddr4-formal` shard's equivalence checks cover on
+# every pull request.
 NEXUS = "test_lpddr4_dfi_nexus_sim::lpddr4_dfi_nexus_"
 SHARDS = {
     "lpddr4-gate-level-nominal": [NEXUS + "gate_level_nominal"],
@@ -106,6 +112,9 @@ SHARDS = {
         "test_primitive_models::",
         "test_pipeline_stages::",
     ],
+    # equivalence of the controller's and PHY's netlists (the ones the
+    # gate-level simulations run) with their RTL: 5-10 minutes each
+    "lpddr4-formal": ["test_lpddr4_formal::"],
     "main": [],
 }
 MAIN_SHARD = "main"
@@ -398,6 +407,7 @@ def shard_commands(selection, shard):
             + "--all-features --no-fail-fast",
             "cargo test -p skalp --test suite --all-features --no-fail-fast --"
             + skip_args(skips),
+            FORMAL_CMD,
             FULL_DOC_CMD,
         ]
     return [
@@ -409,11 +419,15 @@ def shard_commands(selection, shard):
 def commands(selection):
     test_crates, modules = selection
     cmds = []
-    others = [c for c in test_crates if c != "skalp"]
+    others = [c for c in test_crates if c != "skalp" and c not in DEFAULT_FEATURES]
     if others:
         pkgs = " ".join(f"-p {c}" for c in others)
         cmds.append(f"cargo test --all-targets --all-features --no-fail-fast {pkgs}")
         cmds.append(f"cargo test --doc --all-features --no-fail-fast {pkgs}")
+    default_features = [c for c in test_crates if c in DEFAULT_FEATURES]
+    if default_features:
+        pkgs = " ".join(f"-p {c}" for c in default_features)
+        cmds.append(f"cargo test --all-targets --no-fail-fast {pkgs}")
     if "skalp" in test_crates:
         # the skalp package is a binary only: its unit tests are in the binary
         cmds.append("cargo test -p skalp --bins --all-features --no-fail-fast")
@@ -453,7 +467,7 @@ def main():
         selection, full_reason, files = select(args.base, args.files)
     if selection is None:
         print(f"full ({full_reason})", file=sys.stderr)
-        cmds = [FULL_CMD, FULL_DOC_CMD]
+        cmds = [FULL_CMD, FORMAL_CMD, FULL_DOC_CMD]
     else:
         if args.print_modules:
             print("\n".join(selection[1]))

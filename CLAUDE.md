@@ -34,7 +34,9 @@ The project uses GitHub Actions with multiple jobs:
      (shards: `SHARDS` in `scripts/select_tests.py`); every test runs in
      exactly one shard, and CI fails if one does not (`--check-shards`)
    - The LPDDR4 gate-level simulations run nightly (`nightly.yml`), with the
-     `full-tests` label, and before releases, not on every pull request
+     `full-tests` label, and before releases, not on every pull request;
+     each pull request runs a formal equivalence check of the same netlists
+     against their RTL instead (`test_lpddr4_formal`)
    - Formatting and clippy (`-D warnings`) run once, in the Lint job
    - Beta gets clippy only on each change; macOS gets nothing on each
      change (its runners are the slowest). Their full test runs
