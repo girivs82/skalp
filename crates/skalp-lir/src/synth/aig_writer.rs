@@ -396,7 +396,7 @@ impl AigWriterState<'_> {
                             if cell.clock.is_some() {
                                 cell.parameters.insert(
                                     crate::gate_netlist::FF_TIMING_PARAM.to_string(),
-                                    exception.param().to_string(),
+                                    exception.param(),
                                 );
                             }
                         }

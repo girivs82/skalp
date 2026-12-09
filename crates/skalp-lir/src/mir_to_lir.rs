@@ -5397,23 +5397,35 @@ impl MirToLirTransform {
         }
     }
 
-    /// Record each `#[cdc]` register's static timing exception on its LIR
-    /// signal (and on the segments of one written in parts): a synchronizer's
-    /// first register is not timed into, a quasi-static one is not timed from.
+    /// Record each register's static timing exception on its LIR signal (and
+    /// on the segments of one written in parts): the one its `#[false_path]`,
+    /// `#[multicycle]` or `#[max_delay]` attribute declares, or the one
+    /// `#[cdc]` implies (a synchronizer's first register is not timed into,
+    /// a quasi-static one is not timed from).
     fn record_timing_exceptions(&mut self, module: &Module) {
         use crate::gate_netlist::TimingException;
         use skalp_frontend::hir::CdcType;
+        use skalp_frontend::hir::PathException;
         for signal in &module.signals {
-            let Some(cdc) = &signal.cdc_config else {
-                continue;
-            };
-            let exception = match cdc.cdc_type {
+            // What the register's own attribute says of its paths comes
+            // before what its being a crossing implies
+            let declared = signal.path_exception.map(|exception| match exception {
+                PathException::FalsePath => TimingException::UntimedTo,
+                PathException::Multicycle(cycles) => TimingException::Multicycle(cycles),
+                PathException::MaxDelay { picoseconds } => {
+                    TimingException::MaxDelay(picoseconds.round().max(1.0) as u32)
+                }
+            });
+            let crossing = signal.cdc_config.as_ref().map(|cdc| match cdc.cdc_type {
                 CdcType::QuasiStatic => TimingException::UntimedFrom,
                 CdcType::TwoFF
                 | CdcType::Gray
                 | CdcType::Handshake
                 | CdcType::Pulse
                 | CdcType::AsyncFifo => TimingException::UntimedTo,
+            });
+            let Some(exception) = declared.or(crossing) else {
+                continue;
             };
             if let Some(&lir_signal) = self.signal_to_lir_signal.get(&signal.id) {
                 self.lir.signals[lir_signal.0 as usize].timing_exception = Some(exception);
@@ -6598,6 +6610,14 @@ impl HierarchicalMirToLirResult {
                 for (old_id, signal) in lir.signals.iter().enumerate() {
                     let new_name = format!("{}{}", prefix, signal.name);
                     let new_id = flat_lir.add_signal(new_name.clone(), signal.width);
+                    // What the source says of the signal stays with it: a
+                    // register's power-up value and timing exception, and
+                    // the signal's role in detection and in NCL
+                    let flat = &mut flat_lir.signals[new_id.0 as usize];
+                    flat.initial = signal.initial;
+                    flat.timing_exception = signal.timing_exception;
+                    flat.is_detection = signal.is_detection;
+                    flat.ncl_info = signal.ncl_info.clone();
                     signal_id_map.insert((inst_path.clone(), LirSignalId(old_id as u32)), new_id);
                     name_to_signal.insert(new_name, new_id);
                 }

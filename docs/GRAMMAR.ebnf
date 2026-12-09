@@ -97,7 +97,8 @@ block_comment = "/*" { ? any character ? } "*/" ;
 
 (* Attributes may precede entities, impl items, functions, signals, ports
    and for-loops.  Implemented attributes include #[unroll], #[unroll(N)],
-   #[cdc(...)], #[safety_mechanism(...)], #[implements(...)],
+   #[cdc(...)], #[multicycle(N)], #[false_path], #[max_delay(3ns)] (on a
+   register's signal declaration), #[safety_mechanism(...)], #[implements(...)],
    #[detection_signal], #[power_domain(name)] /
    #[power_domain(name, allow_shared_supply)] (also the legacy string
    form #[power_domain("name")]), and references to user intent
@@ -106,7 +107,9 @@ block_comment = "/*" { ? any character ? } "*/" ;
 attribute = "#[" attribute_content "]" ;
 attribute_content = identifier [ "(" attr_args ")" ] [ "::" identifier ] ;
 attr_args = attr_arg { "," attr_arg } ;
-attr_arg = identifier [ "=" ( literal | identifier ) ] | literal ;
+attr_arg = identifier [ "=" ( literal | identifier ) ]
+         | literal
+         | ( integer_literal | float_literal ) identifier ;   (* a time: 3.5ns *)
 
 literal = integer_literal | float_literal | string_literal | bool_literal ;
 

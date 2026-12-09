@@ -3615,7 +3615,7 @@ mod tests {
             let cell = nl.cells.last_mut().unwrap();
             cell.parameters.insert(
                 crate::gate_netlist::FF_TIMING_PARAM.to_string(),
-                TimingException::UntimedTo.param().to_string(),
+                TimingException::UntimedTo.param(),
             );
             let delays = TestDelays {
                 setup_ps: 80,
