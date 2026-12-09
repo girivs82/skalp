@@ -34,6 +34,39 @@ fn try_module_extensions(base_path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The directory holding the standard library built into this compiler,
+/// written there on first use. It is named by the compiler version and the
+/// library's contents, so different compilers never share or edit one copy.
+fn embedded_stdlib_dir() -> std::io::Result<PathBuf> {
+    let name = format!(
+        "{}-{}",
+        env!("CARGO_PKG_VERSION"),
+        skalp_stdlib::embedded_fingerprint()
+    );
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let mut candidates = Vec::new();
+    if let Some(home) = home {
+        candidates.push(
+            PathBuf::from(home)
+                .join(".skalp/stdlib-embedded")
+                .join(&name),
+        );
+    }
+    candidates.push(
+        std::env::temp_dir()
+            .join("skalp-stdlib-embedded")
+            .join(&name),
+    );
+    let mut last_err = None;
+    for dir in candidates {
+        match skalp_stdlib::materialize(&dir) {
+            Ok(dir) => return Ok(dir),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.expect("at least one candidate directory"))
+}
+
 /// Module resolver handles finding and loading modules
 pub struct ModuleResolver {
     /// Search paths for modules (like SKALP_PATH or lib directories)
@@ -175,13 +208,30 @@ impl ModuleResolver {
                     project_stdlib
                 );
                 search_paths.push(project_stdlib);
-                found_stdlib = true;
             }
         }
 
-        if !found_stdlib {
-            trace!("[MODULE_RESOLVER] Warning: Could not find skalp stdlib.");
-            trace!("[MODULE_RESOLVER] Set SKALP_STDLIB_PATH or install stdlib to ~/.skalp/stdlib");
+        // Last: the copy of the standard library built into the compiler. A
+        // binary that finds none on disk (a release download, `cargo
+        // install`) still has one, and so does a SKALP_STDLIB_PATH that
+        // names only a directory of the user's own modules. Without it no
+        // floating-point operator has its trait implementation.
+        let has_stdlib = search_paths
+            .iter()
+            .any(|p| p.join("skalp/numeric/fp.sk").is_file());
+        if !has_stdlib {
+            match embedded_stdlib_dir() {
+                Ok(dir) => {
+                    trace!("[MODULE_RESOLVER] stdlib from the embedded copy: {:?}", dir);
+                    search_paths.push(dir);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "could not write the built-in standard library to disk ({e}); \
+                         set SKALP_STDLIB_PATH to a standard library directory"
+                    );
+                }
+            }
         }
 
         Self {
@@ -1347,7 +1397,19 @@ mod tests {
         )
         .unwrap();
 
-        let resolver = ModuleResolver::new(root);
-        assert_eq!(resolver.search_paths.len(), 1);
+        let resolver = ModuleResolver::new(root.clone());
+        // The project root comes first; with no sibling lib/ and no
+        // skalp.toml it is the only project path. Every later entry is a
+        // standard library directory (SKALP_STDLIB_PATH, an installed copy
+        // or the one built into the compiler), so the count depends on the
+        // environment, but a standard library is always found.
+        assert_eq!(resolver.search_paths[0], root);
+        assert!(resolver.search_paths[1..]
+            .iter()
+            .all(|p| !p.starts_with(&root)));
+        assert!(resolver
+            .search_paths
+            .iter()
+            .any(|p| p.join("skalp/numeric/fp.sk").is_file()));
     }
 }

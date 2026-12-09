@@ -1928,6 +1928,7 @@ impl HirBuilderContext {
             compiled_ip_config,
             comments: Self::collect_leading_comments(node),
             specialized_from: None,
+            specialized_type_args: Default::default(),
         })
     }
 
@@ -10897,6 +10898,20 @@ impl HirBuilderContext {
             // 1. Check if type_name is a known enum type with this variant -> EnumVariant
             // 2. Check if type_name is a known type with associated constants -> AssociatedConstant
             // 3. Default to EnumVariant (more common case, will error later if wrong)
+
+            // A type parameter in scope (`T::ZERO` inside `impl Foo<T>`) names
+            // an associated constant of whatever type `T` is bound to. Left to
+            // the fallback below it became an enum variant of a nonexistent
+            // enum `T`, which lowered to 0 without a word.
+            if matches!(
+                self.symbols.lookup(&type_name),
+                Some(SymbolId::GenericParam(_))
+            ) {
+                return Some(HirExpression::AssociatedConstant {
+                    type_name,
+                    constant_name: member_name,
+                });
+            }
 
             // Check if type_name is a known enum type
             if let Some(user_type) = self.symbols.user_types.get(&type_name) {

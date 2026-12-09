@@ -4,7 +4,7 @@
 
 use crate::const_eval::{ConstEvaluator, ConstValue};
 use crate::hir::{Hir, HirEntity, HirExpression, HirImplementation, HirType, ImplStyle};
-use crate::monomorphization::collector::{Instantiation, IntentValue};
+use crate::monomorphization::collector::{mangle_type, Instantiation, IntentValue};
 use indexmap::IndexMap;
 use tracing::trace;
 
@@ -590,6 +590,7 @@ impl<'hir> MonomorphizationEngine<'hir> {
             seooc_config: entity.seooc_config.clone(), // Preserve SEooC config
             compiled_ip_config: entity.compiled_ip_config.clone(), // Preserve compiled IP config
             specialized_from: Some(entity.name.clone()),
+            specialized_type_args: instantiation.type_args.clone(),
         };
 
         (specialized_entity, port_id_map)
@@ -2353,10 +2354,50 @@ impl<'hir> MonomorphizationEngine<'hir> {
             }
         }
 
-        // Find matching instantiation
-        instantiations
-            .iter()
-            .find(|inst| inst.entity_id == entity.id && inst.const_args == const_args)
+        // Type arguments given at the instance (`G<fp32>`, `G<T: nat[8]>`).
+        // Matching on the const arguments alone sent every instance of an
+        // entity whose parameters are all types to the first specialization:
+        // `G<Wide>` and `G<nat[8]>` both became `G_Wide`.
+        let mut type_args: IndexMap<String, String> = IndexMap::new();
+        for (i, arg) in instance.generic_args.iter().enumerate() {
+            let Some(generic) = positional.get(i) else {
+                break;
+            };
+            if matches!(
+                generic.param_type,
+                crate::hir::HirGenericType::Type | crate::hir::HirGenericType::TypeWithBounds(_)
+            ) {
+                if let HirExpression::Cast(cast) = arg {
+                    type_args.insert(generic.name.clone(), mangle_type(&cast.target_type));
+                }
+            }
+        }
+        for (name, arg) in &instance.named_generic_args {
+            let is_type = entity.generics.iter().any(|g| {
+                &g.name == name
+                    && matches!(
+                        g.param_type,
+                        crate::hir::HirGenericType::Type
+                            | crate::hir::HirGenericType::TypeWithBounds(_)
+                    )
+            });
+            if let (true, HirExpression::Cast(cast)) = (is_type, arg) {
+                type_args.insert(name.clone(), mangle_type(&cast.target_type));
+            }
+        }
+
+        // Find matching instantiation. A type argument the instance does not
+        // spell out (one inferred from a port connection) constrains nothing
+        // here.
+        instantiations.iter().find(|inst| {
+            inst.entity_id == entity.id
+                && inst.const_args == const_args
+                && type_args.iter().all(|(name, mangled)| {
+                    inst.type_args
+                        .get(name)
+                        .is_some_and(|ty| mangle_type(ty) == *mangled)
+                })
+        })
     }
 
     /// BUG #239 FIX: Find an instantiation for an entity that uses default generic values.
