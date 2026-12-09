@@ -2166,15 +2166,31 @@ fn build_design(
                     Some(other) => anyhow::bail!("Unknown optimization preset: '{}'", other),
                 };
 
-                // Single-pass hierarchical synthesis using AIG-based engine
-                let hier_netlist = skalp_lir::synthesize_hierarchical(&hier_lir, &library, preset);
-                info!(
-                    "Synthesized {} cells across {} instances",
-                    hier_netlist.total_cell_count(),
-                    hier_netlist.instance_count()
-                );
+                if !library.is_fpga() && !has_async {
+                    // Standard cells: one netlist of the whole design, so
+                    // logic is shared and simplified across entity
+                    // boundaries (an adder in one entity and a subtraction
+                    // beside it, an output nothing reads). The cells carry
+                    // no hierarchy that placement would use.
+                    let flat = hier_lir.flatten();
+                    info!(
+                        "Synthesizing {} instances as one netlist ({} nodes)",
+                        hier_lir.instances.len(),
+                        flat.nodes.len()
+                    );
+                    skalp_lir::synthesize(&flat, &library, preset).netlist
+                } else {
+                    // Single-pass hierarchical synthesis using AIG-based engine
+                    let hier_netlist =
+                        skalp_lir::synthesize_hierarchical(&hier_lir, &library, preset);
+                    info!(
+                        "Synthesized {} cells across {} instances",
+                        hier_netlist.total_cell_count(),
+                        hier_netlist.instance_count()
+                    );
 
-                hier_netlist.flatten_for_library(&library)
+                    hier_netlist.flatten_for_library(&library)
+                }
             } else {
                 // Flat synthesis for single-module designs
                 let top_module = mir

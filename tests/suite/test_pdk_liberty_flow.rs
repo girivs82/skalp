@@ -945,3 +945,111 @@ fn results_seen_together_are_not_shared() {
     ));
     assert_eq!(shared, [0]);
 }
+
+/// A design of several entities becomes one netlist on a standard-cell
+/// library, synthesized as a whole: an output of a sub-entity that nothing
+/// reads costs no cells, and logic is shared across entity boundaries.
+/// The netlist computes what the entities describe.
+#[test]
+fn entities_are_synthesized_as_one_netlist() {
+    use skalp_lir::{lower_mir_hierarchical_for_optimize_first, synthesize_hierarchical};
+
+    let source = r#"
+        entity Compare {
+            in a: bit[4]
+            in b: bit[4]
+            out lt: bit
+            out eq: bit
+            out gt: bit
+        }
+        impl Compare {
+            lt = if a < b { 1 } else { 0 }
+            eq = if a == b { 1 } else { 0 }
+            gt = if a > b { 1 } else { 0 }
+        }
+
+        entity Sum {
+            in a: bit[4]
+            in b: bit[4]
+            out sum: bit[4]
+        }
+        impl Sum {
+            sum = a + b
+        }
+
+        entity Top {
+            in clk: clock
+            in a: bit[4]
+            in b: bit[4]
+            in op: bit[2]
+            out y: bit[4]
+        }
+        impl Top {
+            signal r: bit[4]
+            signal total: bit[4]
+            signal less: bit
+            inst sum = Sum { a: a, b: b }
+            total = sum.sum
+            inst compare = Compare { a: a, b: b }
+            less = compare.lt
+            on(clk.rise) {
+                r = match op {
+                    0 => total,
+                    1 => a - b,
+                    2 => if less { 1 } else { 0 },
+                    _ => a ^ b
+                }
+            }
+            y = r
+        }
+    "#;
+    let liberty = parse_liberty(LIBERTY).expect("the fixture library parses");
+    let (library, _) = import_liberty(&liberty, &[]).expect("the fixture library imports");
+    let hir = parse_and_build_hir(source).expect("the design parses");
+    let mir = MirCompiler::new()
+        .compile(&hir)
+        .expect("the design compiles");
+    let (hierarchy, has_async) = lower_mir_hierarchical_for_optimize_first(&mir);
+    assert!(!has_async);
+    assert_eq!(hierarchy.instances.len(), 3);
+
+    let mut whole = synthesize(&hierarchy.flatten(), &library, SynthPreset::Balanced).netlist;
+    let apart = synthesize_hierarchical(&hierarchy, &library, SynthPreset::Balanced)
+        .flatten_for_library(&library);
+    let area = |netlist: &skalp_lir::GateNetlist| {
+        netlist
+            .cells
+            .iter()
+            .filter_map(|cell| library.get_cell(&cell.cell_type).and_then(|c| c.area))
+            .sum::<f64>()
+    };
+    assert!(
+        area(&whole) < 0.9 * area(&apart),
+        "as one netlist {} um2, entity by entity {} um2",
+        area(&whole),
+        area(&apart)
+    );
+
+    fit_to_library(&mut whole, &library).expect("the netlist fits the library");
+    let verilog = write_structural_verilog(&whole, &library).expect("the netlist can be written");
+    let mut sim = LibertySim::new(&verilog);
+    for row in 0..(1u64 << 10) {
+        let (a, b, op) = (row & 0xF, (row >> 4) & 0xF, row >> 8);
+        sim.set_bus("a", 4, a);
+        sim.set_bus("b", 4, b);
+        sim.set_bus("op", 2, op);
+        sim.settle();
+        sim.rising_edge("clk");
+        let expected = match op {
+            0 => (a + b) & 0xF,
+            1 => a.wrapping_sub(b) & 0xF,
+            2 => (a < b) as u64,
+            _ => a ^ b,
+        };
+        assert_eq!(
+            sim.get_bus("y", 4),
+            expected,
+            "a {a} b {b} op {op}\n{verilog}"
+        );
+    }
+}
