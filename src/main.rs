@@ -2464,7 +2464,11 @@ fn build_design(
 
             // Timing constraints for the tools that read the netlist
             if is_liberty && !optimized_netlist.clocks.is_empty() {
-                match skalp_lir::pdk_netlist::write_sdc(&optimized_netlist, &timing_constraints) {
+                match skalp_lir::pdk_netlist::write_sdc(
+                    &optimized_netlist,
+                    &library,
+                    &timing_constraints,
+                ) {
                     Ok(Some(sdc)) => fs::write(output_dir.join("design.sdc"), sdc)?,
                     Ok(None) => {}
                     Err(reason) => {

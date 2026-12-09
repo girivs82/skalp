@@ -638,6 +638,7 @@ fn bridge_module(
                 memory_config: None,
                 trace_config: None,
                 cdc_config: None,
+                path_exception: None,
                 breakpoint_config: None,
                 power_config: None,
                 safety_context: None,

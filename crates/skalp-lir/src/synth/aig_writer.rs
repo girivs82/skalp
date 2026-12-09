@@ -340,12 +340,24 @@ impl AigWriterState<'_> {
     /// This is needed for sequential circuits with feedback loops where
     /// AND nodes may reference latch outputs before the latches are processed.
     fn pre_create_latch_nets(&mut self, aig: &Aig) {
+        // A latch's net takes the name of the register it holds, unless a
+        // port has that name or another net already does (net names are
+        // looked up by name, so they must stay unique); else `q<id>`. A
+        // latch that drives an output is renamed to it anyway
+        // (create_outputs).
+        let ports: HashSet<&str> = aig
+            .outputs()
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
         for (id, node) in aig.iter_nodes() {
             if let AigNode::Latch { .. } = node {
+                let name = aig
+                    .latch_name(id)
+                    .filter(|name| !ports.contains(name) && self.netlist.get_net_id(name).is_none())
+                    .map_or_else(|| format!("q{}", id.0), str::to_string);
                 // Create output net for this latch
-                let output_net = self
-                    .netlist
-                    .add_net(GateNet::new(GateNetId(0), format!("q{}", id.0)));
+                let output_net = self.netlist.add_net(GateNet::new(GateNetId(0), name));
                 self.node_to_net.insert(id, output_net);
                 self.lit_to_net.insert((id, false), output_net);
             }
@@ -396,7 +408,7 @@ impl AigWriterState<'_> {
                             if cell.clock.is_some() {
                                 cell.parameters.insert(
                                     crate::gate_netlist::FF_TIMING_PARAM.to_string(),
-                                    exception.param().to_string(),
+                                    exception.param(),
                                 );
                             }
                         }

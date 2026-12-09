@@ -1528,7 +1528,7 @@ the same `@ { ... }` block as their pins:
 |---------|----|---------|
 | `input_delay: <delay>` | `in`, `inout` | The value arrives this long after the clock edge |
 | `output_delay: <delay>` | `out`, `inout` | Whatever reads the value needs it this long before the clock edge |
-| `static` | `in`, `out` | The port does not change while the design runs (a mode strap, a configuration value): no path through it is timed |
+| `static` | `in`, `out` | The port does not change while the design runs (a mode strap, a configuration value): no path through it is timed (it is written as a false path, with a delay of zero so that no port is left unconstrained) |
 
 A delay is a time (`2ns`, `500ps`; units `ps`, `ns`, `us`, `ms`) or a
 share of the clock period (`20%`), and may be negative. A range,
@@ -1563,16 +1563,61 @@ set_clock_groups -asynchronous -group {aux_clk} -group {clk clk_div}
 set_input_delay 20 -clock {aux_clk} [get_ports {a}]
 set_input_delay -min 0.5 -clock {clk} [get_ports {d[0] ... d[7]}]
 set_input_delay -max 2 -clock {clk} [get_ports {d[0] ... d[7]}]
+set_input_delay 0 -clock {clk} [get_ports {mode[0] mode[1]}]
 set_false_path -from [get_ports {mode[0] mode[1]}]
 set_output_delay 3 -clock {clk_div} [get_ports {q[0] ... q[7]}]
 set_output_delay 20 -clock {aux_clk} [get_ports {flag}]
 ```
 
-Not yet covered: exceptions on internal paths (multicycle, false path and
-maximum delay on a signal; `#[cdc]` already carries its own), a clock made
-inside the design by a divider register or a PLL (only clocks that enter
-on a port are constrained), and the FPGA flows, which still take their
-clock frequencies from the board and the command line.
+**Exceptions** are attributes on the declaration of the register the
+paths end at:
+
+```skalp
+impl Filter {
+    #[multicycle(2)]            // loaded every other cycle: two periods to arrive
+    signal product: bit[32] = 0
+
+    #[false_path]               // no timed path ends here
+    signal config_seen: bit[4] = 0
+
+    #[max_delay(3.5ns)]         // this long, whatever the clock
+    signal captured: bit[8] = 0
+    ...
+}
+```
+
+| Attribute | Paths into the register |
+|-----------|-------------------------|
+| `#[multicycle(N)]` | Have `N` clock periods (`N` of 2 or more). The hold check stays at the edge that launched the data |
+| `#[false_path]` | Are not timed |
+| `#[max_delay(<time>)]` | Have the given time (`ps`, `ns`, `us`, `ms`) |
+
+A `#[cdc]` register needs none of these: the first register of a
+synchronizer is not timed into, and a quasi-static one is not timed from.
+An input port that does not change is `@ { static }`.
+
+The attribute travels with the register through synthesis, in entities
+below the top one as well, and is written on the pins of the flip-flops
+built for it:
+
+```text
+set_multicycle_path 2 -setup -to [get_pins {U6/D U13/D ...}]
+set_multicycle_path 1 -hold -to [get_pins {U6/D U13/D ...}]
+set_false_path -to [get_pins {U355/D U357/D U359/D U361/D}]
+set_max_delay 3.5 -to [get_pins {U363/D ... U397/D}]
+```
+
+An exception that would change nothing is refused: on a signal no clocked
+block assigns (it is not a register, so no timed path ends at it), on a
+port or an instance, with `N` below 2, or with a time that has no unit.
+Registers with an exception are not moved by retiming.
+
+Not yet covered: a clock made inside the design by a divider register or
+a PLL (only clocks that enter on a port are constrained); exceptions in
+the built-in timing analysis of the FPGA flows, which times a
+`#[multicycle]` or `#[max_delay]` register as any other (stricter than
+asked) and still takes clock frequencies from the board and the command
+line; and exceptions in self-timed (`async`) entities.
 
 ## 18. Power Domains
 
@@ -2391,7 +2436,7 @@ a hard error or has no effect. They must not appear in designs.
 | `flow { }` pipeline blocks and the `|>` operator | Parsed; no dataflow synthesis. Write explicit stages |
 | Intent as a first-class type; intent propagation, profiles, and constraint solving | Future work; implemented subset is Section 15.1 |
 | Clock frequency types (`clock<100MHz>`), `clock_group`, adaptive clocks | Not implemented. A clock's frequency and the clock it is made from are bounds on its domain (Section 4.2) |
-| Inline timing constraint blocks (`with timing`, `path(...)`, `timing_budget`) | Not implemented. Port delays and the entity default are in Section 17.2; exceptions on internal paths are future work |
+| Inline timing constraint blocks (`with timing`, `path(...)`, `timing_budget`) | Not implemented. Port delays, the entity default and exceptions (`#[multicycle]`, `#[false_path]`, `#[max_delay]`) are in Section 17.2 |
 | External constraint file merging (`--constraints board.pcf`) | No such CLI option; use inline constraints (Section 17) |
 | `process` / `always` blocks, sensitivity lists | Never part of this dialect; use `on(event)` |
 | `ncl<N>` explicit dual-rail types | Rejected with a parse error; `async entity` handles encoding (Section 19). (Until 2026-08-11 this resolved to an unknown named type and silently produced a **1-bit** port.) |
