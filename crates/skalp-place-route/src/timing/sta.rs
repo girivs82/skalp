@@ -11,9 +11,14 @@
 //! are not timed. Setup times paths from input pads as launched at the clock
 //! source; hold does not time them.
 //!
-//! A flip-flop the design excepts from timing (`#[cdc]`, see
+//! A flip-flop the design excepts from timing (see
 //! [`skalp_lir::gate_netlist::TimingException`]) launches no path when it is
-//! quasi-static, and captures none when it is a synchronizer's first stage.
+//! quasi-static (`#[cdc]`), and captures none when it is a synchronizer's
+//! first stage or declared `#[false_path]`. The paths into a
+//! `#[multicycle(N)]` register have `N` periods for setup, and those into a
+//! `#[max_delay(T)]` register the time `T`
+//! ([`ClockTargets::capture_budget_ns`]); their hold check is the usual one,
+//! at the edge that launched the data.
 //!
 //! A flip-flop on the falling edge of its clock (see
 //! [`skalp_lir::gate_netlist::ff_clock_falling`]) launches and captures half
@@ -574,7 +579,7 @@ pub fn analyze<D: Device + ?Sized>(
                     launch_edge,
                     on_falling_edge(cell, endpoint.clock),
                 );
-                let target_ns = targets.required_ns(clock) - half;
+                let target_ns = targets.capture_budget_ns(cell, targets.mhz(clock), half);
                 let capture = engine.clock_arrival_on(cell, endpoint.clock);
                 let Some(routed) = engine.input_time_at(cell, endpoint) else {
                     continue;
@@ -583,13 +588,11 @@ pub fn analyze<D: Device + ?Sized>(
                 // From the capturing edge at the clock's source
                 let delay_ns = (time + endpoint.setup_ps - capture) as f64 / PS_PER_NS;
                 let worst = per_clock.entry(clock.0).or_insert((0, 0.0, f64::INFINITY));
-                // A half-period path allows the period that is twice its
-                // delay and uncertainty
-                let whole = if half > 0.0 {
-                    2.0 * delay_ns + targets.uncertainty_ns
-                } else {
-                    delay_ns
-                };
+                // The period this path allows; a path with a time of its
+                // own (`#[max_delay]`) bounds no clock
+                let whole = targets
+                    .period_allowed_ns(cell, delay_ns, half > 0.0)
+                    .unwrap_or(0.0);
                 worst.1 = worst.1.max(whole);
                 worst.2 = worst.2.min(target_ns - delay_ns);
                 let nets = engine.nets_through(net);
@@ -1814,56 +1817,60 @@ mod tests {
         }
     }
 
+    /// Two registers on one clock, each feeding the other through one
+    /// LUT; `ra` carries `exception`
+    fn register_pair(exception: skalp_lir::gate_netlist::TimingException) -> GateNetlist {
+        use skalp_lir::gate_netlist::FF_TIMING_PARAM;
+        let mut netlist = GateNetlist::new("top".into(), "test".into());
+        let net = |netlist: &mut GateNetlist, name: &str| {
+            netlist.add_net(GateNet::new(GateNetId(0), name.to_string()))
+        };
+        let clk = net(&mut netlist, "clk");
+        let (qa, da, qb, db) = (
+            net(&mut netlist, "qa"),
+            net(&mut netlist, "da"),
+            net(&mut netlist, "qb"),
+            net(&mut netlist, "db"),
+        );
+        for (name, input, output) in [("la", qb, da), ("lb", qa, db)] {
+            netlist.add_cell(Cell::new_comb(
+                CellId(0),
+                "LUT4".into(),
+                "test".into(),
+                0.0,
+                name.into(),
+                vec![input],
+                vec![output],
+            ));
+        }
+        for (name, d, q) in [("ra", da, qa), ("rb", db, qb)] {
+            let id = netlist.add_cell(Cell::new_seq(
+                CellId(0),
+                "DFF".into(),
+                "test".into(),
+                0.0,
+                name.into(),
+                vec![d],
+                vec![q],
+                clk,
+                None,
+            ));
+            if name == "ra" {
+                netlist.cells[id.0 as usize]
+                    .parameters
+                    .insert(FF_TIMING_PARAM.to_string(), exception.param());
+            }
+        }
+        netlist
+    }
+
     /// Two registers feeding each other through a 9 ns arc. Marking `ra`
     /// untimed-from (`#[cdc(cdc_type = quasi_static)]`) leaves only the path
     /// launched from `rb`; marking it untimed-to (a synchronizer's first
     /// stage) leaves only the path launched from `ra`. Hold follows setup.
     #[test]
     fn timing_exceptions_drop_paths_from_or_into_a_register() {
-        use skalp_lir::gate_netlist::{TimingException, FF_TIMING_PARAM};
-        let build = |exception: TimingException| {
-            let mut netlist = GateNetlist::new("top".into(), "test".into());
-            let net = |netlist: &mut GateNetlist, name: &str| {
-                netlist.add_net(GateNet::new(GateNetId(0), name.to_string()))
-            };
-            let clk = net(&mut netlist, "clk");
-            let (qa, da, qb, db) = (
-                net(&mut netlist, "qa"),
-                net(&mut netlist, "da"),
-                net(&mut netlist, "qb"),
-                net(&mut netlist, "db"),
-            );
-            for (name, input, output) in [("la", qb, da), ("lb", qa, db)] {
-                netlist.add_cell(Cell::new_comb(
-                    CellId(0),
-                    "LUT4".into(),
-                    "test".into(),
-                    0.0,
-                    name.into(),
-                    vec![input],
-                    vec![output],
-                ));
-            }
-            for (name, d, q) in [("ra", da, qa), ("rb", db, qb)] {
-                let id = netlist.add_cell(Cell::new_seq(
-                    CellId(0),
-                    "DFF".into(),
-                    "test".into(),
-                    0.0,
-                    name.into(),
-                    vec![d],
-                    vec![q],
-                    clk,
-                    None,
-                ));
-                if name == "ra" {
-                    netlist.cells[id.0 as usize]
-                        .parameters
-                        .insert(FF_TIMING_PARAM.to_string(), exception.param());
-                }
-            }
-            netlist
-        };
+        use skalp_lir::gate_netlist::TimingException;
         let (placement, routing, tied) = (
             PlacementResult::default(),
             RoutingResult::default(),
@@ -1875,7 +1882,7 @@ mod tests {
             (TimingException::UntimedFrom, "qb"),
             (TimingException::UntimedTo, "qa"),
         ] {
-            let netlist = build(exception);
+            let netlist = register_pair(exception);
             let design = PlacedDesign {
                 netlist: &netlist,
                 placement: &placement,
@@ -1896,6 +1903,93 @@ mod tests {
                 "{exception:?}: {hold:?}"
             );
         }
+    }
+
+    /// The paths into a `#[multicycle(2)]` register have two periods, and
+    /// those into a `#[max_delay]` register its own time; the other
+    /// register's paths keep one period. Each path here takes 9.1 ns. Hold
+    /// is checked at the launching edge either way.
+    #[test]
+    fn a_registers_exception_sets_the_time_its_paths_have() {
+        use skalp_lir::gate_netlist::TimingException;
+        let (placement, routing, tied) = (
+            PlacementResult::default(),
+            RoutingResult::default(),
+            TiedInputs::default(),
+        );
+        let device = Ice40Device::new(Ice40Variant::Hx1k);
+        // (exception on `ra`, clock MHz, time the paths into `ra` have)
+        let cases = [
+            (TimingException::Multicycle(2), 100.0, 20.0),
+            (TimingException::Multicycle(2), 200.0, 10.0),
+            (TimingException::Multicycle(3), 200.0, 15.0),
+            (TimingException::MaxDelay(12_500), 200.0, 12.5),
+            (TimingException::MaxDelay(4_000), 100.0, 4.0),
+        ];
+        for (exception, mhz, budget) in cases {
+            let netlist = register_pair(exception);
+            let design = PlacedDesign {
+                netlist: &netlist,
+                placement: &placement,
+                routing: &routing,
+                tied: &tied,
+            };
+            let targets = ClockTargets::uniform(mhz);
+            let report = analyze(&device, &Stub, &design, &targets);
+            let into = |register: &str| {
+                report
+                    .critical_paths
+                    .iter()
+                    .find(|p| p.destination == register)
+                    .unwrap_or_else(|| panic!("{exception:?}: a path into {register}"))
+            };
+            let period = 1000.0 / mhz;
+            assert!((into("ra").required - budget).abs() < 1e-9, "{exception:?}");
+            assert!(
+                (into("ra").slack - (budget - 9.1)).abs() < 1e-9,
+                "{exception:?}"
+            );
+            assert!((into("rb").required - period).abs() < 1e-9, "{exception:?}");
+            let failing = [budget, period].iter().filter(|b| **b < 9.1).count();
+            assert_eq!(report.failing_paths, failing, "{exception:?} at {mhz} MHz");
+
+            // The clock's frequency is the one its slowest path allows:
+            // 9.1 ns into `rb`; into `ra` an `N`th of it, or nothing for a
+            // time that is not the clock's
+            let summary = &report.clock_summaries[0];
+            assert!(
+                (summary.frequency - 1000.0 / 9.1).abs() < 1e-6,
+                "{exception:?}: {summary:?}"
+            );
+
+            let hold = analyze_hold(&device, &Stub, &design, &targets);
+            assert!(
+                (hold.worst_slack - (9.1 - targets.hold_margin_ns)).abs() < 1e-9,
+                "{exception:?}: {hold:?}"
+            );
+        }
+
+        // With an uncertainty, `N` periods lose it once
+        let netlist = register_pair(TimingException::Multicycle(2));
+        let design = PlacedDesign {
+            netlist: &netlist,
+            placement: &placement,
+            routing: &routing,
+            tied: &tied,
+        };
+        let mut targets = ClockTargets::uniform(200.0);
+        targets.uncertainty_ns = 0.3;
+        let report = analyze(&device, &Stub, &design, &targets);
+        let into_ra = report
+            .critical_paths
+            .iter()
+            .find(|p| p.destination == "ra")
+            .expect("a path into ra");
+        assert!((into_ra.required - 9.7).abs() < 1e-9, "{into_ra:?}");
+        assert_eq!(
+            targets.period_allowed_ns(&netlist.cells[2], 9.1, false),
+            Some(4.4)
+        );
     }
 
     /// Times every switch but numbers 7 and 8, which it has no delay for

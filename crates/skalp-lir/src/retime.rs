@@ -978,6 +978,9 @@ impl<'a> Graph<'a> {
             cell.function == Some(CellFunction::Dff)
                 && cell.clock.map(resolve) == Some(clock)
                 && cell.reset.is_none()
+                // A register the design gives a timing exception stays
+                // where its exception was declared
+                && crate::gate_netlist::ff_timing_exception(cell).is_none()
                 && cell.inputs.len() == 1
                 && cell.outputs.len() == 1
                 && region_of(&cell.path, regions).is_some()
@@ -2948,4 +2951,105 @@ pub fn retime_pipelined(
         report.cells_crossed
     );
     Some(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gate_netlist::{GateNet, TimingException, FF_TIMING_PARAM};
+
+    /// `in -> a -> four inverters -> b -> c -> out`, all in region `top.u`:
+    /// unbalanced, with `b` free to move back into the inverters
+    fn unbalanced() -> GateNetlist {
+        let mut n = GateNetlist::new("top".into(), "test".into());
+        let clk = n.add_clock("clk".into());
+        let d = n.add_input("d".into());
+        let out = n.add_output("out".into());
+        let wire = |n: &mut GateNetlist, name: &str| {
+            n.add_net(GateNet::new(GateNetId(0), format!("top.u.{name}")))
+        };
+        let qa = wire(&mut n, "qa");
+        let stages: Vec<GateNetId> = (0..4).map(|i| wire(&mut n, &format!("s{i}"))).collect();
+        let qb = wire(&mut n, "qb");
+        let register = |n: &mut GateNetlist, name: &str, d, q| {
+            n.add_cell(
+                Cell::new_seq(
+                    CellId(0),
+                    "DFF".into(),
+                    "test".into(),
+                    0.0,
+                    format!("top.u.{name}"),
+                    vec![d],
+                    vec![q],
+                    clk,
+                    None,
+                )
+                .with_function(CellFunction::Dff),
+            )
+        };
+        register(&mut n, "a", d, qa);
+        register(&mut n, "b", stages[3], qb);
+        register(&mut n, "c", qb, out);
+        let mut from = qa;
+        for (i, &to) in stages.iter().enumerate() {
+            n.add_cell(
+                Cell::new_comb(
+                    CellId(0),
+                    "INV".into(),
+                    "test".into(),
+                    0.0,
+                    format!("top.u.inv{i}"),
+                    vec![from],
+                    vec![to],
+                )
+                .with_function(CellFunction::Inv),
+            );
+            from = to;
+        }
+        n
+    }
+
+    fn options() -> RetimeOptions {
+        RetimeOptions {
+            regions: vec!["top.u".to_string()],
+            target_period_ps: None,
+        }
+    }
+
+    /// A register with a timing exception stays where the design declared
+    /// it: its exception is about the paths that end there, and a register
+    /// moved into the logic would end other paths.
+    #[test]
+    fn a_register_with_a_timing_exception_is_not_moved() {
+        let mut plain = unbalanced();
+        let report = retime(&mut plain, &LevelDelays, &options())
+            .expect("without exceptions the registers are balanced");
+        assert!(
+            report.period_after_ps < report.period_before_ps,
+            "{report:?}"
+        );
+
+        let mut excepted = unbalanced();
+        let registers: Vec<usize> = (0..excepted.cells.len())
+            .filter(|&i| excepted.cells[i].clock.is_some())
+            .collect();
+        for &register in &registers {
+            excepted.cells[register].parameters.insert(
+                FF_TIMING_PARAM.to_string(),
+                TimingException::Multicycle(2).param(),
+            );
+        }
+        let before: Vec<(Vec<GateNetId>, Vec<GateNetId>)> = excepted
+            .cells
+            .iter()
+            .map(|c| (c.inputs.clone(), c.outputs.clone()))
+            .collect();
+        assert!(retime(&mut excepted, &LevelDelays, &options()).is_none());
+        let after: Vec<(Vec<GateNetId>, Vec<GateNetId>)> = excepted
+            .cells
+            .iter()
+            .map(|c| (c.inputs.clone(), c.outputs.clone()))
+            .collect();
+        assert_eq!(before, after);
+    }
 }

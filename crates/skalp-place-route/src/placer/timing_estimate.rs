@@ -213,20 +213,37 @@ fn analyse_ending(
         }
     }
 
-    // Path ends: inputs of registers and pads.
+    // Path ends: inputs of registers and pads. The worst path is the one
+    // that takes most of the time it has: a path into a `#[multicycle(N)]`
+    // register counts as an `N`th of its delay, and one with a time of its
+    // own (`#[max_delay]`) is measured against that time, not the others.
     let mut worst = 0.0f64;
     for cell in netlist.cells.iter().filter(|c| path_end(c)) {
+        let periods = match ff_timing_exception(cell) {
+            Some(TimingException::MaxDelay(_)) => continue,
+            Some(TimingException::Multicycle(cycles)) => cycles.max(1) as f64,
+            _ => 1.0,
+        };
         for (pin, &input) in cell.inputs.iter().enumerate() {
-            worst = worst.max(arrival[input.0 as usize] + wire(input, cell, pin) + model.dff_setup);
+            let delay = arrival[input.0 as usize] + wire(input, cell, pin) + model.dff_setup;
+            worst = worst.max(delay / periods);
         }
     }
+    // Without clock targets, an end is required by the worst path's delay,
+    // as many times over as it has periods
+    let relative_required = |cell: &Cell| match ff_timing_exception(cell) {
+        Some(TimingException::MaxDelay(picoseconds)) => picoseconds as f64 / 1000.0,
+        Some(TimingException::Multicycle(cycles)) => worst * cycles.max(1) as f64,
+        _ => worst,
+    };
 
     // Required times, backwards from the ends.
     let mut required = vec![f64::INFINITY; nets.len()];
     let mut input_required = vec![f64::INFINITY; netlist.cells.len()];
     for (i, cell) in netlist.cells.iter().enumerate() {
         if path_end(cell) {
-            input_required[i] = end_required.map_or(worst, |f| f(cell)) - model.dff_setup;
+            input_required[i] =
+                end_required.map_or_else(|| relative_required(cell), |f| f(cell)) - model.dff_setup;
             for (pin, &input) in cell.inputs.iter().enumerate() {
                 let r = input_required[i] - wire(input, cell, pin);
                 let slot = &mut required[input.0 as usize];
@@ -324,7 +341,7 @@ pub fn estimate_slacks(
                 } else {
                     0.0
                 };
-                1000.0 / mhz(cell) - clocks.uncertainty_ns - half
+                clocks.capture_budget_ns(cell, mhz(cell), half)
             };
             let a = analyse_ending(
                 netlist,
@@ -466,6 +483,69 @@ mod tests {
         assert!(by_name("y") > 0.99, "y {}", by_name("y"));
         assert!(by_name("q") > 0.99, "q starts the long path");
         assert!(by_name("qc") < 0.01, "qc ends nowhere");
+    }
+
+    /// A register the design gives more time (`#[multicycle]`) or a time
+    /// of its own (`#[max_delay]`) is required by that time, and the path
+    /// into it no longer counts as the design's worst for its whole delay
+    #[test]
+    fn a_registers_exception_sets_when_its_inputs_are_required() {
+        use skalp_lir::gate_netlist::FF_TIMING_PARAM;
+        let model = DelayModel::nexus();
+        let with = |a: Option<TimingException>, b: Option<TimingException>| {
+            let mut n = chain();
+            for (cell, exception) in [(0, a), (1, b)] {
+                if let Some(exception) = exception {
+                    n.cells[cell]
+                        .parameters
+                        .insert(FF_TIMING_PARAM.to_string(), exception.param());
+                }
+            }
+            n
+        };
+        let positions = |n: &GateNetlist| -> HashMap<CellId, (f64, f64)> {
+            HashMap::from_iter(
+                n.cells
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (c.id, (i as f64, 0.0))),
+            )
+        };
+
+        // Against a 100 MHz clock: `a` has two periods, `b` 3 ns, `c` one
+        let n = with(
+            Some(TimingException::Multicycle(2)),
+            Some(TimingException::MaxDelay(3000)),
+        );
+        let at = positions(&n);
+        let clocks = ClockTargets::uniform(100.0);
+        let estimate = estimate_slacks(&n, &model, |id| at.get(&id).copied(), &clocks);
+        let required = &estimate.edges[0].input_required;
+        assert!((required[0] - (20.0 - model.dff_setup)).abs() < 1e-9);
+        assert!((required[1] - (3.0 - model.dff_setup)).abs() < 1e-9);
+        assert!((required[2] - (10.0 - model.dff_setup)).abs() < 1e-9);
+
+        // Relative to the worst path: with eight periods for the long path
+        // into `a` and `b`, the short one into `c` is the critical one
+        let plain = with(None, None);
+        let at = positions(&plain);
+        let before = net_criticalities(&plain, &model, |id| at.get(&id).copied());
+        let eight = Some(TimingException::Multicycle(8));
+        let relaxed = with(eight, eight);
+        let after = net_criticalities(&relaxed, &model, |id| at.get(&id).copied());
+        let net = |name: &str| plain.nets.iter().position(|x| x.name == name).unwrap();
+        assert!(
+            before[net("y")] > 0.99 && after[net("y")] < 0.5,
+            "y {after:?}"
+        );
+        assert!(
+            before[net("x")] > 0.99 && after[net("x")] < 0.5,
+            "x {after:?}"
+        );
+        assert!(
+            after[net("q")] > 0.99,
+            "q now ends the worst path, at c: {after:?}"
+        );
     }
 
     /// A net driving both the long path and a register right away: only the
