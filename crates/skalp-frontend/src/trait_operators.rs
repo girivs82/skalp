@@ -364,6 +364,8 @@ impl Site<'_> {
                 .find(|p| p.id == *id)
                 .map(|p| p.port_type.clone()),
             HirExpression::Cast(c) => Some(c.target_type.clone()),
+            // As MIR lowering types it: `4.0fp32 * a` is fp32's `Mul`
+            HirExpression::Literal(HirLiteral::Float(_)) => Some(HirType::Float32),
             _ => None,
         }
     }

@@ -938,7 +938,8 @@ fn emit_vhdl_literal(lit: &HirLiteral) -> String {
                 "false".to_string()
             }
         }
-        HirLiteral::Float(f) => format!("{f}"),
+        // The IEEE 754 single-precision bit pattern (see the SV emitter)
+        HirLiteral::Float(f) => format!("x\"{:08X}\"", (*f as f32).to_bits()),
         HirLiteral::String(s) => format!("\"{s}\""),
         HirLiteral::BitVector(bits) => {
             let mut s = String::from("\"");

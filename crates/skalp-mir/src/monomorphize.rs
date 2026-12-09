@@ -880,6 +880,14 @@ impl Monomorphizer {
                 .iter()
                 .map(|stmt| substitution.substitute_statement(stmt))
                 .collect(),
+            constants: generic_func
+                .constants
+                .iter()
+                .map(|c| hir::HirConstant {
+                    value: substitution.substitute_expression(&c.value),
+                    ..c.clone()
+                })
+                .collect(),
             span: generic_func.span.clone(), // Preserve source span from generic function
             pipeline_config: generic_func.pipeline_config.clone(), // Preserve pipeline config
             comments: vec![],
@@ -1095,8 +1103,9 @@ impl Monomorphizer {
             params: specialized_params,
             return_type: specialized_return_type,
             body: method_info.body.clone(), // TODO: May need to substitute Self in body too
-            span: None,                     // Specialized functions don't have source spans
-            pipeline_config: None,          // Trait methods don't have pipeline config
+            constants: Vec::new(),
+            span: None,            // Specialized functions don't have source spans
+            pipeline_config: None, // Trait methods don't have pipeline config
             comments: vec![],
         };
 

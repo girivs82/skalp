@@ -132,6 +132,7 @@ fn emit_module(
     hir: &Hir,
 ) {
     emit_comments(out, &entity.comments, "//", "");
+    let module_start = out.len();
 
     write!(out, "module {}", sv_id(&entity.name)).unwrap();
     if import_types {
@@ -472,7 +473,91 @@ fn emit_module(
         }
     }
 
+    emit_bit_builtin_functions(out, module_start);
     writeln!(out, "endmodule").unwrap();
+}
+
+/// Prefix of the module functions that implement the bit builtins
+const BUILTIN_PREFIX: &str = "skalp_builtin_";
+
+/// A call of a bit builtin (`clz(x)`, `min(a, b)`, ...) on a run-time
+/// value, as the MIR lowering computes it: `min`/`max` as a select, the
+/// counts as a call of a module function for the operand's width (written
+/// by [`emit_bit_builtin_functions`]). `None` for anything else, a
+/// function of the design's own with the name included.
+fn emit_bit_builtin(call: &HirCallExpr, resolver: &NameResolver) -> Option<String> {
+    let name = call.function.as_str();
+    if resolver.plain_functions.contains(name) {
+        return None;
+    }
+    match (name, call.args.as_slice()) {
+        ("min" | "max", [a, b]) => {
+            let (a, b) = (emit_expr(a, resolver), emit_expr(b, resolver));
+            let (then_expr, else_expr) = if name == "min" { (&a, &b) } else { (&b, &a) };
+            Some(format!("(({a} < {b}) ? {then_expr} : {else_expr})"))
+        }
+        ("clz" | "ctz" | "popcount" | "is_power_of_2", [x]) => {
+            let width = operator_type(x, resolver).as_ref().and_then(scalar_width)?;
+            Some(format!(
+                "{BUILTIN_PREFIX}{name}_w{width}({})",
+                emit_expr(x, resolver)
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The functions behind the bit builtins the module's text (from `start`)
+/// calls, one per builtin and width. A count runs from 0 to the width, so
+/// it has just the bits for that.
+fn emit_bit_builtin_functions(out: &mut String, start: usize) {
+    let mut wanted: std::collections::BTreeSet<(String, u32)> = Default::default();
+    let mut rest = &out[start..];
+    while let Some(at) = rest.find(BUILTIN_PREFIX) {
+        rest = &rest[at + BUILTIN_PREFIX.len()..];
+        let Some((name, after)) = rest.split_once("_w") else {
+            break;
+        };
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(width) = digits.parse::<u32>() {
+            if after[digits.len()..].starts_with('(') {
+                wanted.insert((name.to_string(), width));
+            }
+        }
+    }
+    for (name, w) in wanted {
+        let f = format!("{BUILTIN_PREFIX}{name}_w{w}");
+        let c = u32::BITS - w.leading_zeros();
+        let x = format!("input logic [{}:0] v", w - 1);
+        let body = match name.as_str() {
+            // The highest set bit wins
+            "clz" => format!(
+                "        {f} = {c}'d{w};\n        for (int i = 0; i < {w}; i++)\n            if (v[i]) {f} = {c}'({} - i);\n",
+                w - 1
+            ),
+            // The lowest set bit wins
+            "ctz" => format!(
+                "        {f} = {c}'d{w};\n        for (int i = {}; i >= 0; i--)\n            if (v[i]) {f} = {c}'(i);\n",
+                w - 1
+            ),
+            "popcount" => format!(
+                "        {f} = {c}'d0;\n        for (int i = 0; i < {w}; i++)\n            {f} = {f} + {c}'(v[i]);\n"
+            ),
+            "is_power_of_2" => format!(
+                "        {f} = (v != {w}'d0) && ((v & (v - {w}'d1)) == {w}'d0);\n"
+            ),
+            _ => continue,
+        };
+        let ret = if name == "is_power_of_2" {
+            "logic".to_string()
+        } else {
+            format!("logic [{}:0]", c - 1)
+        };
+        writeln!(out).unwrap();
+        writeln!(out, "    function automatic {ret} {f}({x});").unwrap();
+        out.push_str(&body);
+        writeln!(out, "    endfunction").unwrap();
+    }
 }
 
 /// When an `async` entity's `on()` registers take their writes: one per
@@ -1781,7 +1866,9 @@ fn emit_sv_literal(lit: &HirLiteral) -> String {
                 "1'b0".to_string()
             }
         }
-        HirLiteral::Float(f) => format!("{f}"),
+        // Hardware has no real numbers: a float literal is the IEEE 754
+        // single-precision bit pattern, as the MIR backend writes it
+        HirLiteral::Float(f) => format!("32'h{:08X}", (*f as f32).to_bits()),
         HirLiteral::String(s) => format!("\"{s}\""),
         HirLiteral::BitVector(bits) => {
             let width = bits.len();
@@ -1968,6 +2055,9 @@ fn emit_expr(expr: &HirExpression, resolver: &NameResolver) -> String {
                 if resolver.enums.contains_key(enum_name) {
                     return emit_enum_variant(enum_name, variant, &call.args, resolver);
                 }
+            }
+            if let Some(text) = emit_bit_builtin(call, resolver) {
+                return text;
             }
             let args: Vec<_> = call.args.iter().map(|a| emit_expr(a, resolver)).collect();
             format!("{}({})", call.function, args.join(", "))

@@ -1,0 +1,21 @@
+// fp32 operators in a function with a mutable variable and control flow.
+// HIR inlines only `let` bodies, so this call stays a function that MIR
+// lowering inlines and expands (issue #24: emitted from MIR, with a note).
+
+pub fn pick(a: bit[32], b: bit[32]) -> bit[32] {
+    let mut r: fp32 = (a as fp32) + (b as fp32);
+    if a[31] {
+        r = (a as fp32) * (b as fp32);
+    }
+    return r as bit[32]
+}
+
+entity FpMutableFunction {
+    in a: bit[32]
+    in b: bit[32]
+    out y: bit[32]
+}
+
+impl FpMutableFunction {
+    y = pick(a, b)
+}
