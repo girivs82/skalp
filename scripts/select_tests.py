@@ -267,6 +267,21 @@ def shard_filters(shard):
     return own, skips
 
 
+def skalp_test_targets():
+    """The `skalp` package's integration test targets (`tests/`)"""
+    meta = json.loads(
+        subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    )
+    package = next(p for p in meta["packages"] if p["name"] == "skalp")
+    return sorted(t["name"] for t in package["targets"] if "test" in t["kind"])
+
+
 def skip_args(skips):
     return "".join(f" --skip {s}" for s in skips)
 
@@ -287,7 +302,20 @@ def shard_commands(selection, shard):
             + skip_args(skips)
         ]
     if selection is None:
-        return [FULL_CMD + " --" + skip_args(skips), FULL_DOC_CMD]
+        # FULL_CMD, with the suite's skips given to the suite alone: other
+        # targets need not take libtest's arguments (the criterion benches
+        # reject `--skip`)
+        others = " ".join(f"--test {t}" for t in skalp_test_targets() if t != "suite")
+        return [
+            "cargo test --workspace --exclude skalp --exclude skalp-verify "
+            "--exclude skalp-formal --all-targets --all-features --no-fail-fast",
+            "cargo test -p skalp --bins --examples --benches "
+            + (others + " " if others else "")
+            + "--all-features --no-fail-fast",
+            "cargo test -p skalp --test suite --all-features --no-fail-fast --"
+            + skip_args(skips),
+            FULL_DOC_CMD,
+        ]
     return [
         c + (skip_args(skips) if "--test suite" in c else "")
         for c in commands(selection)
