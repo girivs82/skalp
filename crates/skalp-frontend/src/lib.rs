@@ -28,6 +28,7 @@ pub mod ncl_streams;
 pub mod parse;
 pub mod parser;
 pub mod pipeline_lock;
+pub mod pipeline_stages;
 pub mod safety_attributes;
 pub mod semantic;
 pub mod span;

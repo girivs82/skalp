@@ -2,9 +2,14 @@
 //!
 //! An entity's latency is the least number of registers on any path from one
 //! of its data inputs (not a clock or a reset) to one of its outputs. `stages = N` asks for a latency of N:
-//! when the entity has fewer, the missing `N - L` stages are added here, in
-//! MIR, so behavioural simulation, compiled simulation, SystemVerilog and
-//! synthesis all see the same, longer, latency.
+//! when the entity has fewer, the missing `N - L` stages are added.
+//!
+//! The latency is measured here, on MIR, where generics, trait operators
+//! and instances are resolved. For entities the stages are then added on
+//! HIR (`skalp_frontend::pipeline_stages`, from `MirCompiler::prepare_hir`)
+//! so every flow, including the emitters that work from HIR, sees them;
+//! `insert_pipeline_stages` adds them here only to modules that exist in
+//! MIR alone, and is a no-op check for the rest.
 //!
 //! The entity keeps its name and ports and becomes a wrapper around its
 //! original body (renamed `<name>__core`). The wrapper delays every input
@@ -47,22 +52,17 @@ pub fn module_latency(mir: &Mir, module: &Module) -> Option<u32> {
         .copied()
 }
 
-/// Insert the stages `#[pipeline(stages = N)]` asks for into every module
-/// that carries one. Returns the modules changed, with the latency each had
-/// and the latency it has now.
-pub fn insert_pipeline_stages(mir: &mut Mir) -> Result<Vec<(String, u32, u32)>, String> {
-    let mut report = Vec::new();
+/// The latency each module with `#[pipeline(stages = N)]` has and the one
+/// it asks for, as (name, current, wanted), with `wanted >= current`
+pub fn plan_pipeline_stages(mir: &Mir) -> Result<Vec<(String, u32, u32)>, String> {
+    let mut plan = Vec::new();
     let mut errors = Vec::new();
-    let candidates: Vec<usize> = mir
+    for module in mir
         .modules
         .iter()
-        .enumerate()
-        .filter(|(_, m)| m.pipeline_config.is_some() && !m.is_template())
-        .map(|(i, _)| i)
-        .collect();
-    for index in candidates {
-        let module = &mir.modules[index];
-        let config = module.pipeline_config.clone().expect("filtered on Some");
+        .filter(|m| m.pipeline_config.is_some() && !m.is_template())
+    {
+        let config = module.pipeline_config.as_ref().expect("filtered on Some");
         // #[retime] adds no stages; the module stays a retiming region
         if config.retime_only {
             continue;
@@ -94,12 +94,37 @@ pub fn insert_pipeline_stages(mir: &mut Mir) -> Result<Vec<(String, u32, u32)>, 
             ));
             continue;
         }
+        plan.push((module.name.clone(), current, wanted));
+    }
+    if errors.is_empty() {
+        Ok(plan)
+    } else {
+        Err(errors.join("\n  "))
+    }
+}
+
+/// Insert the stages `#[pipeline(stages = N)]` asks for into every module
+/// that carries one and still lacks them. Returns the modules with
+/// `#[pipeline]`, with the latency each had and the latency it has now.
+///
+/// Entities get their stages on HIR before lowering
+/// (`skalp_frontend::pipeline_stages`), so for them this finds the latency
+/// already right; it adds stages only to modules that exist in MIR alone.
+pub fn insert_pipeline_stages(mir: &mut Mir) -> Result<Vec<(String, u32, u32)>, String> {
+    let mut report = Vec::new();
+    let mut errors = Vec::new();
+    for (name, current, wanted) in plan_pipeline_stages(mir)? {
         if wanted == current {
-            report.push((module.name.clone(), current, wanted));
+            report.push((name, current, wanted));
             continue;
         }
+        let index = mir
+            .modules
+            .iter()
+            .position(|m| m.name == name && m.pipeline_config.is_some())
+            .expect("planned modules exist");
         match wrap_with_delays(mir, index, wanted - current) {
-            Ok(()) => report.push((mir.modules[index].name.clone(), current, wanted)),
+            Ok(()) => report.push((name, current, wanted)),
             Err(e) => errors.push(e),
         }
     }

@@ -1984,8 +1984,8 @@ fn build_design(
             }
             info!("Generating SystemVerilog from HIR...");
             let prepared = compiler
-                .prepare_hir(&hir, &module_hirs)
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
+                .prepared_hir()
+                .ok_or_else(|| anyhow::anyhow!("the MIR compile kept no prepared HIR"))?;
             let files = skalp_hir_codegen::generate_systemverilog_files_for(
                 &prepared,
                 &compiler.reachable_modules(),

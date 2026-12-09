@@ -41,15 +41,53 @@ fn coalesced_step_clock_is_reported() {
 }
 
 #[test]
-fn pipeline_attribute_reports_the_stages_it_adds() {
-    let found = passes("tests/fixtures/pipeline_retime_check.sk");
-    assert!(
-        found.iter().any(|p| matches!(
-            p,
-            HardwarePass::PipelineStages { entity, before: 2, after: 6 } if entity == "MulAddNormPiped"
-        )),
-        "{found:?}"
+fn pipeline_stages_are_added_on_hir() {
+    // The stages run on HIR (skalp_frontend::pipeline_stages), so the HIR
+    // the compile lowered has the wrapper and its core
+    let ctx = skalp_frontend::parse_and_build_compilation_context(&root(
+        "tests/fixtures/pipeline_retime_check.sk",
+    ))
+    .unwrap();
+    let compiler = MirCompiler::new();
+    let mir = compiler
+        .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
+        .unwrap();
+    assert_eq!(compiler.hardware_passes(), vec![]);
+    let prepared = compiler.prepared_hir().unwrap();
+    let wrapper = prepared
+        .entities
+        .iter()
+        .find(|e| e.name == "MulAddNormPiped")
+        .unwrap();
+    let core = prepared
+        .entities
+        .iter()
+        .find(|e| e.name == "MulAddNormPiped__core")
+        .unwrap();
+    assert!(core.pipeline_config.is_none());
+    let wrapper_impl = prepared
+        .implementations
+        .iter()
+        .find(|i| i.entity == wrapper.id)
+        .unwrap();
+    assert_eq!(wrapper_impl.instances.len(), 1);
+    assert_eq!(wrapper_impl.instances[0].entity, core.id);
+    // rst, in_valid, a, b, c delayed by 6 - 2 = 4 stages
+    assert_eq!(
+        wrapper_impl
+            .signals
+            .iter()
+            .filter(|s| s.name.contains("__stage"))
+            .count(),
+        20
     );
+    // and MIR measures the latency asked for
+    let module = mir
+        .modules
+        .iter()
+        .find(|m| m.name == "MulAddNormPiped")
+        .unwrap();
+    assert_eq!(skalp_mir::pipelining::module_latency(&mir, module), Some(6));
 }
 
 #[test]

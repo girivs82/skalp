@@ -58,6 +58,8 @@ pub struct MirCompiler {
     /// Names of the modules reachable from the design's top entities in the
     /// last compile (stdlib entities only when the design instantiates them)
     reachable: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The HIR the last compile lowered, after `prepare_hir`
+    prepared: std::sync::Mutex<Option<Hir>>,
 }
 
 /// A MIR pass that adds hardware the HIR does not describe. A backend that
@@ -152,6 +154,7 @@ impl MirCompiler {
             hardware_passes: std::sync::Mutex::new(Vec::new()),
             bridge_errors: std::sync::Mutex::new(Vec::new()),
             reachable: std::sync::Mutex::new(std::collections::HashSet::new()),
+            prepared: std::sync::Mutex::new(None),
         }
     }
 
@@ -159,6 +162,12 @@ impl MirCompiler {
     /// last compile: the hardware the design is made of
     pub fn reachable_modules(&self) -> std::collections::HashSet<String> {
         self.reachable.lock().map(|r| r.clone()).unwrap_or_default()
+    }
+
+    /// The HIR the last compile lowered: the design after the HIR passes of
+    /// `prepare_hir`, which a backend that emits from HIR must start from
+    pub fn prepared_hir(&self) -> Option<Hir> {
+        self.prepared.lock().ok()?.clone()
     }
 
     /// The MIR passes that added hardware in the last compile, in the
@@ -249,7 +258,61 @@ impl MirCompiler {
         if let Ok(mut slot) = self.bridge_errors.lock() {
             *slot = errors;
         }
+        Self::add_pipeline_stages(&mut prepared, module_hirs)?;
         Ok(prepared)
+    }
+
+    /// The stages `#[pipeline(stages = N)]` asks for
+    /// (`skalp_frontend::pipeline_stages`). Latency is a property of the
+    /// lowered design (generics, trait operators and instances resolved),
+    /// so the design is lowered once to measure it; the missing stages are
+    /// then added to HIR, where every flow sees them.
+    fn add_pipeline_stages(
+        prepared: &mut Hir,
+        module_hirs: &IndexMap<PathBuf, Hir>,
+    ) -> Result<(), String> {
+        if !prepared
+            .entities
+            .iter()
+            .any(skalp_frontend::pipeline_stages::wants_stages)
+        {
+            return Ok(());
+        }
+        let (mir, conversion_errors, _) = Self::lower(prepared, module_hirs);
+        if !conversion_errors.is_empty() {
+            // The full compile reports these; a latency measured on a
+            // design that did not lower is meaningless
+            return Ok(());
+        }
+        let plan = crate::pipelining::plan_pipeline_stages(&mir)
+            .map_err(|e| format!("pipeline stage insertion failed:\n  {e}"))?;
+        let mut errors = Vec::new();
+        for (name, before, after) in plan {
+            if after == before
+                || !prepared
+                    .entities
+                    .iter()
+                    .any(|e| e.name == name && skalp_frontend::pipeline_stages::wants_stages(e))
+            {
+                continue;
+            }
+            match skalp_frontend::pipeline_stages::add_pipeline_stages(
+                prepared,
+                &name,
+                after - before,
+            ) {
+                Ok(()) => tracing::info!("pipeline: `{name}` latency {before} -> {after} cycles"),
+                Err(e) => errors.push(e),
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "pipeline stage insertion failed:\n  {}",
+                errors.join("\n  ")
+            ))
+        }
     }
 
     /// Compile HIR to MIR with CDC analysis and module scope resolution
@@ -266,6 +329,9 @@ impl MirCompiler {
             passes.clear();
         }
         let prepared = self.prepare_hir(hir, module_hirs)?;
+        if let Ok(mut slot) = self.prepared.lock() {
+            *slot = Some(prepared.clone());
+        }
         let hir = &prepared;
         // Step 1: Transform HIR to MIR.
         //
@@ -276,24 +342,7 @@ impl MirCompiler {
         // as pending; we specialize them at HIR level and re-run the transform
         // until fixpoint (bounded), so the emitted design contains real
         // specialized modules instead of dangling generic references.
-        let (mut mir, mut conversion_errors, mut pending, mut trait_operators) =
-            Self::run_transform(hir, module_hirs);
-        let mut augmented: Option<Hir> = None;
-        for _round in 0..8 {
-            if pending.is_empty() {
-                break;
-            }
-            let mut base: Hir = augmented.take().unwrap_or_else(|| hir.clone());
-            if !Self::apply_pending_specializations(&mut base, &pending, module_hirs) {
-                break;
-            }
-            let (m, ce, p, t) = Self::run_transform(&base, module_hirs);
-            mir = m;
-            conversion_errors = ce;
-            pending = p;
-            trait_operators = t;
-            augmented = Some(base);
-        }
+        let (mut mir, conversion_errors, trait_operators) = Self::lower(hir, module_hirs);
 
         // Modules reachable from the main design. Silently-wrong-hardware checks
         // are scoped to these — stdlib entities are monomorphized even when
@@ -669,9 +718,14 @@ impl MirCompiler {
 
         // Pipeline stages from `#[pipeline(stages = N)]`: added here, before
         // anything reads the design, so every flow sees the same latency
+        // Entities get theirs on HIR (`add_pipeline_stages`); what is left
+        // here is MIR-only hardware, such as a function synthesised to a module
         for (name, before, after) in crate::pipelining::insert_pipeline_stages(&mut mir)
             .map_err(|e| format!("pipeline stage insertion failed:\n  {e}"))?
         {
+            if after == before {
+                continue;
+            }
             tracing::info!("pipeline: `{name}` latency {before} -> {after} cycles");
             if let Ok(mut passes) = self.hardware_passes.lock() {
                 passes.push(HardwarePass::PipelineStages {
@@ -1718,6 +1772,36 @@ impl MirCompiler {
             .filter(|m| reachable.contains(&m.id))
             .map(|m| m.name.clone())
             .collect()
+    }
+
+    /// Lower `hir` to MIR: the transform, re-run with the generic
+    /// specializations it asks for until none are missing (bounded).
+    /// Returns the MIR, the conversion errors, and the (entity, type) pairs
+    /// whose operators were lowered through the type's operator traits.
+    #[allow(clippy::type_complexity)]
+    fn lower(
+        hir: &Hir,
+        module_hirs: &IndexMap<PathBuf, Hir>,
+    ) -> (Mir, Vec<(String, String)>, Vec<(String, String)>) {
+        let (mut mir, mut conversion_errors, mut pending, mut trait_operators) =
+            Self::run_transform(hir, module_hirs);
+        let mut augmented: Option<Hir> = None;
+        for _round in 0..8 {
+            if pending.is_empty() {
+                break;
+            }
+            let mut base: Hir = augmented.take().unwrap_or_else(|| hir.clone());
+            if !Self::apply_pending_specializations(&mut base, &pending, module_hirs) {
+                break;
+            }
+            let (m, ce, p, t) = Self::run_transform(&base, module_hirs);
+            mir = m;
+            conversion_errors = ce;
+            pending = p;
+            trait_operators = t;
+            augmented = Some(base);
+        }
+        (mir, conversion_errors, trait_operators)
     }
 
     /// One HIR→MIR transform pass, returning owned results so the transformer
