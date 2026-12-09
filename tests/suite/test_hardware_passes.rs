@@ -153,18 +153,31 @@ fn trait_calls_by_name_are_not_reported() {
 }
 
 #[test]
-fn operators_in_functions_with_control_flow_are_reported() {
-    // A function with a mutable variable stays a call: MIR inlines it and
-    // expands its fp32 operators
-    let found = passes("tests/fixtures/fp_mutable_function.sk");
+fn operators_in_functions_with_early_returns_are_reported() {
+    // A function that returns from inside an `if` stays a call: MIR
+    // inlines it and expands its fp32 operators
+    let found = passes("tests/fixtures/fp_early_return.sk");
     assert!(
         found.iter().any(|p| matches!(
             p,
             HardwarePass::TraitOperator { entity, type_name }
-                if entity == "FpMutableFunction" && type_name == "fp32"
+                if entity == "FpEarlyReturn" && type_name == "fp32"
         )),
         "{found:?}"
     );
+}
+
+#[test]
+fn operators_in_functions_with_mutable_variables_are_not_reported() {
+    // `let mut` and `if` statements in a function body are inlined on HIR
+    assert_eq!(passes("tests/fixtures/fp_mutable_function.sk"), vec![]);
+}
+
+#[test]
+fn trait_methods_on_vector_elements_are_not_reported() {
+    // `a[i].sub(b[i])` in `VecSub<fp32, 3>`'s generate loop, `T::ZERO` in
+    // a specialization and `fp<F>::ZERO`: all expanded or resolved on HIR
+    assert_eq!(passes("examples/stdlib_showcase.sk"), vec![]);
 }
 
 #[test]
@@ -177,7 +190,7 @@ fn bit_operators_through_traits_are_not_reported() {
 #[test]
 fn passes_are_reset_for_each_compile() {
     let ncl = skalp_frontend::parse_and_build_compilation_context(&root(
-        "tests/fixtures/fp_mutable_function.sk",
+        "tests/fixtures/fp_early_return.sk",
     ))
     .unwrap();
     let plain =

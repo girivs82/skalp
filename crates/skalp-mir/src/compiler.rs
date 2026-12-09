@@ -237,6 +237,12 @@ impl MirCompiler {
             let others: Vec<&Hir> = module_hirs.values().collect();
             // Calls of functions that build hardware (`f(a, b)` whose body
             // has fp32 operators), inlined so their operators are expanded
+            // `T::ZERO` in a specialization: its value, which the operator
+            // passes can then use
+            let constants = skalp_frontend::associated_constants::resolve_associated_constants(
+                &mut prepared,
+                &others,
+            );
             let calls =
                 skalp_frontend::hardware_functions::inline_hardware_calls(&mut prepared, &others);
             let lowering =
@@ -250,7 +256,7 @@ impl MirCompiler {
                 }
             }
             if needed.is_empty() {
-                if calls.inlined == 0 && lowering.expanded == 0 {
+                if constants == 0 && calls.inlined == 0 && lowering.expanded == 0 {
                     break;
                 }
                 continue;

@@ -365,14 +365,14 @@ fn test_sv_hir_emits_from_hir() {
     assert!(!out.join("design.sv").exists());
 }
 
-/// A design a MIR-only pass changes (here fp32 operators in a function with
-/// a mutable variable, which MIR inlines) is emitted from MIR, and says why
+/// A design a MIR-only pass changes (here fp32 operators in a function that
+/// returns early, which MIR inlines) is emitted from MIR, and says why
 /// (issue #24)
 #[test]
 fn test_sv_hir_falls_back_to_mir_for_mir_only_hardware() {
     let temp_dir = TempDir::new().unwrap();
     let source =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fp_mutable_function.sk");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fp_early_return.sk");
     let out = temp_dir.path().join("out");
     let output = build_sv_hir(&source, &out);
     assert!(
@@ -388,7 +388,7 @@ fn test_sv_hir_falls_back_to_mir_for_mir_only_hardware() {
         &sv[..200.min(sv.len())]
     );
     assert!(
-        sv.contains("operators on `fp32` in `FpMutableFunction`"),
+        sv.contains("operators on `fp32` in `FpEarlyReturn`"),
         "{sv}"
     );
 }
@@ -428,7 +428,7 @@ fn test_build_sv_emits_from_hir() {
 fn test_build_sv_falls_back_to_mir_for_mir_only_hardware() {
     let temp_dir = TempDir::new().unwrap();
     let source =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fp_mutable_function.sk");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fp_early_return.sk");
     let out = temp_dir.path().join("out");
     let output = Command::new(skalp_binary())
         .arg("build")

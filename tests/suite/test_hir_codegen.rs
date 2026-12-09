@@ -1326,3 +1326,87 @@ impl TupleSv {
     assert!(sv.contains("t._0"), "{sv}");
     assert!(!sv.contains("unsupported"), "{sv}");
 }
+
+/// A function with `let mut` and nested `if` statements is inlined on HIR:
+/// a new value of a variable is a new signal, and after an `if` a select of
+/// the branches' values
+#[test]
+fn test_fp32_mutable_function_inlined_on_hir() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fp_mutable_function.sk");
+    let ctx = skalp_frontend::parse_and_build_compilation_context(&path).unwrap();
+    let compiler = skalp_mir::MirCompiler::new();
+    compiler
+        .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
+        .unwrap();
+    assert_eq!(compiler.hardware_passes(), vec![]);
+    let files = skalp_hir_codegen::generate_systemverilog_files_for(
+        &compiler.prepared_hir().unwrap(),
+        &compiler.reachable_modules(),
+    )
+    .unwrap();
+    let top = files
+        .iter()
+        .find(|f| f.name == "FpMutableFunction")
+        .unwrap();
+    // `r = a * b` under `if a[31]`: the product, then a select
+    assert!(
+        top.code
+            .contains("assign __pick0_r_3 = (__pick0_cond1 ? __pick0_r_2 : __pick0_r);"),
+        "{}",
+        top.code
+    );
+    assert!(!top.code.contains("function"), "{}", top.code);
+}
+
+/// `T::ZERO` / `T::ONE` in a specialization resolve on HIR to the bound
+/// type's constants, as bit patterns
+#[test]
+fn test_associated_constants_resolved_on_hir() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("consts.sk");
+    std::fs::write(
+        &path,
+        r#"
+entity Pick<T> {
+    in s: bit
+    out y: T
+}
+
+impl Pick<T> {
+    y = s ? T::ONE : T::ZERO
+}
+
+entity Top {
+    in s: bit
+    out y: bit[32]
+}
+
+impl Top {
+    signal r: fp32
+    inst p = Pick<fp32> { s: s }
+    r = p.y
+    y = r as bit[32]
+}
+"#,
+    )
+    .unwrap();
+    let ctx = skalp_frontend::parse_and_build_compilation_context(&path).unwrap();
+    let compiler = skalp_mir::MirCompiler::new();
+    compiler
+        .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
+        .unwrap();
+    let files = skalp_hir_codegen::generate_systemverilog_files_for(
+        &compiler.prepared_hir().unwrap(),
+        &compiler.reachable_modules(),
+    )
+    .unwrap();
+    let pick = files.iter().find(|f| f.name.starts_with("Pick")).unwrap();
+    // fp32 ONE is 0x3F800000
+    assert!(
+        pick.code.contains("32'b00111111100000000000000000000000"),
+        "{}",
+        pick.code
+    );
+    assert!(!pick.code.contains("::"), "{}", pick.code);
+}

@@ -87,14 +87,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `#[pipeline]` stages, operators on types with operator traits (`fp32`
   arithmetic and comparisons, trait methods called by name) and calls of
   functions whose bodies build such hardware, generic ones included
-  (`sqrt` through `FpSqrt`'s CORDIC helpers, chosen by intent). A design
-  that still needs a MIR-only pass (today: fp operators in a function with
-  mutable variables or control flow) is emitted from MIR, with a header
-  saying why. `-t sv-mir` asks for the MIR
+  (`sqrt` through `FpSqrt`'s CORDIC helpers, chosen by intent). Functions
+  with mutable variables and `if`/`else` are inlined too (each reassignment
+  becomes a new signal, branches merge through a select), trait associated
+  constants (`T::ONE`, `fp<F>::ZERO`) are resolved, and trait methods on
+  vector elements (`a[i].sub(b[i])`) are expanded. A design that still needs
+  a MIR-only pass (today: fp operators in a function with an early `return`,
+  `match` or `for`, and pipelined functions) is emitted from MIR, with a
+  header saying why. `-t sv-mir` asks for the MIR
   emitter; `-t sv-hir` writes one file per module.
 
 ### Fixed
 
+- HIR SystemVerilog: tuples are emitted as packed structs (`_0`, `_1`
+  fields) instead of failing
 - HIR SystemVerilog: float literals (`0.25fp32`) are written as their IEEE
   754 bits, not as real numbers (which a `logic` vector truncates to 0), and
   `clz`, `ctz`, `popcount`, `is_power_of_2`, `min` and `max` on run-time

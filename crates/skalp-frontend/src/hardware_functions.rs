@@ -23,16 +23,19 @@
 //! name (`sqrt(x)`), has an entity literal, or calls such a function.
 //! Other functions stay functions: SystemVerilog has them.
 //!
-//! It inlines bodies that are a sequence of immutable `let`s and a result
-//! (blocks with `let`s inside expressions included). A generic function
-//! (`cordic_sqrt_fp<const F: FloatFormat>`) is inlined for the arguments of
-//! its call: the generics and the body's `const`s are evaluated, its types
-//! (`bit[E]`, `fp<F>`) made concrete, and constant expressions folded. An
-//! entity literal in the body (`inst c = CordicSqrt { .. }`) becomes an
-//! instance of the implementation; an entity the design does not hold yet,
-//! or a generic one, is asked for as a specialization, as `trait_operators`
-//! does. Anything else (mutable variables, statements with control flow)
-//! stays a call, and MIR lowering handles it as before.
+//! It inlines bodies that are a sequence of `let`s, assignments and `if`
+//! statements, and a result (blocks with `let`s inside expressions
+//! included). A `let mut` variable is a new signal at each assignment, and
+//! after an `if` a select of the values its branches leave. A generic
+//! function (`cordic_sqrt_fp<const F: FloatFormat>`) is inlined for the
+//! arguments of its call: the generics and the body's `const`s are
+//! evaluated, its types (`bit[E]`, `fp<F>`) made concrete, and constant
+//! expressions folded. An entity literal in the body (`inst c = CordicSqrt
+//! { .. }`) becomes an instance of the implementation; an entity the design
+//! does not hold yet, or a generic one, is asked for as a specialization,
+//! as `trait_operators` does. Anything else (a `return` inside an `if`,
+//! `match` and `for` statements, a variable left without a value on one
+//! path) stays a call, and MIR lowering handles it as before.
 //!
 //! The intent queries (`is_latency_optimized(I)`, ...) fold to the
 //! constants MIR lowering gives them, and an `if` on a constant picks its
@@ -384,6 +387,14 @@ struct Scope {
     /// `let`s holding an entity literal: the index of its instance in
     /// `Site::instances`, and that instance's ports
     instances: HashMap<VariableId, (usize, Vec<HirPort>)>,
+    /// `let mut` variables: an assignment gives them a new signal
+    mutable: HashSet<VariableId>,
+    /// Each `let`'s name in the source
+    names: HashMap<VariableId, String>,
+    /// How many `if` branches the statements being lowered are inside
+    branches: usize,
+    /// Signals made for new values so far (they are numbered by it)
+    versions: usize,
     depth: usize,
 }
 
@@ -524,8 +535,27 @@ impl Site<'_> {
                     };
                     let signal = *scope.locals.get(target)?;
                     let index = self.signals.iter().position(|s| s.id == signal)?;
-                    if self.signals[index].initial_value.is_some() {
-                        return None;
+                    if self.signals[index].initial_value.is_some()
+                        || scope.branches > 0
+                        || self.drives_instance_output(signal)
+                    {
+                        // A new value of a variable: a new signal from here
+                        // on (`r = r * b` reads the old one)
+                        if !scope.mutable.contains(target) {
+                            return None;
+                        }
+                        let ty = self.signals[index].signal_type.clone();
+                        let value = self.lower(&a.rhs, scope)?;
+                        scope.versions += 1;
+                        let name = format!(
+                            "{}_{}_{}",
+                            scope.prefix,
+                            scope.names.get(target)?,
+                            scope.versions
+                        );
+                        let id = self.add_signal(name, ty, Some(value));
+                        scope.locals.insert(*target, id);
+                        continue;
                     }
                     // An instance's output read into the signal: the port
                     // drives it
@@ -541,16 +571,89 @@ impl Site<'_> {
                     let value = self.lower(&a.rhs, scope)?;
                     self.signals[index].initial_value = Some(value);
                 }
+                HirStatement::If(i) => self.lower_if(i, scope)?,
+                HirStatement::Block(b) => self.lower_body(b, scope)?,
                 _ => return None,
             }
         }
         Some(())
     }
 
+    /// An `if` statement: both branches are built, and each variable a
+    /// branch gives a new value is, after the `if`, a select of the two
+    fn lower_if(&mut self, i: &HirIfStatement, scope: &mut Scope) -> Option<()> {
+        let mut condition = self.lower(&i.condition, scope)?;
+        if !is_wire(&condition) {
+            scope.versions += 1;
+            let name = format!("{}_cond{}", scope.prefix, scope.versions);
+            condition =
+                HirExpression::Signal(self.add_signal(name, HirType::Bit(1), Some(condition)));
+        }
+        let before = scope.locals.clone();
+        scope.branches += 1;
+        self.lower_body(&i.then_statements, scope)?;
+        let after_then = std::mem::replace(&mut scope.locals, before.clone());
+        if let Some(else_statements) = &i.else_statements {
+            self.lower_body(else_statements, scope)?;
+        }
+        scope.branches -= 1;
+        let after_else = std::mem::replace(&mut scope.locals, before.clone());
+        // Variables declared before the `if` (those inside it end with it)
+        for (var, old) in &before {
+            let then_value = after_then.get(var).copied().unwrap_or(*old);
+            let else_value = after_else.get(var).copied().unwrap_or(*old);
+            if then_value == else_value {
+                scope.locals.insert(*var, then_value);
+                continue;
+            }
+            // A variable without a value on one path is a latch: not here
+            let undriven = |id: SignalId, site: &Self| {
+                site.signals
+                    .iter()
+                    .find(|s| s.id == id)
+                    .is_some_and(|s| s.initial_value.is_none() && !site.drives_instance_output(id))
+            };
+            if undriven(then_value, self) || undriven(else_value, self) {
+                return None;
+            }
+            let ty = self
+                .signals
+                .iter()
+                .find(|s| s.id == *old)?
+                .signal_type
+                .clone();
+            scope.versions += 1;
+            let name = format!(
+                "{}_{}_{}",
+                scope.prefix,
+                scope.names.get(var)?,
+                scope.versions
+            );
+            let merged = HirExpression::Ternary {
+                condition: Box::new(condition.clone()),
+                true_expr: Box::new(HirExpression::Signal(then_value)),
+                false_expr: Box::new(HirExpression::Signal(else_value)),
+            };
+            let id = self.add_signal(name, ty, Some(merged));
+            scope.locals.insert(*var, id);
+        }
+        Some(())
+    }
+
+    /// Whether an instance output drives `signal`
+    fn drives_instance_output(&self, signal: SignalId) -> bool {
+        self.instances.iter().any(|i| {
+            i.connections
+                .iter()
+                .any(|c| matches!(c.expr, HirExpression::Signal(s) if s == signal))
+        })
+    }
+
     fn lower_let(&mut self, l: &HirLetStatement, scope: &mut Scope) -> Option<()> {
         if l.mutable {
-            return None;
+            scope.mutable.insert(l.id);
         }
+        scope.names.insert(l.id, l.name.clone());
         if let HirExpression::StructLiteral(lit) = &l.value {
             return self.lower_entity_literal(l, lit, scope);
         }

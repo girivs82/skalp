@@ -7,6 +7,7 @@
 //! - Semantic analysis and type checking
 //! - HIR (High-level IR) generation
 
+pub mod associated_constants;
 pub mod ast;
 pub mod boards;
 pub mod concrete_types;
