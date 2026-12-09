@@ -180,6 +180,10 @@ pub struct HirBuilderContext {
     /// Pending CDC config from most recent attribute
     /// Set when we see `#[cdc(sync_stages=N)]` before a signal declaration
     pending_cdc_config: Option<CdcConfig>,
+    /// Timing exception from `#[multicycle(N)]`, `#[false_path]` or
+    /// `#[max_delay(T)]`, with the attribute's span, for the signal
+    /// declaration that follows
+    pending_path_exception: Option<(crate::hir::PathException, SyntaxNode)>,
 
     /// Pending vendor IP config from most recent attribute
     /// Set when we see `#[xilinx_ip("...")]` or similar before an entity declaration
@@ -371,6 +375,7 @@ impl HirBuilderContext {
             pending_memory_config: None,
             pending_trace_config: None,
             pending_cdc_config: None,
+            pending_path_exception: None,
             pending_vendor_ip_config: None,
             pending_compiled_ip_config: None,
             pending_breakpoint_config: None,
@@ -1674,6 +1679,7 @@ impl HirBuilderContext {
             // NOTE: Do NOT clear entity-level attributes (safety_mechanism_config, assumed_mechanisms)
             // as they are consumed later when building the HirEntity
             self.pending_cdc_config = None;
+            self.pending_path_exception = None;
             self.pending_trace_config = None;
             self.pending_detection_config = None;
 
@@ -1803,6 +1809,7 @@ impl HirBuilderContext {
                                     memory_config: None,
                                     trace_config: None,
                                     cdc_config: None,
+                                    path_exception: None,
                                     breakpoint_config: None,
                                     power_config: None,
                                     safety_config: None,
@@ -2158,6 +2165,7 @@ impl HirBuilderContext {
 
     /// Build port from syntax node
     fn build_port(&mut self, node: &SyntaxNode) -> Option<HirPort> {
+        self.reject_stray_path_exception();
         let id = self.next_port_id();
         // Use extract_name_allow_keywords for ports since keywords are valid port names
         let name = self.extract_name_allow_keywords(node)?;
@@ -2243,8 +2251,28 @@ impl HirBuilderContext {
     /// instance (`#[cdc]`, `#[trace]`, `#[memory]`, `#[breakpoint]`, power,
     /// `#[implements]`, latency, detection). Used when attributes are
     /// processed a second time for an item that is not built on that pass.
+    /// A timing exception attribute that no signal declaration followed
+    /// is an error: it would otherwise change nothing, silently.
+    fn reject_stray_path_exception(&mut self) {
+        if let Some((exception, attribute)) = self.pending_path_exception.take() {
+            let name = match exception {
+                crate::hir::PathException::FalsePath => "false_path",
+                crate::hir::PathException::Multicycle(_) => "multicycle",
+                crate::hir::PathException::MaxDelay { .. } => "max_delay",
+            };
+            self.errors.push(HirError {
+                message: format!(
+                    "#[{name}] belongs on the declaration of the register its paths end at \
+                     (`signal`); on an input port that does not change use `@ {{ static }}`"
+                ),
+                span: self.make_span(&attribute),
+            });
+        }
+    }
+
     fn clear_item_attribute_state(&mut self) {
         self.pending_cdc_config = None;
+        self.pending_path_exception = None;
         self.pending_trace_config = None;
         self.pending_memory_config = None;
         self.pending_breakpoint_config = None;
@@ -2375,6 +2403,9 @@ impl HirBuilderContext {
 
         for child in node.children() {
             trace!("[HIR_IMPL_DEBUG]   child kind: {:?}", child.kind());
+            if !matches!(child.kind(), SyntaxKind::Attribute | SyntaxKind::SignalDecl) {
+                self.reject_stray_path_exception();
+            }
             match child.kind() {
                 SyntaxKind::Attribute => {
                     // Process attribute to set pending configs (e.g., #[implements(...)])
@@ -2485,6 +2516,7 @@ impl HirBuilderContext {
                                     memory_config: None,
                                     trace_config: None,
                                     cdc_config: None,
+                                    path_exception: None,
                                     breakpoint_config: None,
                                     power_config: None,
                                     safety_config: None,
@@ -2629,6 +2661,8 @@ impl HirBuilderContext {
                 &mut instances,
             );
         }
+
+        self.reject_stray_path_exception();
 
         // Build instances BEFORE exiting scope so signals are still accessible
         // Process Attributes again in this loop for #[implements(...)] on instances
@@ -3015,6 +3049,7 @@ impl HirBuilderContext {
                                 memory_config: None,
                                 trace_config: None,
                                 cdc_config: None,
+                                path_exception: None,
                                 breakpoint_config: None,
                                 power_config: None,
                                 safety_config: None,
@@ -3639,6 +3674,13 @@ impl HirBuilderContext {
         // Consume any pending CDC config from preceding #[cdc] attribute
         let cdc_config = self.pending_cdc_config.take();
 
+        // The timing exception of a preceding #[multicycle], #[false_path]
+        // or #[max_delay] attribute
+        let path_exception = self
+            .pending_path_exception
+            .take()
+            .map(|(exception, _)| exception);
+
         // Consume any pending breakpoint config from preceding #[breakpoint] attribute
         let breakpoint_config = self.pending_breakpoint_config.take();
 
@@ -3667,6 +3709,7 @@ impl HirBuilderContext {
             memory_config,
             trace_config,
             cdc_config,
+            path_exception,
             breakpoint_config,
             power_config,
             safety_config,
@@ -12082,6 +12125,14 @@ impl HirBuilderContext {
                 return;
             }
 
+            // A timing exception (#[multicycle(2)], #[false_path], #[max_delay(3ns)])
+            if let Some(exception) = self.extract_path_exception_from_intent_value(&intent_value) {
+                if let Some(exception) = exception {
+                    self.pending_path_exception = Some((exception, node.clone()));
+                }
+                return;
+            }
+
             // Try to extract vendor IP config (e.g., #[xilinx_ip("xpm_fifo_sync")])
             if let Some(config) = self.extract_vendor_ip_config_from_intent_value(&intent_value) {
                 self.pending_vendor_ip_config = Some(config);
@@ -12612,6 +12663,103 @@ impl HirBuilderContext {
             radix: radix.unwrap_or_default(),
             display_name,
         })
+    }
+
+    /// Read a timing exception attribute: `#[multicycle(N)]`,
+    /// `#[false_path]` or `#[max_delay(<time>)]`. `None` when the attribute
+    /// is another one; `Some(None)` when it is one of these but wrong (the
+    /// error is reported here).
+    fn extract_path_exception_from_intent_value(
+        &mut self,
+        intent_value: &SyntaxNode,
+    ) -> Option<Option<crate::hir::PathException>> {
+        use crate::hir::{DelayAmount, PathException};
+        let tokens: Vec<_> = intent_value
+            .descendants_with_tokens()
+            .filter_map(|e| e.into_token())
+            .filter(|t| !t.kind().is_trivia())
+            .collect();
+        let name = tokens.first()?;
+        if name.kind() != SyntaxKind::Ident {
+            return None;
+        }
+        let name = name.text().to_string();
+        if !matches!(name.as_str(), "multicycle" | "false_path" | "max_delay") {
+            return None;
+        }
+        // What stands between the parentheses
+        let arguments: Vec<_> = tokens[1..]
+            .iter()
+            .filter(|t| !matches!(t.kind(), SyntaxKind::LParen | SyntaxKind::RParen))
+            .collect();
+        let result = match name.as_str() {
+            "false_path" => {
+                if arguments.is_empty() {
+                    Ok(PathException::FalsePath)
+                } else {
+                    Err("#[false_path] takes no argument".to_string())
+                }
+            }
+            "multicycle" => match arguments.as_slice() {
+                [cycles] if cycles.kind() == SyntaxKind::IntLiteral => {
+                    match cycles.text().replace('_', "").parse::<u32>() {
+                        Ok(cycles) if cycles >= 2 => Ok(PathException::Multicycle(cycles)),
+                        _ => Err(format!(
+                            "#[multicycle({})]: the number of clock periods must be 2 or more \
+                             (1 is how every register is timed)",
+                            cycles.text()
+                        )),
+                    }
+                }
+                _ => Err(
+                    "#[multicycle(N)] takes the number of clock periods the register's paths \
+                     have, as in #[multicycle(2)]"
+                        .to_string(),
+                ),
+            },
+            _ => {
+                let number = arguments.first().filter(|t| {
+                    matches!(t.kind(), SyntaxKind::IntLiteral | SyntaxKind::FloatLiteral)
+                });
+                let unit: String = arguments.iter().skip(1).map(|t| t.text()).collect();
+                match number.and_then(|t| t.text().replace('_', "").parse::<f64>().ok()) {
+                    Some(number) => match DelayAmount::parse(number, &unit) {
+                        Ok(DelayAmount::Picoseconds(picoseconds)) if picoseconds > 0.0 => {
+                            Ok(PathException::MaxDelay { picoseconds })
+                        }
+                        Ok(DelayAmount::Picoseconds(_)) => {
+                            Err("#[max_delay]: the time must be more than zero".to_string())
+                        }
+                        Ok(DelayAmount::ShareOfPeriod(_)) => Err(
+                            "#[max_delay] takes a time, as in #[max_delay(3ns)]: it holds \
+                             whatever the clock"
+                                .to_string(),
+                        ),
+                        Err(message) => Err(format!("#[max_delay]: {message}")),
+                    },
+                    None => Err(
+                        "#[max_delay(T)] takes the time the register's paths have, as in \
+                         #[max_delay(3ns)]"
+                            .to_string(),
+                    ),
+                }
+            }
+        };
+        match result {
+            Ok(exception) => Some(Some(exception)),
+            Err(message) => {
+                // An implementation's attributes are read on two passes
+                let span = self.make_span(intent_value);
+                if !self
+                    .errors
+                    .iter()
+                    .any(|e| e.message == message && e.span == span)
+                {
+                    self.errors.push(HirError { message, span });
+                }
+                Some(None)
+            }
+        }
     }
 
     /// Extract CDC config from an IntentValue node

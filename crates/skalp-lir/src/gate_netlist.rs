@@ -105,25 +105,33 @@ pub const FF_CLOCK_FALLING: &str = "FALL";
 /// [`TimingException`]): absent for a flip-flop timed as usual.
 pub const FF_TIMING_PARAM: &str = "TIMING";
 
-/// A flip-flop static timing does not time paths through, as the design says
-/// (`#[cdc]`): its input or output changes with no timing relation to the
-/// clocks on the other side.
+/// How static timing treats the paths of a flip-flop, when not as usual:
+/// as the design says of its register (`#[cdc]`, `#[false_path]`,
+/// `#[multicycle(N)]`, `#[max_delay(T)]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TimingException {
     /// No path from it is timed: it changes only while every clock that
     /// reads it is stopped or held (`#[cdc(cdc_type = quasi_static)]`)
     UntimedFrom,
     /// No path into it is timed: the first register of a synchronizer, whose
-    /// input changes with no relation to its clock (`#[cdc]`)
+    /// input changes with no relation to its clock (`#[cdc]`), or a register
+    /// declared `#[false_path]`
     UntimedTo,
+    /// The paths into it have this many clock periods (`#[multicycle(N)]`)
+    Multicycle(u32),
+    /// The paths into it have this long, in picoseconds, whatever the clock
+    /// (`#[max_delay(T)]`)
+    MaxDelay(u32),
 }
 
 impl TimingException {
     /// Its [`FF_TIMING_PARAM`] value
-    pub fn param(self) -> &'static str {
+    pub fn param(self) -> String {
         match self {
-            TimingException::UntimedFrom => "UNTIMED_FROM",
-            TimingException::UntimedTo => "UNTIMED_TO",
+            TimingException::UntimedFrom => "UNTIMED_FROM".to_string(),
+            TimingException::UntimedTo => "UNTIMED_TO".to_string(),
+            TimingException::Multicycle(cycles) => format!("MULTICYCLE_{cycles}"),
+            TimingException::MaxDelay(picoseconds) => format!("MAX_DELAY_PS_{picoseconds}"),
         }
     }
 
@@ -132,7 +140,14 @@ impl TimingException {
         match value {
             "UNTIMED_FROM" => Some(TimingException::UntimedFrom),
             "UNTIMED_TO" => Some(TimingException::UntimedTo),
-            _ => None,
+            _ => {
+                if let Some(cycles) = value.strip_prefix("MULTICYCLE_") {
+                    cycles.parse().ok().map(TimingException::Multicycle)
+                } else {
+                    let picoseconds = value.strip_prefix("MAX_DELAY_PS_")?;
+                    picoseconds.parse().ok().map(TimingException::MaxDelay)
+                }
+            }
         }
     }
 }
@@ -2918,6 +2933,31 @@ pub fn truth_table_mask(variables: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timing_exception_is_read_back_from_its_parameter() {
+        for exception in [
+            TimingException::UntimedFrom,
+            TimingException::UntimedTo,
+            TimingException::Multicycle(2),
+            TimingException::Multicycle(16),
+            TimingException::MaxDelay(3500),
+        ] {
+            assert_eq!(
+                TimingException::from_param(&exception.param()),
+                Some(exception)
+            );
+        }
+        for not_one in [
+            "",
+            "MULTICYCLE_",
+            "MULTICYCLE_two",
+            "MAX_DELAY_PS_-1",
+            "UNTIMED",
+        ] {
+            assert_eq!(TimingException::from_param(not_one), None, "{not_one}");
+        }
+    }
 
     /// The mutual exclusion's state `w` turns to the side that requests
     /// alone and holds otherwise, over the inputs `[r0, r1, w, w]`; with the

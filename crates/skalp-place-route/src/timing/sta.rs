@@ -1859,7 +1859,7 @@ mod tests {
                 if name == "ra" {
                     netlist.cells[id.0 as usize]
                         .parameters
-                        .insert(FF_TIMING_PARAM.to_string(), exception.param().to_string());
+                        .insert(FF_TIMING_PARAM.to_string(), exception.param());
                 }
             }
             netlist

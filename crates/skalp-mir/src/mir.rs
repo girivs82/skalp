@@ -276,6 +276,10 @@ pub struct Signal {
     /// When present, signal crosses clock domains and needs synchronization.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cdc_config: Option<skalp_frontend::hir::CdcConfig>,
+    /// Timing exception on the paths that end at this register (from
+    /// `#[multicycle(N)]`, `#[false_path]` or `#[max_delay(T)]`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_exception: Option<skalp_frontend::hir::PathException>,
     /// Breakpoint configuration (from #[breakpoint] attribute)
     /// When present, generates SVA assertions for debugging.
     #[serde(skip_serializing_if = "Option::is_none")]

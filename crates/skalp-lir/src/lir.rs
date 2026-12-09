@@ -1337,7 +1337,8 @@ pub struct LirSignal {
     /// Value of a register at power-up, when the source gives one
     #[serde(default)]
     pub initial: Option<u64>,
-    /// Static timing exception on a register's flip-flops (from `#[cdc]`)
+    /// Static timing exception on a register's flip-flops (from `#[cdc]`,
+    /// `#[false_path]`, `#[multicycle]` or `#[max_delay]`)
     #[serde(default)]
     pub timing_exception: Option<crate::gate_netlist::TimingException>,
 }

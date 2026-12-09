@@ -71,7 +71,7 @@ fn sdc_of(source: &str, fallback_mhz: Option<f64>) -> Result<Option<String>, Str
     let lir = lower_mir_module_to_lir(module);
     let mut netlist = synthesize(&lir.lir, &library, SynthPreset::Balanced).netlist;
     fit_to_library(&mut netlist, &library).expect("the netlist fits the library");
-    write_sdc(&netlist, &constraints)
+    write_sdc(&netlist, &library, &constraints)
 }
 
 /// The message `source` is refused with
@@ -432,6 +432,244 @@ fn timing_defaults_belong_to_an_entity() {
     );
     assert!(
         message.contains("`constraint timing` gives one entity's defaults"),
+        "{message}"
+    );
+}
+
+/// A product that is read every other cycle, a configuration register no
+/// timed path ends at, and a sum with a fixed time of its own
+const EXCEPTIONS: &str = r#"
+entity Acc<'clk: 100MHz> {
+    in clk: clock<'clk>
+    in rst: reset
+    in a: bit[4]
+    in b: bit[4]
+    in cfg: bit[2]
+    out q: bit[8]
+    out c: bit[2]
+    out m: bit[4]
+}
+
+impl Acc {
+    signal a_r: bit[4] = 0
+    #[multicycle(2)]
+    signal prod: bit[8] = 0
+    #[false_path]
+    signal cfg_r: bit[2] = 0
+    #[max_delay(3.5ns)]
+    signal sum: bit[4] = 0
+
+    on(clk.rise) {
+        if (rst) {
+            a_r = 0
+            prod = 0
+            cfg_r = 0
+            sum = 0
+        } else {
+            a_r = a
+            prod = a_r * b
+            cfg_r = cfg
+            sum = a_r ^ b
+        }
+    }
+    q = prod
+    c = cfg_r
+    m = sum
+}
+"#;
+
+/// The pins a command of the SDC file names: the one line that starts
+/// with `command`
+fn pins_of<'a>(sdc: &'a str, command: &str) -> Vec<&'a str> {
+    let lines: Vec<&str> = sdc.lines().filter(|l| l.starts_with(command)).collect();
+    assert_eq!(lines.len(), 1, "one `{command}` line in:\n{sdc}");
+    let (_, pins) = lines[0]
+        .split_once("[get_pins {")
+        .unwrap_or_else(|| panic!("`{}` names pins", lines[0]));
+    pins.trim_end_matches("}]").split(' ').collect()
+}
+
+/// Every pin is the data pin of a flip-flop instance, each named once
+fn assert_data_pins(pins: &[&str], count: usize, sdc: &str) {
+    assert_eq!(pins.len(), count, "{pins:?}\n{sdc}");
+    let unique: std::collections::HashSet<_> = pins.iter().collect();
+    assert_eq!(unique.len(), count, "{pins:?}");
+    for pin in pins {
+        let instance = pin.strip_suffix("/D").unwrap_or_else(|| panic!("{pin}"));
+        let number = instance
+            .strip_prefix('U')
+            .unwrap_or_else(|| panic!("{pin}"));
+        assert!(number.parse::<u32>().is_ok(), "{pin}");
+    }
+}
+
+#[test]
+fn a_registers_timing_exception_is_written_on_its_flip_flops() {
+    let sdc = sdc_of(EXCEPTIONS, None).unwrap().unwrap();
+
+    // Two periods to arrive, and held only past the edge that launched it
+    let setup = pins_of(&sdc, "set_multicycle_path 2 -setup -to ");
+    assert_data_pins(&setup, 8, &sdc);
+    assert_eq!(setup, pins_of(&sdc, "set_multicycle_path 1 -hold -to "));
+
+    let untimed = pins_of(&sdc, "set_false_path -to ");
+    assert_data_pins(&untimed, 2, &sdc);
+
+    let bounded = pins_of(&sdc, "set_max_delay 3.5 -to ");
+    assert_data_pins(&bounded, 4, &sdc);
+
+    // `a_r` has no exception: 14 of the 18 flip-flops are named, each once
+    let all: std::collections::HashSet<_> = setup.iter().chain(&untimed).chain(&bounded).collect();
+    assert_eq!(all.len(), 14, "{sdc}");
+}
+
+/// The exceptions hold where the register is declared in an entity the
+/// top one instantiates, built as `skalp build` builds it (one netlist of
+/// the whole design, the standard library behind the operators)
+#[test]
+fn a_timing_exception_below_the_top_entity_is_kept() {
+    use skalp_lir::gate_netlist::{ff_timing_exception, TimingException};
+
+    let source = r#"
+        entity Top<'clk: 100MHz> {
+            in clk: clock<'clk>
+            in a: bit[4]
+            in b: bit[4]
+            out q: bit[4]
+        }
+        impl Top {
+            signal first: bit[4] = 0
+            on(clk.rise) {
+                first = a
+            }
+            inst slow = Slow { clk: clk, a: first, b: b }
+            q = slow.q
+        }
+        entity Slow<'clk: 100MHz> {
+            in clk: clock<'clk>
+            in a: bit[4]
+            in b: bit[4]
+            out q: bit[4]
+        }
+        impl Slow {
+            #[multicycle(3)]
+            signal total: bit[4] = 5
+            on(clk.rise) {
+                total = a + b
+            }
+            q = total
+        }
+    "#;
+    let dir = tempfile::TempDir::new().expect("a scratch directory");
+    let path = dir.path().join("design.sk");
+    std::fs::write(&path, source).expect("the design is written");
+    let context = skalp_frontend::parse_and_build_compilation_context(&path)
+        .expect("the design parses with the standard library");
+    let mir = MirCompiler::new()
+        .compile_to_mir_with_modules(&context.main_hir, &context.module_hirs)
+        .expect("the design compiles");
+    // A clock lifetime is no generic argument: `Slow` is hardware as it
+    // stands, and there is one of it. (A second copy was once made for the
+    // instance; the first, instantiated by nothing, could then be taken
+    // for the top of the design, and was a second module of the same name
+    // in the SystemVerilog.)
+    let named = |name: &str| mir.modules.iter().filter(|m| m.name == name).count();
+    assert_eq!((named("Top"), named("Slow")), (1, 1));
+    assert_eq!(mir.top_module().map(|m| m.name.as_str()), Some("Top"));
+
+    let liberty = parse_liberty(LIBERTY).expect("the fixture library parses");
+    let (library, _) = import_liberty(&liberty, &[]).expect("the fixture library imports");
+    let (hierarchy, _) = skalp_lir::lower_mir_hierarchical_for_optimize_first(&mir);
+    let flat = hierarchy.flatten();
+
+    // Flattening keeps what the source says of the register
+    let total = flat
+        .signals
+        .iter()
+        .find(|s| s.name.ends_with("total") && s.timing_exception.is_some())
+        .unwrap_or_else(|| panic!("`total` keeps its exception"));
+    assert_eq!(total.timing_exception, Some(TimingException::Multicycle(3)));
+    assert_eq!(total.initial, Some(5));
+
+    let mut netlist = synthesize(&flat, &library, SynthPreset::Balanced).netlist;
+    fit_to_library(&mut netlist, &library).expect("the netlist fits the library");
+    let with = |exception| {
+        netlist
+            .cells
+            .iter()
+            .filter(|c| ff_timing_exception(c) == exception)
+            .filter(|c| c.clock.is_some())
+            .count()
+    };
+    assert_eq!(with(Some(TimingException::Multicycle(3))), 4);
+    assert_eq!(with(None), 4, "`first` is timed as usual");
+
+    let top = mir
+        .modules
+        .iter()
+        .find(|m| m.name == "Top")
+        .expect("the top module");
+    let constraints = TimingConstraints::from_module(top, None);
+    let sdc = write_sdc(&netlist, &library, &constraints)
+        .unwrap()
+        .unwrap();
+    assert_data_pins(&pins_of(&sdc, "set_multicycle_path 3 -setup -to "), 4, &sdc);
+    assert_data_pins(&pins_of(&sdc, "set_multicycle_path 2 -hold -to "), 4, &sdc);
+}
+
+#[test]
+fn a_timing_exception_that_cannot_be_honoured_is_refused() {
+    let design = |attribute: &str, declaration: &str| {
+        format!(
+            "entity T<'clk: 100MHz> {{\n    in clk: clock<'clk>\n    in d: bit\n    out q: bit\n}}\n\
+             impl T {{\n    {attribute}\n    {declaration}\n    signal other: bit = 0\n    \
+             on(clk.rise) {{ r = d\n other = r }}\n    q = other\n}}\n"
+        )
+    };
+    let register = "signal r: bit = 0";
+    let cases = [
+        (
+            "#[multicycle(1)]",
+            "the number of clock periods must be 2 or more",
+        ),
+        (
+            "#[multicycle]",
+            "#[multicycle(N)] takes the number of clock periods",
+        ),
+        ("#[false_path(2)]", "#[false_path] takes no argument"),
+        ("#[max_delay(3)]", "a delay needs a unit"),
+        ("#[max_delay(0ns)]", "the time must be more than zero"),
+        ("#[max_delay]", "#[max_delay(T)] takes the time"),
+    ];
+    for (attribute, expected) in cases {
+        let message = refusal(&design(attribute, register));
+        assert!(
+            message.contains(expected),
+            "{attribute}\nexpected: {expected}\ngot: {message}"
+        );
+        assert_eq!(message.matches(expected).count(), 1, "said once: {message}");
+    }
+
+    // On a port there is no register to end at
+    let on_a_port = "entity T<'clk: 100MHz> {\n    in clk: clock<'clk>\n    #[false_path]\n    \
+                     in d: bit\n    out q: bit\n}\nimpl T {\n    signal r: bit = 0\n    \
+                     on(clk.rise) { r = d }\n    q = r\n}\n";
+    let message = refusal(on_a_port);
+    assert!(
+        message.contains("#[false_path] belongs on the declaration of the register"),
+        "{message}"
+    );
+
+    // A signal that is only a wire ends no timed path
+    let on_a_wire = "entity T<'clk: 100MHz> {\n    in clk: clock<'clk>\n    in d: bit\n    \
+                     out q: bit\n}\nimpl T {\n    #[multicycle(2)]\n    signal w: bit\n    \
+                     signal r: bit = 0\n    w = !d\n    on(clk.rise) { r = w }\n    q = r\n}\n";
+    let hir = parse_and_build_hir(on_a_wire).expect("the design parses");
+    let message = MirCompiler::new()
+        .compile(&hir)
+        .expect_err("an exception on a wire is refused");
+    assert!(
+        message.contains("#[multicycle(2)] on signal `w` of `T`: the signal is not a register"),
         "{message}"
     );
 }

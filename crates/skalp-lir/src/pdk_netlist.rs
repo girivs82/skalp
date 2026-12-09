@@ -17,8 +17,8 @@
 //! is written is one the PDK's own tools will read the same way.
 
 use crate::gate_netlist::{
-    Cell, CellId, GateNet, GateNetId, GateNetlist, FF_CLOCK_EDGE_PARAM, FF_CLOCK_FALLING,
-    FF_INIT_PARAM,
+    ff_timing_exception, Cell, CellId, GateNet, GateNetId, GateNetlist, TimingException,
+    FF_CLOCK_EDGE_PARAM, FF_CLOCK_FALLING, FF_INIT_PARAM,
 };
 use crate::tech_library::{CellFunction, LibraryCell, TechLibrary};
 use crate::timing_constraints::{default_io_delay, TimingConstraints};
@@ -543,11 +543,19 @@ pub fn write_structural_verilog(
 /// - A `set_false_path` through every port declared `static`, which also
 ///   gets a delay of zero so that no port is left without one.
 ///
-/// Ports are named as the Verilog names them. Returns `Ok(None)` for a
+/// - For every flip-flop with a timing exception, the command that states
+///   it on the flip-flop's pins: `set_false_path -to` its data pins for a
+///   register declared `#[false_path]` or the first of a `#[cdc]`
+///   synchronizer, `set_false_path -from` its clock pin for a quasi-static
+///   one, `set_multicycle_path` (setup `N`, hold `N - 1`) for
+///   `#[multicycle(N)]`, and `set_max_delay` for `#[max_delay(T)]`.
+///
+/// Ports, instances and pins are named as the Verilog names them. Returns `Ok(None)` for a
 /// design with no clock port, which has nothing to constrain this way, and
 /// an error for a clock whose period is not known.
 pub fn write_sdc(
     netlist: &GateNetlist,
+    library: &TechLibrary,
     constraints: &TimingConstraints,
 ) -> Result<Option<String>, String> {
     if netlist.clocks.is_empty() {
@@ -698,7 +706,88 @@ pub fn write_sdc(
             );
         }
     }
+    write_register_exceptions(netlist, library, ns, &mut out)?;
     Ok(Some(out))
+}
+
+/// The timing exceptions of the netlist's flip-flops, as the SDC commands
+/// that name their pins: the data pins of a flip-flop whose incoming paths
+/// are the exception, the clock pin of one whose outgoing paths are.
+/// Flip-flops with the same exception share its commands.
+fn write_register_exceptions(
+    netlist: &GateNetlist,
+    library: &TechLibrary,
+    ns: impl Fn(f64) -> f64,
+    out: &mut String,
+) -> Result<(), String> {
+    let mut exceptions: Vec<(TimingException, Vec<String>)> = Vec::new();
+    for cell in &netlist.cells {
+        let Some(exception) = ff_timing_exception(cell) else {
+            continue;
+        };
+        let entry = library
+            .get_cell(&cell.cell_type)
+            .ok_or_else(|| format!("no cell `{}` in library `{}`", cell.cell_type, library.name))?;
+        // As `write_structural_verilog` names the instance and its pins
+        let pin = |name: &str| {
+            let name = verilog_name(name);
+            format!(
+                "U{}/{}",
+                cell.id.0,
+                name.trim_start_matches('\\').trim_end()
+            )
+        };
+        let pins: Vec<String> = match exception {
+            TimingException::UntimedFrom => {
+                let clock = entry.pins.as_ref().and_then(|pins| pins.clock.as_deref());
+                clock.map(pin).into_iter().collect()
+            }
+            TimingException::UntimedTo
+            | TimingException::Multicycle(_)
+            | TimingException::MaxDelay(_) => entry
+                .inputs
+                .iter()
+                .take(cell.inputs.len())
+                .map(|name| pin(name))
+                .collect(),
+        };
+        if pins.is_empty() {
+            return Err(format!(
+                "cell `{}` has no pin to put the timing exception of its register on",
+                cell.cell_type
+            ));
+        }
+        match exceptions.iter_mut().find(|(of, _)| *of == exception) {
+            Some((_, members)) => members.extend(pins),
+            None => exceptions.push((exception, pins)),
+        }
+    }
+    for (exception, pins) in exceptions {
+        let pins = format!("[get_pins {{{}}}]", pins.join(" "));
+        match exception {
+            TimingException::UntimedFrom => {
+                let _ = writeln!(out, "set_false_path -from {pins}");
+            }
+            TimingException::UntimedTo => {
+                let _ = writeln!(out, "set_false_path -to {pins}");
+            }
+            // The register loads every `cycles` periods: its data has that
+            // long to arrive, and must still only hold past the edge that
+            // launched it
+            TimingException::Multicycle(cycles) => {
+                let _ = writeln!(out, "set_multicycle_path {cycles} -setup -to {pins}");
+                let _ = writeln!(
+                    out,
+                    "set_multicycle_path {} -hold -to {pins}",
+                    cycles.saturating_sub(1)
+                );
+            }
+            TimingException::MaxDelay(picoseconds) => {
+                let _ = writeln!(out, "set_max_delay {} -to {pins}", ns(picoseconds as f64));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A port's delay against one clock: the clock (an index into the
@@ -786,6 +875,7 @@ impl<'a> PortClocks<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gate_netlist::FF_TIMING_PARAM;
     use crate::liberty::{import_liberty, parse_liberty};
 
     const LIBRARY: &str = r#"
@@ -1074,7 +1164,7 @@ mod tests {
             },
         );
         assert_eq!(
-            write_sdc(&n, &constraints).unwrap().unwrap(),
+            write_sdc(&n, &library(), &constraints).unwrap().unwrap(),
             "# Generated by SKALP: timing constraints\n\
              create_clock -name {clk} -period 5 [get_ports {clk}]\n\
              create_clock -name {clk_slow} -period 10 [get_ports {clk_slow}]\n\
@@ -1091,9 +1181,76 @@ mod tests {
         // A clock with no period cannot be constrained
         constraints.clocks[2].period_ps = None;
         assert_eq!(
-            write_sdc(&n, &constraints).unwrap_err(),
+            write_sdc(&n, &library(), &constraints).unwrap_err(),
             "clock `clk_other` has no frequency: give its domain one (`'clk: 100MHz`) or pass \
              --library-frequency"
+        );
+    }
+
+    #[test]
+    fn a_flip_flops_timing_exception_is_stated_on_its_pins() {
+        let lib = library();
+        let mut n = design();
+        fit_to_library(&mut n, &lib).unwrap();
+        let flops: Vec<usize> = n
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.clock.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        let sdc_with = |first: TimingException, second: TimingException| {
+            let mut n = n.clone();
+            for (flop, exception) in flops.iter().zip([first, second]) {
+                n.cells[*flop]
+                    .parameters
+                    .insert(FF_TIMING_PARAM.to_string(), exception.param());
+            }
+            let sdc = write_sdc(&n, &lib, &TimingConstraints::uniform(10_000.0))
+                .unwrap()
+                .unwrap();
+            // What follows the clock and the port delays
+            sdc.lines()
+                .filter(|l| {
+                    l.starts_with("set_false_path")
+                        || l.contains("_path ")
+                        || l.starts_with("set_max_delay")
+                })
+                .map(|l| format!("{l}\n"))
+                .collect::<String>()
+        };
+        let (a, b) = (n.cells[flops[0]].id.0, n.cells[flops[1]].id.0);
+
+        // Into a register: its data pin; out of one: its clock pin
+        assert_eq!(
+            sdc_with(TimingException::UntimedTo, TimingException::UntimedFrom),
+            format!(
+                "set_false_path -to [get_pins {{U{a}/D}}]\n\
+                 set_false_path -from [get_pins {{U{b}/CLK}}]\n"
+            )
+        );
+        // Flip-flops with one exception share its commands
+        assert_eq!(
+            sdc_with(
+                TimingException::Multicycle(4),
+                TimingException::Multicycle(4)
+            ),
+            format!(
+                "set_multicycle_path 4 -setup -to [get_pins {{U{a}/D U{b}/D}}]\n\
+                 set_multicycle_path 3 -hold -to [get_pins {{U{a}/D U{b}/D}}]\n"
+            )
+        );
+        let bounded = sdc_with(
+            TimingException::MaxDelay(1250),
+            TimingException::MaxDelay(800),
+        );
+        assert!(
+            bounded.contains(&format!("set_max_delay 1.25 -to [get_pins {{U{a}/D}}]\n")),
+            "{bounded}"
+        );
+        assert!(
+            bounded.contains(&format!("set_max_delay 0.8 -to [get_pins {{U{b}/D}}]\n")),
+            "{bounded}"
         );
     }
 
@@ -1102,7 +1259,7 @@ mod tests {
         let n = design();
         // A fifth of the period outside the design on each data port
         assert_eq!(
-            write_sdc(&n, &TimingConstraints::uniform(12_500.0))
+            write_sdc(&n, &library(), &TimingConstraints::uniform(12_500.0))
                 .unwrap()
                 .unwrap(),
             "# Generated by SKALP: timing constraints\n\
@@ -1130,7 +1287,7 @@ mod tests {
         .with_function(CellFunction::Inv);
         two.add_cell(inverter);
         assert_eq!(
-            write_sdc(&two, &TimingConstraints::uniform(10_000.0))
+            write_sdc(&two, &library(), &TimingConstraints::uniform(10_000.0))
                 .unwrap()
                 .unwrap(),
             "# Generated by SKALP: timing constraints\n\
@@ -1147,7 +1304,12 @@ mod tests {
         let mut combinational = GateNetlist::new("top".into(), "demo".into());
         combinational.add_input("a".into());
         assert_eq!(
-            write_sdc(&combinational, &TimingConstraints::uniform(10_000.0)).unwrap(),
+            write_sdc(
+                &combinational,
+                &library(),
+                &TimingConstraints::uniform(10_000.0)
+            )
+            .unwrap(),
             None
         );
     }
@@ -1254,7 +1416,7 @@ mod tests {
         assert!(verilog.contains(".A(d[0])"), "{verilog}");
         assert!(verilog.contains("wire \\top.u1.x ;"), "{verilog}");
         assert_eq!(
-            write_sdc(&n, &TimingConstraints::uniform(10_000.0))
+            write_sdc(&n, &library(), &TimingConstraints::uniform(10_000.0))
                 .unwrap()
                 .unwrap()
                 .lines()
