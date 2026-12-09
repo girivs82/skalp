@@ -489,6 +489,10 @@ pub struct HirSignal {
     /// When present, signal crosses clock domains and needs synchronization.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cdc_config: Option<CdcConfig>,
+    /// Timing exception on the paths that end at this register (from
+    /// `#[multicycle(N)]`, `#[false_path]` or `#[max_delay(T)]`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_exception: Option<PathException>,
     /// Breakpoint configuration (from #[breakpoint] attribute)
     /// When present, generates SVA assertions for debugging.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2198,6 +2202,22 @@ pub enum HirGenericType {
     Intent, // Intent parameter for HLS optimization
 }
 
+impl HirEntity {
+    /// Whether the entity is a template that only its specialized copies
+    /// make hardware of: it has a type, constant, width or intent
+    /// parameter. Clock and power domain lifetimes (`<'clk>`) name domains
+    /// of the entity as it stands and are never bound to arguments, so an
+    /// entity with only those is hardware itself.
+    pub fn is_generic(&self) -> bool {
+        self.generics.iter().any(|generic| {
+            !matches!(
+                generic.param_type,
+                HirGenericType::ClockDomain | HirGenericType::PowerDomain { .. }
+            )
+        })
+    }
+}
+
 /// Clock domain in HIR
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HirClockDomain {
@@ -3540,6 +3560,33 @@ impl DelayAmount {
             other => Err(format!(
                 "`{other}` is not a unit of a delay: use ps, ns, us, ms, or % of the clock period"
             )),
+        }
+    }
+}
+
+/// How the paths that end at a register are timed, when not in one clock
+/// period: declared on the register's signal.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum PathException {
+    /// `#[false_path]`: the paths are not timed at all
+    FalsePath,
+    /// `#[multicycle(N)]`: the register takes a new value at most every
+    /// `N` clock periods, so its paths have `N` periods
+    Multicycle(u32),
+    /// `#[max_delay(3ns)]`: the paths have this long, whatever the clock
+    MaxDelay {
+        /// The time, in picoseconds
+        picoseconds: f64,
+    },
+}
+
+impl PathException {
+    /// The attribute that declares it, as the source spells it
+    pub fn attribute(&self) -> String {
+        match self {
+            Self::FalsePath => "#[false_path]".to_string(),
+            Self::Multicycle(cycles) => format!("#[multicycle({cycles})]"),
+            Self::MaxDelay { picoseconds } => format!("#[max_delay({picoseconds}ps)]"),
         }
     }
 }

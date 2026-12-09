@@ -142,16 +142,6 @@ pub struct Blackbox {
     pub outputs: Vec<GateNetId>,
 }
 
-/// Whether `cell` is a vendor block with no model here: a blackbox cell
-/// that no function, truth table or hard-block port map describes
-fn is_blackbox(cell: &Cell) -> bool {
-    (cell.cell_type.starts_with("BLACKBOX_")
-        || cell.parameters.contains_key(BLACKBOX_OUTPUTS_PARAM))
-        && cell.function.is_none()
-        && cell.lut_init.is_none()
-        && cell.dsp_ports().is_none()
-}
-
 /// Two inputs of a latch built in one cell (its output wired back to its
 /// own inputs, such as an arbiter's mutex) changing what it holds less
 /// than one trip round its loop apart: a race the latch decides, as a
@@ -1321,7 +1311,7 @@ impl<'a> TimedSim<'a> {
         let mut blackboxes: Vec<Blackbox> = Vec::new();
 
         for (index, cell) in netlist.cells.iter().enumerate() {
-            if is_blackbox(cell) {
+            if cell.is_blackbox() {
                 blackboxes.push(Blackbox {
                     cell: CellId(index as u32),
                     outputs: cell
@@ -3615,7 +3605,7 @@ mod tests {
             let cell = nl.cells.last_mut().unwrap();
             cell.parameters.insert(
                 crate::gate_netlist::FF_TIMING_PARAM.to_string(),
-                TimingException::UntimedTo.param().to_string(),
+                TimingException::UntimedTo.param(),
             );
             let delays = TestDelays {
                 setup_ps: 80,

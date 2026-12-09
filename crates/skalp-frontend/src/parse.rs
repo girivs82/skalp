@@ -3467,10 +3467,15 @@ impl<'a> ParseState<'a> {
                                 self.skip_trivia();
                             }
                         }
-                    } else if self.at(SyntaxKind::IntLiteral) {
-                        // Simple numeric value like unroll(4)
+                    } else if self.at(SyntaxKind::IntLiteral) || self.at(SyntaxKind::FloatLiteral) {
+                        // Simple numeric value like unroll(4), or one with
+                        // a unit like max_delay(3.5ns)
                         self.bump();
                         self.skip_trivia();
+                        if self.at(SyntaxKind::Ident) {
+                            self.bump();
+                            self.skip_trivia();
+                        }
                     } else if self.at(SyntaxKind::StringLiteral) {
                         // Simple string value
                         self.bump();
