@@ -136,6 +136,13 @@ version = "1.5.0"
 dependencies = []
 checksum = "def456..."
 
+[[package]]
+name = "fifo-lib"
+type = "git"
+url = "https://github.com/user/fifo-lib"
+tag = "v1.0"
+commit = "6b52f603360c378a7da3100cc7a9515c2b52b9bc"
+
 [metadata]
 generated = "2024-01-01T00:00:00Z"
 root = "my-dsp-lib"
@@ -158,11 +165,29 @@ skalp new my-lib --lib
 
 ### Adding Dependencies
 
-Edit `skalp.toml`:
-```toml
-[dependencies]
-skalp-numeric = "2.0"
+Edit `skalp.toml`, or use `skalp add`, which validates the source, resolves
+it (fetching git packages), and leaves `skalp.toml` untouched if that fails:
+
+```bash
+skalp add skalp-numeric --version 2.0
+skalp add fifo-lib --git https://github.com/user/fifo-lib --tag v1.0
+skalp add fifo-lib --git https://github.com/user/fifo-lib --branch main
+skalp add fifo-lib --git https://github.com/user/fifo-lib --rev 6b52f60
+skalp add my-lib --path ../my-lib
 ```
+
+### Updating Dependencies
+
+`skalp.lock` pins each git dependency to a commit, so a build keeps using
+that commit even after the branch moves. Move the pins explicitly:
+
+```bash
+skalp update            # re-resolve every git dependency
+skalp update fifo-lib   # only this one
+```
+
+Changing a dependency's `branch`, `tag`, `rev` or `git` URL in `skalp.toml`
+invalidates its pin, and the next build resolves it again.
 
 ### Building with Dependencies
 
@@ -171,31 +196,51 @@ skalp-numeric = "2.0"
 skalp build
 
 # This:
-# 1. Reads skalp.toml
-# 2. Resolves all dependencies
-# 3. Downloads packages to cache
-# 4. Generates skalp.lock
+# 1. Reads skalp.toml (searching upward from the source file)
+# 2. Resolves all dependencies, transitively
+# 3. Fetches git packages into the cache (path packages are used in place)
+# 4. Writes skalp.lock if the set of packages changed
 # 5. Compiles the project
 ```
 
+Set `SKALP_OFFLINE=1` to forbid network access: the build then uses only
+the commits already in the cache, and fails with a clear message if a
+pinned commit is missing.
+
 ### Using Dependencies in Code
 
-```rust
-// In src/lib.sk
-use skalp_numeric::Vector;
+A dependency is imported by its library name: the `[lib] name` in its own
+manifest if it sets one, otherwise the dependency key from your
+`skalp.toml`, with `-` replaced by `_`. Paths after the name are modules
+inside the package, resolved from the directory of its `[lib] path`
+(else `src/`, else the package root).
 
-entity MyProcessor {
-    pub input data: Bit<8>,
-    pub output result: Bit<16>,
+```rust
+// skalp.toml: fifo-lib = { git = "https://github.com/user/fifo-lib", tag = "v1.0" }
+use fifo_lib::SyncFifo;          // from the package's lib.sk
+use fifo_lib::async_fifo::Gray;  // from src/async_fifo.sk
+
+entity Top {
+    in clk: clock
+    in din: bit[8]
+    out dout: bit[8]
 }
 
-impl MyProcessor {
-    on clk {
-        let v = Vector::new(data);
-        result = v.magnitude();
-    }
+impl Top {
+    inst f = SyncFifo { clk: clk, din: din }
+    dout = f.dout
 }
 ```
+
+Rename a dependency with `package`, so it is imported under the key:
+
+```toml
+[dependencies]
+fifo = { git = "https://github.com/user/fifo-lib", package = "fifo-lib" }
+```
+
+Each package sees only its own dependencies, and inside a dependency
+`crate::` refers to that package's root.
 
 ## Dependency Resolution Algorithm
 
@@ -224,10 +269,19 @@ lib = { version = "1.0", features = ["extra"] }  # With features
 
 ```toml
 [dependencies]
+lib = { git = "https://github.com/user/lib" }                  # default branch
 lib = { git = "https://github.com/user/lib", branch = "main" }
 lib = { git = "https://github.com/user/lib", tag = "v1.0" }
-lib = { git = "https://github.com/user/lib", rev = "abc123" }
+lib = { git = "https://github.com/user/lib", rev = "abc123" }  # commit, or any ref
 ```
+
+Give at most one of `branch`, `tag` and `rev`. Any URL the `git` command
+accepts works (https, ssh, `file://`); a relative `file:` path is taken
+relative to the manifest that names it. Git dependencies of git
+dependencies are resolved too, and two different sources for the same
+package name are an error. Fetching uses the system `git` with prompts
+disabled, so private repositories need credentials that git can find on
+its own (an SSH agent or a credential helper).
 
 ### Local Path
 
@@ -312,6 +366,11 @@ Packages are cached in `~/.cache/skalp/` (or `$SKALP_CACHE_DIR`):
         lib.sk
 ```
 
+Git packages live under `git/` in the same cache: one bare repository per
+URL (`git/db/<hash>`) and one exported tree per commit
+(`git/checkouts/<hash>/<commit>`), so builds of the same commit share a
+single copy.
+
 Commands:
 ```bash
 skalp cache --list      # List cached packages
@@ -322,6 +381,19 @@ skalp cache --clean     # Clear cache
 ## API Usage
 
 ### Programmatic Usage
+
+Resolve a project the way `skalp build` does:
+
+```rust
+use skalp_package::{resolve_project, ResolveOptions};
+
+let project = resolve_project(Path::new("."), &ResolveOptions::from_env())?;
+for (import_name, package) in &project.dependencies {
+    println!("{import_name} -> {}", package.root.display());
+}
+```
+
+Or drive the lower-level resolver:
 
 ```rust
 use skalp_manifest::Manifest;
@@ -352,16 +424,17 @@ lockfile.save("skalp.lock")?;
 - [x] Lockfile generation
 - [x] Local caching
 - [x] Source abstraction (registry/git/path)
+- [x] Git dependencies (branch/tag/rev, commit pins in skalp.lock, offline mode)
+- [x] Path and git packages importable from code (`use dep::Name`)
+- [x] `skalp add` (registry/git/path), `skalp remove` and `skalp update`
 
 ### 🚧 Future Work (Phases 5-8)
 
 - [ ] Registry server implementation
 - [ ] HTTP client for package downloads
-- [ ] CLI integration (`skalp add`, `skalp remove`, etc.)
 - [ ] Workspace member resolution
 - [ ] Incremental builds with caching
 - [ ] Package publishing workflow
-- [ ] Dependency update management
 - [ ] Security audit integration
 
 ## Testing

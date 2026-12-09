@@ -249,8 +249,9 @@ fn build_compilation_context(
             .to_path_buf()
     });
 
-    // Create module resolver
+    // Create module resolver, with the project's dependencies
     let mut resolver = ModuleResolver::new(root_dir);
+    resolver.load_packages()?;
 
     // Parse source to syntax tree
     let (syntax_tree, parse_errors) = parse::parse_with_errors(&source);

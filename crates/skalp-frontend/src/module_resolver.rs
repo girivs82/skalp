@@ -88,6 +88,37 @@ pub struct ModuleResolver {
     /// For each file of the design, the design-wide names of the entities it
     /// names differently (see [`ModuleResolver::plan_entity_names`])
     entity_names: IndexMap<PathBuf, IndexMap<String, String>>,
+
+    /// The standard library directories (also at the end of `search_paths`)
+    stdlib_paths: Vec<PathBuf>,
+
+    /// The project's dependencies, once resolved (see
+    /// [`ModuleResolver::load_packages`])
+    packages: Option<skalp_package::ResolvedProject>,
+}
+
+/// Find the module `segments` names under one of `bases`: the file
+/// `a/b/c.sk`, else `a/b.sk` (whose symbol `c` is imported), else the
+/// module directory `a/b/c/lib.sk`; `.skh` headers count as well
+fn find_module(bases: &[PathBuf], segments: &[String]) -> Option<PathBuf> {
+    for base in bases {
+        let full: PathBuf = segments.iter().fold(base.clone(), |p, s| p.join(s));
+        if let Some(found) = try_module_extensions(&full) {
+            return Some(found);
+        }
+        if segments.len() > 1 {
+            let partial: PathBuf = segments[..segments.len() - 1]
+                .iter()
+                .fold(base.clone(), |p, s| p.join(s));
+            if let Some(found) = try_module_extensions(&partial) {
+                return Some(found);
+            }
+        }
+        if let Some(found) = try_module_extensions(&full.join("lib")) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// What one file of a design defines and imports, for naming its entities
@@ -143,6 +174,8 @@ impl ModuleResolver {
                 }
             }
         }
+
+        let project_paths = search_paths.len();
 
         // Resolve standard library path.
         // Priority order:
@@ -235,13 +268,42 @@ impl ModuleResolver {
         }
 
         Self {
+            stdlib_paths: search_paths[project_paths..].to_vec(),
             search_paths,
             loaded_modules: IndexMap::new(),
             loading: HashSet::new(),
             root_dir,
             tolerant_parse: false,
             entity_names: IndexMap::new(),
+            packages: None,
         }
+    }
+
+    /// Resolve the project's dependencies (`[dependencies]` in its
+    /// `skalp.toml`), fetching git and registry packages the cache does not
+    /// hold and keeping `skalp.lock` up to date, so that `use dep::Name`
+    /// finds them. A project with no dependencies needs nothing.
+    ///
+    /// `SKALP_OFFLINE=1` resolves from the cache and lockfile alone;
+    /// `SKALP_CACHE_DIR` moves the package cache.
+    pub fn load_packages(&mut self) -> Result<()> {
+        let has_dependencies = skalp_package::has_dependencies(&self.root_dir)
+            .with_context(|| format!("reading {}", self.root_dir.join("skalp.toml").display()))?;
+        if !has_dependencies {
+            return Ok(());
+        }
+        let resolved = skalp_package::resolve_project(
+            &self.root_dir,
+            &skalp_package::ResolveOptions::from_env(),
+        )
+        .with_context(|| {
+            format!(
+                "resolving the dependencies of {}",
+                self.root_dir.join("skalp.toml").display()
+            )
+        })?;
+        self.packages = Some(resolved);
+        Ok(())
     }
 
     /// Add a search path for modules
@@ -302,13 +364,31 @@ impl ModuleResolver {
         Ok(())
     }
 
-    /// Resolve an import path to a file path
+    /// Resolve an import path, written in the project's own code, to a file
+    /// path (see [`ModuleResolver::resolve_import_path_from`])
+    pub fn resolve_import_path(&self, import: &HirImport) -> Result<PathBuf> {
+        self.resolve_import_path_from(import, None)
+    }
+
+    /// Resolve an import path written in `importing_file` (`None`: the
+    /// project's main file) to a file path
     ///
     /// Examples:
     /// - `use skalp::numeric::fp` -> `skalp/numeric/fp.sk`
     /// - `use foo::bar::Baz` -> `foo/bar.sk` (Baz is a symbol in bar.sk)
-    /// - `use crate::foo::bar` -> `<root_dir>/foo/bar.sk`
-    pub fn resolve_import_path(&self, import: &HirImport) -> Result<PathBuf> {
+    /// - `use crate::foo::bar` -> `<package root>/foo/bar.sk`
+    /// - `use dep::Name` -> the library file of the dependency `dep`
+    /// - `use dep::foo::Baz` -> `foo.sk` in the module directory of `dep`
+    ///
+    /// The package a file belongs to decides what it can import: the
+    /// project's code sees the project's dependencies and source
+    /// directories; a dependency's code sees its own dependencies and
+    /// directories. Both see the standard library.
+    pub fn resolve_import_path_from(
+        &self,
+        import: &HirImport,
+        importing_file: Option<&Path>,
+    ) -> Result<PathBuf> {
         let segments = match &import.path {
             HirImportPath::Simple { segments } => segments,
             HirImportPath::Renamed { segments, .. } => segments,
@@ -320,89 +400,82 @@ impl ModuleResolver {
             bail!("Empty import path");
         }
 
-        // Handle `crate::` prefix - resolve relative to root_dir
+        // The package the importing file belongs to, when it is a dependency
+        let package = match (&self.packages, importing_file) {
+            (Some(project), Some(file)) => project.package_containing(file),
+            _ => None,
+        };
+        let dependencies = match (package, &self.packages) {
+            (Some(package), _) => Some(&package.dependencies),
+            (None, Some(project)) => Some(&project.dependencies),
+            (None, None) => None,
+        };
+
+        // `crate::` - the root of the importing package
         if segments.first().map(|s| s.as_str()) == Some("crate") {
             trace!("[MODULE_RESOLVER] Resolving crate:: import");
-            // Skip the "crate" segment and resolve from root_dir
-            let remaining_segments = &segments[1..];
-
-            // Try full path as module (.sk or .skh)
-            let mut full_path = self.root_dir.clone();
-            for segment in remaining_segments {
-                full_path.push(segment);
+            let remaining = &segments[1..];
+            let bases = match package {
+                Some(package) => vec![package.root.clone(), package.module_dir.clone()],
+                None => vec![self.root_dir.clone()],
+            };
+            if let Some(found) = find_module(&bases, remaining) {
+                return Ok(found);
             }
-
-            if let Some(resolved) = try_module_extensions(&full_path) {
-                return Ok(resolved);
-            }
-
-            // Try without last segment (last segment is symbol name)
-            if remaining_segments.len() > 1 {
-                let mut partial_path = self.root_dir.clone();
-                for segment in &remaining_segments[..remaining_segments.len() - 1] {
-                    partial_path.push(segment);
-                }
-
-                if let Some(resolved) = try_module_extensions(&partial_path) {
-                    return Ok(resolved);
-                }
-            }
-
-            // Try with lib.sk or lib.skh (module directory with lib file)
-            let mut lib_path = self.root_dir.clone();
-            for segment in remaining_segments {
-                lib_path.push(segment);
-            }
-            lib_path.push("lib");
-
-            if let Some(resolved) = try_module_extensions(&lib_path) {
-                return Ok(resolved);
-            }
-
             bail!(
                 "Could not find crate module for import: {}",
                 segments.join("::")
             );
         }
 
-        // Try to resolve the path
-        // The last segment might be a symbol name or a module name
-        // We try both: foo/bar/baz.sk and foo/bar.sk (where baz is a symbol)
-        // Also supports .skh files for compiled IP headers (with .sk taking precedence)
-
-        for search_path in &self.search_paths {
-            // Try full path as module (.sk or .skh)
-            let mut full_path = search_path.clone();
-            for segment in segments {
-                full_path.push(segment);
+        // `dep::...` - a dependency of the importing package
+        if let Some(package_name) = dependencies.and_then(|d| d.get(&segments[0])) {
+            let project = self
+                .packages
+                .as_ref()
+                .expect("dependencies come from packages");
+            let dependency = &project.packages[package_name];
+            let remaining = &segments[1..];
+            if remaining.is_empty() {
+                bail!(
+                    "`use {}` names the dependency `{}` itself: import names from it, as `use {}::Name`",
+                    segments.join("::"),
+                    package_name,
+                    segments[0]
+                );
             }
-
-            if let Some(resolved) = try_module_extensions(&full_path) {
-                return Ok(resolved);
+            let mut bases = vec![dependency.module_dir.clone()];
+            bases.extend(dependency.src_dirs.iter().cloned());
+            if let Some(found) = find_module(&bases, remaining) {
+                return Ok(found);
             }
-
-            // Try without last segment (last segment is symbol name)
-            if segments.len() > 1 {
-                let mut partial_path = search_path.clone();
-                for segment in &segments[..segments.len() - 1] {
-                    partial_path.push(segment);
+            // `use dep::Name`: a name its library file defines
+            if remaining.len() == 1 {
+                if let Some(lib) = &dependency.lib_file {
+                    return Ok(lib.clone());
                 }
-
-                if let Some(resolved) = try_module_extensions(&partial_path) {
-                    return Ok(resolved);
-                }
             }
+            bail!(
+                "Could not find `{}` in dependency `{}` ({})",
+                remaining.join("::"),
+                package_name,
+                dependency.module_dir.display()
+            );
+        }
 
-            // Try with lib.sk or lib.skh (module directory with lib file)
-            let mut lib_path = search_path.clone();
-            for segment in segments {
-                lib_path.push(segment);
+        // Otherwise the importing package's own directories, then the
+        // standard library
+        let bases: Vec<PathBuf> = match package {
+            Some(package) => {
+                let mut bases = vec![package.module_dir.clone(), package.root.clone()];
+                bases.extend(package.src_dirs.iter().cloned());
+                bases.extend(self.stdlib_paths.iter().cloned());
+                bases
             }
-            lib_path.push("lib");
-
-            if let Some(resolved) = try_module_extensions(&lib_path) {
-                return Ok(resolved);
-            }
+            None => self.search_paths.clone(),
+        };
+        if let Some(found) = find_module(&bases, segments) {
+            return Ok(found);
         }
 
         bail!("Could not find module for import: {}", segments.join("::"))
@@ -453,7 +526,7 @@ impl ModuleResolver {
             let (defined, hir_imports) = crate::hir_builder::scan_entities_and_imports(&tree);
             let mut imports = Vec::new();
             for import in &hir_imports {
-                let Ok(dep_path) = self.resolve_import_path(import) else {
+                let Ok(dep_path) = self.resolve_import_path_from(import, Some(&path)) else {
                     continue;
                 };
                 let names = match &import.path {
@@ -777,7 +850,7 @@ impl ModuleResolver {
         // Recursively load dependencies first
         let mut dep_paths = Vec::new();
         for import in &hir.imports {
-            let dep_path = self.resolve_import_path(import)?;
+            let dep_path = self.resolve_import_path_from(import, Some(path))?;
             trace!("[MODULE_RESOLVER] Resolved import to: {:?}", dep_path);
             // Recursively load (this will use cache if already loaded)
             self.load_module(&dep_path)?;
@@ -1424,12 +1497,15 @@ mod tests {
         // standard library directory (SKALP_STDLIB_PATH, an installed copy
         // or the one built into the compiler), so the count depends on the
         // environment, but a standard library is always found.
+        let project_paths = resolver.search_paths.len() - resolver.stdlib_paths.len();
+        assert_eq!(project_paths, 1);
         assert_eq!(resolver.search_paths[0], root);
-        assert!(resolver.search_paths[1..]
-            .iter()
-            .all(|p| !p.starts_with(&root)));
+        assert_eq!(
+            resolver.search_paths[project_paths..],
+            resolver.stdlib_paths[..]
+        );
         assert!(resolver
-            .search_paths
+            .stdlib_paths
             .iter()
             .any(|p| p.join("skalp/numeric/fp.sk").is_file()));
     }

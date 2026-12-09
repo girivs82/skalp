@@ -5,7 +5,9 @@
 
 pub mod cache;
 pub mod error;
+pub mod git;
 pub mod lockfile;
+pub mod project;
 pub mod registry;
 pub mod resolver;
 pub mod source;
@@ -13,6 +15,9 @@ pub mod source;
 pub use cache::CachedPackageInfo;
 pub use error::{PackageError, Result};
 pub use lockfile::Lockfile;
+pub use project::{
+    has_dependencies, resolve_project, ResolveOptions, ResolvedPackage, ResolvedProject, Update,
+};
 pub use registry::{PackageMetadata, RegistryClient, VersionInfo};
 pub use resolver::Resolver;
 pub use source::{PackageSource, SourceKind};

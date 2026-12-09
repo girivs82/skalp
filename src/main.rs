@@ -856,6 +856,26 @@ enum Commands {
         /// Features to enable
         #[arg(short, long)]
         features: Vec<String>,
+
+        /// Take the package from this git repository
+        #[arg(long, conflicts_with_all = ["version", "path"])]
+        git: Option<String>,
+
+        /// Git branch to follow (with --git)
+        #[arg(long, requires = "git", conflicts_with_all = ["tag", "rev"])]
+        branch: Option<String>,
+
+        /// Git tag (with --git)
+        #[arg(long, requires = "git", conflicts_with = "rev")]
+        tag: Option<String>,
+
+        /// Git revision (with --git)
+        #[arg(long, requires = "git")]
+        rev: Option<String>,
+
+        /// Take the package from this local directory
+        #[arg(long, conflicts_with = "version")]
+        path: Option<String>,
     },
 
     /// Remove a dependency from the project
@@ -1516,8 +1536,23 @@ fn main() -> Result<()> {
             dev,
             optional,
             features,
+            git,
+            branch,
+            tag,
+            rev,
+            path,
         } => {
-            add_dependency(&package, version.as_deref(), dev, optional, &features)?;
+            let source = match (git, path) {
+                (Some(url), _) => DependencySource::Git {
+                    url,
+                    branch,
+                    tag,
+                    rev,
+                },
+                (None, Some(path)) => DependencySource::Path(path),
+                (None, None) => DependencySource::Registry(version),
+            };
+            add_dependency(&package, source, dev, optional, &features)?;
         }
 
         Commands::Remove { package, dev } => {
@@ -1653,8 +1688,9 @@ tokio = {{ version = "1", features = ["full", "test-util"] }}
 name = "{name}"
 version = "0.1.0"
 
-# Dependencies: registry ("1.0") and path ({{ path = "../lib" }}) sources
-# are supported. Git dependencies are NOT yet implemented (triage #26).
+# Dependencies: registry ("1.0"), path ({{ path = "../lib" }}) and git
+# ({{ git = "https://...", tag = "v1.0" }}) sources. `skalp add` edits this
+# table; git commits are pinned in skalp.lock (`skalp update` moves them).
 [dependencies]
 
 # Build defaults used by `skalp build` when no source argument is given.
@@ -7692,9 +7728,25 @@ fn run_tests(filter: Option<&str>) -> Result<()> {
 }
 
 /// Add a dependency to skalp.toml
+/// Where `skalp add` takes a package from
+enum DependencySource {
+    /// The registry, at a version requirement (default: the latest)
+    Registry(Option<String>),
+    /// A git repository, at a branch, tag or revision (default: its
+    /// default branch)
+    Git {
+        url: String,
+        branch: Option<String>,
+        tag: Option<String>,
+        rev: Option<String>,
+    },
+    /// A local directory
+    Path(String),
+}
+
 fn add_dependency(
     package: &str,
-    version: Option<&str>,
+    source: DependencySource,
     dev: bool,
     optional: bool,
     features: &[String],
@@ -7712,60 +7764,110 @@ fn add_dependency(
         anyhow::bail!("No skalp.toml found. Run 'skalp new' to create a project.");
     };
 
-    // Resolve version from registry if not specified
-    let version_str = if let Some(v) = version {
-        v.to_string()
-    } else {
-        println!("Fetching latest version from registry...");
-        let config = RegistryConfig::default();
-        let client = RegistryClient::new(config.url)?;
-        let metadata = client.fetch_metadata(package)?;
+    let detailed = |version, git, branch, tag, revision, path| Dependency {
+        version,
+        git,
+        branch,
+        tag,
+        revision,
+        path,
+        registry: None,
+        features: features.to_vec(),
+        default_features: true,
+        optional,
+        package: None,
+    };
+    let (dep_spec, described) = match source {
+        DependencySource::Registry(version) => {
+            // Resolve version from registry if not specified
+            let version_str = if let Some(v) = version {
+                v
+            } else {
+                println!("Fetching latest version from registry...");
+                let config = RegistryConfig::default();
+                let client = RegistryClient::new(config.url)?;
+                let metadata = client.fetch_metadata(package)?;
 
-        if metadata.versions.is_empty() {
-            anyhow::bail!("No versions found for package: {}", package);
+                if metadata.versions.is_empty() {
+                    anyhow::bail!("No versions found for package: {}", package);
+                }
+
+                // Get latest version
+                let latest = &metadata.versions[0].version;
+                println!("Using version: {}", latest);
+                latest.clone()
+            };
+            let spec = if features.is_empty() && !optional {
+                DependencySpec::Simple(version_str.clone())
+            } else {
+                DependencySpec::Detailed(detailed(
+                    Some(version_str.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ))
+            };
+            (spec, version_str)
         }
-
-        // Get latest version
-        let latest = &metadata.versions[0].version;
-        println!("Using version: {}", latest);
-        latest.clone()
+        DependencySource::Git {
+            url,
+            branch,
+            tag,
+            rev,
+        } => {
+            let at = branch
+                .as_ref()
+                .map(|b| format!(" (branch {b})"))
+                .or_else(|| tag.as_ref().map(|t| format!(" (tag {t})")))
+                .or_else(|| rev.as_ref().map(|r| format!(" (rev {r})")))
+                .unwrap_or_default();
+            let described = format!("from {url}{at}");
+            (
+                DependencySpec::Detailed(detailed(None, Some(url), branch, tag, rev, None)),
+                described,
+            )
+        }
+        DependencySource::Path(path) => {
+            let described = format!("from {path}");
+            (
+                DependencySpec::Detailed(detailed(None, None, None, None, None, Some(path))),
+                described,
+            )
+        }
     };
-
-    // Create dependency spec
-    let dep_spec = if features.is_empty() && !optional {
-        DependencySpec::Simple(version_str.clone())
-    } else {
-        DependencySpec::Detailed(Dependency {
-            version: Some(version_str.clone()),
-            git: None,
-            branch: None,
-            tag: None,
-            revision: None,
-            path: None,
-            registry: None,
-            features: features.to_vec(),
-            default_features: true,
-            optional,
-            package: None,
-        })
-    };
+    dep_spec.validate(package)?;
 
     // Add to appropriate section
     if dev {
         manifest
             .dev_dependencies
             .insert(package.to_string(), dep_spec);
-        println!("✅ Added {} {} as dev dependency", package, version_str);
     } else {
         manifest.dependencies.insert(package.to_string(), dep_spec);
-        println!("✅ Added {} {}", package, version_str);
     }
 
-    // Save manifest
+    // Save the manifest, then fetch and lock the new dependency; if it cannot
+    // be resolved, put the manifest back as it was
+    let original = fs::read_to_string(&manifest_path)?;
     save_manifest(&manifest, &manifest_path)?;
-
+    if !dev {
+        let root = std::env::current_dir()?;
+        if let Err(e) =
+            skalp_package::resolve_project(&root, &skalp_package::ResolveOptions::from_env())
+        {
+            fs::write(&manifest_path, original)?;
+            anyhow::bail!("could not add {package}: {e}");
+        }
+    }
+    println!(
+        "✅ Added {} {}{}",
+        package,
+        described,
+        if dev { " as dev dependency" } else { "" }
+    );
     println!("💾 Updated skalp.toml");
-    println!("\n💡 Run 'skalp build' to fetch and build with new dependency");
 
     Ok(())
 }
@@ -7875,8 +7977,44 @@ fn update_dependencies(package: Option<&str>, force: bool) -> Result<()> {
     if updated {
         save_manifest(&manifest, &manifest_path)?;
         println!("\n💾 Updated skalp.toml");
-        println!("💡 Run 'skalp build' to fetch updated dependencies");
-    } else {
+    }
+
+    // Resolve git and registry packages again rather than keep what
+    // skalp.lock records, fetching new commits and versions
+    let root = std::env::current_dir()?;
+    if skalp_package::has_dependencies(&root)? {
+        let lock_path = root.join("skalp.lock");
+        let before = fs::read_to_string(&lock_path).ok();
+        let options = skalp_package::ResolveOptions {
+            update: match package {
+                Some(name) => skalp_package::Update::Packages(vec![name.to_string()]),
+                None => skalp_package::Update::All,
+            },
+            ..skalp_package::ResolveOptions::from_env()
+        };
+        let resolved = skalp_package::resolve_project(&root, &options)?;
+        if fs::read_to_string(&lock_path).ok() != before {
+            updated = true;
+            println!("🔒 Updated skalp.lock");
+        }
+        for package in resolved.packages.values() {
+            if let skalp_package::SourceKind::Git {
+                url,
+                commit: Some(commit),
+                ..
+            } = &package.source.kind
+            {
+                println!(
+                    "  {} {} @ {}",
+                    package.name,
+                    url,
+                    &commit[..commit.len().min(12)]
+                );
+            }
+        }
+    }
+
+    if !updated {
         println!("✅ All dependencies already up to date");
     }
 
