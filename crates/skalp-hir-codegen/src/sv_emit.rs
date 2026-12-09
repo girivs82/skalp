@@ -2000,6 +2000,10 @@ fn operator_type(expr: &HirExpression, resolver: &NameResolver) -> Option<HirTyp
                 .iter()
                 .find(|f| &f.name == field)
                 .map(|f| f.field_type.clone()),
+            HirType::Tuple(elements) => field
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| elements.get(i).cloned()),
             HirType::Vec2(e) | HirType::Vec3(e) | HirType::Vec4(e) => Some(*e),
             HirType::Array(e, _) | HirType::ArrayExpr(e, _)
                 if matches!(field.as_str(), "x" | "y" | "z" | "w") =>
@@ -2099,8 +2103,18 @@ fn emit_expr(expr: &HirExpression, resolver: &NameResolver) -> String {
                     resolver,
                 )
             }
+            // A tuple element (`t.0`): the struct member `_0`
+            _ if field.chars().all(|c| c.is_ascii_digit()) => {
+                format!("{}._{field}", emit_expr(base, resolver))
+            }
             _ => format!("{}.{}", emit_expr(base, resolver), sv_id(field)),
         },
+        // Member by member into the tuple's packed struct, each converted to
+        // its member's width
+        HirExpression::TupleLiteral(elements) => {
+            let parts: Vec<_> = elements.iter().map(|e| emit_expr(e, resolver)).collect();
+            format!("'{{{}}}", parts.join(", "))
+        }
         HirExpression::EnumVariant { enum_type, variant } => {
             emit_enum_variant(enum_type, variant, &[], resolver)
         }
@@ -2285,6 +2299,16 @@ fn emit_type(ty: &HirType) -> String {
         HirType::IntExpr(e) => {
             let w = sk_expr(e, &NameResolver::from_empty());
             format!("logic signed [{w}-1:0]")
+        }
+        // A tuple is a packed struct of its elements, `_0` first (the most
+        // significant bits); `t.0` reads `t._0`
+        HirType::Tuple(elements) => {
+            let members: Vec<String> = elements
+                .iter()
+                .enumerate()
+                .map(|(i, t)| format!("{} _{i};", emit_type(t)))
+                .collect();
+            format!("struct packed {{ {} }}", members.join(" "))
         }
         _ => format!("logic /* unsupported: {:?} */", ty),
     }
