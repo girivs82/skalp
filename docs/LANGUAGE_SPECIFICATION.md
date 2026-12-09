@@ -708,6 +708,39 @@ impl AsyncReset {
 }
 ```
 
+Or add the reset to the clocked block's triggers and test it first:
+
+```skalp
+entity AsyncResetLow {
+    in clk: clock
+    in rst_n: reset(active_low)
+    in d: bit[8]
+    out q: bit[8]
+}
+
+impl AsyncResetLow {
+    signal r: bit[8]
+
+    on(clk.rise, rst_n.active) {
+        if (!rst_n) {
+            r = 0
+        } else {
+            r = d
+        }
+    }
+
+    q = r
+}
+```
+
+A reset used in a condition reads as its raw level: `if (rst_n)` holds while
+the wire is high, whatever polarity the port declares. Only `.active` and
+`.inactive` follow the declared polarity, so `if (rst_n.active)` is another
+way to write the test above. The reset branch has to test the level its
+trigger fires on: under `rst_n.active` on a `reset(active_low)` port,
+`if (rst_n)` is a compile error, because that branch would run while the
+reset is released.
+
 ### 7.4 Multiple Clock Domains
 
 Each `on` block belongs to the domain of its triggering clock; a design may

@@ -994,6 +994,7 @@ impl SynthEngine {
                 let delay_result = mapper.map(aig);
                 MappingResult {
                     mapped_nodes: delay_result.mapped_nodes,
+                    complements: Default::default(),
                     stats: delay_result.stats,
                 }
             }
@@ -1514,7 +1515,19 @@ fn extract_enables(
     library: &TechLibrary,
 ) -> std::collections::HashMap<super::aig::AigNodeId, super::dff_decompose::LatchDecomp> {
     let has_barriers = aig.iter_nodes().any(|(_, node)| node.is_barrier());
-    if !library.is_fpga() || !library.has_function(&CellFunction::DffE) || has_barriers {
+    if has_barriers {
+        return std::collections::HashMap::new();
+    }
+    if !library.is_fpga() {
+        // A standard cell library: the flip-flops keep their hold logic,
+        // but one with an asynchronous reset pin needs no reset in its data
+        let mut released = std::collections::HashMap::new();
+        if library.has_function(&CellFunction::DffR) {
+            super::dff_decompose::release_async_resets(aig, &mut released);
+        }
+        return released;
+    }
+    if !library.has_function(&CellFunction::DffE) {
         return std::collections::HashMap::new();
     }
     super::dff_decompose::decompose_latches(aig)

@@ -15,6 +15,7 @@ use crate::lir::{Lir, LirNode, LirOp, LirSignalId};
 use crate::tech_mapper::{dsp_tile_count, mul_operand_widths, MAX_DSP_TILES};
 
 use super::aig::{Aig, AigLit, AigNodeId, AigSafetyInfo};
+use super::arith_share::{find_shared_add_sub, SharedAddSub};
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -44,6 +45,11 @@ pub struct LirToSynthAig<'a> {
     /// operation stays on the carry chain, its output becomes an AIG
     /// pseudo-input
     carry_consumed: HashSet<u32>,
+    /// Additions built as one adder with a subtraction, by `Add` node index
+    shared_adders: HashMap<usize, SharedAddSub>,
+    /// The subtraction and comparisons of each such adder, which are built
+    /// with it: node index to the `Add` node's
+    shared_members: HashMap<usize, usize>,
 }
 
 /// Result of LIR-to-AIG conversion
@@ -69,6 +75,8 @@ impl<'a> LirToSynthAig<'a> {
             leading_zeros: LeadingZeros::new(lir),
             carry_chain_min_width: None,
             carry_consumed: HashSet::new(),
+            shared_adders: HashMap::new(),
+            shared_members: HashMap::new(),
         }
     }
 
@@ -298,9 +306,25 @@ impl<'a> LirToSynthAig<'a> {
             .collect();
 
         // Phase 4: Topologically sort and process combinational nodes
+        for shared in find_shared_add_sub(self.lir, |node| {
+            !self.is_carry_chain_op(&node.op) && !self.is_fixed_physical(node)
+        }) {
+            self.shared_members.insert(shared.sub, shared.add);
+            for &(compare, _) in &shared.compares {
+                self.shared_members.insert(compare, shared.add);
+            }
+            self.shared_adders.insert(shared.add, shared);
+        }
         let sorted = self.topological_sort();
         for idx in sorted {
             let node = &self.lir.nodes[idx];
+            if self.shared_members.contains_key(&idx) {
+                continue; // Built with its adder
+            }
+            if let Some(shared) = self.shared_adders.get(&idx).cloned() {
+                self.build_shared_add_sub(&shared);
+                continue;
+            }
             if matches!(node.op, LirOp::Reg { .. } | LirOp::Latch { .. }) {
                 continue; // Handled separately
             }
@@ -771,6 +795,16 @@ impl<'a> LirToSynthAig<'a> {
                         dependencies[idx].insert(producer_idx);
                     }
                 }
+            }
+            // An adder shared with a subtraction reads the select between
+            // them, and gives the subtraction's and comparisons' results
+            if let Some(shared) = self.shared_adders.get(&idx) {
+                if let Some(&producer_idx) = signal_producer.get(&shared.select.0) {
+                    dependencies[idx].insert(producer_idx);
+                }
+            }
+            if let Some(&adder) = self.shared_members.get(&idx) {
+                dependencies[idx].insert(adder);
             }
             if let Some(clk) = node.clock {
                 if let Some(&p) = signal_producer.get(&clk.0) {
@@ -1301,6 +1335,48 @@ impl<'a> LirToSynthAig<'a> {
                     node.path
                 );
             }
+        }
+    }
+
+    /// One adder for `a + b` and `a - b`, of which the select says which is
+    /// in use: `b` complemented and a carry in while it is the subtraction.
+    /// The carry out is then the complement of the borrow, `a >= b`.
+    fn build_shared_add_sub(&mut self, shared: &SharedAddSub) {
+        let add = &self.lir.nodes[shared.add];
+        let sub_output = self.lir.nodes[shared.sub].output;
+        let LirOp::Add { width, .. } = add.op else {
+            return;
+        };
+        let (a, b) = (add.inputs[0], add.inputs[1]);
+        let select = self.get_input_bit(shared.select, 0);
+        let subtract = if shared.subtract_when {
+            select
+        } else {
+            select.invert()
+        };
+
+        let mut carry = subtract;
+        for bit in 0..width {
+            let a_lit = self.get_input_bit(a, bit);
+            let b_lit = self.get_input_bit(b, bit);
+            let b_lit = self.aig.add_xor(b_lit, subtract);
+
+            let a_xor_b = self.aig.add_xor(a_lit, b_lit);
+            let sum = self.aig.add_xor(a_xor_b, carry);
+            self.set_output_bit(add.output, bit, sum);
+            self.set_output_bit(sub_output, bit, sum);
+
+            let a_and_b = self.aig.add_and(a_lit, b_lit);
+            let cin_and_xor = self.aig.add_and(carry, a_xor_b);
+            carry = self.aig.add_or(a_and_b, cin_and_xor);
+        }
+
+        // While subtracting, no carry out means a borrow: a < b
+        let less = carry.invert();
+        for &(compare, complemented) in &shared.compares {
+            let output = self.lir.nodes[compare].output;
+            let value = if complemented { less.invert() } else { less };
+            self.set_output_bit(output, 0, value);
         }
     }
 

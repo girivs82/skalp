@@ -104,6 +104,21 @@ pub fn cell_function_to_primitive(func: &CellFunction) -> PrimitiveType {
         // Multiplexers
         CellFunction::Mux2 => PrimitiveType::Mux2,
         CellFunction::Mux4 => PrimitiveType::Mux4,
+        // A truth table is a LUT: repeat it over the inputs it lacks
+        CellFunction::Table { inputs, table } => {
+            let rows = 1u32 << inputs;
+            let mut init = if rows >= 64 {
+                *table
+            } else {
+                *table & ((1u64 << rows) - 1)
+            };
+            let mut width = rows;
+            while width < 64 {
+                init |= init << width;
+                width *= 2;
+            }
+            PrimitiveType::Lut6 { init }
+        }
 
         // Arithmetic
         CellFunction::HalfAdder => PrimitiveType::HalfAdder,
