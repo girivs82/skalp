@@ -1,0 +1,50 @@
+// `a +: b` keeps the carry when the operand width is a generic parameter,
+// also when the sum is added to again
+entity WideAdd<const WIDTH: nat = 8> {
+    in a: bit[WIDTH]
+    in b: bit[WIDTH]
+    in cin: bit
+    out sum: bit[WIDTH]
+    out cout: bit
+}
+
+impl WideAdd {
+    let result = (a +: b) + cin
+    sum = result[WIDTH-1:0]
+    cout = result[WIDTH]
+}
+
+entity WidenAddTop {
+    in clk: clock
+    in a: bit[8]
+    in b: bit[8]
+    in cin: bit
+    out sum: bit[8]
+    out cout: bit
+}
+
+impl WidenAddTop {
+    inst add = WideAdd<8> {
+        a: a,
+        b: b,
+        cin: cin,
+    }
+    sum = add.sum
+    cout = add.cout
+}
+
+// A one-bit signal on the adder's 8-bit `b` port reads as zero-extended
+// (the gate-level port stitch used to leave the whole port undriven)
+entity NarrowAddTop {
+    in clk: clock
+    in a: bit[8]
+    in b: bit[8]
+    in cin: bit
+    out sum: bit[8]
+    out cout: bit
+}
+
+impl NarrowAddTop {
+    sum = a + cin
+    cout = 0
+}

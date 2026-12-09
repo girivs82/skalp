@@ -38,7 +38,9 @@ pub mod type_width;
 
 // Re-export main types
 pub use cdc_analysis::{CdcAnalyzer, CdcSeverity, CdcViolation, CdcViolationType};
-pub use compiler::{debug_scan_layout, DebugScanOptions, MirCompiler, OptimizationLevel};
+pub use compiler::{
+    debug_scan_layout, DebugScanOptions, HardwarePass, MirCompiler, OptimizationLevel,
+};
 pub use hir_to_mir::HirToMir;
 pub use mir::{
     Assignment, AssignmentKind, BinaryOp, Block, CaseStatement, ConditionalCase, ContinuousAssign,

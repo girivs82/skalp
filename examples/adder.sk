@@ -10,8 +10,9 @@ entity Adder<const WIDTH: nat = 8> {
 }
 
 impl Adder {
-    // Full adder logic
-    let result = a + b + carry_in
+    // Full adder logic: `+:` keeps the carry (bit[WIDTH] +: bit[WIDTH] is
+    // bit[WIDTH+1]); `+` keeps its operands' width
+    let result = (a +: b) + carry_in
     sum = result[WIDTH-1:0]
     carry_out = result[WIDTH]
 }

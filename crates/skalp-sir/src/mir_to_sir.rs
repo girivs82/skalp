@@ -7043,6 +7043,95 @@ impl<'a> MirToSirConverter<'a> {
         false // Not an FP module we can specialize
     }
 
+    /// The context an expression of the module instantiated at
+    /// `parent_prefix` is read in: that instance's port mapping, and the
+    /// module holding it (the grandparent of the instance being converted)
+    /// with its prefix
+    fn enclosing_context(
+        &self,
+        parent_prefix: &str,
+    ) -> (HashMap<String, Expression>, Module, String) {
+        // Handle key format: parent_prefix may have trailing dot (e.g.,
+        // "exec_unit_inst_233.") but we store without trailing dot
+        let parent_key = parent_prefix.trim_end_matches('.');
+        let parent_port_mapping = self
+            .instance_port_mappings
+            .get(parent_key)
+            .cloned()
+            .unwrap_or_default();
+        // BUG FIX #209: Look up the correct grandparent module for 3+ level
+        // hierarchies instead of always using self.mir. The grandparent is
+        // the module that owns the SignalIds in parent_port_mapping.
+        let grandparent = self
+            .instance_parent_module_ids
+            .get(parent_key)
+            .and_then(|id| self.mir_design.modules.iter().find(|m| m.id == *id));
+        let (grandparent_module, grandparent_prefix) = match grandparent {
+            Some(gp_module) => {
+                // e.g., "m.ppgen" -> "m.", "m" -> ""
+                let gp_prefix = match parent_key.rfind('.') {
+                    Some(pos) => format!("{}.", &parent_key[..pos]),
+                    None => String::new(),
+                };
+                (gp_module.clone(), gp_prefix)
+            }
+            // No stored parent - first level nesting, use self.mir
+            None => (self.mir.clone(), String::new()),
+        };
+        (parent_port_mapping, grandparent_module, grandparent_prefix)
+    }
+
+    /// A node for an expression connected to an input of an FP operator
+    /// instance. The expression is the instantiating module's: its signals
+    /// resolve through `parent_module_for_signals` either way, but a port
+    /// it reads (`a as fp32` on an input port) is a port of that module,
+    /// not of the operator, so such an expression is read in that module's
+    /// own context.
+    #[allow(clippy::too_many_arguments)]
+    fn create_fp_connection_node(
+        &mut self,
+        expr: &Expression,
+        inst_prefix: &str,
+        port_mapping: &HashMap<String, Expression>,
+        child_module: &Module,
+        parent_module_for_signals: Option<&Module>,
+        parent_prefix: &str,
+    ) -> usize {
+        if !expression_reads_a_port(expr) {
+            return self.create_expression_node_for_instance_with_context(
+                expr,
+                inst_prefix,
+                port_mapping,
+                child_module,
+                parent_module_for_signals,
+                parent_prefix,
+            );
+        }
+        match parent_module_for_signals {
+            Some(parent_module) => {
+                let (mapping, grandparent_module, grandparent_prefix) =
+                    self.enclosing_context(parent_prefix);
+                self.create_expression_node_for_instance_with_context(
+                    expr,
+                    parent_prefix,
+                    &mapping,
+                    parent_module,
+                    Some(&grandparent_module),
+                    &grandparent_prefix,
+                )
+            }
+            // The instance is in the top module: its ports are the design's
+            None => self.create_expression_node_for_instance_with_context(
+                expr,
+                "",
+                &HashMap::new(),
+                &self.mir.clone(),
+                None,
+                "",
+            ),
+        }
+    }
+
     /// Specialize binary FP operations (FpAdd, FpSub, FpMul, FpDiv)
     #[allow(clippy::too_many_arguments)]
     fn specialize_fp_binary_op(
@@ -7075,7 +7164,7 @@ impl<'a> MirToSirConverter<'a> {
         // causing incorrect zero-extension. Strip the cast when we know the correct width.
         let a_input = self.strip_fp_cast_if_needed(a_expr, fp_width);
         let b_input = self.strip_fp_cast_if_needed(b_expr, fp_width);
-        let a_node = self.create_expression_node_for_instance_with_context(
+        let a_node = self.create_fp_connection_node(
             &a_input,
             inst_prefix,
             port_mapping,
@@ -7083,7 +7172,7 @@ impl<'a> MirToSirConverter<'a> {
             parent_module_for_signals,
             parent_prefix,
         );
-        let b_node = self.create_expression_node_for_instance_with_context(
+        let b_node = self.create_fp_connection_node(
             &b_input,
             inst_prefix,
             port_mapping,
@@ -7167,7 +7256,7 @@ impl<'a> MirToSirConverter<'a> {
 
         // Convert input - strip incorrect FP casts for non-FP32 widths
         let x_input = self.strip_fp_cast_if_needed(x_expr, fp_width);
-        let x_node = self.create_expression_node_for_instance_with_context(
+        let x_node = self.create_fp_connection_node(
             &x_input,
             inst_prefix,
             port_mapping,
@@ -7242,7 +7331,7 @@ impl<'a> MirToSirConverter<'a> {
         // Convert inputs - strip incorrect FP casts for non-FP32 widths
         let a_input = self.strip_fp_cast_if_needed(a_expr, _fp_width);
         let b_input = self.strip_fp_cast_if_needed(b_expr, _fp_width);
-        let a_node = self.create_expression_node_for_instance_with_context(
+        let a_node = self.create_fp_connection_node(
             &a_input,
             inst_prefix,
             port_mapping,
@@ -7250,7 +7339,7 @@ impl<'a> MirToSirConverter<'a> {
             parent_module_for_signals,
             parent_prefix,
         );
-        let b_node = self.create_expression_node_for_instance_with_context(
+        let b_node = self.create_fp_connection_node(
             &b_input,
             inst_prefix,
             port_mapping,
@@ -10342,45 +10431,12 @@ impl<'a> MirToSirConverter<'a> {
                                 // so we can resolve parent ports (like unit.param_1) to grandparent signals (like top.data1).
                                 // Handle key format: parent_prefix may have trailing dot (e.g., "exec_unit_inst_233.")
                                 // but we store without trailing dot (e.g., "exec_unit_inst_233")
-                                let parent_key = parent_prefix.trim_end_matches('.');
-                                let parent_port_mapping = self
-                                    .instance_port_mappings
-                                    .get(parent_key)
-                                    .cloned()
-                                    .unwrap_or_default();
                                 if let Some(parent_module) = parent_module_for_signals {
-                                    // BUG FIX #209: Look up the correct grandparent module for 3+ level hierarchies
-                                    // instead of always using self.mir. The grandparent is the module that owns
-                                    // the SignalIds in parent_port_mapping.
-                                    let (grandparent_module, grandparent_prefix) =
-                                        if let Some(grandparent_id) =
-                                            self.instance_parent_module_ids.get(parent_key)
-                                        {
-                                            // Find the grandparent module by ID
-                                            if let Some(gp_module) = self
-                                                .mir_design
-                                                .modules
-                                                .iter()
-                                                .find(|m| m.id == *grandparent_id)
-                                            {
-                                                // Calculate grandparent prefix by stripping the last component from parent_key
-                                                // e.g., "m.ppgen" -> "m.", "m" -> ""
-                                                let gp_prefix =
-                                                    if let Some(pos) = parent_key.rfind('.') {
-                                                        format!("{}.", &parent_key[..pos])
-                                                    } else {
-                                                        String::new()
-                                                    };
-                                                (gp_module.clone(), gp_prefix)
-                                            } else {
-                                                // Fallback to self.mir if module not found
-                                                (self.mir.clone(), String::new())
-                                            }
-                                        } else {
-                                            // No stored parent - we're at first level nesting, use self.mir
-                                            (self.mir.clone(), String::new())
-                                        };
-
+                                    let (
+                                        parent_port_mapping,
+                                        grandparent_module,
+                                        grandparent_prefix,
+                                    ) = self.enclosing_context(parent_prefix);
                                     return self.create_expression_node_for_instance_with_context(
                                         parent_expr,
                                         parent_prefix, // Use parent prefix for parent context
@@ -11692,4 +11748,51 @@ fn memory_initial_contents(signal: &skalp_mir::mir::Signal) -> Option<Vec<u64>> 
         return None;
     }
     signal.memory_config.as_ref()?.init.clone()
+}
+
+/// Whether `expr` reads a port of the module it belongs to
+fn expression_reads_a_port(expr: &Expression) -> bool {
+    fn lvalue_reads_a_port(lv: &LValue) -> bool {
+        match lv {
+            LValue::Port(_) => true,
+            LValue::Signal(_) | LValue::Variable(_) => false,
+            LValue::BitSelect { base, index } => {
+                lvalue_reads_a_port(base) || expression_reads_a_port(index)
+            }
+            LValue::RangeSelect { base, high, low } => {
+                lvalue_reads_a_port(base)
+                    || expression_reads_a_port(high)
+                    || expression_reads_a_port(low)
+            }
+            LValue::Concat(parts) => parts.iter().any(lvalue_reads_a_port),
+        }
+    }
+    match &expr.kind {
+        ExpressionKind::Literal(_) => false,
+        ExpressionKind::Ref(lv) => lvalue_reads_a_port(lv),
+        ExpressionKind::Binary { left, right, .. } => {
+            expression_reads_a_port(left) || expression_reads_a_port(right)
+        }
+        ExpressionKind::Unary { operand, .. } => expression_reads_a_port(operand),
+        ExpressionKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expression_reads_a_port(cond)
+                || expression_reads_a_port(then_expr)
+                || expression_reads_a_port(else_expr)
+        }
+        ExpressionKind::Concat(parts) => parts.iter().any(expression_reads_a_port),
+        ExpressionKind::Replicate { count, value } => {
+            expression_reads_a_port(count) || expression_reads_a_port(value)
+        }
+        ExpressionKind::FunctionCall { args, .. } => args.iter().any(expression_reads_a_port),
+        ExpressionKind::Cast { expr, .. } => expression_reads_a_port(expr),
+        ExpressionKind::TupleFieldAccess { base, .. }
+        | ExpressionKind::FieldAccess { base, .. } => expression_reads_a_port(base),
+        // Anything else: read it the way the instance's own context does
+        #[allow(unreachable_patterns)]
+        _ => false,
+    }
 }

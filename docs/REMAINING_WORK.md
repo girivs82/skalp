@@ -9,11 +9,15 @@ snapshots.
 
 ## Compiler
 
-- **HIR SystemVerilog backend as the default (#24).** The HIR-path emitter
-  (`sv-hir`) has every feature ported, but on the example designs it still
-  produces SystemVerilog that Verilator rejects in 36 of 58 cases where the
-  MIR path passes. Those failures have to be fixed before the MIR SV path
-  can be removed.
+- **Delete the MIR SystemVerilog emitter (#24).** `-t sv` emits from HIR.
+  MIR SV remains only as the fallback for designs with hardware only a MIR
+  pass adds, which is `sqrt` through `FpSqrt`'s generic helpers
+  (`fast_sqrt<F>` and `cordic_sqrt_fp<F>`, chosen by intent). Fixing that
+  needs, on HIR: function-local `const`s (dropped by the HIR builder today,
+  which is also why that MIR SV fails lint), const generic arguments to
+  functions (`fast_sqrt<F>` arrives as `bit[8]`), intent queries
+  (`is_latency_optimized(I)`), and inlining generic functions that
+  instantiate entities. Then the fallback and the MIR emitter can go.
 - **Known bugs**
   - `y = a; y = b` at impl level silently keeps one assignment instead of
     reporting two drivers.

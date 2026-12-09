@@ -5988,6 +5988,8 @@ impl MirToLirTransform {
                     | BinaryOp::GreaterEqual => 1,
                     // Multiplication doubles width
                     BinaryOp::Mul => lw + rw,
+                    // `a +: b` keeps the carry: one bit wider
+                    BinaryOp::WidenAdd => lw.max(rw) + 1,
                     // Others preserve max width
                     _ => lw.max(rw),
                 }
