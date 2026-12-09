@@ -513,6 +513,7 @@ mod tests {
                 board_pin: None,
                 vref_level: None,
                 odt_ohms: None,
+                timing: None,
             }),
         };
         module_ports.push(clk_port);
@@ -543,6 +544,7 @@ mod tests {
                 board_pin: None,
                 vref_level: None,
                 odt_ohms: None,
+                timing: None,
             }),
         };
         module_ports.push(data_port);
@@ -571,6 +573,7 @@ mod tests {
                 board_pin: None,
                 vref_level: None,
                 odt_ohms: None,
+                timing: None,
             }),
         };
         module_ports.push(diff_port);

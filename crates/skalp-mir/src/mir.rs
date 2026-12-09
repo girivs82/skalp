@@ -469,6 +469,9 @@ pub struct ClockDomain {
     /// Target frequency in Hz (from `'clk: 100MHz` or VHDL `clock_frequency` attribute)
     #[serde(default)]
     pub frequency_hz: Option<u64>,
+    /// The clock this one is made from (`'slow: 'fast / 2`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from: Option<skalp_frontend::hir::ClockRelation>,
 }
 
 /// Process block (maps to always block)

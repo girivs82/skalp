@@ -652,6 +652,7 @@ impl<'hir> HirToMir<'hir> {
                     clock_signal: None,
                     reset_signal: None,
                     frequency_hz: hir_cd.frequency_hz,
+                    derived_from: hir_cd.derived_from.clone(),
                 });
             }
 

@@ -131,6 +131,25 @@ impl CdcAnalyzer {
         // in an entity that only has clk_dst), which get a fresh id
         // disjoint from the port-id-based implicit ones.
         let mut name_to_domain: IndexMap<String, ClockDomainId> = IndexMap::new();
+        // A clock made from another (`'slow: 'fast / 2`) keeps a fixed
+        // phase to it: the two are one domain here, and timing analysis
+        // checks the paths between them. A domain goes by the name of the
+        // clock it is ultimately made from.
+        let root = |name: &String| -> String {
+            let mut name = name.clone();
+            for _ in 0..=module.clock_domains.len() {
+                let source = module
+                    .clock_domains
+                    .iter()
+                    .find(|d| d.name == name)
+                    .and_then(|d| d.derived_from.as_ref());
+                match source {
+                    Some(relation) => name = relation.source.clone(),
+                    None => break,
+                }
+            }
+            name
+        };
         // Clock ports first: they anchor each named domain to the same id
         // the implicit per-port scheme would use.
         for port in &module.ports {
@@ -138,7 +157,7 @@ impl CdcAnalyzer {
             if !matches!(port.port_type, DataType::Clock { .. }) {
                 continue;
             }
-            let Some(name) = &port.clock_domain_name else {
+            let Some(name) = port.clock_domain_name.as_ref().map(root) else {
                 continue;
             };
             let domain = *name_to_domain
@@ -163,7 +182,7 @@ impl CdcAnalyzer {
             if matches!(port.port_type, DataType::Clock { .. }) {
                 continue;
             }
-            let Some(name) = &port.clock_domain_name else {
+            let Some(name) = port.clock_domain_name.as_ref().map(root) else {
                 continue;
             };
             let domain = *name_to_domain.entry(name.clone()).or_insert_with(|| {
@@ -177,7 +196,7 @@ impl CdcAnalyzer {
         // Signals with an explicit domain annotation — seeded BEFORE the
         // process-based inference below so the declaration wins.
         for signal in &module.signals {
-            let Some(name) = &signal.clock_domain_name else {
+            let Some(name) = signal.clock_domain_name.as_ref().map(root) else {
                 continue;
             };
             let domain = *name_to_domain.entry(name.clone()).or_insert_with(|| {

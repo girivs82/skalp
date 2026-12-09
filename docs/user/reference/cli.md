@@ -235,14 +235,14 @@ skalp build design.sk -t gates -o build/gates \
 |--------|---------|
 | `--library <file.lib>` | The PDK's Liberty file for the corner to map at |
 | `--library-exclude <file>` | Cells not to use: one name per line, `*` matches any text, `#` starts a comment. Repeatable. A flow's own lists (cells kept for clock trees, cells that fail DRC) go here |
-| `--library-frequency <MHz>` | Clock frequency, when the top entity's clock does not carry one (`'clk: 100MHz`). The logic is mapped to fit it and it goes into the SDC file |
+| `--library-frequency <MHz>` | The frequency of clocks whose domain declares none (`'clk: 100MHz` declares one). The logic is mapped to fit the fastest clock |
 
 It writes:
 
 | File | Contents |
 |------|----------|
 | `design_gates.v` | Structural Verilog on the PDK's cells |
-| `design.sdc` | A `create_clock` for each clock port; with several, a `set_clock_groups -asynchronous` over them, each clock port being its own domain. Every other port gets a `set_input_delay` or `set_output_delay` of a fifth of the period, against the clock of the registers it reaches: what lies outside the design is not known, and a port without a delay is a path no tool checks. Edit the file where the real delays are known |
+| `design.sdc` | The timing constraints the source declares (language specification, section 17.2): a `create_clock` for each clock port at its domain's frequency; a `set_clock_groups -asynchronous` over clocks that are not made from one another; for every other port the `set_input_delay` or `set_output_delay` it declares (`@ { input_delay: 2ns }`), against the clock of its domain, or a fifth of the period where it declares nothing (a port without a delay is a path no tool checks); a `set_false_path` through ports declared `static`. Not written when a clock has no frequency |
 | `liberty_cells_left_out.txt` | Each library cell not used for mapping, with the reason (a scan flip-flop, a tristate buffer, an excluded cell) |
 
 Every combinational cell with one output and at most six inputs is used:

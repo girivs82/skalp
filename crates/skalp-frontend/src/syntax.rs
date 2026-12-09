@@ -404,6 +404,7 @@ pub enum SyntaxKind {
     // Physical Constraints
     GlobalConstraintBlock,
     PhysicalConstraintBlock,
+    TimingConstraintBlock,
     ConstraintPair,
     PinLocation,
     PinArray,

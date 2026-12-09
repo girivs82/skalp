@@ -168,8 +168,9 @@ true false
 ```
 
 There are no character literals and no time/frequency literals in
-expressions. (A frequency such as `100MHz` appears only as a bound on a
-clock-domain generic parameter, `<'clk: 100MHz>` — see Section 4.)
+expressions. A frequency such as `100MHz` appears only as a bound on a
+clock-domain generic parameter (`<'clk: 100MHz>`, Section 4), and a time
+such as `2ns` only in a timing constraint (Section 17.2).
 
 ### 2.6 Clock-Domain Lifetimes
 
@@ -375,16 +376,33 @@ crossing.
 
 ### 4.2 Domain Parameters on Entities
 
-Entities may take domain lifetimes as generic parameters, optionally with a
-frequency bound:
+Entities may take domain lifetimes as generic parameters. A bound after
+the lifetime says what its clock is:
 
 ```text
-entity Fifo<'wr, 'rd> { ... }
-entity Serdes<'clk: 100MHz> { ... }
+entity Fifo<'wr, 'rd> { ... }                       // two clocks, nothing known of either
+entity Serdes<'clk: 100MHz> { ... }                 // a 100 MHz clock
+entity Link<'fast: 200MHz, 'slow: 'fast / 2> { ... } // 'slow is made from 'fast
 ```
 
-The frequency bound is parsed and recorded; it does not generate timing
-constraints today.
+- **A frequency** (`'clk: 100MHz`, `'ref: 12.5MHz`): a number with a unit
+  of `Hz`, `kHz`, `MHz` or `GHz` (a number alone is in hertz). It is the
+  clock's constraint: the logic is mapped to fit it, and the clock port of
+  that domain gets a `create_clock` of that period in the generated SDC
+  file (Section 17.2).
+- **The clock it is made from** (`'slow: 'fast / 2`, `'vco: 'ref * 16`,
+  or `'copy: 'fast`): a domain declared earlier in the list, divided or
+  multiplied by a whole number. The two clocks keep a fixed phase, so they
+  are *related*: paths between them are timed rather than treated as a
+  crossing, the CDC analysis takes them as one domain, and the new clock's
+  frequency follows from its source's.
+
+Domains with no such relation are asynchronous to one another: timing
+analysis is told not to time paths between them (`set_clock_groups
+-asynchronous`), and the CDC analysis checks every crossing.
+
+A bound belongs to the entity that declares it. Timing constraints are
+written from the top entity's.
 
 ### 4.3 The `#[cdc]` Attribute
 
@@ -1478,6 +1496,84 @@ Reference boards live in the standard library (`use
 skalp::boards::CertusProVersa;`); a custom board is declared the same way
 in the design's own files.
 
+### 17.2 Timing Constraints
+
+What the design needs of its timing is declared in the source, and the
+constraint files of the tools downstream (SDC) are generated from it. There
+is no separate constraint file to keep in step with the design.
+
+```skalp
+entity Link<'fast: 200MHz, 'slow: 'fast / 2, 'aux: 12.5MHz> {
+    in clk: clock<'fast>
+    in clk_div: clock<'slow>
+    in aux_clk: clock<'aux>
+    in d: bit[8]<'fast> @ { input_delay: 0.5ns..2ns }
+    in mode: bit[2] @ { static }
+    in a: bit<'aux>
+    out q: bit[8]<'slow> @ { output_delay: 3ns }
+    out flag: bit<'aux>
+
+    constraint timing { io_delay: 25% }
+}
+```
+
+**Clocks** come from the domains (Section 4.2): each clock port is a clock
+of its domain's frequency, clocks made from one another are timed
+together, and all others are asynchronous.
+
+**Ports** say how much of the clock period is spent outside the design, in
+the same `@ { ... }` block as their pins:
+
+| Setting | On | Meaning |
+|---------|----|---------|
+| `input_delay: <delay>` | `in`, `inout` | The value arrives this long after the clock edge |
+| `output_delay: <delay>` | `out`, `inout` | Whatever reads the value needs it this long before the clock edge |
+| `static` | `in`, `out` | The port does not change while the design runs (a mode strap, a configuration value): no path through it is timed |
+
+A delay is a time (`2ns`, `500ps`; units `ps`, `ns`, `us`, `ms`) or a
+share of the clock period (`20%`), and may be negative. A range,
+`0.5ns..3ns`, gives the earliest and the latest the delay can be, for the
+hold and the setup check; one value stands for both.
+
+The delay is measured against **the clock of the port's domain**: the
+clock port that carries the same lifetime (`bit[8]<'fast>` against
+`clock<'fast>`). In an entity with a single clock port, a port that names
+no domain is measured against that clock.
+
+**The entity's default**, `constraint timing { io_delay: <delay> }` among
+its ports, is the delay of every data port that declares none (as its
+input delay or its output delay, by direction). Without it, such ports get
+a fifth of their clock's period, the default of the open ASIC flows: a
+port with no delay at all is a path no tool checks.
+
+What cannot be honoured is refused when the design is compiled, rather
+than dropped: an `input_delay` on an output (or the reverse), a delay on a
+clock port or beside `static`, a delay whose port names a domain the
+entity has no clock port of, a delay on a port of no domain when the
+entity has several clocks, a range that runs backwards, a number without
+a unit.
+
+For `skalp build -t gates --library <file.lib>` this becomes `design.sdc`:
+
+```text
+create_clock -name {aux_clk} -period 80 [get_ports {aux_clk}]
+create_clock -name {clk} -period 5 [get_ports {clk}]
+create_clock -name {clk_div} -period 10 [get_ports {clk_div}]
+set_clock_groups -asynchronous -group {aux_clk} -group {clk clk_div}
+set_input_delay 20 -clock {aux_clk} [get_ports {a}]
+set_input_delay -min 0.5 -clock {clk} [get_ports {d[0] ... d[7]}]
+set_input_delay -max 2 -clock {clk} [get_ports {d[0] ... d[7]}]
+set_false_path -from [get_ports {mode[0] mode[1]}]
+set_output_delay 3 -clock {clk_div} [get_ports {q[0] ... q[7]}]
+set_output_delay 20 -clock {aux_clk} [get_ports {flag}]
+```
+
+Not yet covered: exceptions on internal paths (multicycle, false path and
+maximum delay on a signal; `#[cdc]` already carries its own), a clock made
+inside the design by a divider register or a PLL (only clocks that enter
+on a port are constrained), and the FPGA flows, which still take their
+clock frequencies from the board and the command line.
+
 ## 18. Power Domains
 
 Power domains are modeled **in-language**: the supply tree is declared at
@@ -2189,8 +2285,8 @@ a hard error or has no effect. They must not appear in designs.
 | `protocol` definitions (`.master`/`.slave`, direction arrows, `~Protocol` flipping) | Keyword reserved; no protocol semantics. Declare explicit ports |
 | `flow { }` pipeline blocks and the `|>` operator | Parsed; no dataflow synthesis. Write explicit stages |
 | Intent as a first-class type; intent propagation, profiles, and constraint solving | Future work; implemented subset is Section 15.1 |
-| Clock frequency types (`clock<100MHz>`), `clock_group`, derived/adaptive clocks | Not implemented (lifetime frequency *bounds* parse; see Section 4.2) |
-| Inline timing constraint blocks (`with timing`, `path(...)`, `timing_budget`) | Not implemented |
+| Clock frequency types (`clock<100MHz>`), `clock_group`, adaptive clocks | Not implemented. A clock's frequency and the clock it is made from are bounds on its domain (Section 4.2) |
+| Inline timing constraint blocks (`with timing`, `path(...)`, `timing_budget`) | Not implemented. Port delays and the entity default are in Section 17.2; exceptions on internal paths are future work |
 | External constraint file merging (`--constraints board.pcf`) | No such CLI option; use inline constraints (Section 17) |
 | `process` / `always` blocks, sensitivity lists | Never part of this dialect; use `on(event)` |
 | `ncl<N>` explicit dual-rail types | Rejected with a parse error; `async entity` handles encoding (Section 19). (Until 2026-08-11 this resolved to an unknown named type and silently produced a **1-bit** port.) |
