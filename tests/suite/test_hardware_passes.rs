@@ -144,25 +144,24 @@ fn operators_on_custom_types_are_expanded_on_hir() {
 }
 
 #[test]
-fn trait_calls_by_name_are_reported() {
+fn trait_calls_by_name_are_not_reported() {
     // `sqrt(x)` on fp32 instantiates `FpSqrt_fp32`, whose generic
-    // `fast_sqrt<F>` MIR still inlines; the `CordicSqrt` it instantiates has
-    // the fp32 operators MIR lowers
-    let found = passes("tests/fixtures/fp_trait_method_calls.sk");
+    // `fast_sqrt<F>` / `cordic_sqrt_fp<F>` are inlined on HIR for fp32's
+    // format; the `CordicSqrt` they instantiate is copied into the design,
+    // where its fp32 operators are expanded too. Nothing is left to MIR.
+    assert_eq!(passes("tests/fixtures/fp_trait_method_calls.sk"), vec![]);
+}
+
+#[test]
+fn operators_in_functions_with_control_flow_are_reported() {
+    // A function with a mutable variable stays a call: MIR inlines it and
+    // expands its fp32 operators
+    let found = passes("tests/fixtures/fp_mutable_function.sk");
     assert!(
         found.iter().any(|p| matches!(
             p,
             HardwarePass::TraitOperator { entity, type_name }
-                if entity == "CordicSqrt" && type_name == "fp32"
-        )),
-        "{found:?}"
-    );
-    // The design's own functions are inlined on HIR: nothing of theirs
-    // is left to MIR
-    assert!(
-        !found.iter().any(|p| matches!(
-            p,
-            HardwarePass::TraitOperator { entity, .. } if entity == "FpMethodCalls"
+                if entity == "FpMutableFunction" && type_name == "fp32"
         )),
         "{found:?}"
     );
@@ -178,7 +177,7 @@ fn bit_operators_through_traits_are_not_reported() {
 #[test]
 fn passes_are_reset_for_each_compile() {
     let ncl = skalp_frontend::parse_and_build_compilation_context(&root(
-        "tests/fixtures/fp_trait_method_calls.sk",
+        "tests/fixtures/fp_mutable_function.sk",
     ))
     .unwrap();
     let plain =

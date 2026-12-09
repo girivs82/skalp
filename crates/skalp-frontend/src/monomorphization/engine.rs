@@ -2148,6 +2148,18 @@ impl<'hir> MonomorphizationEngine<'hir> {
                     .iter()
                     .map(|a| self.substitute_expr(a, const_args))
                     .collect();
+                // `fast_sqrt<F>(x)` in `FpSqrt<F>`: the specialization
+                // passes its own format on, not the parameter's name
+                new_call.type_args = call
+                    .type_args
+                    .iter()
+                    .map(|t| self.substitute_width_type(t, const_args))
+                    .collect();
+                new_call.named_type_args = call
+                    .named_type_args
+                    .iter()
+                    .map(|(n, t)| (n.clone(), self.substitute_width_type(t, const_args)))
+                    .collect();
                 HirExpression::Call(new_call)
             }
             // A match arm's value can be a const parameter (`5 => MR5,`).

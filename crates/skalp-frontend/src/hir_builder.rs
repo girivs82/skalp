@@ -169,6 +169,9 @@ pub struct HirBuilderContext {
     /// Set when we see `#[pipeline(stages=N)]` before a function declaration
     pending_pipeline_config: Option<PipelineConfig>,
 
+    /// The `const`s declared in the function body being built
+    function_constants: Vec<HirConstant>,
+
     /// Pending memory config from most recent attribute
     /// Set when we see `#[memory(depth=N)]` before a signal declaration
     pending_memory_config: Option<MemoryConfig>,
@@ -372,6 +375,7 @@ impl HirBuilderContext {
             pending_pipeline_style: None,
             pending_unroll_config: None,
             pending_pipeline_config: None,
+            function_constants: Vec::new(),
             pending_memory_config: None,
             pending_trace_config: None,
             pending_cdc_config: None,
@@ -4166,11 +4170,13 @@ impl HirBuilderContext {
         // Push FunctionBody context for unified assignment operator
         // Assignments inside functions should be blocking (immediate evaluation)
         self.push_context(BuilderContext::FunctionBody);
+        let outer_constants = std::mem::take(&mut self.function_constants);
         let body = if let Some(block) = node.first_child_of_kind(SyntaxKind::BlockStmt) {
             self.build_statements(&block)
         } else {
             Vec::new()
         };
+        let constants = std::mem::replace(&mut self.function_constants, outer_constants);
         self.pop_context();
 
         // Pop the function parameter scope
@@ -4208,6 +4214,7 @@ impl HirBuilderContext {
             params,
             return_type,
             body,
+            constants,
             span: self.make_span(node),
             pipeline_config,
             comments: Self::collect_leading_comments(node),
@@ -4846,6 +4853,26 @@ impl HirBuilderContext {
                 SyntaxKind::CoverMacroStmt => {
                     if let Some(cover_stmt) = self.build_cover_macro_statement(&child) {
                         statements.push(HirStatement::Cover(cover_stmt));
+                    }
+                }
+                // A function's `const W: nat = F.total_bits`. It is not
+                // registered as a design constant: the body reads it by name
+                // (`GenericParam("W")`), like a const generic, and two
+                // functions may each have their own `W`.
+                SyntaxKind::ConstantDecl if self.is_inside_function_body() => {
+                    if let (Some(name), Some(value)) = (
+                        self.extract_name(&child),
+                        self.find_initial_value_expr(&child),
+                    ) {
+                        let const_type = self.extract_hir_type(&child);
+                        let id = self.next_constant_id(&name);
+                        self.function_constants.push(HirConstant {
+                            id,
+                            name,
+                            comments: Self::collect_leading_comments(&child),
+                            const_type,
+                            value,
+                        });
                     }
                 }
                 SyntaxKind::LetStmt => {
@@ -9151,8 +9178,15 @@ impl HirBuilderContext {
                         named_type_args.insert(name, hir_type);
                     }
                 } else {
-                    // Positional argument
-                    let hir_type = self.extract_hir_type(&arg_node);
+                    // Positional argument: a type, or a const argument. A
+                    // const argument that is not a literal (`fast_sqrt<F>`
+                    // with `F` a `FloatFormat`, `f<W - 1>`) is kept as its
+                    // expression, as literals are (`NatExpr`); reading it as
+                    // a type gave `bit[8]`
+                    let hir_type = match self.const_generic_argument(&arg_node) {
+                        Some(expr) => HirType::NatExpr(Box::new(expr)),
+                        None => self.extract_hir_type(&arg_node),
+                    };
                     trace!("[HIR_TYPE_ARGS] Extracted type: {:?}", hir_type);
                     type_args.push(hir_type);
                 }
@@ -15910,6 +15944,41 @@ impl HirBuilderContext {
 
         // Default to bit[8] if no type found
         HirType::Bit(8)
+    }
+
+    /// A generic argument of a call that is an expression other than a
+    /// literal (`F`, `W - 1`, `F.total_bits`), not a type
+    fn const_generic_argument(&mut self, arg_node: &SyntaxNode) -> Option<HirExpression> {
+        let is_expression = |k: SyntaxKind| {
+            matches!(
+                k,
+                SyntaxKind::IdentExpr
+                    | SyntaxKind::FieldExpr
+                    | SyntaxKind::BinaryExpr
+                    | SyntaxKind::UnaryExpr
+                    | SyntaxKind::ParenExpr
+                    | SyntaxKind::PathExpr
+            )
+        };
+        let node = if is_expression(arg_node.kind()) {
+            arg_node.clone()
+        } else {
+            // A type child means a type argument
+            if arg_node.children().any(|c| !is_expression(c.kind())) {
+                return None;
+            }
+            arg_node.children().find(|c| is_expression(c.kind()))?
+        };
+        // A name that is a type (`f<MyStruct>`) is a type argument
+        if node.kind() == SyntaxKind::IdentExpr {
+            let name = node
+                .first_token_of_kind(SyntaxKind::Ident)
+                .map(|t| t.text().to_string())?;
+            if self.symbols.user_types.contains_key(&name) {
+                return None;
+            }
+        }
+        self.build_expression(&node)
     }
 
     /// Build HIR type from type expression node
