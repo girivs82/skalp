@@ -66,6 +66,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Exceptions on the register the paths end at: `#[multicycle(2)]`,
     `#[false_path]`, `#[max_delay(3.5ns)]`, written on the pins of its
     flip-flops; `#[cdc]` registers get the `set_false_path` they imply
+  - The FPGA flows honour the same exceptions: timing analysis after
+    routing, timing-driven placement and retiming (a register with an
+    exception stays where it was declared)
+  - Mapping onto a Liberty library gives the logic before a register the
+    time its exception allows, and so smaller cells
   - A constraint that cannot be honoured is a compile error
   - `--library-frequency` now sets only the clocks that declare no frequency
 

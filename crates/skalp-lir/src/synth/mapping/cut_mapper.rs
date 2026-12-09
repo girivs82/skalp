@@ -42,7 +42,7 @@ pub struct CutMapperConfig {
 /// Share of the clock period the mapper gives to the cells of a path. The
 /// rest is left for what it cannot see: wires, the capturing register's
 /// setup time, clock skew and delays at the design's inputs and outputs.
-const CELL_SHARE_OF_PERIOD: f64 = 0.7;
+pub(super) const CELL_SHARE_OF_PERIOD: f64 = 0.7;
 
 fn target_delay_for(library: &crate::tech_library::TechLibrary) -> Option<f64> {
     library

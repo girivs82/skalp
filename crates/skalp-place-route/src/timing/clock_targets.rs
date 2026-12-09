@@ -6,7 +6,7 @@
 //! configured target, which applies only to clocks whose source is unknown.
 
 use crate::collections::{HashMap, HashMapExt};
-use skalp_lir::gate_netlist::{Cell, GateNetId, GateNetlist};
+use skalp_lir::gate_netlist::{ff_timing_exception, Cell, GateNetId, GateNetlist, TimingException};
 use skalp_lir::tech_library::CellFunction;
 
 /// Frequencies, in MHz, to time each clock net against.
@@ -43,6 +43,48 @@ impl ClockTargets {
     /// uncertainty.
     pub fn required_ns(&self, net: GateNetId) -> f64 {
         1000.0 / self.mhz(net) - self.uncertainty_ns
+    }
+
+    /// Time, in ns, the paths into `cell` may take when it samples on a
+    /// clock of `mhz`: the period less the uncertainty, and less `half_ns`
+    /// where the data was launched on the clock's other edge. The design
+    /// can say otherwise of a register (see [`TimingException`]):
+    /// `#[multicycle(N)]` gives its paths `N` periods, `#[max_delay(T)]`
+    /// the time `T` whatever the clock and its edges.
+    pub fn capture_budget_ns(&self, cell: &Cell, mhz: f64, half_ns: f64) -> f64 {
+        let period_ns = 1000.0 / mhz;
+        match ff_timing_exception(cell) {
+            Some(TimingException::MaxDelay(picoseconds)) => {
+                picoseconds as f64 / 1000.0 - self.uncertainty_ns
+            }
+            Some(TimingException::Multicycle(cycles)) => {
+                cycles.max(1) as f64 * period_ns - self.uncertainty_ns - half_ns
+            }
+            _ => period_ns - self.uncertainty_ns - half_ns,
+        }
+    }
+
+    /// The clock period, in ns, that a path of `delay_ns` into `cell`
+    /// allows, less the uncertainty (so a path that takes one whole period
+    /// allows its own delay); `None` for a register whose paths have a
+    /// fixed time (`#[max_delay]`), which bound no clock. `half` says the
+    /// data was launched on the clock's other edge.
+    pub fn period_allowed_ns(&self, cell: &Cell, delay_ns: f64, half: bool) -> Option<f64> {
+        let cycles = match ff_timing_exception(cell) {
+            Some(TimingException::MaxDelay(_)) => return None,
+            Some(TimingException::Multicycle(cycles)) => cycles.max(1) as f64,
+            _ => 1.0,
+        };
+        Some(match (cycles == 1.0, half) {
+            (true, false) => delay_ns,
+            // A half-period path allows the period that is twice its delay
+            // and uncertainty
+            (true, true) => 2.0 * delay_ns + self.uncertainty_ns,
+            (false, _) => {
+                let periods = cycles - if half { 0.5 } else { 0.0 };
+                (delay_ns + self.uncertainty_ns) / periods - self.uncertainty_ns
+            }
+        })
     }
 
     /// Follow clock frequencies through a netlist. `source` gives the
