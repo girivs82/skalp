@@ -1,0 +1,36 @@
+// Functions whose bodies build fp32 hardware, called from an entity: the
+// calls are inlined on HIR (each `let` a signal, the result a signal), so
+// their operators become instances of the impls' entities and the sv-hir
+// backend emits the design itself.
+
+pub fn f_add(a: bit[32], b: bit[32]) -> bit[32] {
+    return ((a as fp32) + (b as fp32)) as bit[32]
+}
+
+pub fn f_mul(a: bit[32], b: bit[32]) -> bit[32] {
+    return ((a as fp32) * (b as fp32)) as bit[32]
+}
+
+pub fn exec(op: bit[2], a: bit[32], b: bit[32]) -> bit[32] {
+    let r: bit[32] = match op {
+        0 => f_add(a, b),
+        1 => f_mul(a, b),
+        2 => {
+            let p = f_mul(a, b);
+            f_add(p, a)
+        },
+        _ => f_add(b, b)
+    };
+    return r
+}
+
+entity FpFunctionsOnHir {
+    in op: bit[2]
+    in a: bit[32]
+    in b: bit[32]
+    out unit: bit[32]
+}
+
+impl FpFunctionsOnHir {
+    unit = exec(op, a, b)
+}

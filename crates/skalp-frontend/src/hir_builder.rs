@@ -17957,10 +17957,39 @@ impl HirBuilderContext {
             // Widening add: result is 1 bit wider than the wider operand
             HirBinaryOp::WidenAdd => {
                 let wider = self.wider_type(left, right);
+                // A width named by a generic parameter becomes `PARAM + 1`,
+                // so `a +: b` on `bit[WIDTH]` is `bit[WIDTH + 1]` after
+                // monomorphization too (it was left `bit[WIDTH]`)
+                let plus_one = |width: HirExpression| {
+                    Box::new(HirExpression::Binary(HirBinaryExpr {
+                        left: Box::new(width),
+                        op: HirBinaryOp::Add,
+                        right: Box::new(HirExpression::Literal(HirLiteral::Integer(1))),
+                        is_trait_op: false,
+                        impl_style: ImplStyle::default(),
+                    }))
+                };
                 match wider {
                     HirType::Bit(w) => HirType::Bit(w + 1),
+                    HirType::Logic(w) => HirType::Logic(w + 1),
                     HirType::Int(w) => HirType::Int(w + 1),
                     HirType::Nat(w) => HirType::Nat(w + 1),
+                    HirType::BitParam(p) => {
+                        HirType::BitExpr(plus_one(HirExpression::GenericParam(p)))
+                    }
+                    HirType::LogicParam(p) => {
+                        HirType::LogicExpr(plus_one(HirExpression::GenericParam(p)))
+                    }
+                    HirType::IntParam(p) => {
+                        HirType::IntExpr(plus_one(HirExpression::GenericParam(p)))
+                    }
+                    HirType::NatParam(p) => {
+                        HirType::NatExpr(plus_one(HirExpression::GenericParam(p)))
+                    }
+                    HirType::BitExpr(e) => HirType::BitExpr(plus_one(*e)),
+                    HirType::LogicExpr(e) => HirType::LogicExpr(plus_one(*e)),
+                    HirType::IntExpr(e) => HirType::IntExpr(plus_one(*e)),
+                    HirType::NatExpr(e) => HirType::NatExpr(plus_one(*e)),
                     other => other,
                 }
             }

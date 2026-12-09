@@ -77,6 +77,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A constraint that cannot be honoured is a compile error
   - `--library-frequency` now sets only the clocks that declare no frequency
 
+### Changed
+
+- **SystemVerilog is emitted from HIR** (`-t sv`, the default, #24). One
+  `design.sv` as before, with the types package ahead of the modules. The
+  hardware MIR passes used to add is now added on HIR first, so every flow
+  sees it: NCL handshake bridges and the coalesced async step clock,
+  `#[pipeline]` stages, operators on types with operator traits (`fp32`
+  arithmetic and comparisons, trait methods called by name) and calls of
+  functions whose bodies build such hardware. A design that still needs a
+  MIR-only pass (today: `sqrt` through the generic CORDIC helpers) is
+  emitted from MIR, with a header saying why. `-t sv-mir` asks for the MIR
+  emitter; `-t sv-hir` writes one file per module.
+
 ### Fixed
 
 - An entity whose only parameters are clock or power domain lifetimes is no

@@ -1,0 +1,21 @@
+// fp32 trait methods called by name (`x.add(y)`), and fp comparisons, in an entity: all
+// expanded to instances of the impls' entities on HIR, so the sv-hir backend
+// emits this design itself.
+
+entity FpCallsOnHir {
+    in a: bit[32]
+    in b: bit[32]
+    out sum: bit[32]
+    out prod: bit[32]
+    out ge: bit
+}
+
+impl FpCallsOnHir {
+    signal x: fp32 = a as fp32
+    signal y: fp32 = b as fp32
+    signal s: fp32 = x.add(y)
+    signal p: fp32 = x.mul(y)
+    sum = s as bit[32]
+    prod = p as bit[32]
+    ge = x >= y
+}

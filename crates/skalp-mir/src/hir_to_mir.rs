@@ -17,31 +17,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use tracing::trace;
 
-/// The name suffix a const generic argument contributes to a specialized
-/// entity name — `FpAdd` + `IEEE754_32` becomes `FpAdd_fp32`.
-///
-/// Two places construct these names: the instantiation site here, and
-/// `apply_pending_specializations` in compiler.rs when it redirects a
-/// specialized implementation's child instances. They must agree exactly —
-/// the specialized entity is looked up by name — so they share one function
-/// rather than two copies that can drift.
-pub(crate) fn specialized_name_suffix(value: &ConstValue) -> String {
-    match value {
-        ConstValue::Nat(n) => n.to_string(),
-        ConstValue::Int(i) => {
-            if *i >= 0 {
-                i.to_string()
-            } else {
-                format!("n{}", i.abs())
-            }
-        }
-        ConstValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-        ConstValue::String(s) => s.replace([' ', '-'], "_"),
-        ConstValue::Float(f) => format!("f{}", f.to_bits()),
-        ConstValue::FloatFormat(fmt) => format!("fp{}", fmt.total_bits),
-        ConstValue::Struct(_) => "struct".to_string(),
-    }
-}
+pub(crate) use skalp_frontend::const_eval::specialized_name_suffix;
 
 // Stack growth constants for deeply recursive expression conversion
 // Red zone: minimum stack space before growing (256KB)
@@ -204,6 +180,10 @@ pub struct HirToMir<'hir> {
     /// generic-arg bindings in declaration order). The compiler specializes
     /// these at HIR level and re-runs the transform (see compiler.rs).
     pending_specializations: IndexMap<String, (String, Vec<(String, ConstValue)>)>,
+    /// (entity, type) of each operator on a type other than `bit` that was
+    /// lowered by inlining its trait impl (`impl Mul for fp32`): hardware the
+    /// HIR expression does not show. The entity is `None` outside any entity.
+    trait_operators: indexmap::IndexSet<(Option<String>, String)>,
     /// True while converting an assertion/assume/cover condition. Verification
     /// expressions must not instantiate hardware through trait-operator
     /// resolution — the stdlib std_adder's own `assert property (… a + b …)`
@@ -444,6 +424,7 @@ impl<'hir> HirToMir<'hir> {
             conversion_errors: Vec::new(),
             tuple_call_results: std::collections::HashMap::new(),
             pending_specializations: IndexMap::new(),
+            trait_operators: indexmap::IndexSet::new(),
             in_assertion: false,
             module_hirs: module_hirs.iter().map(|(p, h)| (p.clone(), h)).collect(),
             current_entity_id: None,
@@ -492,6 +473,12 @@ impl<'hir> HirToMir<'hir> {
     /// missing from the HIR (see the `pending_specializations` field docs).
     /// Keyed by specialized name; value = (generic entity name, generic-arg
     /// bindings in declaration order).
+    /// (entity, type) of each operator on a type other than `bit` lowered
+    /// through its trait impl
+    pub fn trait_operators(&self) -> &indexmap::IndexSet<(Option<String>, String)> {
+        &self.trait_operators
+    }
+
     pub fn pending_entity_specializations(
         &self,
     ) -> IndexMap<String, (String, Vec<(String, ConstValue)>)> {
@@ -8963,6 +8950,11 @@ impl<'hir> HirToMir<'hir> {
                     } else {
                         None
                     }
+                } else if self.current_entity_declares_signal(id) {
+                    // A signal of this entity that is not converted yet (an
+                    // initializer reading a signal declared after it): not a
+                    // port with the same number. The caller retries later.
+                    None
                 } else {
                     // If not found in signals, check if it's a port masquerading as a signal
                     // (due to HIR builder converting ports to signals in expressions)
@@ -18828,6 +18820,8 @@ impl<'hir> HirToMir<'hir> {
             ApplyIndex,
             // Apply Range post-processing: pop base_type from results (fallback only)
             ApplyRange,
+            // Apply widening add: pop both operand types, one bit wider than the wider
+            ApplyWidenAdd,
         }
 
         let mut work_stack: Vec<InferWork<'_>> = vec![InferWork::Infer(expr)];
@@ -18982,6 +18976,15 @@ impl<'hir> HirToMir<'hir> {
                             })();
                             result_stack.push(result);
                         }
+                        hir::HirExpression::Binary(binary)
+                            if matches!(binary.op, hir::HirBinaryOp::WidenAdd) =>
+                        {
+                            // `a +: b` keeps the carry: it is wider than its
+                            // left operand, so `(a +: b) + c` needs a wider adder
+                            work_stack.push(InferWork::ApplyWidenAdd);
+                            work_stack.push(InferWork::Infer(&binary.right));
+                            work_stack.push(InferWork::Infer(&binary.left));
+                        }
                         hir::HirExpression::Binary(binary) => {
                             // Infer from left operand - push continuation then child
                             work_stack.push(InferWork::Infer(&binary.left));
@@ -19097,6 +19100,23 @@ impl<'hir> HirToMir<'hir> {
                         // else indexed here is: one bit out of `bit[N]`.
                         _ => hir::HirType::Bit(1),
                     });
+                    result_stack.push(result);
+                }
+                InferWork::ApplyWidenAdd => {
+                    let right = result_stack.pop().unwrap_or(None);
+                    let left = result_stack.pop().unwrap_or(None);
+                    let width = |t: &Option<hir::HirType>| match t {
+                        Some(hir::HirType::Bit(w))
+                        | Some(hir::HirType::Logic(w))
+                        | Some(hir::HirType::Int(w))
+                        | Some(hir::HirType::Nat(w)) => Some(*w),
+                        Some(hir::HirType::Bool) => Some(1),
+                        _ => None,
+                    };
+                    let result = match (width(&left), width(&right)) {
+                        (Some(l), Some(r)) => Some(hir::HirType::Bit(l.max(r) + 1)),
+                        _ => left,
+                    };
                     result_stack.push(result);
                 }
                 InferWork::ApplyRange => {
@@ -19588,6 +19608,18 @@ impl<'hir> HirToMir<'hir> {
                 "[TRAIT_INLINE] FAILED: no result expression from {} body statements",
                 body.len()
             );
+        } else if !type_name.starts_with("bit[") {
+            // An operator on a non-bit type (`fp32 * fp32`, `sqrt(x)`)
+            // lowered here adds hardware HIR does not show (see
+            // `trait_operators`)
+            let entity = self
+                .current_entity_id
+                .and_then(|id| {
+                    self.hir
+                        .and_then(|h| h.entities.iter().find(|e| e.id == id))
+                })
+                .map(|e| e.name.clone());
+            self.trait_operators.insert((entity, type_name.to_string()));
         }
         result
     }
@@ -26956,6 +26988,25 @@ impl<'hir> HirToMir<'hir> {
         }
         // Can't verify, allow for legacy behavior
         true
+    }
+
+    /// Whether the entity being converted declares HIR signal `signal_id`,
+    /// in its body or its implementation
+    fn current_entity_declares_signal(&self, signal_id: &hir::SignalId) -> bool {
+        let (Some(entity_id), Some(hir)) = (self.current_entity_id, self.hir) else {
+            return false;
+        };
+        hir.entities
+            .iter()
+            .filter(|e| e.id == entity_id)
+            .flat_map(|e| e.signals.iter())
+            .chain(
+                hir.implementations
+                    .iter()
+                    .filter(|i| i.entity == entity_id)
+                    .flat_map(|i| i.signals.iter()),
+            )
+            .any(|s| s.id == *signal_id)
     }
 
     fn next_signal_id(&mut self) -> SignalId {

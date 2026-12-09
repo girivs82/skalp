@@ -737,6 +737,27 @@ async fn test_fp_trait_methods_called_by_name() {
     assert_eq!(tb.get_u64("unit").await, FP_TWO, "exec sqrt");
 }
 
+/// Functions with fp32 operators, inlined on HIR: every arm of `exec`
+/// (a match with a block arm) computes what the function says
+#[tokio::test]
+async fn test_fp_functions_inlined_on_hir_simulate() {
+    let mut tb = Testbench::new(&fixture_path("fp_functions_on_hir.sk"))
+        .await
+        .unwrap();
+    tb.set("a", FP_ONE_POINT_FIVE)
+        .set("b", FP_TWO_POINT_TWO_FIVE);
+    for (op, expected, what) in [
+        (0u64, FP_THREE_POINT_SEVEN_FIVE, "a + b"),
+        (1, FP_THREE_POINT_THREE_SEVEN_FIVE, "a * b"),
+        (2, FP_FOUR_POINT_EIGHT_SEVEN_FIVE, "a * b + a"),
+        (3, FP_FOUR_POINT_FIVE, "b + b"),
+    ] {
+        tb.set("op", op);
+        tb.step().await;
+        assert_eq!(tb.get_u64("unit").await, expected, "{what}");
+    }
+}
+
 /// Without `use skalp::numeric::fp::*`, the impl bodies' `FpAdd<IEEE754_32>`
 /// named a constant the evaluator could not see from the design, so the
 /// instance fell back to the bare generic `FpAdd` — a template with no body —
@@ -765,14 +786,12 @@ fn test_fp_ops_without_import_instantiate_specializations() {
     );
     let mir = skalp_mir::Mir::from_json(&String::from_utf8_lossy(&output.stdout))
         .expect("MIR dump parses");
+    // `exec`'s calls are inlined on HIR, so its FP instances are the top's
     let mut seen = 0;
-    for owner in ["FpMethodCalls", "func_exec"] {
+    for owner in ["FpMethodCalls"] {
         let module = mir.modules.iter().find(|m| m.name == owner).unwrap();
         for inst in &module.instances {
             let target = mir.modules.iter().find(|m| m.id == inst.module).unwrap();
-            if target.name == "func_exec" {
-                continue;
-            }
             seen += 1;
             assert!(
                 target.name.ends_with("_fp32") && !target.signals.is_empty(),

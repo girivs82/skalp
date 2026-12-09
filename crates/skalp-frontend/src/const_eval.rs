@@ -1418,6 +1418,32 @@ impl Default for ConstEvaluator {
     }
 }
 
+/// The name suffix a const generic argument contributes to a specialized
+/// entity name — `FpAdd` + `IEEE754_32` becomes `FpAdd_fp32`.
+///
+/// Two places construct these names: the instantiation site here, and
+/// `apply_pending_specializations` in compiler.rs when it redirects a
+/// specialized implementation's child instances. They must agree exactly —
+/// the specialized entity is looked up by name — so they share one function
+/// rather than two copies that can drift.
+pub fn specialized_name_suffix(value: &ConstValue) -> String {
+    match value {
+        ConstValue::Nat(n) => n.to_string(),
+        ConstValue::Int(i) => {
+            if *i >= 0 {
+                i.to_string()
+            } else {
+                format!("n{}", i.abs())
+            }
+        }
+        ConstValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        ConstValue::String(s) => s.replace([' ', '-'], "_"),
+        ConstValue::Float(f) => format!("f{}", f.to_bits()),
+        ConstValue::FloatFormat(fmt) => format!("fp{}", fmt.total_bits),
+        ConstValue::Struct(_) => "struct".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

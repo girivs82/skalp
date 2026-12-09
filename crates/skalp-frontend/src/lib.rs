@@ -9,12 +9,14 @@
 
 pub mod ast;
 pub mod boards;
+pub mod concrete_types;
 pub mod const_eval;
 pub mod constraints;
 pub mod debug_scan;
 pub mod diagnostic_render;
 pub mod formatter;
 pub mod generics;
+pub mod hardware_functions;
 pub mod hir;
 pub mod hir_builder;
 pub mod hir_calls;
@@ -23,14 +25,17 @@ pub mod macros;
 pub mod memory_init;
 pub mod module_resolver;
 pub mod monomorphization;
+pub mod ncl_bridge;
 pub mod ncl_streams;
 pub mod parse;
 pub mod parser;
 pub mod pipeline_lock;
+pub mod pipeline_stages;
 pub mod safety_attributes;
 pub mod semantic;
 pub mod span;
 pub mod syntax;
+pub mod trait_operators;
 pub mod typeck;
 pub mod types;
 

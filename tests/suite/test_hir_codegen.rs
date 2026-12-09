@@ -989,3 +989,222 @@ impl Adder {
     assert!(vhdl.contains("+"), "VHDL should have addition");
     assert!(sk.contains("+"), "Skalp should have addition");
 }
+
+// ============================================================================
+// Operator widths: `+`, `-` keep the operand width, `*` gives 2N bits and
+// `+:` one bit more, whatever width SystemVerilog's context would give
+// ============================================================================
+
+#[test]
+fn test_arithmetic_keeps_operand_width() {
+    let sv = compile_hir_to_sv(
+        r#"
+entity W {
+    in a: bit[8]
+    in b: bit[8]
+    in c: bit
+    out s: bit[9]
+    out d: bit[9]
+    out w: bit[10]
+    out p: bit[16]
+}
+
+impl W {
+    s = a + b
+    d = a - b
+    w = (a +: b) + c
+    p = a * b
+}
+"#,
+    );
+    assert!(sv.contains("assign s = 8'(a + b);"), "{sv}");
+    assert!(sv.contains("assign d = 8'(a - b);"), "{sv}");
+    assert!(sv.contains("assign w = 9'(9'(a + b) + c);"), "{sv}");
+    assert!(sv.contains("assign p = 16'(a * 8'(b));"), "{sv}");
+}
+
+#[test]
+fn test_assertion_arithmetic_stays_plain() {
+    // Verification conditions don't stand for adder hardware: MIR lowers
+    // them without the operator traits, so their width is SystemVerilog's
+    let sv = compile_hir_to_sv(
+        r#"
+entity W {
+    in a: bit[8]
+    in b: bit[8]
+    out s: bit[9]
+}
+
+impl W {
+    s = a +: b
+    assert!(a + b == s, "sum")
+}
+"#,
+    );
+    assert!(sv.contains("assign s = 9'(a + b);"), "{sv}");
+    assert!(sv.contains("((a + b) == s)"), "{sv}");
+}
+
+// ============================================================================
+// Floating point and named scalar types (issue #24)
+// ============================================================================
+
+#[test]
+fn test_distinct_scalar_type_is_its_base_width() {
+    let sv = compile_hir_to_sv(
+        r#"
+distinct word = bit[16];
+
+entity Pass {
+    in a: bit[16]
+    out y: bit[16]
+}
+
+impl Pass {
+    signal w: word = a as word
+    y = w as bit[16]
+}
+"#,
+    );
+    assert!(sv.contains("logic [15:0] w"), "{sv}");
+    assert!(!sv.contains("word w"), "{sv}");
+}
+
+#[test]
+fn test_function_trailing_expression_is_returned() {
+    let sv = compile_hir_to_sv(
+        r#"
+fn first_set(x: bit[8]) -> nat {
+    for i in 0..8 {
+        if x[i] { return i }
+    }
+    8
+}
+
+entity Find {
+    in x: bit[8]
+    out y: bit[8]
+}
+
+impl Find {
+    y = first_set(x)
+}
+"#,
+    );
+    assert!(sv.contains("return 8;"), "{sv}");
+    assert!(!sv.contains("    8;"), "{sv}");
+}
+
+#[test]
+fn test_replication_in_concatenation() {
+    let sv = compile_hir_to_sv(
+        r#"
+entity Rep {
+    in a: bit
+    out y: bit[8]
+}
+
+impl Rep {
+    y = {a, {7{1'b1}}}
+}
+"#,
+    );
+    assert!(sv.contains("{7{1'b1}}"), "{sv}");
+    assert!(!sv.contains("'{7"), "{sv}");
+}
+
+/// `fp32 * fp32` is an instance of `impl Mul for fp32`'s FpMul_fp32, and
+/// `fp<IEEE754_32>` is 32 bits, so the HIR emitter writes the design itself
+#[test]
+fn test_fp32_operator_emitted_from_hir() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fpmul_debug.sk");
+    let ctx = skalp_frontend::parse_and_build_compilation_context(&path).unwrap();
+    let compiler = skalp_mir::MirCompiler::new();
+    compiler
+        .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
+        .unwrap();
+    assert_eq!(compiler.hardware_passes(), vec![]);
+    let files = skalp_hir_codegen::generate_systemverilog_files_for(
+        &compiler.prepared_hir().unwrap(),
+        &compiler.reachable_modules(),
+    )
+    .unwrap();
+    let top = files.iter().find(|f| f.name == "TestMul").unwrap();
+    assert!(
+        top.code.contains("FpMul_fp32 __mul0___multiplier_result ("),
+        "{}",
+        top.code
+    );
+    assert!(!top.code.contains("a_fp * b_fp"), "{}", top.code);
+    assert!(files.iter().any(|f| f.name == "FpMul_fp32"));
+}
+
+/// `x.add(y)`, `x.mul(y)` and `x >= y` on fp32 become instances of the
+/// impls' specialized entities on HIR, so sv-hir needs no MIR fallback
+#[test]
+fn test_fp32_calls_and_comparisons_emitted_from_hir() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fp_calls_on_hir.sk");
+    let ctx = skalp_frontend::parse_and_build_compilation_context(&path).unwrap();
+    let compiler = skalp_mir::MirCompiler::new();
+    compiler
+        .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
+        .unwrap();
+    assert_eq!(compiler.hardware_passes(), vec![]);
+    let files = skalp_hir_codegen::generate_systemverilog_files_for(
+        &compiler.prepared_hir().unwrap(),
+        &compiler.reachable_modules(),
+    )
+    .unwrap();
+    let top = files.iter().find(|f| f.name == "FpCallsOnHir").unwrap();
+    for instance in [
+        "FpCompare_fp32 __ge0___cmp_result (",
+        "FpAdd_fp32 __add1___adder_result (",
+        "FpMul_fp32 __mul2___multiplier_result (",
+    ] {
+        assert!(top.code.contains(instance), "{instance}\n{}", top.code);
+    }
+    assert!(
+        top.code
+            .contains("assign ge = (__ge0_gt_out || __ge0_eq_out);"),
+        "{}",
+        top.code
+    );
+    for entity in ["FpCompare_fp32", "FpAdd_fp32", "FpMul_fp32"] {
+        assert!(
+            files.iter().any(|f| f.name == entity),
+            "{entity} not emitted"
+        );
+    }
+}
+
+/// Calls of functions whose bodies have fp32 operators are inlined on HIR,
+/// so sv-hir needs no MIR fallback and emits the operator instances
+#[test]
+fn test_fp32_functions_inlined_on_hir() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fp_functions_on_hir.sk");
+    let ctx = skalp_frontend::parse_and_build_compilation_context(&path).unwrap();
+    let compiler = skalp_mir::MirCompiler::new();
+    compiler
+        .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
+        .unwrap();
+    assert_eq!(compiler.hardware_passes(), vec![]);
+    let files = skalp_hir_codegen::generate_systemverilog_files_for(
+        &compiler.prepared_hir().unwrap(),
+        &compiler.reachable_modules(),
+    )
+    .unwrap();
+    let top = files.iter().find(|f| f.name == "FpFunctionsOnHir").unwrap();
+    // One adder or multiplier per call: f_add, f_mul, f_mul + f_add, f_add
+    let adders = top.code.matches("FpAdd_fp32 ").count();
+    let multipliers = top.code.matches("FpMul_fp32 ").count();
+    assert_eq!((adders, multipliers), (3, 2), "{}", top.code);
+    assert!(!top.code.contains("function"), "{}", top.code);
+    assert!(
+        top.code.contains("assign unit = __exec0_result;"),
+        "{}",
+        top.code
+    );
+}
