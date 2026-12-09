@@ -1949,9 +1949,44 @@ fn build_design(
             return Ok(());
         }
         "sv-hir" => {
-            info!("Generating SystemVerilog from HIR...");
-            let files = skalp_hir_codegen::generate_systemverilog_files(&hir)?;
+            // Lower to MIR as every flow does: its checks (connections,
+            // undriven outputs, async handshakes, CDC, latencies) apply to
+            // this output too, and it reports the passes that add hardware
+            // the HIR does not describe yet
+            let compiler = skalp_mir::MirCompiler::new()
+                .with_optimization_level(skalp_mir::OptimizationLevel::None);
+            let mir = compiler
+                .compile_to_mir_with_modules(&hir, &module_hirs)
+                .map_err(|e| anyhow::anyhow!("Failed to compile HIR to MIR: {}", e))?;
             fs::create_dir_all(output_dir)?;
+            let passes = compiler.hardware_passes();
+            if !passes.is_empty() {
+                // Until those passes run on HIR (issue #24), emitting from
+                // HIR would leave out hardware the design has: use MIR
+                let reasons: Vec<String> = passes.iter().map(|p| p.to_string()).collect();
+                eprintln!(
+                    "⚠️  sv-hir: emitting from MIR instead, because the design has hardware \
+                     that only MIR passes add:\n   - {}",
+                    reasons.join("\n   - ")
+                );
+                let mut sv = String::from(
+                    "// Emitted from MIR, not HIR: these passes add hardware the HIR\n\
+                     // emitter does not see yet (skalp issue #24):\n",
+                );
+                for reason in &reasons {
+                    sv.push_str(&format!("//   - {reason}\n"));
+                }
+                sv.push_str(&generate_systemverilog_from_mir(&mir)?);
+                let path = output_dir.join("design.sv");
+                fs::write(&path, sv)?;
+                println!("📄 Output: {:?}", path);
+                return Ok(());
+            }
+            info!("Generating SystemVerilog from HIR...");
+            let prepared = compiler
+                .prepare_hir(&hir, &module_hirs)
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            let files = skalp_hir_codegen::generate_systemverilog_files(&prepared)?;
             for file in &files {
                 let path = output_dir.join(format!("{}.sv", file.name.to_lowercase()));
                 fs::write(&path, &file.code)?;

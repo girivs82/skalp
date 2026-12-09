@@ -50,6 +50,51 @@ pub struct MirCompiler {
     debug_scan: Option<DebugScanOptions>,
     /// The scan vector's layout, once a compile has added the debug scan
     debug_scan_map: std::sync::Mutex<Option<skalp_frontend::debug_scan::ScanMap>>,
+    /// The MIR passes that added hardware in the last compile
+    hardware_passes: std::sync::Mutex<Vec<HardwarePass>>,
+}
+
+/// A MIR pass that adds hardware the HIR does not describe. A backend that
+/// emits from HIR (`skalp_hir_codegen`) does not see what it adds, so it
+/// must not be used for a design one of these changed until the pass runs
+/// on HIR (issue #24).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HardwarePass {
+    /// The handshake bridge to `async` instances and the behavioural
+    /// acknowledge of `async` modules (`crate::ncl_bridge`), for the
+    /// named async modules
+    NclBridge { async_modules: Vec<String> },
+    /// Stages added for `#[pipeline(stages = N)]` (`crate::pipelining`):
+    /// the entity, its latency before and after
+    PipelineStages {
+        entity: String,
+        before: u32,
+        after: u32,
+    },
+}
+
+impl std::fmt::Display for HardwarePass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HardwarePass::NclBridge { async_modules } => write!(
+                f,
+                "NCL handshake bridge for async {}",
+                async_modules
+                    .iter()
+                    .map(|m| format!("`{m}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            HardwarePass::PipelineStages {
+                entity,
+                before,
+                after,
+            } => write!(
+                f,
+                "#[pipeline] stages for `{entity}` (latency {before} -> {after})"
+            ),
+        }
+    }
 }
 
 /// What [`MirCompiler::with_debug_scan`] adds
@@ -91,7 +136,17 @@ impl MirCompiler {
             verbose: false,
             debug_scan: None,
             debug_scan_map: std::sync::Mutex::new(None),
+            hardware_passes: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// The MIR passes that added hardware in the last compile, in the
+    /// reachable part of the design
+    pub fn hardware_passes(&self) -> Vec<HardwarePass> {
+        self.hardware_passes
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default()
     }
 
     /// Add the debug scan of async blocks to the design
@@ -125,24 +180,21 @@ impl MirCompiler {
         self.compile_to_mir_with_modules(hir, &IndexMap::new())
     }
 
-    /// Compile HIR to MIR with CDC analysis and module scope resolution
-    ///
-    /// The module_hirs parameter provides access to all loaded module HIRs, allowing
-    /// the compiler to resolve function calls in their proper module scope.
-    /// This fixes Bug #84: transitive imports now work correctly.
-    pub fn compile_to_mir_with_modules(
+    /// The HIR passes every flow applies before emitting or lowering a
+    /// design: async stream ports become data and phase ports
+    /// (`skalp_frontend::ncl_streams`), and the debug scan is added when
+    /// asked for. `compile_to_mir_with_modules` lowers the result; a
+    /// backend that emits from HIR must start from it too.
+    pub fn prepare_hir(
         &self,
         hir: &Hir,
         module_hirs: &IndexMap<PathBuf, Hir>,
-    ) -> Result<Mir, String> {
-        // Stream ports of async entities become plain data and phase ports
-        // (self-timed channels, see `skalp_frontend::ncl_streams`)
-        let streams_lowered;
-        let hir = if skalp_frontend::ncl_streams::has_async_streams(hir) {
-            let mut lowered = hir.clone();
+    ) -> Result<Hir, String> {
+        let mut prepared = hir.clone();
+        if skalp_frontend::ncl_streams::has_async_streams(&prepared) {
             let others: Vec<&Hir> = module_hirs.values().collect();
             let skalp_frontend::ncl_streams::StreamLowering { errors, warnings } =
-                skalp_frontend::ncl_streams::lower_async_streams(&mut lowered, &others);
+                skalp_frontend::ncl_streams::lower_async_streams(&mut prepared, &others);
             for w in &warnings {
                 eprintln!("Stream warning: {}", w);
             }
@@ -153,18 +205,12 @@ impl MirCompiler {
                     errors.join("\n  ")
                 ));
             }
-            streams_lowered = lowered;
-            &streams_lowered
-        } else {
-            hir
-        };
+        }
         // The debug scan: step counters and channel phase bits up to the top
-        let scan_added;
-        let hir = if let Some(options) = &self.debug_scan {
-            let mut scanned = hir.clone();
+        if let Some(options) = &self.debug_scan {
             let others: Vec<&Hir> = module_hirs.values().collect();
             let map = skalp_frontend::debug_scan::add_debug_scan(
-                &mut scanned,
+                &mut prepared,
                 &others,
                 &options.top,
                 options.steps_width,
@@ -173,11 +219,25 @@ impl MirCompiler {
             if let Ok(mut slot) = self.debug_scan_map.lock() {
                 *slot = Some(map);
             }
-            scan_added = scanned;
-            &scan_added
-        } else {
-            hir
-        };
+        }
+        Ok(prepared)
+    }
+
+    /// Compile HIR to MIR with CDC analysis and module scope resolution
+    ///
+    /// The module_hirs parameter provides access to all loaded module HIRs, allowing
+    /// the compiler to resolve function calls in their proper module scope.
+    /// This fixes Bug #84: transitive imports now work correctly.
+    pub fn compile_to_mir_with_modules(
+        &self,
+        hir: &Hir,
+        module_hirs: &IndexMap<PathBuf, Hir>,
+    ) -> Result<Mir, String> {
+        if let Ok(mut passes) = self.hardware_passes.lock() {
+            passes.clear();
+        }
+        let prepared = self.prepare_hir(hir, module_hirs)?;
+        let hir = &prepared;
         // Step 1: Transform HIR to MIR.
         //
         // Trait-method inlining happens during this transform — AFTER frontend
@@ -444,6 +504,17 @@ impl MirCompiler {
         // and a synchronised acknowledge (and async modules get a behavioural
         // acknowledge) before the undriven-output check runs.
         {
+            let async_modules: Vec<String> = mir
+                .modules
+                .iter()
+                .filter(|m| m.is_async && reachable_names.contains(&m.name))
+                .map(|m| m.name.clone())
+                .collect();
+            if !async_modules.is_empty() {
+                if let Ok(mut passes) = self.hardware_passes.lock() {
+                    passes.push(HardwarePass::NclBridge { async_modules });
+                }
+            }
             let ncl_errors = crate::ncl_bridge::apply_ncl_bridges(&mut mir, &reachable_names);
             if !ncl_errors.is_empty() {
                 return Err(format!(
@@ -537,6 +608,13 @@ impl MirCompiler {
             .map_err(|e| format!("pipeline stage insertion failed:\n  {e}"))?
         {
             tracing::info!("pipeline: `{name}` latency {before} -> {after} cycles");
+            if let Ok(mut passes) = self.hardware_passes.lock() {
+                passes.push(HardwarePass::PipelineStages {
+                    entity: name,
+                    before,
+                    after,
+                });
+            }
         }
         crate::pipelining::check_instance_latencies(&mir)
             .map_err(|e| format!("instance latency check failed:\n  {e}"))?;

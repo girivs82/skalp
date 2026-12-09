@@ -94,6 +94,7 @@ mod test_generic_type_params;
 mod test_gpu_simulation;
 mod test_graphics_pipeline;
 mod test_graphics_pipeline_functional;
+mod test_hardware_passes;
 mod test_hier_sim_regressions;
 mod test_hierarchical_ncl;
 mod test_hir_codegen;

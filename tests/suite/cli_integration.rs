@@ -245,3 +245,93 @@ fn test_library_exclude_needs_a_liberty_library() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+fn build_sv_hir(source: &std::path::Path, out: &std::path::Path) -> std::process::Output {
+    Command::new(skalp_binary())
+        .arg("build")
+        .arg(source)
+        .args(["-t", "sv-hir", "-o"])
+        .arg(out)
+        .output()
+        .expect("Failed to execute command")
+}
+
+/// sv-hir emits from HIR when no MIR pass adds hardware to the design
+#[test]
+fn test_sv_hir_emits_from_hir() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/counter.sk");
+    let out = temp_dir.path().join("out");
+    let output = build_sv_hir(&source, &out);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sv = fs::read_to_string(out.join("counter.sv")).unwrap();
+    assert!(sv.contains("module Counter"), "{sv}");
+    assert!(!out.join("design.sv").exists());
+}
+
+/// A design the NCL handshake bridge changes is emitted from MIR, which has
+/// the bridge, and says why (issue #24)
+#[test]
+fn test_sv_hir_falls_back_to_mir_for_async_designs() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/ncl/ncl_inverter.sk");
+    let out = temp_dir.path().join("out");
+    let output = build_sv_hir(&source, &out);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("emitting from MIR instead"));
+    let sv = fs::read_to_string(out.join("design.sv")).unwrap();
+    assert!(
+        sv.starts_with("// Emitted from MIR, not HIR"),
+        "{}",
+        &sv[..200.min(sv.len())]
+    );
+    assert!(sv.contains("NCL handshake bridge for async `NclInverter`"));
+}
+
+/// sv-hir runs the design checks every flow runs: an unconnected instance
+/// input is an error, not silently emitted
+#[test]
+fn test_sv_hir_runs_the_design_checks() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = temp_dir.path().join("open.sk");
+    fs::write(
+        &source,
+        r#"
+entity Inv {
+    in a: bit
+    out y: bit
+}
+
+impl Inv {
+    y = !a
+}
+
+entity Top {
+    in a: bit
+    out y: bit
+}
+
+impl Top {
+    inst u = Inv { }
+    y = u.y
+}
+"#,
+    )
+    .unwrap();
+    let out = temp_dir.path().join("out");
+    let output = build_sv_hir(&source, &out);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("is not connected"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
