@@ -2479,7 +2479,7 @@ dependencies = [
 [[package]]
 name = "prjoxide"
 version = "0.1.0"
-source = "git+https://github.com/girivs82/prjoxide?rev=7422589893dfd5f86437d84fb467a880a555d486#7422589893dfd5f86437d84fb467a880a555d486"
+source = "git+https://github.com/girivs82/prjoxide?rev=b699b21bd5ba71dd9b6922f18176ab984f26261f#b699b21bd5ba71dd9b6922f18176ab984f26261f"
 dependencies = [
  "clap 3.2.25",
  "include_dir",

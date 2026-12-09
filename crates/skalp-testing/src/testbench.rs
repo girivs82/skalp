@@ -382,6 +382,7 @@ impl Testbench {
                 use_opaque_arithmetic: true,
                 async_state: skalp_lir::AsyncState::FlipFlop,
                 latch_blocks: None,
+                registered_wants: false,
             };
             skalp_lir::apply_boundary_ncl_to_hierarchy(&hier_lir, &ncl_config)
         } else {
@@ -1002,6 +1003,7 @@ impl Testbench {
                     use_opaque_arithmetic: true,
                     async_state: skalp_lir::AsyncState::FlipFlop,
                     latch_blocks: None,
+                    registered_wants: false,
                 };
                 skalp_lir::apply_boundary_ncl_to_hierarchy(&hier_lir, &ncl_config)
             } else {

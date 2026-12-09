@@ -341,6 +341,34 @@ enum Commands {
         /// latches, a round at a time, until the strobes fit
         #[arg(long, value_name = "KIND", default_value = "auto", value_parser = ["auto", "ff", "latch", "pulse", "pulsed-ms"])]
         async_state: String,
+
+        /// Read each self-timed block's `ready` from registers: the parts of
+        /// it computed from the block's own state (whether the next step
+        /// uses each channel) get registers loaded with the next state's
+        /// value, so `ready` only rises while the block waits and settles
+        /// right after a step instead of glitching through the whole cone
+        /// (experimental)
+        #[arg(long)]
+        registered_wants: bool,
+
+        /// Measure long nets inside self-timed blocks instead of covering
+        /// them with the block's matched delay (Nexus, experimental): after
+        /// the first routing, up to MAX nets per block (default 64) whose
+        /// routed wire to a sink is at least MIN_PS at the slow corner, and
+        /// whose sinks feed only the registers of the block's `done`, are
+        /// sent dual-rail and `done` also waits for their completion
+        #[arg(long, value_name = "MIN_PS[:MAX]")]
+        measure_long_nets: Option<String>,
+
+        /// Give self-timed blocks late-arrival detectors (Nexus,
+        /// experimental): a canary delay sized at one corner (the
+        /// database's silicon calibration) instead of across corners, with
+        /// a guard band after it; registers that watch what `done` waits
+        /// for between the two; and a governor that ends steps on the
+        /// shorter delay while no step has caught a late arrival in the
+        /// last 8, and on the block's own delay otherwise
+        #[arg(long)]
+        late_detect: bool,
     },
 
     /// Run place and route on an existing gate-level netlist
@@ -377,6 +405,16 @@ enum Commands {
         #[arg(long, value_name = "MODE", default_value = "across-corners",
               value_parser = ["across-corners", "calibrated"])]
         bundle_timing: String,
+
+        /// Measure long nets inside self-timed blocks (as `synth
+        /// --measure-long-nets`)
+        #[arg(long, value_name = "MIN_PS[:MAX]")]
+        measure_long_nets: Option<String>,
+
+        /// Give self-timed blocks late-arrival detectors (as `synth
+        /// --late-detect`)
+        #[arg(long)]
+        late_detect: bool,
 
         /// Nexus: start from the placement an earlier run wrote
         /// (`placement.json` in its output directory): the cells it names
@@ -1087,7 +1125,7 @@ fn main() -> Result<()> {
             }
             if timed.any() {
                 anyhow::bail!(
-                    "--corner, --derate, --power-up and --metastability are for timed simulation of a \
+                    "--corner, --derate, --skew, --wire-skew, --jitter, --power-up and --metastability are for timed simulation of a \
                      place-and-route build directory"
                 );
             }
@@ -1126,6 +1164,9 @@ fn main() -> Result<()> {
             constraints,
             async_state,
             bundle_timing,
+            registered_wants,
+            measure_long_nets,
+            late_detect,
         } => {
             let bundle_timing = parse_bundle_timing(&bundle_timing);
             let fixed = match async_state.as_str() {
@@ -1138,6 +1179,11 @@ fn main() -> Result<()> {
             let mut plan = match fixed {
                 Some(state) => AsyncStatePlan::fixed(state),
                 None => AsyncStatePlan::auto(),
+            };
+            plan.registered_wants = registered_wants;
+            plan.in_block = InBlockTiming {
+                measure_long_nets: parse_measure_long_nets(measure_long_nets.as_deref())?,
+                late_detect,
             };
             loop {
                 let result = synthesize_design(
@@ -1175,6 +1221,8 @@ fn main() -> Result<()> {
             frequency,
             constraints,
             bundle_timing,
+            measure_long_nets,
+            late_detect,
             from_placement,
             route_hints,
             delay_taps,
@@ -1197,6 +1245,10 @@ fn main() -> Result<()> {
                 frequency,
                 constraints.as_deref(),
                 parse_bundle_timing(&bundle_timing),
+                InBlockTiming {
+                    measure_long_nets: parse_measure_long_nets(measure_long_nets.as_deref())?,
+                    late_detect,
+                },
                 from_placement.as_deref(),
                 route_hints.as_deref(),
                 &DelayTapPlan {
@@ -1990,6 +2042,7 @@ fn build_design(
                         use_opaque_arithmetic: true,
                         async_state: skalp_lir::AsyncState::FlipFlop,
                         latch_blocks: None,
+                        registered_wants: false,
                     };
                     skalp_lir::apply_boundary_ncl_to_hierarchy(&hier_lir, &ncl_config)
                 } else {
@@ -2052,6 +2105,7 @@ fn build_design(
                         use_opaque_arithmetic: true,
                         async_state: skalp_lir::AsyncState::FlipFlop,
                         latch_blocks: None,
+                        registered_wants: false,
                     };
                     let ncl_result =
                         skalp_lir::expand_to_ncl_boundary(&lir_result.lir, &ncl_config);
@@ -5127,6 +5181,10 @@ struct AsyncStatePlan {
     /// The blocks that could move, fewest latch bits first (filled by the
     /// first attempt)
     candidates: Option<Vec<skalp_lir::LatchCandidate>>,
+    /// Read self-timed blocks' `ready` from registers (`--registered-wants`)
+    registered_wants: bool,
+    /// Measured nets and detectors inside self-timed blocks
+    in_block: InBlockTiming,
 }
 
 impl AsyncStatePlan {
@@ -5137,6 +5195,8 @@ impl AsyncStatePlan {
             latch_blocks: None,
             auto: false,
             candidates: None,
+            registered_wants: false,
+            in_block: InBlockTiming::default(),
         }
     }
 
@@ -5147,6 +5207,8 @@ impl AsyncStatePlan {
             latch_blocks: Some(Default::default()),
             auto: true,
             candidates: None,
+            registered_wants: false,
+            in_block: InBlockTiming::default(),
         }
     }
 
@@ -5391,6 +5453,7 @@ fn synthesize_design(
             use_opaque_arithmetic: true,
             async_state: plan.state,
             latch_blocks: plan.latch_blocks.clone(),
+            registered_wants: plan.registered_wants,
         };
         if plan.auto && plan.candidates.is_none() {
             plan.candidates = Some(skalp_lir::latch_candidates(&hier_lir, plan.state));
@@ -5517,6 +5580,7 @@ fn synthesize_design(
             frequency,
             constraints,
             bundle_timing,
+            plan.in_block,
             None,
             None,
             &DelayTapPlan::default(),
@@ -5541,6 +5605,7 @@ fn run_place_and_route(
     frequency: Option<f64>,
     constraints: Option<&std::path::Path>,
     bundle_timing: skalp_place_route::BundleTiming,
+    in_block: InBlockTiming,
     from_placement: Option<&std::path::Path>,
     route_hints: Option<&std::path::Path>,
     taps: &DelayTapPlan,
@@ -5591,6 +5656,7 @@ fn run_place_and_route(
             frequency,
             constraints,
             bundle_timing,
+            in_block,
             from_placement,
             route_hints,
             taps,
@@ -5686,6 +5752,59 @@ fn read_placement_constraints(path: &std::path::Path) -> Result<skalp_place_rout
     Ok(constraints)
 }
 
+/// What place and route adds inside self-timed blocks
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct InBlockTiming {
+    /// `--measure-long-nets`: measure long nets after the first routing
+    measure_long_nets: Option<MeasureLongNets>,
+    /// `--late-detect`: late-arrival detectors before the first placement
+    late_detect: bool,
+}
+
+/// Give every self-timed block late-arrival detectors (see
+/// `skalp_lir::ncl_detect`)
+fn add_late_detectors(netlist: &mut skalp_lir::gate_netlist::GateNetlist) {
+    let report = skalp_lir::ncl_detect::add_late_detectors(netlist);
+    for (block, n) in &report.watched {
+        println!(
+            "NCL: late-arrival detectors in {} watch {} net(s)",
+            block.trim_end_matches('.'),
+            n
+        );
+    }
+    for (block, why) in &report.skipped {
+        println!(
+            "NCL: no late-arrival detectors in {}: {}",
+            block.trim_end_matches('.'),
+            why
+        );
+    }
+}
+
+/// `--measure-long-nets MIN_PS[:MAX]`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MeasureLongNets {
+    /// Shortest routed wire (slow corner) a measured net has to a sink, ps
+    min_ps: i64,
+    /// Most nets measured in one block
+    max_per_block: usize,
+}
+
+fn parse_measure_long_nets(spec: Option<&str>) -> Result<Option<MeasureLongNets>> {
+    let Some(spec) = spec else {
+        return Ok(None);
+    };
+    let (min, max) = spec.split_once(':').unwrap_or((spec, "64"));
+    Ok(Some(MeasureLongNets {
+        min_ps: min
+            .parse()
+            .with_context(|| format!("--measure-long-nets {spec}: MIN_PS is not a number"))?,
+        max_per_block: max
+            .parse()
+            .with_context(|| format!("--measure-long-nets {spec}: MAX is not a number"))?,
+    }))
+}
+
 /// The `--bundle-timing` mode (clap has checked it is one of the two)
 fn parse_bundle_timing(mode: &str) -> skalp_place_route::BundleTiming {
     match mode {
@@ -5706,6 +5825,7 @@ fn run_nexus_pnr_on_netlist(
     frequency: Option<f64>,
     constraints: Option<&std::path::Path>,
     bundle_timing: skalp_place_route::BundleTiming,
+    in_block: InBlockTiming,
     from_placement: Option<&std::path::Path>,
     route_hints: Option<&std::path::Path>,
     taps: &DelayTapPlan,
@@ -5748,7 +5868,7 @@ fn run_nexus_pnr_on_netlist(
     let mut rerun = first_nexus_run();
     // Only the last placement's bitstream and routed netlist are used
     config.defer_outputs = true;
-    let mut result = fit_matched_delays_to_routing(&mut netlist, taps, |n| {
+    let mut result = fit_matched_delays_to_routing(&mut netlist, taps, in_block, |n| {
         place_and_route_nexus_for_cli(n, nexus, config.clone(), &mut rerun)
     })?;
     write_nexus_outputs(&mut rerun, &mut result)?;
@@ -5860,12 +5980,24 @@ fn run_nexus_pnr_on_netlist(
 fn fit_matched_delays_to_routing(
     netlist: &mut skalp_lir::gate_netlist::GateNetlist,
     taps: &DelayTapPlan,
+    in_block: InBlockTiming,
     mut place_and_route: impl FnMut(
         &skalp_lir::gate_netlist::GateNetlist,
     ) -> Result<skalp_place_route::PnrResult>,
 ) -> Result<skalp_place_route::PnrResult> {
+    if in_block.late_detect {
+        add_late_detectors(netlist);
+    }
+    // After the detectors: their canary delay takes taps too
     taps.apply(netlist)?;
     let mut result = place_and_route(netlist)?;
+    if let Some(measure) = in_block.measure_long_nets {
+        if measure_routed_long_nets(netlist, &result, measure) {
+            // The measurement adds matched delays: they take taps too
+            taps.apply(netlist)?;
+            result = place_and_route(netlist)?;
+        }
+    }
     let mut changed = true;
     // Lengthen what is short; once nothing is, shorten what is long (at
     // most three times), and lengthen again what that left short. Tapped
@@ -5924,6 +6056,43 @@ impl DelayTapPlan {
     }
 }
 
+/// Measure the long nets routing found in self-timed blocks (see
+/// `skalp_lir::ncl_measure`). Returns whether any were.
+fn measure_routed_long_nets(
+    netlist: &mut skalp_lir::gate_netlist::GateNetlist,
+    result: &skalp_place_route::PnrResult,
+    measure: MeasureLongNets,
+) -> bool {
+    let Some(routed) = &result.routed else {
+        println!("NCL: no routed delays to find long nets in; measuring none");
+        return false;
+    };
+    let Some(slow) = routed.delays.iter().find(|d| d.corner == "slow") else {
+        println!("NCL: no slow-corner routed delays to find long nets in; measuring none");
+        return false;
+    };
+    let candidates = skalp_lir::ncl_measure::long_nets(&routed.netlist, slow, measure.min_ps);
+    let report =
+        skalp_lir::ncl_measure::measure_long_nets(netlist, &candidates, measure.max_per_block);
+    println!(
+        "NCL: {} net(s) with a routed wire of at least {} ps in self-timed blocks; {} feed more than the block's registers, {} are computed from more than them, {} sit before or after another, {} not found",
+        candidates.len(),
+        measure.min_ps,
+        report.not_to_registers,
+        report.not_from_registers,
+        report.nested,
+        report.not_found
+    );
+    for (block, n) in &report.measured {
+        println!(
+            "NCL: measuring {} long net(s) in {} and placing again",
+            n,
+            block.trim_end_matches('.')
+        );
+    }
+    !report.measured.is_empty()
+}
+
 /// Slack a matched delay keeps after [`shorten_long_matched_delays`], as a
 /// share of the data arrival it times. Routed timing already takes the
 /// worst of the slow and fast corners; this covers what the corners do not,
@@ -5949,7 +6118,17 @@ fn shorten_long_matched_delays(
             .iter()
             .filter(|b| {
                 b.delay == path
-                    && matches!(b.times.as_str(), "registers" | "acknowledge" | "next state")
+                    && matches!(
+                        b.times.as_str(),
+                        "registers"
+                            | "acknowledge"
+                            | "next state"
+                            | skalp_lir::ncl_bundle::MEASURE_ENCODE
+                            | skalp_lir::ncl_bundle::MEASURE_CLEAR
+                            | skalp_lir::ncl_bundle::MEASURE_HOLD
+                            | skalp_lir::ncl_bundle::CANARY
+                            | skalp_lir::ncl_bundle::DETECTOR
+                    )
             })
             .map(|b| b.control_ns)
             .reduce(f64::min)
@@ -6047,9 +6226,34 @@ fn lengthen_short_matched_delays(
             continue;
         };
         let md = &matched[index];
-        // The control arrives after the chain plus the AND; spread that over
-        // the cells to get the delay one more buffer adds
-        let per_buffer_ns = (b.control_ns / (md.chain.len() + 1) as f64).max(0.1);
+        // The control arrives after its source, the chain and the AND;
+        // spread the part after the source over the cells to get the delay
+        // one more buffer adds (a delay of another delay's control starts
+        // when that one ends)
+        let source_ns = matched
+            .iter()
+            .find(|m| m.control == md.source)
+            .and_then(|m| {
+                let path = &netlist.cells[m.and_cell.0 as usize].path;
+                timing
+                    .bundles
+                    .iter()
+                    .filter(|c| {
+                        &c.delay == path
+                            && matches!(
+                                c.times.as_str(),
+                                "registers"
+                                    | "acknowledge"
+                                    | "next state"
+                                    | skalp_lir::ncl_bundle::CANARY
+                            )
+                    })
+                    .map(|c| c.control_ns)
+                    .reduce(f64::min)
+            })
+            .filter(|&s| s < b.control_ns)
+            .unwrap_or(0.0);
+        let per_buffer_ns = ((b.control_ns - source_ns) / (md.chain.len() + 1) as f64).max(0.1);
         let needed_ns = -b.slack_ns + b.data_ns.abs() * MATCHED_DELAY_KEEP_PERCENT / 100.0;
         let count = (needed_ns / per_buffer_ns).ceil() as usize + 1;
         match needs.iter_mut().find(|n| n.0 == index) {
@@ -6248,9 +6452,12 @@ fn run_pnr_on_netlist(
     println!();
     println!("Running placement and routing...");
     let mut netlist = gate_netlist.clone();
-    let result = fit_matched_delays_to_routing(&mut netlist, &DelayTapPlan::default(), |n| {
-        Ok(place_and_route(n, ice40_variant, config.clone())?)
-    })?;
+    let result = fit_matched_delays_to_routing(
+        &mut netlist,
+        &DelayTapPlan::default(),
+        InBlockTiming::default(),
+        |n| Ok(place_and_route(n, ice40_variant, config.clone())?),
+    )?;
     let gate_netlist = &netlist;
 
     // Report results
@@ -9973,8 +10180,10 @@ struct Stimulus {
     /// is in ns). Repeatable in timed simulation; the cycle simulators
     /// drive one. Without any, timed simulation runs each clock input at
     /// the frequency place and route timed it for, and the cycle
-    /// simulators the input named like a clock, every 10 ns.
-    #[arg(long = "clock", value_name = "NET=PERIOD")]
+    /// simulators the input named like a clock, every 10 ns. In timed
+    /// simulation NET=PERIOD@START holds the clock low until START (a
+    /// clock that only starts once a PLL has locked, say).
+    #[arg(long = "clock", value_name = "NET=PERIOD[@START]")]
     clocks: Vec<String>,
     /// An input to hold, as NET=VALUE (repeatable; VALUE in decimal or
     /// 0x hex, a whole bus at once); other inputs are held low
@@ -10030,6 +10239,33 @@ struct TimedOptions {
     /// die runs slower under load (1.02: 2% slower, from supply droop)
     #[arg(long)]
     derate: Option<f64>,
+    /// Slow the data and speed up the async timing by this factor: every
+    /// delay multiplied by it except those of the bundled-data blocks'
+    /// matched delays and step control, which are divided by it (1.2: data
+    /// 20% slower, the matched delays 1/1.2 as long). The largest factor a
+    /// design still runs at measures how far its matched delays may drift
+    /// from the paths they cover; examples/async_sensitivity sweeps it.
+    #[arg(long)]
+    skew: Option<f64>,
+    /// Slow every routing wire of the data by this factor, leaving the
+    /// cells and the bundled-data blocks' own timing as they are (1.5: data
+    /// wires 50% slower). Wires and logic sit at different points between
+    /// the corners on silicon (on one measured LFCPNX, medium wires near the
+    /// slow corner and LUTs near half of it); this measures how far that
+    /// may go. Applied after --skew.
+    #[arg(long)]
+    wire_skew: Option<f64>,
+    /// Scale each cell's delays (and the wires into it) by a factor of its
+    /// own, drawn from 1-SPREAD to 1+SPREAD: local variation no corner
+    /// captures. SEED picks the draw (one die per seed; default 1), as
+    /// SPREAD[:SEED], such as 0.1:3. Applied after --derate and --skew.
+    #[arg(long, value_name = "SPREAD[:SEED]")]
+    jitter: Option<String>,
+    /// Drive a net high at TIME for WIDTH, as NET@TIME+WIDTH (such as
+    /// clk@1us+300ps), on top of any clock on it: a runt or stray edge, as a
+    /// clock can give while its source starts up. Repeatable.
+    #[arg(long = "pulse", value_name = "NET@TIME+WIDTH")]
+    pulses: Vec<String>,
     /// What nets hold at power-up, before cells drive them: zero (the
     /// default), one, x (unknown), or random[:SEED] (a different pick per
     /// net). A loop of gates keeps its power-up value until its inputs
@@ -10068,6 +10304,10 @@ impl TimedOptions {
     fn any(&self) -> bool {
         self.corner.is_some()
             || self.derate.is_some()
+            || self.skew.is_some()
+            || self.wire_skew.is_some()
+            || self.jitter.is_some()
+            || !self.pulses.is_empty()
             || self.power_up.is_some()
             || self.metastability.is_some()
             || self.violations.is_some()
@@ -10626,6 +10866,54 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
         }
         None => delays,
     };
+    let skewed;
+    let delays = match args.timed.skew {
+        Some(factor) if !(factor.is_finite() && factor > 0.0) => {
+            anyhow::bail!("--skew {factor}: give a factor above 0, such as 1.2")
+        }
+        Some(factor) => {
+            skewed = delays
+                .skewed(&netlist, factor)
+                .map_err(|e| anyhow::anyhow!("--skew: {e}: rebuild"))?;
+            &skewed
+        }
+        None => delays,
+    };
+    let wire_skewed;
+    let delays = match args.timed.wire_skew {
+        Some(factor) if !(factor.is_finite() && factor > 0.0) => {
+            anyhow::bail!("--wire-skew {factor}: give a factor above 0, such as 1.5")
+        }
+        Some(factor) => {
+            wire_skewed = delays
+                .wire_skewed(&netlist, factor)
+                .map_err(|e| anyhow::anyhow!("--wire-skew: {e}: rebuild"))?;
+            &wire_skewed
+        }
+        None => delays,
+    };
+    let jittered;
+    let delays = match args.timed.jitter.as_deref() {
+        Some(text) => {
+            let (spread, seed) = match text.split_once(':') {
+                Some((spread, seed)) => (
+                    spread,
+                    seed.parse::<u64>()
+                        .with_context(|| format!("--jitter {text}: '{seed}' is not a seed"))?,
+                ),
+                None => (text, 1),
+            };
+            let spread: f64 = spread
+                .parse()
+                .with_context(|| format!("--jitter {text}: '{spread}' is not a number"))?;
+            if !(0.0..1.0).contains(&spread) {
+                anyhow::bail!("--jitter {text}: give a spread from 0 to below 1, such as 0.1");
+            }
+            jittered = delays.jittered(spread, seed);
+            &jittered
+        }
+        None => delays,
+    };
     if delays.cells.len() != netlist.cells.len() {
         anyhow::bail!(
             "the delays are for {} cells but the netlist has {}: rebuild",
@@ -10708,13 +10996,47 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
             .rsplit_once('=')
             .with_context(|| format!("'{spec}' is not NET=PERIOD_NS"))?;
         let net = find(&sim, name.trim())?;
+        // NET=PERIOD@START: held low until START
+        let (period, start) = match period.split_once('@') {
+            Some((period, start)) => (period, parse_time_ps(start)?),
+            None => (period, 0),
+        };
         let period_ps = parse_time_ps(period)?;
-        sim.add_clock(net, period_ps);
+        sim.add_clock_from(net, period_ps, start);
         clocked.push(net);
+        if start > 0 {
+            println!(
+                "  clock {} every {:.3} ns, from {:.3} ns",
+                name.trim(),
+                period_ps as f64 / 1e3,
+                start as f64 / 1e3
+            );
+        } else {
+            println!(
+                "  clock {} every {:.3} ns",
+                name.trim(),
+                period_ps as f64 / 1e3
+            );
+        }
+    }
+    // Pulses: NET@TIME+WIDTH drives NET high at TIME and low WIDTH later
+    for spec in &args.timed.pulses {
+        let (name, when) = spec
+            .split_once('@')
+            .with_context(|| format!("--pulse '{spec}' is not NET@TIME+WIDTH"))?;
+        let (at, width) = when
+            .split_once('+')
+            .with_context(|| format!("--pulse '{spec}' is not NET@TIME+WIDTH"))?;
+        let (at, width) = (parse_time_ps(at)?, parse_time_ps(width)?);
+        for net in signal(name.trim())? {
+            sim.set_at(net, at, Logic::One);
+            sim.set_at(net, at + width, Logic::Zero);
+        }
         println!(
-            "  clock {} every {:.3} ns",
+            "  pulse on {} at {:.3} ns for {:.3} ns",
             name.trim(),
-            period_ps as f64 / 1e3
+            at as f64 / 1e3,
+            width as f64 / 1e3
         );
     }
     if args.stimulus.clocks.is_empty() {

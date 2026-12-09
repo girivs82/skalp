@@ -576,6 +576,10 @@ fn emit_bits(
             emit_adc(&mut config, cell, x, y)?;
             continue;
         }
+        if loc.bel_type == BelType::HardIp {
+            emit_hard_ip(&mut config, netlist, cell, loc)?;
+            continue;
+        }
         if loc.bel_type == BelType::LargeRam {
             emit_large_ram(&mut config, cell, x, y, tied, &used_wires)?;
             continue;
@@ -1738,6 +1742,132 @@ fn emit_ddr_block(
                 cell.path, site.name
             ))
         })?;
+    }
+    Ok(())
+}
+
+/// A bus-configured hard IP block: the PCIe controller's link mode and
+/// registers, a SERDES quad's lane registers and tile settings. A quad's
+/// reference clock mux has no settings.
+fn emit_hard_ip(
+    config: &mut ConfigDb<'_>,
+    netlist: &skalp_lir::gate_netlist::GateNetlist,
+    cell: &Cell,
+    loc: &crate::placer::PlacementLoc,
+) -> Result<()> {
+    use super::hardip::Kind;
+    use super::{ipblock, pcie, serdes};
+    let device = config.device;
+    let site = device
+        .hard_ip_site_at(loc.tile_x, loc.tile_y, loc.bel_index)
+        .ok_or_else(|| emit_err(format!("'{}' is not on a hard IP block", cell.path)))?
+        .clone();
+    let (db_root, family, variant) = (config.db_root, config.family, config.variant);
+    let base_of = |region: &str| {
+        super::prjoxide_load::hard_block_base_address(db_root, variant, region).ok_or_else(|| {
+            emit_err(format!(
+                "The device database has no {region} address in {}/baseaddr.json",
+                variant.prjoxide_device()
+            ))
+        })
+    };
+    let iptype = |name: &str| {
+        load_iptype(db_root, family, name)
+            .map_err(emit_err)?
+            .ok_or_else(|| emit_err(format!("No {name} register data in the device database")))
+    };
+    let defaults = |name: &str| ipblock::load_defaults(db_root, family, name).map_err(emit_err);
+    match site.kind {
+        Kind::PcieController => {
+            let tile = site.tiles[0].clone();
+            config.set_enum(
+                &tile,
+                pcie::MODE_SETTING,
+                pcie::mode(cell).map_err(emit_err)?,
+            )?;
+            let base = base_of(pcie::REGION)?;
+            let registers = iptype(pcie::IPTYPE)?;
+            let bits = pcie::register_writes(&registers, &defaults(pcie::IPTYPE)?, cell)
+                .map_err(emit_err)?;
+            config.bus_bits.extend(
+                bits.into_iter()
+                    .map(|(offset, bit, on)| (base + offset, bit, on)),
+            );
+        }
+        Kind::SerdesQuad => {
+            let registers = iptype(serdes::LANE_IPTYPE)?;
+            let lane_defaults = defaults(serdes::LANE_IPTYPE)?;
+            let tile_defaults = defaults(serdes::TILE_DEFAULTS)?;
+            let primitive_defaults = defaults(Kind::SerdesQuad.primitive())?;
+            let mut lane_tiles = Vec::new();
+            for tile in &site.tiles {
+                lane_tiles.push(config.db(&tile.tiletype)?.clone());
+            }
+            let lane_tiles: [&TileBitsDb; 4] = [
+                &lane_tiles[0],
+                &lane_tiles[1],
+                &lane_tiles[2],
+                &lane_tiles[3],
+            ];
+            let data = serdes::QuadData {
+                lane_registers: &registers,
+                lane_defaults: &lane_defaults,
+                tile_defaults: &tile_defaults,
+                primitive_defaults: &primitive_defaults,
+                lane_tiles,
+            };
+            let hard_ip = device.hard_ip();
+            let drives = |port: &str| {
+                (0..cell.inputs.len()).any(|i| {
+                    hard_ip.port_pin(cell, false, i).as_deref() == Some(port)
+                        && netlist
+                            .nets
+                            .get(cell.inputs[i].0 as usize)
+                            .is_some_and(|n| {
+                                n.driver.is_some() || netlist.inputs.contains(&cell.inputs[i])
+                            })
+                })
+            };
+            let settings = serdes::settings(&data, cell, drives).map_err(emit_err)?;
+            for (k, bits) in settings.lane_registers.into_iter().enumerate() {
+                let lane = site.index * super::hardip::LANES_PER_QUAD + k as u32;
+                let base = base_of(&format!("{}{lane}", serdes::LANE_REGION_PREFIX))?;
+                config.bus_bits.extend(
+                    bits.into_iter()
+                        .map(|(offset, bit, on)| (base + offset, bit, on)),
+                );
+            }
+            for (k, tile_settings) in settings.tiles.into_iter().enumerate() {
+                let tile = site.tiles[k].clone();
+                for (name, value) in tile_settings {
+                    match value {
+                        serdes::TileValue::Option(option) => {
+                            config.set_enum(&tile, &name, &option).map_err(|_| {
+                                emit_err(format!(
+                                    "SERDES quad '{}': {name}={option} is not an option of tile {}",
+                                    cell.path, tile.tiletype
+                                ))
+                            })?
+                        }
+                        serdes::TileValue::Word(bits) => {
+                            if bits.iter().skip(64).any(|&on| on) {
+                                return Err(emit_err(format!(
+                                    "SERDES quad '{}': {name} is wider than 64 bits",
+                                    cell.path
+                                )));
+                            }
+                            let value = bits
+                                .iter()
+                                .take(64)
+                                .enumerate()
+                                .fold(0u64, |v, (i, &on)| v | u64::from(on) << i);
+                            config.set_word(&tile, &name, value)?;
+                        }
+                    }
+                }
+            }
+        }
+        Kind::RefclkMux => {}
     }
     Ok(())
 }
