@@ -43,6 +43,13 @@ Runs comprehensive test suite and quality checks:
   - Builds API documentation
   - Uploads as artifact
 
+### `nightly.yml` - Gate-Level Simulations
+
+**Triggers:** Daily at 03:00 UTC, manual dispatch
+
+Runs the LPDDR4 gate-level simulations, which are too slow for every pull
+request (see Test shards below).
+
 ### `release.yml` - Release Automation
 
 **Triggers:** Version tags (v*), manual dispatch
@@ -72,16 +79,25 @@ script fails, so no test can drop out of the selection unnoticed.
 
 ### Test shards
 
-Most of the suite's time goes to a few LPDDR4 simulations, so CI runs the
-tests in parallel jobs: `SHARDS` in `scripts/select_tests.py` gives the
-longest simulations jobs of their own and puts every other test, doc tests
-included, in `main`. Each test runs in exactly one shard, whether the run is
-selective or full. The shard list in `test-suite.yml`'s matrix must match
-`scripts/select_tests.py --list-shards`.
+Most of the suite's time goes to LPDDR4 simulations, so CI runs the tests in
+parallel jobs: `SHARDS` in `scripts/select_tests.py` gives the simulations
+jobs of their own (the behavioural Nexus ones split by test name) and puts
+every other test, doc tests included, in `main`. Each test runs in exactly one
+shard, whether the run is selective or full; the `main` job checks that
+(`--check-shards`), so a new test in a module split by name fails CI until it
+is given a shard. The workflow takes the shard list from the script.
+
+The two gate-level LPDDR4 simulations (the PHY and controller as synthesized
+for the Nexus device, 20 to 30 minutes each) run in `nightly.yml` (daily, and
+on demand from the Actions tab), with the `full-tests` label, and before a
+release, not on every pull request.
 
 ```bash
+scripts/select_tests.py --list-shards               # shards of every run
+scripts/select_tests.py --list-shards --nightly     # nightly-only shards
 scripts/select_tests.py --all --shard main          # print a shard's commands
 scripts/select_tests.py --shard lpddr4 --run        # run its part of a selection
+scripts/select_tests.py --check-shards              # every test in one shard?
 ```
 
 The simulations compile each design to a C++ library, cached by a hash of its
@@ -190,8 +206,7 @@ Check:
 
 - Check if caches are working (cargo, and the compiled simulations)
 - Look at which shard is the longest, and give its slowest tests a shard of
-  their own (`SHARDS` in `scripts/select_tests.py`, and the matrix in
-  `test-suite.yml`)
+  their own (`SHARDS` in `scripts/select_tests.py`)
 
 ### Release Failures
 

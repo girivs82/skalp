@@ -24,6 +24,9 @@ jobs:
       # pull requests run only the tests their changes can affect; the
       # `full-tests` label, and every push to master, run them all
       selective: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-tests') }}
+      # the gate-level LPDDR4 simulations run nightly (nightly.yml); the
+      # `full-tests` label runs them on a pull request too
+      shards: ${{ contains(github.event.pull_request.labels.*.name, 'full-tests') && 'all' || 'regular' }}
 
   # Beta is only linted on every change. macOS runners are the slowest, so
   # macOS is not checked here at all: its lint, build and full test runs

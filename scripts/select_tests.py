@@ -15,7 +15,8 @@ run only the tests those files can affect:
 
 Usage:
   scripts/select_tests.py [--base REV] [--run] [--print-modules] [--all]
-                          [--shard NAME] [--list-shards]
+                          [--shard NAME] [--list-shards [--nightly]]
+                          [--check-shards]
 
   --base REV   compare the working tree (and HEAD) against REV (default:
                origin/master); the merge base is used, as a pull request does
@@ -27,7 +28,11 @@ Usage:
   --shard NAME only the part of the selection that CI shard NAME runs (see
                SHARDS); every test belongs to exactly one shard
   --list-shards
-               print the shard names, one per line
+               print, as a JSON list, the shards every CI run runs (with
+               --nightly: the ones only nightly and on-demand runs add)
+  --check-shards
+               list the suite's tests and fail unless each runs in exactly
+               one shard
 
 The output is either `full` followed by the full-suite command, or one command
 per line. Every suite module must be declared in tests/suite/main.rs; a module
@@ -57,21 +62,44 @@ FULL_DOC_CMD = (
 )
 
 # CI runs the tests in parallel jobs ("shards"). Most of the integration
-# suite's time goes to a few simulations of the LPDDR4 controller and PHY,
-# so they get jobs of their own, the longest alone; every other test (doc
-# tests included) runs in the `main` shard. Each entry names suite tests by
-# the start of their path (`module::` for a whole module). A shard skips the
-# tests that a more specific entry of another shard claims, and `main` skips
-# them all, so every test runs in exactly one shard.
+# suite's time goes to simulations of the LPDDR4 controller and PHY, so they
+# get jobs of their own; every other test (doc tests included) runs in the
+# `main` shard. An entry is a whole suite module (`module::`) or one test by
+# its full path (`module::test`). A shard's entries are all of one kind; a
+# shard of tests runs them by exact name. A shard skips the entries of other
+# shards that fall inside its own modules, and `main` skips every entry.
+# Every test must run in exactly one shard: `--check-shards` lists the suite
+# and fails otherwise (CI runs it in `main`).
+#
+# The two gate-level simulations (each 20-30 minutes, most of it simulating a
+# synthesized netlist) run nightly and on demand, not on every pull request:
+# NIGHTLY_SHARDS. They check that synthesis keeps the PHY's and controller's
+# behaviour, which an equivalence check covers faster.
+NEXUS = "test_lpddr4_dfi_nexus_sim::lpddr4_dfi_nexus_"
 SHARDS = {
-    "lpddr4-gate-level-nominal": [
-        "test_lpddr4_dfi_nexus_sim::lpddr4_dfi_nexus_gate_level_nominal",
+    "lpddr4-gate-level-nominal": [NEXUS + "gate_level_nominal"],
+    "lpddr4-gate-level-skewed": [NEXUS + "gate_level_dqsck_and_board_skew"],
+    # the behavioural Nexus LPDDR4 simulations, in four jobs of about equal
+    # length (from their CI times)
+    "lpddr4-nexus-1": [
+        NEXUS + "nominal_400",
+        NEXUS + "write_bit_deskew_dqs_auto",
+        NEXUS + "command_tck_late",
     ],
-    "lpddr4-gate-level-skewed": [
-        "test_lpddr4_dfi_nexus_sim::lpddr4_dfi_nexus_gate_level_dqsck_and_board_skew",
+    "lpddr4-nexus-2": [
+        NEXUS + "nominal_800",
+        NEXUS + "write_bit_deskew_dqs_auto_slow",
+        NEXUS + "vref_training",
     ],
-    "lpddr4-nexus": [
-        "test_lpddr4_dfi_nexus_sim::",
+    "lpddr4-nexus-3": [
+        NEXUS + "gate_sweep_miss",
+        NEXUS + "dqsck_and_board_skew",
+        NEXUS + "dq_enable_late",
+    ],
+    "lpddr4-nexus-4": [
+        NEXUS + "nominal",
+        NEXUS + "static_write_preamble_is_caught",
+        NEXUS + "write_bit_deskew",
     ],
     "lpddr4": [
         "test_lpddr4_dfi_sim::",
@@ -81,6 +109,7 @@ SHARDS = {
     "main": [],
 }
 MAIN_SHARD = "main"
+NIGHTLY_SHARDS = ["lpddr4-gate-level-nominal", "lpddr4-gate-level-skewed"]
 
 # Paths that change nothing a test can see
 DOC_ONLY = re.compile(r"(\.md$|^docs/|^LICENSE|\.txt$|^\.gitignore$|^examples/.*\.md$)")
@@ -252,19 +281,73 @@ def select(base, given=None):
     return (test_crates, sorted(picked_modules)), None, files
 
 
+def is_module(entry):
+    return entry.endswith("::")
+
+
 def shard_filters(shard):
-    """The suite filters shard `shard` runs, and the ones it skips: those of
-    other shards that fall inside its own (all of them, for `main`)"""
+    """The suite filters shard `shard` runs, the ones it skips (those of
+    other shards that fall inside its own modules; all of them, for `main`),
+    and whether the filters are exact test names"""
     claimed = [(name, f) for name, fs in SHARDS.items() for f in fs]
     if shard == MAIN_SHARD:
-        return [], [f for _, f in claimed]
+        return [], [f for _, f in claimed], False
     own = SHARDS[shard]
+    exact = not any(is_module(f) for f in own)
+    if not exact and not all(is_module(f) for f in own):
+        sys.exit(f"shard {shard} mixes modules and tests")
+    if exact:
+        return own, [], True
     skips = [
         f
         for name, f in claimed
         if name != shard and any(f.startswith(o) and f != o for o in own)
     ]
-    return own, skips
+    return own, skips, False
+
+
+def libtest_runs(test, filters, skips, exact):
+    """Whether libtest runs `test` given these filters and skips"""
+    hit = (lambda f: test == f) if exact else (lambda f: f in test)
+    return (not filters or any(hit(f) for f in filters)) and not any(
+        hit(s) for s in skips
+    )
+
+
+def check_shards(tests):
+    """Fail unless every suite test runs in exactly one shard"""
+    problems = []
+    for test in tests:
+        runs_in = [
+            shard
+            for shard in SHARDS
+            if libtest_runs(test, *shard_filters(shard))
+        ]
+        if len(runs_in) != 1:
+            problems.append(f"{test}: {', '.join(runs_in) or 'no shard'}")
+    for shard, entries in SHARDS.items():
+        for entry in entries:
+            if not any(t == entry or (is_module(entry) and t.startswith(entry)) for t in tests):
+                problems.append(f"shard {shard}: {entry} names no test")
+    if problems:
+        sys.exit(
+            "tests not in exactly one shard (SHARDS in scripts/select_tests.py):\n  "
+            + "\n  ".join(problems)
+        )
+    print(f"{len(tests)} suite tests, each in one of {len(SHARDS)} shards", file=sys.stderr)
+
+
+def suite_tests():
+    """The names of the suite's tests, as libtest lists them"""
+    out = subprocess.run(
+        "cargo test -p skalp --test suite --all-features -- --list --format terse",
+        shell=True,
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return [line[: -len(": test")] for line in out.splitlines() if line.endswith(": test")]
 
 
 def skalp_test_targets():
@@ -289,7 +372,7 @@ def skip_args(skips):
 def shard_commands(selection, shard):
     """The commands of `selection` (None: everything) that shard `shard`
     runs"""
-    own, skips = shard_filters(shard)
+    own, skips, exact = shard_filters(shard)
     if shard != MAIN_SHARD:
         if selection is not None:
             modules = set(selection[1])
@@ -300,6 +383,7 @@ def shard_commands(selection, shard):
             "cargo test -p skalp --test suite --all-features --no-fail-fast -- "
             + " ".join(own)
             + skip_args(skips)
+            + (" --exact" if exact else "")
         ]
     if selection is None:
         # FULL_CMD, with the suite's skips given to the suite alone: other
@@ -352,9 +436,15 @@ def main():
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--shard", choices=list(SHARDS))
     ap.add_argument("--list-shards", action="store_true")
+    ap.add_argument("--nightly", action="store_true")
+    ap.add_argument("--check-shards", action="store_true")
     args = ap.parse_args()
     if args.list_shards:
-        print("\n".join(SHARDS))
+        names = [s for s in SHARDS if (s in NIGHTLY_SHARDS) == args.nightly]
+        print(json.dumps(names))
+        return
+    if args.check_shards:
+        check_shards(suite_tests())
         return
 
     if args.all:
