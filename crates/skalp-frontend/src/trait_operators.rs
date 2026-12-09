@@ -108,6 +108,7 @@ pub fn lower_trait_operators(hir: &mut Hir, others: &[&Hir]) -> TraitLowering {
             signals: Vec::new(),
             instances: Vec::new(),
             count: 0,
+            taken: imp.signals.iter().map(|s| s.name.clone()).collect(),
             owner: imp.entity,
             specializations: &mut lowering.specializations,
         };
@@ -279,6 +280,9 @@ struct Site<'a> {
     signals: Vec<HirSignal>,
     instances: Vec<HirInstance>,
     count: usize,
+    /// Names of the implementation's signals before this pass: an earlier
+    /// round's expansions keep their names
+    taken: Vec<String>,
     /// The entity whose implementation this is
     owner: EntityId,
     specializations: &'a mut Vec<NeededSpecialization>,
@@ -319,6 +323,15 @@ impl Site<'_> {
                 self.expand(&mut i.condition);
                 self.expand(&mut i.then_expr);
                 self.expand(&mut i.else_expr);
+            }
+            HirExpression::Match(m) => {
+                self.expand(&mut m.expr);
+                for arm in &mut m.arms {
+                    if let Some(g) = &mut arm.guard {
+                        self.expand(g);
+                    }
+                    self.expand(&mut arm.expr);
+                }
             }
             _ => {}
         }
@@ -390,6 +403,9 @@ impl Site<'_> {
             HirStatement::Expression(e) | HirStatement::Return(Some(e)) => e,
             _ => return None,
         };
+        while prefix_taken(&self.taken, &format!("__{method}{}", self.count)) {
+            self.count += 1;
+        }
         let prefix = format!("__{method}{}", self.count);
         let mut locals: HashMap<VariableId, SignalId> = HashMap::new();
         let mut signals = Vec::new();
@@ -581,6 +597,14 @@ impl Site<'_> {
             ports.clone(),
         ))
     }
+}
+
+/// Whether a signal named `<prefix>_...` exists already
+pub(crate) fn prefix_taken(names: &[String], prefix: &str) -> bool {
+    names.iter().any(|n| {
+        n.strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('_'))
+    })
 }
 
 /// Whether `e` reads only values that exist outside any process: ports,

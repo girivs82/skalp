@@ -16,6 +16,7 @@ pub mod debug_scan;
 pub mod diagnostic_render;
 pub mod formatter;
 pub mod generics;
+pub mod hardware_functions;
 pub mod hir;
 pub mod hir_builder;
 pub mod hir_calls;

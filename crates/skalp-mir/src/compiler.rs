@@ -228,14 +228,24 @@ impl MirCompiler {
             }
         }
         // Operators on types with operator traits (`fp32 * fp32`) become
-        // instances of their impl's hardware; the entities those need are
+        // instances of their impl's hardware (also in the functions the
+        // implementations call); the entities those need are
         // specialized (or copied from their module), and expanded in turn
+        // Rounds until nothing is left to expand: the entities a round
+        // specializes or copies in have operators of their own
         for _round in 0..8 {
             let others: Vec<&Hir> = module_hirs.values().collect();
+            // Calls of functions that build hardware (`f(a, b)` whose body
+            // has fp32 operators), inlined so their operators are expanded
+            let inlined =
+                skalp_frontend::hardware_functions::inline_hardware_calls(&mut prepared, &others);
             let lowering =
                 skalp_frontend::trait_operators::lower_trait_operators(&mut prepared, &others);
             if lowering.specializations.is_empty() {
-                break;
+                if inlined == 0 && lowering.expanded == 0 {
+                    break;
+                }
+                continue;
             }
             Self::add_needed_specializations(
                 &mut prepared,

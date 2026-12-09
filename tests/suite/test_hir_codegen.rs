@@ -1178,3 +1178,33 @@ fn test_fp32_calls_and_comparisons_emitted_from_hir() {
         );
     }
 }
+
+/// Calls of functions whose bodies have fp32 operators are inlined on HIR,
+/// so sv-hir needs no MIR fallback and emits the operator instances
+#[test]
+fn test_fp32_functions_inlined_on_hir() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fp_functions_on_hir.sk");
+    let ctx = skalp_frontend::parse_and_build_compilation_context(&path).unwrap();
+    let compiler = skalp_mir::MirCompiler::new();
+    compiler
+        .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
+        .unwrap();
+    assert_eq!(compiler.hardware_passes(), vec![]);
+    let files = skalp_hir_codegen::generate_systemverilog_files_for(
+        &compiler.prepared_hir().unwrap(),
+        &compiler.reachable_modules(),
+    )
+    .unwrap();
+    let top = files.iter().find(|f| f.name == "FpFunctionsOnHir").unwrap();
+    // One adder or multiplier per call: f_add, f_mul, f_mul + f_add, f_add
+    let adders = top.code.matches("FpAdd_fp32 ").count();
+    let multipliers = top.code.matches("FpMul_fp32 ").count();
+    assert_eq!((adders, multipliers), (3, 2), "{}", top.code);
+    assert!(!top.code.contains("function"), "{}", top.code);
+    assert!(
+        top.code.contains("assign unit = __exec0_result;"),
+        "{}",
+        top.code
+    );
+}

@@ -145,13 +145,24 @@ fn operators_on_custom_types_are_expanded_on_hir() {
 
 #[test]
 fn trait_calls_by_name_are_reported() {
-    // `sqrt(x)` on fp32 is still inlined by MIR
+    // `sqrt(x)` on fp32 instantiates `FpSqrt_fp32`, whose generic
+    // `fast_sqrt<F>` MIR still inlines; the `CordicSqrt` it instantiates has
+    // the fp32 operators MIR lowers
     let found = passes("tests/fixtures/fp_trait_method_calls.sk");
     assert!(
         found.iter().any(|p| matches!(
             p,
             HardwarePass::TraitOperator { entity, type_name }
-                if entity == "FpMethodCalls" && type_name == "fp32"
+                if entity == "CordicSqrt" && type_name == "fp32"
+        )),
+        "{found:?}"
+    );
+    // The design's own functions are inlined on HIR: nothing of theirs
+    // is left to MIR
+    assert!(
+        !found.iter().any(|p| matches!(
+            p,
+            HardwarePass::TraitOperator { entity, .. } if entity == "FpMethodCalls"
         )),
         "{found:?}"
     );

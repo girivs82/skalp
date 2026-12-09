@@ -295,10 +295,7 @@ fn test_sv_hir_falls_back_to_mir_for_mir_only_hardware() {
         "{}",
         &sv[..200.min(sv.len())]
     );
-    assert!(
-        sv.contains("operators on `fp32` in `FpMethodCalls`"),
-        "{sv}"
-    );
+    assert!(sv.contains("operators on `fp32` in `CordicSqrt`"), "{sv}");
 }
 
 /// sv-hir runs the design checks every flow runs: an unconnected instance
