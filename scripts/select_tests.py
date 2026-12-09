@@ -14,7 +14,8 @@ run only the tests those files can affect:
     this script does not recognise run everything.
 
 Usage:
-  scripts/select_tests.py [--base REV] [--run] [--print-modules]
+  scripts/select_tests.py [--base REV] [--run] [--print-modules] [--all]
+                          [--shard NAME] [--list-shards]
 
   --base REV   compare the working tree (and HEAD) against REV (default:
                origin/master); the merge base is used, as a pull request does
@@ -22,6 +23,11 @@ Usage:
   --print-modules
                list the selected suite modules, one per line
   --files F..  take these paths as the changed files (to check a selection)
+  --all        select everything, whatever changed
+  --shard NAME only the part of the selection that CI shard NAME runs (see
+               SHARDS); every test belongs to exactly one shard
+  --list-shards
+               print the shard names, one per line
 
 The output is either `full` followed by the full-suite command, or one command
 per line. Every suite module must be declared in tests/suite/main.rs; a module
@@ -49,6 +55,32 @@ FULL_DOC_CMD = (
     "cargo test --doc --workspace --all-features --exclude skalp "
     "--exclude skalp-verify --exclude skalp-formal"
 )
+
+# CI runs the tests in parallel jobs ("shards"). Most of the integration
+# suite's time goes to a few simulations of the LPDDR4 controller and PHY,
+# so they get jobs of their own, the longest alone; every other test (doc
+# tests included) runs in the `main` shard. Each entry names suite tests by
+# the start of their path (`module::` for a whole module). A shard skips the
+# tests that a more specific entry of another shard claims, and `main` skips
+# them all, so every test runs in exactly one shard.
+SHARDS = {
+    "lpddr4-gate-level-nominal": [
+        "test_lpddr4_dfi_nexus_sim::lpddr4_dfi_nexus_gate_level_nominal",
+    ],
+    "lpddr4-gate-level-skewed": [
+        "test_lpddr4_dfi_nexus_sim::lpddr4_dfi_nexus_gate_level_dqsck_and_board_skew",
+    ],
+    "lpddr4-nexus": [
+        "test_lpddr4_dfi_nexus_sim::",
+    ],
+    "lpddr4": [
+        "test_lpddr4_dfi_sim::",
+        "test_primitive_models::",
+        "test_pipeline_stages::",
+    ],
+    "main": [],
+}
+MAIN_SHARD = "main"
 
 # Paths that change nothing a test can see
 DOC_ONLY = re.compile(r"(\.md$|^docs/|^LICENSE|\.txt$|^\.gitignore$|^examples/.*\.md$)")
@@ -220,6 +252,48 @@ def select(base, given=None):
     return (test_crates, sorted(picked_modules)), None, files
 
 
+def shard_filters(shard):
+    """The suite filters shard `shard` runs, and the ones it skips: those of
+    other shards that fall inside its own (all of them, for `main`)"""
+    claimed = [(name, f) for name, fs in SHARDS.items() for f in fs]
+    if shard == MAIN_SHARD:
+        return [], [f for _, f in claimed]
+    own = SHARDS[shard]
+    skips = [
+        f
+        for name, f in claimed
+        if name != shard and any(f.startswith(o) and f != o for o in own)
+    ]
+    return own, skips
+
+
+def skip_args(skips):
+    return "".join(f" --skip {s}" for s in skips)
+
+
+def shard_commands(selection, shard):
+    """The commands of `selection` (None: everything) that shard `shard`
+    runs"""
+    own, skips = shard_filters(shard)
+    if shard != MAIN_SHARD:
+        if selection is not None:
+            modules = set(selection[1])
+            own = [f for f in own if f.split("::")[0] in modules]
+        if not own:
+            return []
+        return [
+            "cargo test -p skalp --test suite --all-features --no-fail-fast -- "
+            + " ".join(own)
+            + skip_args(skips)
+        ]
+    if selection is None:
+        return [FULL_CMD + " --" + skip_args(skips), FULL_DOC_CMD]
+    return [
+        c + (skip_args(skips) if "--test suite" in c else "")
+        for c in commands(selection)
+    ]
+
+
 def commands(selection):
     test_crates, modules = selection
     cmds = []
@@ -247,9 +321,18 @@ def main():
     ap.add_argument(
         "--files", nargs="*", help="take these as the changed files instead of asking git"
     )
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--shard", choices=list(SHARDS))
+    ap.add_argument("--list-shards", action="store_true")
     args = ap.parse_args()
+    if args.list_shards:
+        print("\n".join(SHARDS))
+        return
 
-    selection, full_reason, files = select(args.base, args.files)
+    if args.all:
+        selection, full_reason, files = None, "--all", []
+    else:
+        selection, full_reason, files = select(args.base, args.files)
     if selection is None:
         print(f"full ({full_reason})", file=sys.stderr)
         cmds = [FULL_CMD, FULL_DOC_CMD]
@@ -263,6 +346,9 @@ def main():
             f"{len(selection[1])} suite modules",
             file=sys.stderr,
         )
+    if args.shard:
+        cmds = shard_commands(selection, args.shard)
+        print(f"shard {args.shard}", file=sys.stderr)
     if not args.run:
         print("\n".join(cmds) if cmds else "# nothing to test")
         return

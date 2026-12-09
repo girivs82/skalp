@@ -30,9 +30,10 @@ Optionally, if you have z3 installed and want to test code coverage:
 The project uses GitHub Actions with multiple jobs:
 
 1. **Test Suite** (Linux, stable Rust; `.github/workflows/test-suite.yml`)
-   - Formatting check
-   - Clippy with `-D warnings`
-   - All test targets, built and run once
+   - All test targets, built at opt-level 3, split over parallel jobs
+     (shards: `SHARDS` in `scripts/select_tests.py`, which must match the
+     matrix in `test-suite.yml`); every test runs in exactly one shard
+   - Formatting and clippy (`-D warnings`) run once, in the Lint job
    - Beta gets clippy only on each change; macOS gets nothing on each
      change (its runners are the slowest). Their full test runs
      (`full-test-matrix.yml`) happen before every release and on demand

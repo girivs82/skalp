@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [ main, master, develop ]
 
+# A new push to a pull request cancels the run still going for the old one
+# (its results no longer matter); pushes to master each run to the end.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -49,6 +55,8 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --exclude skalp-verify --exclude skalp-formal --lib --tests --bins --all-features -- -D warnings
 
+  # The one formatting and stable clippy check (the test jobs and the old
+  # Quick Check workflow used to repeat it)
   lint:
     name: Lint
     runs-on: ubuntu-latest
@@ -61,11 +69,25 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: lint
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Run Clippy (all targets)
         run: cargo clippy --workspace --exclude skalp-verify --exclude skalp-formal --lib --tests --bins --all-features -- -D warnings
+
+      # The verification crates sit out the checks above (their solver
+      # features need z3); these keep the coverage the Quick Check workflow
+      # gave them
+      - name: Run Clippy (verification crates)
+        run: cargo clippy -p skalp-verify -p skalp-formal -- -D warnings
+
+      - name: Check verification crates (all features)
+        run: cargo check -p skalp-verify -p skalp-formal --all-features
 
   build:
     name: Build
