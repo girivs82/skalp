@@ -873,8 +873,16 @@ fn emit_sv_function(out: &mut String, func: &HirFunction, resolver: &NameResolve
             }
         }
     }
-    for stmt in &func.body {
-        emit_sv_statement(out, stmt, &r, level + 1, false);
+    for (i, stmt) in func.body.iter().enumerate() {
+        match stmt {
+            // A trailing expression is the function's value
+            HirStatement::Expression(e)
+                if i + 1 == func.body.len() && func.return_type.is_some() =>
+            {
+                writeln!(out, "{ind}    return {};", emit_expr(e, &r)).unwrap();
+            }
+            _ => emit_sv_statement(out, stmt, &r, level + 1, false),
+        }
     }
     writeln!(out, "{ind}endfunction").unwrap();
     writeln!(out).unwrap();
@@ -2007,7 +2015,19 @@ fn emit_expr(expr: &HirExpression, resolver: &NameResolver) -> String {
             emit_enum_variant(enum_type, variant, &[], resolver)
         }
         HirExpression::Concat(exprs) => {
-            let parts: Vec<_> = exprs.iter().map(|e| emit_expr(e, resolver)).collect();
+            // `{E{1'b1}}` inside a concatenation is bit replication, not an
+            // array of E elements
+            let parts: Vec<_> = exprs
+                .iter()
+                .map(|e| match e {
+                    HirExpression::ArrayRepeat { value, count } => format!(
+                        "{{{}{{{}}}}}",
+                        emit_expr(count, resolver),
+                        emit_expr(value, resolver)
+                    ),
+                    _ => emit_expr(e, resolver),
+                })
+                .collect();
             format!("{{{}}}", parts.join(", "))
         }
         HirExpression::Ternary {

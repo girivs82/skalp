@@ -199,8 +199,9 @@ impl MirCompiler {
 
     /// The HIR passes every flow applies before emitting or lowering a
     /// design: async stream ports become data and phase ports
-    /// (`skalp_frontend::ncl_streams`), the debug scan is added when asked
-    /// for, and clocked parents reach their async instances through the
+    /// (`skalp_frontend::ncl_streams`), operators on types with operator
+    /// traits become instances (`skalp_frontend::trait_operators`), the
+    /// debug scan is added when asked for, and clocked parents reach their async instances through the
     /// handshake bridge (`skalp_frontend::ncl_bridge`; its errors are
     /// reported by `compile_to_mir_with_modules`, for the entities the
     /// design uses). `compile_to_mir_with_modules` lowers the result; a
@@ -225,6 +226,12 @@ impl MirCompiler {
                     errors.join("\n  ")
                 ));
             }
+        }
+        // Operators on types with operator traits (`fp32 * fp32`) become
+        // instances of their impl's hardware
+        {
+            let others: Vec<&Hir> = module_hirs.values().collect();
+            skalp_frontend::trait_operators::lower_trait_operators(&mut prepared, &others);
         }
         // The debug scan: step counters and channel phase bits up to the top
         if let Some(options) = &self.debug_scan {
@@ -354,9 +361,11 @@ impl MirCompiler {
         {
             let lowered: Vec<HardwarePass> = trait_operators
                 .iter()
-                .filter(|(entity, _)| reachable_names.contains(entity))
+                // Outside any entity (a function made into a module) it
+                // counts wherever it is
+                .filter(|(entity, _)| entity.as_ref().is_none_or(|e| reachable_names.contains(e)))
                 .map(|(entity, type_name)| HardwarePass::TraitOperator {
-                    entity: entity.clone(),
+                    entity: entity.clone().unwrap_or_else(|| "a function".to_string()),
                     type_name: type_name.clone(),
                 })
                 .collect();
@@ -1759,7 +1768,7 @@ impl MirCompiler {
     fn lower(
         hir: &Hir,
         module_hirs: &IndexMap<PathBuf, Hir>,
-    ) -> (Mir, Vec<(String, String)>, Vec<(String, String)>) {
+    ) -> (Mir, Vec<(String, String)>, Vec<(Option<String>, String)>) {
         let (mut mir, mut conversion_errors, mut pending, mut trait_operators) =
             Self::run_transform(hir, module_hirs);
         let mut augmented: Option<Hir> = None;
@@ -1797,7 +1806,7 @@ impl MirCompiler {
                 Vec<(String, skalp_frontend::const_eval::ConstValue)>,
             ),
         >,
-        Vec<(String, String)>,
+        Vec<(Option<String>, String)>,
     ) {
         let mut transformer = HirToMir::new_with_modules(module_hirs);
         let mir = transformer.transform(hir);

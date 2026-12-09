@@ -9,6 +9,7 @@
 
 pub mod ast;
 pub mod boards;
+pub mod concrete_types;
 pub mod const_eval;
 pub mod constraints;
 pub mod debug_scan;
@@ -33,6 +34,7 @@ pub mod safety_attributes;
 pub mod semantic;
 pub mod span;
 pub mod syntax;
+pub mod trait_operators;
 pub mod typeck;
 pub mod types;
 

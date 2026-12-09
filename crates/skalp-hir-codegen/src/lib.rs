@@ -67,6 +67,10 @@ pub fn generate_vhdl_files(hir: &Hir) -> Result<Vec<GeneratedFile>> {
 
 /// Generate SystemVerilog source code from HIR, one file per entity
 pub fn generate_systemverilog_files(hir: &Hir) -> Result<Vec<GeneratedFile>> {
+    // SystemVerilog needs widths: `fp<IEEE754_32>` is 32 bits
+    let mut concrete = hir.clone();
+    skalp_frontend::concrete_types::concretize_parametric_types(&mut concrete);
+    let hir = &concrete;
     let resolver = NameResolver::from_hir(hir);
     let filtered = filter_entities(hir);
     reject_unsupported(sv_emit::emit_per_entity(&filtered, hir, &resolver)?)
@@ -79,6 +83,10 @@ pub fn generate_systemverilog_files_for(
     hir: &Hir,
     entities: &std::collections::HashSet<String>,
 ) -> Result<Vec<GeneratedFile>> {
+    // SystemVerilog needs widths: `fp<IEEE754_32>` is 32 bits
+    let mut concrete = hir.clone();
+    skalp_frontend::concrete_types::concretize_parametric_types(&mut concrete);
+    let hir = &concrete;
     let resolver = NameResolver::from_hir(hir);
     let filtered: Vec<&HirEntity> = filter_entities(hir)
         .into_iter()

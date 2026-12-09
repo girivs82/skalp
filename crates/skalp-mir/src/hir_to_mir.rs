@@ -206,8 +206,8 @@ pub struct HirToMir<'hir> {
     pending_specializations: IndexMap<String, (String, Vec<(String, ConstValue)>)>,
     /// (entity, type) of each operator on a type other than `bit` that was
     /// lowered by inlining its trait impl (`impl Mul for fp32`): hardware the
-    /// HIR expression does not show
-    trait_operators: indexmap::IndexSet<(String, String)>,
+    /// HIR expression does not show. The entity is `None` outside any entity.
+    trait_operators: indexmap::IndexSet<(Option<String>, String)>,
     /// True while converting an assertion/assume/cover condition. Verification
     /// expressions must not instantiate hardware through trait-operator
     /// resolution — the stdlib std_adder's own `assert property (… a + b …)`
@@ -499,7 +499,7 @@ impl<'hir> HirToMir<'hir> {
     /// bindings in declaration order).
     /// (entity, type) of each operator on a type other than `bit` lowered
     /// through its trait impl
-    pub fn trait_operators(&self) -> &indexmap::IndexSet<(String, String)> {
+    pub fn trait_operators(&self) -> &indexmap::IndexSet<(Option<String>, String)> {
         &self.trait_operators
     }
 
@@ -9538,10 +9538,6 @@ impl<'hir> HirToMir<'hir> {
                                 method_name,
                                 type_name
                             );
-                            if !type_name.starts_with("bit[") {
-                                let entity = self.current_entity_name();
-                                self.trait_operators.insert((entity, type_name.clone()));
-                            }
                             return Some(result);
                         }
 
@@ -19626,6 +19622,18 @@ impl<'hir> HirToMir<'hir> {
                 "[TRAIT_INLINE] FAILED: no result expression from {} body statements",
                 body.len()
             );
+        } else if !type_name.starts_with("bit[") {
+            // An operator on a non-bit type (`fp32 * fp32`, `sqrt(x)`)
+            // lowered here adds hardware HIR does not show (see
+            // `trait_operators`)
+            let entity = self
+                .current_entity_id
+                .and_then(|id| {
+                    self.hir
+                        .and_then(|h| h.entities.iter().find(|e| e.id == id))
+                })
+                .map(|e| e.name.clone());
+            self.trait_operators.insert((entity, type_name.to_string()));
         }
         result
     }

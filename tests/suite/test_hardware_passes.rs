@@ -109,15 +109,49 @@ fn pipeline_stages_are_added_on_hir() {
 }
 
 #[test]
-fn operators_on_custom_types_are_reported() {
-    // `fp32 * fp32` is lowered by inlining fp32's Mul trait in MIR; HIR
-    // still holds the bare `*`
-    let found = passes("tests/fixtures/fpmul_debug.sk");
+fn operators_on_custom_types_are_expanded_on_hir() {
+    // `fp32 * fp32` becomes an instance of `impl Mul for fp32`'s FpMul_fp32
+    // on HIR (skalp_frontend::trait_operators), so MIR inlines nothing
+    let ctx =
+        skalp_frontend::parse_and_build_compilation_context(&root("tests/fixtures/fpmul_debug.sk"))
+            .unwrap();
+    let compiler = MirCompiler::new();
+    compiler
+        .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
+        .unwrap();
+    assert_eq!(compiler.hardware_passes(), vec![]);
+    let prepared = compiler.prepared_hir().unwrap();
+    let top = prepared
+        .entities
+        .iter()
+        .find(|e| e.name == "TestMul")
+        .unwrap();
+    let mul = prepared
+        .entities
+        .iter()
+        .find(|e| e.name == "FpMul_fp32")
+        .unwrap();
+    let imp = prepared
+        .implementations
+        .iter()
+        .find(|i| i.entity == top.id)
+        .unwrap();
+    let inst = imp.instances.iter().find(|i| i.entity == mul.id).unwrap();
+    let ports: Vec<&str> = inst.connections.iter().map(|c| c.port.as_str()).collect();
+    for port in ["a", "b", "result", "flags"] {
+        assert!(ports.contains(&port), "{ports:?}");
+    }
+}
+
+#[test]
+fn trait_calls_by_name_are_reported() {
+    // `sqrt(x)` on fp32 is still inlined by MIR
+    let found = passes("tests/fixtures/fp_trait_method_calls.sk");
     assert!(
         found.iter().any(|p| matches!(
             p,
             HardwarePass::TraitOperator { entity, type_name }
-                if entity == "TestMul" && type_name == "fp32"
+                if entity == "FpMethodCalls" && type_name == "fp32"
         )),
         "{found:?}"
     );
@@ -132,9 +166,10 @@ fn bit_operators_through_traits_are_not_reported() {
 
 #[test]
 fn passes_are_reset_for_each_compile() {
-    let ncl =
-        skalp_frontend::parse_and_build_compilation_context(&root("tests/fixtures/fpmul_debug.sk"))
-            .unwrap();
+    let ncl = skalp_frontend::parse_and_build_compilation_context(&root(
+        "tests/fixtures/fp_trait_method_calls.sk",
+    ))
+    .unwrap();
     let plain =
         skalp_frontend::parse_and_build_compilation_context(&root("examples/counter.sk")).unwrap();
     let compiler = MirCompiler::new();

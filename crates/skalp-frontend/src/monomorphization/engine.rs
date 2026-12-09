@@ -372,6 +372,10 @@ impl<'hir> MonomorphizationEngine<'hir> {
         }
 
         for impl_block in &mut new_implementations {
+            // Parent signals connected to a specialized instance's outputs
+            // whose type still names the generic's own parameters
+            // (`__mul__result: fp<F>`, made from the generic's port type)
+            let mut output_types: Vec<(crate::hir::SignalId, HirType)> = Vec::new();
             for instance in &mut impl_block.instances {
                 // Check if this instance uses a generic entity
                 // Look in both original and specialized entities
@@ -396,11 +400,34 @@ impl<'hir> MonomorphizationEngine<'hir> {
                             if let Some(&specialized_id) = specialization_map.get(instantiation) {
                                 // Update instance to reference specialized entity
                                 instance.entity = specialized_id;
+                                if let Some(specialized) = all_entities_map.get(&specialized_id) {
+                                    for conn in &instance.connections {
+                                        let HirExpression::Signal(sid) = conn.expr else {
+                                            continue;
+                                        };
+                                        if let Some(port) = specialized.ports.iter().find(|p| {
+                                            p.name == conn.port
+                                                && matches!(
+                                                    p.direction,
+                                                    crate::hir::HirPortDirection::Output
+                                                )
+                                        }) {
+                                            output_types.push((sid, port.port_type.clone()));
+                                        }
+                                    }
+                                }
                                 // Clear generic args since specialized entity doesn't have generics
                                 instance.generic_args.clear();
                                 instance.named_generic_args.clear();
                             }
                         }
+                    }
+                }
+            }
+            for (sid, port_type) in output_types {
+                if let Some(signal) = impl_block.signals.iter_mut().find(|s| s.id == sid) {
+                    if type_names_generic(&signal.signal_type) {
+                        signal.signal_type = port_type;
                     }
                 }
             }
@@ -3254,6 +3281,42 @@ fn vendor_config_with_generics(
 impl Default for MonomorphizationEngine<'_> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Whether `ty` depends on a generic parameter (`fp<F>`, `bit<N>`), so it
+/// has no meaning outside the generic it came from
+fn type_names_generic(ty: &HirType) -> bool {
+    fn expr_names_generic(e: &HirExpression) -> bool {
+        match e {
+            HirExpression::GenericParam(_) => true,
+            HirExpression::Binary(b) => expr_names_generic(&b.left) || expr_names_generic(&b.right),
+            HirExpression::Unary(u) => expr_names_generic(&u.operand),
+            HirExpression::FieldAccess { base, .. } => expr_names_generic(base),
+            HirExpression::Call(c) => c.args.iter().any(expr_names_generic),
+            _ => false,
+        }
+    }
+    match ty {
+        HirType::BitParam(_)
+        | HirType::NatParam(_)
+        | HirType::IntParam(_)
+        | HirType::LogicParam(_) => true,
+        HirType::BitExpr(e) | HirType::NatExpr(e) | HirType::IntExpr(e) | HirType::LogicExpr(e) => {
+            expr_names_generic(e)
+        }
+        HirType::FpParametric { format } => expr_names_generic(format),
+        HirType::FixedParametric {
+            width,
+            frac,
+            signed,
+        } => expr_names_generic(width) || expr_names_generic(frac) || expr_names_generic(signed),
+        HirType::IntParametric { width, signed } => {
+            expr_names_generic(width) || expr_names_generic(signed)
+        }
+        HirType::Array(inner, _) => type_names_generic(inner),
+        HirType::ArrayExpr(inner, n) => type_names_generic(inner) || expr_names_generic(n),
+        _ => false,
     }
 }
 

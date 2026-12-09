@@ -273,12 +273,13 @@ fn test_sv_hir_emits_from_hir() {
     assert!(!out.join("design.sv").exists());
 }
 
-/// A design a MIR-only pass changes (here `fp32` operators, lowered through
-/// their operator traits) is emitted from MIR, and says why (issue #24)
+/// A design a MIR-only pass changes (here `sqrt(x)` on `fp32`, lowered
+/// through its trait) is emitted from MIR, and says why (issue #24)
 #[test]
 fn test_sv_hir_falls_back_to_mir_for_mir_only_hardware() {
     let temp_dir = TempDir::new().unwrap();
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fpmul_debug.sk");
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fp_trait_method_calls.sk");
     let out = temp_dir.path().join("out");
     let output = build_sv_hir(&source, &out);
     assert!(
@@ -293,7 +294,10 @@ fn test_sv_hir_falls_back_to_mir_for_mir_only_hardware() {
         "{}",
         &sv[..200.min(sv.len())]
     );
-    assert!(sv.contains("operators on `fp32` in `TestMul`"), "{sv}");
+    assert!(
+        sv.contains("operators on `fp32` in `FpMethodCalls`"),
+        "{sv}"
+    );
 }
 
 /// sv-hir runs the design checks every flow runs: an unconnected instance
