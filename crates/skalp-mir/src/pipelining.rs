@@ -57,7 +57,7 @@ pub fn insert_pipeline_stages(mir: &mut Mir) -> Result<Vec<(String, u32, u32)>, 
         .modules
         .iter()
         .enumerate()
-        .filter(|(_, m)| m.pipeline_config.is_some() && m.parameters.is_empty())
+        .filter(|(_, m)| m.pipeline_config.is_some() && !m.is_template())
         .map(|(i, _)| i)
         .collect();
     for index in candidates {

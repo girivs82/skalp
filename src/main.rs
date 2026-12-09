@@ -174,9 +174,10 @@ enum Commands {
         #[arg(long, value_name = "PATH")]
         library_exclude: Vec<PathBuf>,
 
-        /// Clock frequency in MHz for the timing constraints (SDC) written
-        /// beside a netlist on a Liberty library, overriding the frequency
-        /// of the top entity's clock domain (`'clk: 100MHz`)
+        /// Frequency in MHz of the clocks whose domain declares none
+        /// (`'clk: 100MHz` declares one), for mapping onto a Liberty
+        /// library and the timing constraints (SDC) written beside the
+        /// netlist
         #[arg(long, value_name = "MHZ")]
         library_frequency: Option<f64>,
 
@@ -2118,27 +2119,32 @@ fn build_design(
                     .context("Failed to load default technology library")?
             };
 
-            // The clock frequency, from the flag or the top entity's one
-            // clock domain: the mapper sizes the logic for it, and it goes
-            // into the SDC file
-            let clock_hz: Option<f64> = {
-                let domain_hz: Vec<u64> = find_top_level_module(&mir)
-                    .map(|top| {
-                        top.clock_domains
-                            .iter()
-                            .filter_map(|d| d.frequency_hz)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                match (library_frequency_mhz, domain_hz.as_slice()) {
-                    (Some(mhz), _) => Some(mhz * 1e6),
-                    (None, [hz]) => Some(*hz as f64),
-                    (None, _) => None,
+            // What the top entity declares of its timing: the mapper sizes
+            // the logic for its fastest clock, and it all goes into the SDC
+            // file. The flag is the frequency of clocks that declare none.
+            let timing_constraints = {
+                let fallback_period_ps = library_frequency_mhz
+                    .filter(|mhz| *mhz > 0.0)
+                    .map(|mhz| 1e6 / mhz);
+                match find_top_level_module(&mir) {
+                    Some(top) => skalp_lir::timing_constraints::TimingConstraints::from_module(
+                        top,
+                        fallback_period_ps,
+                    ),
+                    None => skalp_lir::timing_constraints::TimingConstraints {
+                        fallback_period_ps,
+                        ..Default::default()
+                    },
                 }
-                .filter(|hz| *hz > 0.0)
             };
+            if timing_constraints.fallback_is_unused() {
+                eprintln!(
+                    "⚠️  --library-frequency is not used: every clock of the top entity \
+                     declares its own frequency"
+                );
+            }
             let mut library = library;
-            library.mapping_clock_period_ps = clock_hz.map(|hz| 1e12 / hz);
+            library.mapping_clock_period_ps = timing_constraints.tightest_period_ps();
 
             // Check if design has multiple modules/instances for hierarchical synthesis
             let has_hierarchy =
@@ -2423,20 +2429,17 @@ fn build_design(
 
             // Timing constraints for the tools that read the netlist
             if is_liberty && !optimized_netlist.clocks.is_empty() {
-                match clock_hz {
-                    Some(hz) => {
-                        let period_ps = (1e12 / hz).round() as u64;
-                        if let Some(sdc) =
-                            skalp_lir::pdk_netlist::write_sdc(&optimized_netlist, period_ps)
-                        {
-                            fs::write(output_dir.join("design.sdc"), sdc)?;
-                        }
+                match skalp_lir::pdk_netlist::write_sdc(&optimized_netlist, &timing_constraints) {
+                    Ok(Some(sdc)) => fs::write(output_dir.join("design.sdc"), sdc)?,
+                    Ok(None) => {}
+                    Err(reason) => {
+                        let area_only = if library.mapping_clock_period_ps.is_none() {
+                            ", and the logic is mapped for area alone"
+                        } else {
+                            ""
+                        };
+                        eprintln!("⚠️  No design.sdc written{area_only}: {reason}");
                     }
-                    None => eprintln!(
-                        "⚠️  No design.sdc written, and the logic is mapped for area alone: the \
-                         clock frequency is not known. Give the clock a frequency \
-                         (`'clk: 100MHz`) or pass --library-frequency"
-                    ),
                 }
             }
 

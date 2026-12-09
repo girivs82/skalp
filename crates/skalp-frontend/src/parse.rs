@@ -557,6 +557,8 @@ impl<'a> ParseState<'a> {
                 if self.at(SyntaxKind::Comma) || self.at(SyntaxKind::Semicolon) {
                     self.bump();
                 }
+            } else if self.at(SyntaxKind::ConstraintKw) {
+                self.parse_timing_constraint_block();
             } else if self.at(SyntaxKind::SignalKw) {
                 // Allow signal declarations in entity body (for testbenches)
                 self.parse_signal_decl();
@@ -4822,12 +4824,25 @@ impl<'a> ParseState<'a> {
         if self.at(SyntaxKind::Lifetime) {
             self.bump(); // consume 'lifetime
 
-            // Optional frequency bound: ': 100MHz' / ': 48KHz' / ': 1GHz'
+            // Optional bound: a frequency (': 100MHz', ': 12.5MHz'), or
+            // the clock this one is made from (": 'fast / 2", ": 'ref * 4")
             if self.at(SyntaxKind::Colon) {
                 self.bump(); // consume ':'
-                self.expect(SyntaxKind::IntLiteral); // frequency value
-                if self.at(SyntaxKind::Ident) {
-                    self.bump(); // consume unit (MHz, KHz, GHz, Hz)
+                if self.at(SyntaxKind::Lifetime) {
+                    self.bump(); // the source clock's domain
+                    if self.at(SyntaxKind::Slash) || self.at(SyntaxKind::Star) {
+                        self.bump();
+                        self.expect(SyntaxKind::IntLiteral);
+                    }
+                } else {
+                    if self.at(SyntaxKind::FloatLiteral) {
+                        self.bump();
+                    } else {
+                        self.expect(SyntaxKind::IntLiteral); // frequency value
+                    }
+                    if self.at(SyntaxKind::Ident) {
+                        self.bump(); // consume unit (MHz, KHz, GHz, Hz)
+                    }
                 }
             }
         }
@@ -6458,6 +6473,16 @@ impl<'a> ParseState<'a> {
 
     /// Parse global constraint block: constraint physical { ... }
     fn parse_global_constraint_block(&mut self) {
+        // `physical` is a keyword; a plain name here is `timing`, which
+        // belongs to an entity
+        if self.peek_kind(1) == Some(SyntaxKind::Ident) {
+            self.error(
+                "`constraint timing` gives one entity's defaults: write it inside the entity, \
+                 beside its ports",
+            );
+            self.parse_timing_constraint_block();
+            return;
+        }
         self.start_node(SyntaxKind::GlobalConstraintBlock);
 
         // 'constraint' keyword
@@ -6492,6 +6517,30 @@ impl<'a> ParseState<'a> {
             }
         }
 
+        self.expect(SyntaxKind::RBrace);
+        self.finish_node();
+    }
+
+    /// An entity's timing defaults: `constraint timing { io_delay: 20% }`
+    fn parse_timing_constraint_block(&mut self) {
+        self.start_node(SyntaxKind::TimingConstraintBlock);
+        self.expect(SyntaxKind::ConstraintKw);
+        if self.at_ident_text("timing") {
+            self.bump();
+        } else {
+            self.error("expected `timing`: an entity holds `constraint timing { ... }`");
+        }
+        self.expect(SyntaxKind::LBrace);
+        while !self.at(SyntaxKind::RBrace) && !self.is_at_end() {
+            let before = self.current;
+            self.parse_constraint_pair();
+            if self.at(SyntaxKind::Comma) {
+                self.bump();
+            }
+            if self.current == before {
+                self.error_and_bump("expected a timing setting, as `io_delay: 20%`");
+            }
+        }
         self.expect(SyntaxKind::RBrace);
         self.finish_node();
     }
@@ -6558,6 +6607,12 @@ impl<'a> ParseState<'a> {
             }
         }
 
+        // A key that stands alone is a flag (`static`)
+        if !self.at(SyntaxKind::Colon) {
+            self.finish_node();
+            return;
+        }
+
         // Colon
         self.expect(SyntaxKind::Colon);
 
@@ -6567,26 +6622,49 @@ impl<'a> ParseState<'a> {
         self.finish_node();
     }
 
+    /// The rest of a measured constraint value, after its first number: a
+    /// unit (`ns`, `V`, `%`), then for a range (`0.5ns..3ns`) its other end.
+    fn parse_constraint_unit_and_range(&mut self) {
+        if self.at(SyntaxKind::Ident) || self.at(SyntaxKind::Percent) {
+            self.bump();
+        }
+        if self.at(SyntaxKind::DotDot) {
+            self.bump();
+            if self.at(SyntaxKind::Minus) {
+                self.bump();
+            }
+            if self.at(SyntaxKind::IntLiteral) || self.at(SyntaxKind::FloatLiteral) {
+                self.bump();
+                if self.at(SyntaxKind::Ident) || self.at(SyntaxKind::Percent) {
+                    self.bump();
+                }
+            } else {
+                self.error("expected the range's upper value");
+            }
+        }
+    }
+
     /// Parse constraint value (can be string, number, identifier, or array)
     fn parse_constraint_value(&mut self) {
         match self.current_kind() {
             Some(SyntaxKind::StringLiteral) => {
                 self.bump(); // String value like "A1" or "LVCMOS33"
             }
-            Some(SyntaxKind::IntLiteral) => {
-                self.bump(); // Integer value
-                if self.at(SyntaxKind::Ident) {
-                    self.bump(); // optional unit (V, mV, MHz, ...)
-                }
-            }
-            Some(SyntaxKind::FloatLiteral) => {
-                // e.g. voltage: 3.3 or 3.3V — was unhandled and, with the
-                // non-consuming error fallthrough below, hung the bank-block
-                // loop forever.
+            Some(SyntaxKind::IntLiteral) | Some(SyntaxKind::FloatLiteral) => {
+                // A number with an optional unit (`3.3V`, `2ns`, `20%`),
+                // or a range of them (`0.5ns..3ns`)
                 self.bump();
-                if self.at(SyntaxKind::Ident) {
-                    self.bump(); // optional unit
-                }
+                self.parse_constraint_unit_and_range();
+            }
+            Some(SyntaxKind::Minus)
+                if matches!(
+                    self.peek_kind(1),
+                    Some(SyntaxKind::IntLiteral) | Some(SyntaxKind::FloatLiteral)
+                ) =>
+            {
+                self.bump(); // '-'
+                self.bump(); // the number
+                self.parse_constraint_unit_and_range();
             }
             Some(SyntaxKind::TrueKw) | Some(SyntaxKind::FalseKw) => {
                 self.bump(); // Boolean value

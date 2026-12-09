@@ -372,7 +372,8 @@ impl Formatter {
             | FormalBlock
             | CovergroupDecl
             | GlobalConstraintBlock
-            | PhysicalConstraintBlock => self.fmt_braced_block_with_body(node),
+            | PhysicalConstraintBlock
+            | TimingConstraintBlock => self.fmt_braced_block_with_body(node),
 
             AssertStmt | PropertyStmt | CoverStmt | SequenceStmt | AssumeStmt | ExpectStmt
             | ProveStmt | AssumeMacroStmt | CoverMacroStmt => self.fmt_inline(node),
@@ -1285,6 +1286,7 @@ fn is_design_unit_kind(kind: SyntaxKind) -> bool {
             | CovergroupDecl
             | GlobalConstraintBlock
             | PhysicalConstraintBlock
+            | TimingConstraintBlock
     )
 }
 
