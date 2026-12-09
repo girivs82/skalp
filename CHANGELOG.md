@@ -72,8 +72,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Mapping onto a Liberty library gives the logic before a register the
     time its exception allows, and so smaller cells
   - A clock made inside the design by a divider register is declared at
-    the register's output (`create_generated_clock`), with the ratio its
-    domain declares
+    the register's output (`create_generated_clock`) under the clock
+    signal's name, with the ratio counted on the divider's logic; a
+    declared ratio the divider does not have is a compile error
   - A constraint that cannot be honoured is a compile error
   - `--library-frequency` now sets only the clocks that declare no frequency
 

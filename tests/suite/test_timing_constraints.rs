@@ -68,10 +68,11 @@ fn sdc_of(source: &str, fallback_mhz: Option<f64>) -> Result<Option<String>, Str
         .expect("the design compiles");
     let module = mir.modules.first().expect("the design has a module");
     let constraints = TimingConstraints::from_module(module, fallback_mhz.map(|mhz| 1e6 / mhz));
-    let lir = lower_mir_module_to_lir(module);
-    let mut netlist = synthesize(&lir.lir, &library, SynthPreset::Balanced).netlist;
+    let mut lir = lower_mir_module_to_lir(module).lir;
+    let made = skalp_lir::clock_dividers::settle(&mut lir).map_err(|p| p.join("\n"))?;
+    let mut netlist = synthesize(&lir, &library, SynthPreset::Balanced).netlist;
     fit_to_library(&mut netlist, &library).expect("the netlist fits the library");
-    write_sdc(&netlist, &library, &constraints)
+    write_sdc(&netlist, &library, &constraints.with_made_clocks(&made))
 }
 
 /// The message `source` is refused with
@@ -674,16 +675,29 @@ fn a_timing_exception_that_cannot_be_honoured_is_refused() {
     );
 }
 
-/// A register divides `clk`, and its output clocks the registers of the
-/// slow side. `relation` is the slow domain's bound, `slow_clock` the type
-/// of the divided clock's signal.
-fn divided(relation: &str, slow_clock: &str) -> String {
+/// A register of the `'fast` side makes the clock `half` of the slow
+/// side. `relation` is the slow domain's bound, `slow_clock` the type of
+/// `half`, and `divider` what makes it: a register that toggles, bit 2 of
+/// a counter, or a register that toggles when the port `en` says.
+fn divided(relation: &str, slow_clock: &str, divider: &str) -> String {
+    let (state, next, tap) = match divider {
+        "toggle" => ("signal toggle: bit = 0", "toggle = !toggle", "toggle"),
+        "counter" => ("signal count: bit[3] = 0", "count = count + 1", "count[2]"),
+        "enabled" => (
+            "signal toggle: bit = 0",
+            "if (en) {\n                toggle = !toggle\n            }",
+            "toggle",
+        ),
+        other => panic!("divider {other}"),
+    };
+    let reset = state.split([' ', ':']).nth(1).expect("the register's name");
     format!(
         r#"
 entity Div<'fast: 200MHz{relation}, 'aux: 10MHz> {{
     in clk: clock<'fast>
     in aux_clk: clock<'aux>
     in rst: reset
+    in en: bit<'fast>
     in d: bit[4]<'fast>
     in a: bit<'aux>
     out q: bit[4]
@@ -691,19 +705,19 @@ entity Div<'fast: 200MHz{relation}, 'aux: 10MHz> {{
 }}
 impl Div {{
     signal half: {slow_clock}
-    signal toggle: bit = 0
+    {state}
     signal stage: bit[4]<'fast> = 0
     signal held: bit[4] = 0
     signal seen: bit<'aux> = 0
     on(clk.rise) {{
         if (rst) {{
-            toggle = 0
+            {reset} = 0
         }} else {{
-            toggle = !toggle
+            {next}
         }}
-        stage = d
+        stage = d ^ {{en, en, en, en}}
     }}
-    half = toggle as clock
+    half = {tap} as clock
     on(half.rise) {{
         held = stage
     }}
@@ -725,30 +739,31 @@ fn line_of<'a>(sdc: &'a str, command: &str) -> &'a str {
 }
 
 /// A clock made inside the design by a divider register is declared at
-/// that register's output: the tools time nothing on a clock they are not
-/// told of. Its ratio is the one the domains declare, and two (the most a
-/// register can do) where they declare none. It is timed together with
+/// that register's output, under the name the source gives the clock: the
+/// tools time nothing on a clock they are not told of. Its ratio is the
+/// one the divider has, counted on its logic. It is timed together with
 /// the clock it is made from, and the ports whose registers it clocks are
 /// measured against it.
 #[test]
 fn a_clock_made_by_a_divider_register_is_declared() {
-    for (relation, slow_clock, ratio, period) in [
-        (", 'slow: 'fast / 2", "clock<'slow>", 2, 10.0),
-        (", 'slow: 'fast / 4", "clock<'slow>", 4, 20.0),
-        (", 'slow: 'fast / 8", "clock<'slow>", 8, 40.0),
-        // Nothing declared: half the clock, the most one register does
-        ("", "clock", 2, 10.0),
+    for (relation, slow_clock, divider, ratio) in [
+        (", 'slow: 'fast / 2", "clock<'slow>", "toggle", 2),
+        (", 'slow: 'fast / 8", "clock<'slow>", "counter", 8),
+        // Nothing declared: what the divider does
+        ("", "clock", "toggle", 2),
+        ("", "clock", "counter", 8),
+        // A divider that waits for a port cannot be counted: what the
+        // source declares, and half the clock where it declares nothing
+        (", 'slow: 'fast / 6", "clock<'slow>", "enabled", 6),
+        ("", "clock", "enabled", 2),
     ] {
-        let source = divided(relation, slow_clock);
+        let case = format!("{divider} {relation}");
+        let source = divided(relation, slow_clock, divider);
         let sdc = sdc_of(&source, None).unwrap().unwrap();
         let generated = line_of(&sdc, "create_generated_clock ");
-        let (head, pins) = generated
-            .split_once(" -source ")
-            .unwrap_or_else(|| panic!("{generated}"));
-        let name = head
-            .strip_prefix("create_generated_clock -name {")
-            .and_then(|rest| rest.strip_suffix('}'))
-            .unwrap_or_else(|| panic!("{generated}"));
+        let pins = generated
+            .strip_prefix("create_generated_clock -name {half} -source ")
+            .unwrap_or_else(|| panic!("{case}: {generated}"));
         // From the divider's clock pin to its output pin
         let parts: Vec<&str> = pins.split(' ').collect();
         assert_eq!(parts.len(), 6, "{generated}");
@@ -757,7 +772,7 @@ fn a_clock_made_by_a_divider_register_is_declared() {
             ("[get_pins", "-divide_by"),
             "{generated}"
         );
-        assert_eq!(parts[3], ratio.to_string(), "{relation}: {generated}");
+        assert_eq!(parts[3], ratio.to_string(), "{case}: {generated}");
         let instance = parts[1]
             .strip_prefix('{')
             .and_then(|pin| pin.strip_suffix("/CLK}]"))
@@ -769,18 +784,42 @@ fn a_clock_made_by_a_divider_register_is_declared() {
             .find("create_clock -name {clk} -period 5 ")
             .expect("clk");
         assert!(clock < sdc.find(generated).unwrap(), "{sdc}");
-        assert_eq!(
-            line_of(&sdc, "set_clock_groups "),
-            format!("set_clock_groups -asynchronous -group {{clk {name}}} -group {{aux_clk}}"),
+        let groups = line_of(&sdc, "set_clock_groups ");
+        assert!(
+            groups.contains(" -group {clk half}") && groups.contains(" -group {aux_clk}"),
             "{sdc}"
         );
         // `q` leaves registers on the divided clock: a fifth of its period
         assert!(
             sdc.contains(&format!(
-                "set_output_delay {} -clock {{{name}}} [get_ports {{q[0] q[1] q[2] q[3]}}]\n",
-                period / 5.0
+                "set_output_delay {} -clock {{half}} [get_ports {{q[0] q[1] q[2] q[3]}}]\n",
+                f64::from(ratio)
             )),
-            "{relation}: {sdc}"
+            "{case}: {sdc}"
+        );
+    }
+}
+
+/// A declared ratio the divider does not have is refused: a made clock
+/// declared slower than it is would let every path on it pass a check it
+/// fails in the circuit.
+#[test]
+fn a_declared_ratio_the_divider_does_not_have_is_refused() {
+    for (relation, divider, register, has) in [
+        (", 'slow: 'fast / 4", "toggle", "toggle", 2),
+        (", 'slow: 'fast / 4", "counter", "count[2]", 8),
+        (", 'slow: 'fast / 16", "counter", "count[2]", 8),
+    ] {
+        let declared = relation.rsplit(' ').next().unwrap();
+        let refusal = sdc_of(&divided(relation, "clock<'slow>", divider), None).unwrap_err();
+        assert_eq!(
+            refusal,
+            format!(
+                "the clock `half` is declared {declared} times slower than the clock of the \
+                 register `{register}` that makes it, but that register divides its clock by \
+                 {has}: declare the clock's domain as that clock `/ {has}`, or build the \
+                 divider for {declared}"
+            )
         );
     }
 }

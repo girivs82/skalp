@@ -53,6 +53,11 @@ pub struct TimingConstraints {
     /// The period of a clock whose domain gives no frequency (from the
     /// command line)
     pub fallback_period_ps: Option<f64>,
+    /// The clocks the design makes with a register, by the name of that
+    /// register's output net (from [`crate::clock_dividers::settle`]).
+    /// A register found clocking others that has no entry is named after
+    /// its net and divides by what its flip-flop says, or two.
+    pub made_clocks: IndexMap<String, crate::clock_dividers::MadeClock>,
 }
 
 impl TimingConstraints {
@@ -62,6 +67,16 @@ impl TimingConstraints {
             fallback_period_ps: Some(period_ps),
             ..Self::default()
         }
+    }
+
+    /// With the clocks the design makes for itself, as settled on its
+    /// logic.
+    pub fn with_made_clocks(mut self, made: &[crate::clock_dividers::MadeClock]) -> Self {
+        self.made_clocks = made
+            .iter()
+            .map(|clock| (clock.register.clone(), clock.clone()))
+            .collect();
+        self
     }
 
     /// What the top module declares. `fallback_period_ps` is the period of
@@ -165,6 +180,7 @@ impl TimingConstraints {
             clocks,
             ports,
             fallback_period_ps,
+            made_clocks: IndexMap::new(),
         }
     }
 

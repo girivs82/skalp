@@ -218,6 +218,97 @@ impl Stage {
     );
 }
 
+/// A counter built from the library's adder divides the clock: the
+/// build counts its ratio through the whole flattened design, names the
+/// made clock as the source does, and refuses another declared ratio
+#[test]
+fn test_build_gates_counts_a_clock_divider() {
+    let temp_dir = TempDir::new().unwrap();
+    let library = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdk/demo_sc.lib");
+    let build = |declared: u32| {
+        let source = temp_dir.path().join(format!("divider{declared}.sk"));
+        fs::write(
+            &source,
+            format!(
+                r#"
+entity Divider<'fast: 200MHz, 'slow: 'fast / {declared}> {{
+    in clk: clock<'fast>
+    in rst: reset
+    in d: bit[2]<'fast>
+    out q: bit[2]
+}}
+
+impl Divider {{
+    signal slow_clk: clock<'slow>
+    signal count: bit[3] = 0
+    signal stage: bit[2]<'fast> = 0
+    signal held: bit[2] = 0
+    on(clk.rise) {{
+        if (rst) {{
+            count = 0
+        }} else {{
+            count = count + 1
+        }}
+        stage = d
+    }}
+    slow_clk = count[2] as clock
+    on(slow_clk.rise) {{
+        held = stage
+    }}
+    q = held
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let out = temp_dir.path().join(format!("out{declared}"));
+        let output = Command::new(skalp_binary())
+            .arg("build")
+            .arg(&source)
+            .args(["-t", "gates", "-o"])
+            .arg(&out)
+            .arg("--library")
+            .arg(&library)
+            .output()
+            .expect("Failed to execute command");
+        (output, out)
+    };
+
+    let (output, out) = build(8);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sdc = fs::read_to_string(out.join("design.sdc")).unwrap();
+    let generated: Vec<&str> = sdc
+        .lines()
+        .filter(|line| line.starts_with("create_generated_clock "))
+        .collect();
+    assert_eq!(generated.len(), 1, "{sdc}");
+    assert!(
+        generated[0].starts_with("create_generated_clock -name {slow_clk} -source [get_pins {U")
+            && generated[0].contains(" -divide_by 8 [get_pins {U"),
+        "{sdc}"
+    );
+    assert!(
+        sdc.contains("set_output_delay 8 -clock {slow_clk} [get_ports {q[0] q[1]}]\n"),
+        "{sdc}"
+    );
+
+    let (output, out) = build(4);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "the clock `slow_clk` is declared 4 times slower than the clock of the register \
+             `count[2]` that makes it, but that register divides its clock by 8"
+        ),
+        "{stderr}"
+    );
+    assert!(!out.join("design.sdc").exists());
+}
+
 /// `--library-exclude` means nothing for Skalp's own library format
 #[test]
 fn test_library_exclude_needs_a_liberty_library() {

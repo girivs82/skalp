@@ -1630,25 +1630,39 @@ data in every case. Timing-driven placement weighs connections by the
 same budgets.
 
 A clock made inside the design by a register (a divider: `half = toggle
-as clock`, with `toggle` assigned in a clocked block) is declared at that
-register's output, from the clock on its clock pin:
+as clock`, with `toggle` assigned in a clocked block, or `slow = count[2]
+as clock`) is declared at that register's output, from the clock on its
+clock pin, under the name of the clock signal:
 
 ```text
 create_clock -name {clk} -period 5 [get_ports {clk}]
-create_generated_clock -name {toggle} -source [get_pins {U1/CLK}] -divide_by 2 [get_pins {U1/Q}]
+create_generated_clock -name {half} -source [get_pins {U1/CLK}] -divide_by 2 [get_pins {U1/Q}]
 ```
 
-The ratio is the one the domains declare (`<'fast: 200MHz, 'slow: 'fast /
-4>` with `signal half: clock<'slow>` gives `-divide_by 4`), and two, the
-most one register can do, where the made clock has no declared
-frequency. A declared ratio is taken as given: the compiler does not
-count the divider's states. The made clock is grouped with the clock it
-divides, the ports whose registers it clocks are measured against it,
-and a divider of a divider is declared after the one it divides. Its
-domain has to be declared as made from the other (`'slow: 'fast / 4`): a
-domain with a frequency of its own is asynchronous to `'fast`, and
-driving its clock from a `'fast` register is a clock-domain crossing
-error.
+The ratio is counted on the divider itself: its registers are run from
+reset until their states repeat, and the periods between rising edges of
+the clock are the ratio (2 for a register that toggles, 8 for bit 2 of a
+counter). A domain that declares another ratio (`<'fast: 200MHz, 'slow:
+'fast / 4>` with `signal half: clock<'slow>` on a register that toggles)
+is a compile error: a made clock declared slower than it is would let
+every path on it pass a check it fails in the circuit. Only a divider
+that cannot be counted, because it reads a port or a register of another
+clock, takes the declared ratio as given, and two, the most one register
+can do, where nothing is declared.
+
+The made clock is grouped with the clock it divides, the ports whose
+registers it clocks are measured against it, and a divider of a divider
+is declared after the one it divides. Its domain has to be declared as
+made from the other (`'slow: 'fast / 2`): a domain with a frequency of
+its own is asynchronous to `'fast`, and driving its clock from a `'fast`
+register is a clock-domain crossing error.
+
+The constraints leave clocks ideal, as they are before a clock tree
+exists. A made clock really arrives one clock-to-output delay of its
+divider after the clock it divides, so a register on the made clock that
+samples a register on the dividing clock directly has no hold margin
+until the clock tree is built and its delays are counted
+(`set_propagated_clock`); place and route tools repair such paths.
 
 Not yet covered: a clock made by a PLL or by gating; the FPGA flows'
 clock frequencies, which still come from the board and the command line

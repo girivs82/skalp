@@ -190,6 +190,8 @@ impl NclExpander {
             ncl_info: None,
             initial: None,
             timing_exception: None,
+            is_clock: false,
+            clock_hz: None,
         });
         id
     }
@@ -4339,6 +4341,8 @@ mod tests {
             ncl_info: None,
             initial: None,
             timing_exception: None,
+            is_clock: false,
+            clock_hz: None,
         };
 
         let pair = expander.create_dual_rail(&original);
