@@ -5,6 +5,7 @@
 //! context-aware specialization.
 
 use crate::gate_netlist::{Cell, CellId, GateNet, GateNetId, GateNetlist};
+use crate::tech_library::CellFunction;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -123,6 +124,30 @@ impl HierarchicalNetlist {
         netlist
     }
 
+    /// The cell `flatten` adds where it needs an inverter or a buffer of
+    /// its own (an NCL encode's false rail, a decode buffer): the netlist
+    /// library's cell for `function`, with its LUT mask on an FPGA library.
+    /// Falls back to the iCE40 LUT cells when the library can't be loaded.
+    fn boundary_cell(
+        library: Option<&crate::tech_library::TechLibrary>,
+        function: CellFunction,
+    ) -> (String, Option<u64>) {
+        let mask = match function {
+            CellFunction::Inv => 0x5555,
+            _ => 0xAAAA,
+        };
+        if let Some(lib) = library {
+            if let Some(cell) = lib.find_best_cell(&function) {
+                return (cell.name.clone(), lib.is_fpga().then_some(mask));
+            }
+        }
+        let fallback = match function {
+            CellFunction::Inv => "SB_LUT4_INV",
+            _ => "SB_LUT4_BUF",
+        };
+        (fallback.to_string(), Some(mask))
+    }
+
     pub fn flatten(&self) -> GateNetlist {
         let mut result = GateNetlist::new(self.top_module.clone(), self.library.clone());
 
@@ -134,6 +159,14 @@ impl HierarchicalNetlist {
             .map(|(path, _)| path.clone())
             .collect();
         result.is_ncl = !ncl_instances.is_empty();
+        // Only the NCL fix-ups below add cells of their own
+        let library = if result.is_ncl {
+            crate::tech_library::get_stdlib_library(&self.library).ok()
+        } else {
+            None
+        };
+        let inv_cell = Self::boundary_cell(library.as_ref(), CellFunction::Inv);
+        let buf_cell = Self::boundary_cell(library.as_ref(), CellFunction::Buf);
         if result.is_ncl {
             trace!(
                 "[FLATTEN] NCL detected in {} instances, setting is_ncl=true",
@@ -202,7 +235,7 @@ impl HierarchicalNetlist {
         }
 
         // Phase 2: Stitch port connections between instances
-        self.stitch_all_ports(&mut result, &net_id_maps);
+        self.stitch_all_ports(&mut result, &net_id_maps, &inv_cell);
 
         // Phase 2.5: Rebuild net connectivity after stitching
         // Stitching changes cell connections, so we need to rebuild driver/fanout info
@@ -264,14 +297,15 @@ impl HierarchicalNetlist {
                                     let cell_id = CellId(result.cells.len() as u32);
                                     let mut inv = Cell::new_comb(
                                         cell_id,
-                                        "SB_LUT4_INV".to_string(),
+                                        inv_cell.0.clone(),
                                         result.library_name.clone(),
                                         0.0,
                                         format!("ncl_enc_f_fix_{}", net.id.0),
                                         vec![resolved_sr],
                                         vec![net.id],
                                     );
-                                    inv.lut_init = Some(0x5555);
+                                    inv.function = Some(CellFunction::Inv);
+                                    inv.lut_init = inv_cell.1;
                                     inv.source_op = Some("NclEncode_f".to_string());
                                     result.cells.push(inv);
                                     // Don't add to bufs_to_add (it's an INV, not BUF)
@@ -286,14 +320,15 @@ impl HierarchicalNetlist {
                 let cell_id = CellId(result.cells.len() as u32);
                 let mut buf = Cell::new_comb(
                     cell_id,
-                    "SB_LUT4_BUF".to_string(),
+                    buf_cell.0.clone(),
                     result.library_name.clone(),
                     0.0,
                     format!("ncl_dec_buf_{}", dst.0),
                     vec![src],
                     vec![dst],
                 );
-                buf.lut_init = Some(0xAAAA); // BUF: Y = I0
+                buf.function = Some(CellFunction::Buf);
+                buf.lut_init = buf_cell.1;
                 buf.source_op = Some("NclDecode".to_string());
                 result.cells.push(buf);
             }
@@ -416,6 +451,7 @@ impl HierarchicalNetlist {
         &self,
         result: &mut GateNetlist,
         _net_maps: &IndexMap<&InstancePath, IndexMap<GateNetId, GateNetId>>,
+        inv_cell: &(String, Option<u64>),
     ) {
         trace!(
             "[STITCH] Starting port stitching for {} instances",
@@ -471,8 +507,8 @@ impl HierarchicalNetlist {
                             merge_pairs.push((parent_net_name, child_net_name));
                         } else {
                             // Try bit-level stitching for multi-bit ports
-                            let child_bits = result.find_bit_indexed_nets(&child_net_name);
-                            let parent_bits = result.find_bit_indexed_nets(&parent_net_name);
+                            let mut child_bits = result.find_bit_indexed_nets(&child_net_name);
+                            let mut parent_bits = result.find_bit_indexed_nets(&parent_net_name);
 
                             if !child_bits.is_empty() && !parent_bits.is_empty() {
                                 // Both have bit-indexed nets - stitch bit by bit
@@ -498,6 +534,20 @@ impl HierarchicalNetlist {
                                     stitched
                                 );
                             } else {
+                                // A one-bit signal has a single net with no bit index
+                                // (`lt`, not `lt[0]`). When the other side is dual-rail
+                                // (`lt_t`/`lt_f`), the direct merge above finds no
+                                // child net and there are no indexed bits, so the
+                                // one-bit side counts as bit 0. Without this a one-bit
+                                // output of an NCL child (a comparator's `lt` feeding
+                                // a mux select) was left unconnected: the parent read
+                                // an undriven net and the select never changed.
+                                if parent_bits.is_empty() && parent_exists {
+                                    parent_bits = vec![(0, parent_net_name.clone())];
+                                }
+                                if child_bits.is_empty() && child_exists {
+                                    child_bits = vec![(0, child_net_name.clone())];
+                                }
                                 // Mismatch or missing: try metadata-based NCL stitching first,
                                 // fall back to name-suffix matching if no metadata.
                                 let child_ncl = result
@@ -624,9 +674,9 @@ impl HierarchicalNetlist {
                                                 let parent_net_id =
                                                     result.get_net_id(parent_bit_net).unwrap();
                                                 let cell_id = CellId(result.cells.len() as u32);
-                                                let mut inv_cell = Cell::new_comb(
+                                                let mut enc_inv = Cell::new_comb(
                                                     cell_id,
-                                                    "SB_LUT4_INV".to_string(),
+                                                    inv_cell.0.clone(),
                                                     result.library_name.clone(),
                                                     0.0,
                                                     format!(
@@ -636,9 +686,10 @@ impl HierarchicalNetlist {
                                                     vec![parent_net_id],
                                                     vec![child_f_id],
                                                 );
-                                                inv_cell.lut_init = Some(0x5555);
-                                                inv_cell.source_op = Some("ncl_encode".to_string());
-                                                result.cells.push(inv_cell);
+                                                enc_inv.function = Some(CellFunction::Inv);
+                                                enc_inv.lut_init = inv_cell.1;
+                                                enc_inv.source_op = Some("ncl_encode".to_string());
+                                                result.cells.push(enc_inv);
                                                 stitched += 1;
                                             }
                                         }
@@ -670,7 +721,18 @@ impl HierarchicalNetlist {
                                         stitched
                                     );
                                 } else {
-                                    // No metadata and no bit-level match — unresolvable
+                                    // No metadata and no bit-level match — unresolvable.
+                                    // Both nets existing means a real port is left
+                                    // unconnected, which changes what the circuit does.
+                                    if child_ncl.has_dual_rail() || parent_ncl.has_dual_rail() {
+                                        tracing::warn!(
+                                            "port `{}` of `{}` could not be connected to `{}`: \
+                                             the two sides use different rail encodings",
+                                            port_name,
+                                            path,
+                                            parent_net_name
+                                        );
+                                    }
                                     trace!(
                                         "[STITCH]   ✗ {} -> {} (no metadata, no bit match)",
                                         child_net_name,
@@ -684,6 +746,32 @@ impl HierarchicalNetlist {
                         // Create tie cell(s) for constant
                         // BUG #168 FIX: Check if child port has bit-indexed nets
                         let net_name = format!("{}.{}", path, port_name);
+                        let bit_of = |idx: usize| value.checked_shr(idx as u32).unwrap_or(0) & 1;
+
+                        // An NCL child takes the port on its rails (`carry_in_t`,
+                        // `carry_in_f`), not on a net named after the port. Tying
+                        // only the single-rail name left both rails undriven: a
+                        // subtractor's constant carry-in of 1 read as 0, so it
+                        // computed a + ~b, and an fp32 add in an async entity
+                        // got its exponent difference wrong.
+                        let child_ncl =
+                            result.find_ncl_nets_by_metadata(&format!("{}.", path), port_name);
+                        if child_ncl.has_dual_rail() {
+                            trace!(
+                                "[STITCH]   Constant 0x{:X} -> {} (dual-rail, {} bits)",
+                                value,
+                                net_name,
+                                child_ncl.true_rails.len()
+                            );
+                            for (idx, _, rail) in &child_ncl.true_rails {
+                                result.add_tie_cell(rail, bit_of(*idx));
+                            }
+                            for (idx, _, rail) in &child_ncl.false_rails {
+                                result.add_tie_cell(rail, bit_of(*idx) ^ 1);
+                            }
+                            continue;
+                        }
+
                         let child_bits = result.find_bit_indexed_nets(&net_name);
 
                         trace!(
@@ -701,7 +789,7 @@ impl HierarchicalNetlist {
                                 child_bits.len()
                             );
                             for (bit_idx, bit_net_name) in &child_bits {
-                                let bit_value = (value >> bit_idx) & 1;
+                                let bit_value = bit_of(*bit_idx);
                                 result.add_tie_cell(bit_net_name, bit_value);
                             }
                         } else if result.get_net(&net_name).is_some() {
@@ -1027,5 +1115,68 @@ mod tests {
             }
             _ => panic!("Wrong variant"),
         }
+    }
+
+    #[test]
+    fn boundary_cells_come_from_the_netlist_library() {
+        use crate::tech_library::get_stdlib_library;
+        for name in ["generic_asic", "ice40", "ecp5", "nexus", "fpga_lut4"] {
+            let lib = get_stdlib_library(name).unwrap();
+            for function in [CellFunction::Inv, CellFunction::Buf] {
+                let (cell, mask) = HierarchicalNetlist::boundary_cell(Some(&lib), function.clone());
+                let lib_cell = lib
+                    .get_cell(&cell)
+                    .unwrap_or_else(|| panic!("{name}: {cell} is not a cell of the library"));
+                assert_eq!(lib_cell.function, function, "{name}: {cell}");
+                assert_eq!(mask.is_some(), lib.is_fpga(), "{name}: {cell}");
+            }
+        }
+        // No library: the iCE40 LUT cells, as before
+        assert_eq!(
+            HierarchicalNetlist::boundary_cell(None, CellFunction::Inv),
+            ("SB_LUT4_INV".to_string(), Some(0x5555))
+        );
+    }
+
+    #[test]
+    fn constant_on_a_dual_rail_child_port_ties_both_rails() {
+        use crate::gate_netlist::{GateNetNclInfo, GateNetNclKind};
+        // Child `top.sub` takes a one-bit port `cin` on rails only, and its
+        // parent ties it to 1: the true rail must read 1, the false rail 0
+        let mut child = GateNetlist::new("Sub".to_string(), "generic_asic".to_string());
+        for (rail, kind) in [
+            ("cin_t", GateNetNclKind::TrueRail),
+            ("cin_f", GateNetNclKind::FalseRail),
+        ] {
+            let id = child.add_input(rail.to_string());
+            child.nets[id.0 as usize].ncl_info = Some(GateNetNclInfo {
+                origin_port: "cin".to_string(),
+                bit_index: 0,
+                kind,
+            });
+        }
+        let top = GateNetlist::new("Top".to_string(), "generic_asic".to_string());
+        let mut hier = HierarchicalNetlist::new("Top".to_string(), "generic_asic".to_string());
+        child.is_ncl = true;
+        hier.add_instance(
+            "top".to_string(),
+            InstanceNetlist::new("Top".to_string(), top),
+        );
+        let mut sub = InstanceNetlist::new("Sub".to_string(), child);
+        sub.add_port_connection("cin".to_string(), PortConnection::Constant(1));
+        hier.add_instance("top.sub".to_string(), sub);
+
+        let flat = hier.flatten();
+        let tie_value = |net: &str| {
+            let id = flat.get_net_id(net).unwrap();
+            let driver = flat.nets[id.0 as usize].driver.expect("rail is driven");
+            match flat.cells[driver.0 as usize].function {
+                Some(CellFunction::TieHigh) => 1,
+                Some(CellFunction::TieLow) => 0,
+                ref other => panic!("{net} driven by {other:?}"),
+            }
+        };
+        assert_eq!(tie_value("top.sub.cin_t"), 1);
+        assert_eq!(tie_value("top.sub.cin_f"), 0);
     }
 }

@@ -356,6 +356,11 @@ pub fn cell_type_to_primitive(cell_type: &str) -> PrimitiveType {
         "NOR" | "NOR2" => PrimitiveType::Nor { inputs: 2 },
         "NOR3" => PrimitiveType::Nor { inputs: 3 },
         "NOR4" => PrimitiveType::Nor { inputs: 4 },
+        // a & !b and a | !b (`ANDNOT_X1`, `ORNOT_X1`). Without these the
+        // name fell through to the buffer default, so a netlist mapped by
+        // name passed `a` straight through.
+        "ANDNOT" => PrimitiveType::AndNot,
+        "ORNOT" => PrimitiveType::OrNot,
 
         // Multiplexers
         "MUX" | "MUX2" => PrimitiveType::Mux2,
@@ -1014,6 +1019,18 @@ mod tests {
         assert!(matches!(
             cell_type_to_primitive("MUX2"),
             PrimitiveType::Mux2
+        ));
+        assert!(matches!(
+            cell_type_to_primitive("ANDNOT_X1"),
+            PrimitiveType::AndNot
+        ));
+        assert!(matches!(
+            cell_type_to_primitive("ORNOT_X1"),
+            PrimitiveType::OrNot
+        ));
+        assert!(matches!(
+            cell_type_to_primitive("SB_LUT4_INV"),
+            PrimitiveType::Inv
         ));
     }
 }

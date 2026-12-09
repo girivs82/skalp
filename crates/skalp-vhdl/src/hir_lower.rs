@@ -836,6 +836,7 @@ impl VhdlHirBuilder {
             seooc_config: None,
             compiled_ip_config: None,
             specialized_from: None,
+            specialized_type_args: Default::default(),
         })
     }
 

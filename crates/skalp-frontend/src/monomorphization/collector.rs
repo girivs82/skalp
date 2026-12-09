@@ -123,7 +123,7 @@ pub fn mangle_const_value(value: &ConstValue) -> String {
 }
 
 /// Mangle a type into a string
-fn mangle_type(ty: &HirType) -> String {
+pub(crate) fn mangle_type(ty: &HirType) -> String {
     match ty {
         HirType::Custom(name) => name.clone(),
         HirType::Bit(width) => format!("bit{}", width),
@@ -144,9 +144,12 @@ fn mangle_type(ty: &HirType) -> String {
         // Struct types
         HirType::Struct(struct_type) => struct_type.name.clone(),
         // Other parametric types
-        HirType::Nat(_) => "nat".to_string(),
-        HirType::Int(_) => "int".to_string(),
-        HirType::Logic(_) => "logic".to_string(),
+        // The width is part of the type: without it `G<nat[8]>` and
+        // `G<nat[16]>` were both specialized as `G_nat`, one entity for two
+        // instantiations.
+        HirType::Nat(width) => format!("nat{}", width),
+        HirType::Int(width) => format!("int{}", width),
+        HirType::Logic(width) => format!("logic{}", width),
         HirType::Bool => "bool".to_string(),
         _ => "unknown".to_string(),
     }
@@ -1040,6 +1043,11 @@ mod tests {
         assert_eq!(mangle_type(&HirType::Custom("fp32".to_string())), "fp32");
         assert_eq!(mangle_type(&HirType::Bit(8)), "bit8");
         assert_eq!(mangle_type(&HirType::Clock(None)), "clock");
+        // Integer widths are part of the name, so `G<nat[8]>` and
+        // `G<nat[16]>` are different specializations.
+        assert_eq!(mangle_type(&HirType::Nat(8)), "nat8");
+        assert_eq!(mangle_type(&HirType::Int(16)), "int16");
+        assert_eq!(mangle_type(&HirType::Logic(4)), "logic4");
     }
 
     #[test]

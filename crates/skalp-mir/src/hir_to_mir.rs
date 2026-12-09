@@ -8192,6 +8192,12 @@ impl<'hir> HirToMir<'hir> {
                             let has_trait = self
                                 .try_resolve_trait_operator(&bin.op, &bin.left)
                                 .is_some();
+                            if !has_trait
+                                && bin.impl_style != hir::ImplStyle::Primitive
+                                && !self.in_assertion
+                            {
+                                self.report_float_operator_without_impl(&bin.op, &bin.left);
+                            }
                             if has_trait {
                                 // Delegate to impl path which handles trait method inlining
                                 // (e.g., fp32 + fp32 -> FpAdd entity instantiation)
@@ -9224,6 +9230,9 @@ impl<'hir> HirToMir<'hir> {
                         "[TRAIT_RESOLVE] try_resolve_trait_operator result: {:?}",
                         resolve_result
                     );
+                    if resolve_result.is_none() {
+                        self.report_float_operator_without_impl(&binary.op, &binary.left);
+                    }
                     if let Some((type_name, trait_name, method_name)) = resolve_result {
                         trace!(
                             "[TRAIT_OP] Attempting to inline {}::{} for type '{}' (op: {:?})",
@@ -10277,52 +10286,21 @@ impl<'hir> HirToMir<'hir> {
                 self.convert_field_access(base, field)
             }
             hir::HirExpression::EnumVariant { enum_type, variant } => {
-                // Look up the enum variant value
-                self.resolve_enum_variant_value(enum_type, variant)
+                // `Name::MEMBER` is an enum variant when `Name` is an enum.
+                // The HIR builder also falls back to this form when it cannot
+                // tell what `Name` is (a type from a module it has not
+                // resolved yet), so a name that is not an enum may still be
+                // a type with an associated constant.
+                if let Some(value) = self.lookup_enum_variant_value(enum_type, variant) {
+                    Some(value)
+                } else {
+                    Some(self.convert_associated_constant(enum_type, variant, ty))
+                }
             }
             hir::HirExpression::AssociatedConstant {
                 type_name,
                 constant_name,
-            } => {
-                // Associated constants like fp32::ZERO, T::MAX_VALUE, etc.
-                // These should be resolved during monomorphization/type checking
-                // For now, return a placeholder value
-                // TODO: Implement proper trait-based resolution of associated constants
-                //       - Look up trait implementations for the type
-                //       - Find the constant definition
-                //       - Return its value
-                // Common associated constants:
-                // - ZERO: 0
-                // - ONE: 1
-                // - MAX_VALUE: type maximum
-                // - MIN_VALUE: type minimum
-                match constant_name.as_str() {
-                    "ZERO" => Some(Expression::new(
-                        ExpressionKind::Literal(Value::Integer(0)),
-                        ty,
-                    )),
-                    "ONE" => Some(Expression::new(
-                        ExpressionKind::Literal(Value::Integer(1)),
-                        ty,
-                    )),
-                    "MAX_VALUE" => Some(Expression::new(
-                        ExpressionKind::Literal(Value::Integer(i64::MAX)),
-                        ty,
-                    )),
-                    "MIN_VALUE" => Some(Expression::new(
-                        ExpressionKind::Literal(Value::Integer(i64::MIN)),
-                        ty,
-                    )),
-                    _ => {
-                        // Unknown associated constant - return 0 as fallback
-                        // This will be properly resolved during type checking/monomorphization
-                        Some(Expression::new(
-                            ExpressionKind::Literal(Value::Integer(0)),
-                            ty,
-                        ))
-                    }
-                }
-            }
+            } => Some(self.convert_associated_constant(type_name, constant_name, ty)),
             hir::HirExpression::ArrayRepeat { value, count } => {
                 // Array/bit repeat expression: {count{value}} in Verilog syntax
                 // This creates a bit vector with `count` copies of `value`
@@ -19424,36 +19402,7 @@ impl<'hir> HirToMir<'hir> {
 
             // Check if the target type matches
             match &impl_.target {
-                hir::TraitImplTarget::Type(ty) => {
-                    // Check if the type matches by name
-                    // Handle Custom types, primitive float types, and bit types
-                    // (float types may be used due to fallback resolution in hir_builder)
-                    match ty {
-                        hir::HirType::Custom(name) => name == type_name,
-                        hir::HirType::Float32 => type_name == "fp32",
-                        hir::HirType::Float64 => type_name == "fp64",
-                        hir::HirType::Float16 => type_name == "fp16",
-                        hir::HirType::Bit(width) => {
-                            // Bit(1) from `impl Trait for bit` (no explicit width)
-                            // acts as a wildcard matching any bit[N] query.
-                            // Explicit widths (e.g., `impl Trait for bit[8]`) match exactly.
-                            if *width == 1 && type_name.starts_with("bit[") {
-                                true
-                            } else {
-                                type_name == format!("bit[{}]", width)
-                            }
-                        }
-                        hir::HirType::BitParam(_) => {
-                            // BitParam from `impl<const N: usize> Mul for bit<N>`
-                            // matches any bit[X] query — the generic N will be bound
-                            // to X during trait method inlining.
-                            type_name.starts_with("bit[")
-                        }
-                        hir::HirType::Bool => type_name == "bool",
-                        hir::HirType::Int(width) => type_name == format!("int[{}]", width),
-                        _ => false,
-                    }
-                }
+                hir::TraitImplTarget::Type(ty) => trait_impl_target_matches(ty, type_name),
                 hir::TraitImplTarget::Entity(_) => false,
             }
         };
@@ -19770,6 +19719,90 @@ impl<'hir> HirToMir<'hir> {
     ///
     /// Returns Some((type_name, trait_name, method_name)) if trait resolution succeeds,
     /// None if we should fall back to primitive operator handling.
+    /// Record an error for an operator on floating-point operands that has no
+    /// trait implementation to lower it.
+    ///
+    /// IEEE 754 arithmetic and comparison come from the standard library's
+    /// `impl Add for fp32`, `impl PartialOrd for fp32` and so on. Without them
+    /// the operator fell through to the integer operator on the raw bits: `+`
+    /// added the encodings and `<` compared them unsigned, so every negative
+    /// number was larger than every positive one. That happened, without a
+    /// word, whenever the standard library was not on the search path.
+    fn report_float_operator_without_impl(
+        &mut self,
+        op: &hir::HirBinaryOp,
+        left_expr: &hir::HirExpression,
+    ) {
+        let type_name = match self.infer_hir_type(left_expr) {
+            Some(hir::HirType::Float16) => "fp16",
+            Some(hir::HirType::Float32) => "fp32",
+            Some(hir::HirType::Float64) => "fp64",
+            _ => return,
+        };
+        // Only arithmetic and comparison depend on IEEE 754 semantics. Bitwise
+        // operators and shifts act on the encoding whatever the type, and
+        // `&&`/`||` have no trait.
+        if !matches!(
+            op,
+            hir::HirBinaryOp::Add
+                | hir::HirBinaryOp::WidenAdd
+                | hir::HirBinaryOp::Sub
+                | hir::HirBinaryOp::Mul
+                | hir::HirBinaryOp::Div
+                | hir::HirBinaryOp::Mod
+                | hir::HirBinaryOp::Equal
+                | hir::HirBinaryOp::NotEqual
+                | hir::HirBinaryOp::Less
+                | hir::HirBinaryOp::LessEqual
+                | hir::HirBinaryOp::Greater
+                | hir::HirBinaryOp::GreaterEqual
+        ) {
+            return;
+        }
+        let trait_name = Self::operator_to_trait_name(op);
+        let msg = format!(
+            "`{}` on `{type_name}` operands needs `impl {trait_name} for {type_name}` from the \
+             standard library (skalp/numeric/fp.sk), which is not loaded; without it the \
+             operator would act on the raw bit encodings. Set SKALP_STDLIB_PATH to the \
+             standard library directory, or mark the operation `#[impl_style::primitive]` \
+             to operate on the bits on purpose",
+            Self::operator_symbol(op)
+        );
+        let entity = self.current_entity_name();
+        if !self
+            .conversion_errors
+            .iter()
+            .any(|(e, m)| *e == entity && *m == msg)
+        {
+            self.conversion_errors.push((entity, msg));
+        }
+    }
+
+    /// The source spelling of a binary operator, for messages.
+    fn operator_symbol(op: &hir::HirBinaryOp) -> &'static str {
+        match op {
+            hir::HirBinaryOp::Add => "+",
+            hir::HirBinaryOp::WidenAdd => "+:",
+            hir::HirBinaryOp::Sub => "-",
+            hir::HirBinaryOp::Mul => "*",
+            hir::HirBinaryOp::Div => "/",
+            hir::HirBinaryOp::Mod => "%",
+            hir::HirBinaryOp::And => "&",
+            hir::HirBinaryOp::Or => "|",
+            hir::HirBinaryOp::Xor => "^",
+            hir::HirBinaryOp::Equal => "==",
+            hir::HirBinaryOp::NotEqual => "!=",
+            hir::HirBinaryOp::Less => "<",
+            hir::HirBinaryOp::LessEqual => "<=",
+            hir::HirBinaryOp::Greater => ">",
+            hir::HirBinaryOp::GreaterEqual => ">=",
+            hir::HirBinaryOp::LogicalAnd => "&&",
+            hir::HirBinaryOp::LogicalOr => "||",
+            hir::HirBinaryOp::LeftShift => "<<",
+            hir::HirBinaryOp::RightShift => ">>",
+        }
+    }
+
     fn try_resolve_trait_operator(
         &self,
         op: &hir::HirBinaryOp,
@@ -22220,6 +22253,22 @@ impl<'hir> HirToMir<'hir> {
 
     /// Resolve enum variant to its integer value
     fn resolve_enum_variant_value(&self, enum_type: &str, variant: &str) -> Option<Expression> {
+        if let Some(value) = self.lookup_enum_variant_value(enum_type, variant) {
+            return Some(value);
+        }
+        trace!(
+            "[DEBUG] resolve_enum_variant_value: enum '{}' NOT FOUND in current HIR or {} imported modules, returning 0",
+            enum_type,
+            self.module_hirs.len()
+        );
+        Some(Expression::with_unknown_type(ExpressionKind::Literal(
+            Value::Integer(0),
+        )))
+    }
+
+    /// The value of `enum_type::variant`, or `None` when no enum of that name
+    /// is defined in this design or a loaded module.
+    fn lookup_enum_variant_value(&self, enum_type: &str, variant: &str) -> Option<Expression> {
         // Find the enum type in the HIR
         if let Some(hir) = self.hir {
             // Search in user_defined_types (includes enums from impl blocks via pending_impl_udts)
@@ -22288,15 +22337,7 @@ impl<'hir> HirToMir<'hir> {
             }
         }
 
-        // If not found, return default value 0
-        trace!(
-            "[DEBUG] resolve_enum_variant_value: enum '{}' NOT FOUND in current HIR or {} imported modules, returning 0",
-            enum_type,
-            self.module_hirs.len()
-        );
-        Some(Expression::with_unknown_type(ExpressionKind::Literal(
-            Value::Integer(0),
-        )))
+        None
     }
 
     /// Check if an HIR expression contains an addition at the top level
@@ -22338,6 +22379,310 @@ impl<'hir> HirToMir<'hir> {
     }
 
     /// Find the value of a specific variant in an enum
+    /// Lower `type_name::constant_name`.
+    ///
+    /// The constant comes from, in order: the trait implementations of the
+    /// type (`impl Trait for Type { const C: T = v; }`), the default value in
+    /// the trait itself (`trait Trait { const C: T = v; }`), and the constants
+    /// built into the numeric types (`fp32::ONE`, `T::MAX_VALUE` with `T`
+    /// bound to `int[8]`, ...). A type parameter of a specialized entity is
+    /// first replaced by the type it was specialized with.
+    ///
+    /// A constant that is none of these is a compile error: lowering it to a
+    /// placeholder put a silent 0 into the hardware.
+    fn convert_associated_constant(
+        &mut self,
+        type_name: &str,
+        constant_name: &str,
+        inferred_ty: Type,
+    ) -> Expression {
+        let bound_type = self.current_specialized_type_arg(type_name);
+        let lookup_name = match &bound_type {
+            Some(ty) => match Self::hir_type_lookup_name(ty) {
+                Some(name) => name,
+                None => {
+                    let entity = self.current_entity_name();
+                    self.conversion_errors.push((
+                        entity,
+                        format!(
+                            "`{type_name}::{constant_name}`: `{type_name}` is bound to {ty:?}, \
+                             a type that has no associated constants"
+                        ),
+                    ));
+                    return Self::associated_constant_error_value(inferred_ty);
+                }
+            },
+            None => type_name.to_string(),
+        };
+
+        match self.find_trait_associated_constant(&lookup_name, constant_name) {
+            Ok(Some((value_expr, declared_type))) => {
+                let converted = self.convert_expression(value_expr, 0);
+                let ty = match declared_type {
+                    Some(t) => self.hir_type_to_type(t),
+                    None => inferred_ty.clone(),
+                };
+                match converted {
+                    Some(mut expr) => {
+                        if !matches!(ty, Type::Unknown) {
+                            expr.ty = ty;
+                        }
+                        return expr;
+                    }
+                    None => {
+                        let entity = self.current_entity_name();
+                        self.conversion_errors.push((
+                            entity,
+                            format!(
+                                "`{type_name}::{constant_name}`: the value of the constant \
+                                 could not be lowered to hardware"
+                            ),
+                        ));
+                        return Self::associated_constant_error_value(inferred_ty);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                let entity = self.current_entity_name();
+                self.conversion_errors.push((entity, msg));
+                return Self::associated_constant_error_value(inferred_ty);
+            }
+        }
+
+        if let Some(expr) = Self::builtin_associated_constant(&lookup_name, constant_name) {
+            return expr;
+        }
+
+        let entity = self.current_entity_name();
+        let shown = if lookup_name == type_name {
+            format!("`{type_name}`")
+        } else {
+            format!("`{type_name}` (bound to `{lookup_name}`)")
+        };
+        self.conversion_errors.push((
+            entity,
+            format!(
+                "no associated constant `{constant_name}` on type {shown}: no trait \
+                 implemented for it defines one, and it is not a built-in constant of the type"
+            ),
+        ));
+        Self::associated_constant_error_value(inferred_ty)
+    }
+
+    /// The value an associated constant lowers to after its error has been
+    /// recorded, so that lowering can go on and report further errors. The
+    /// recorded error stops the build, so this value never reaches hardware.
+    fn associated_constant_error_value(ty: Type) -> Expression {
+        Expression::new(ExpressionKind::Literal(Value::Integer(0)), ty)
+    }
+
+    /// The type that the type parameter `name` of the entity being lowered was
+    /// specialized with, if the entity is a specialization and `name` is one
+    /// of its type parameters.
+    fn current_specialized_type_arg(&self, name: &str) -> Option<hir::HirType> {
+        let id = self.current_entity_id?;
+        let hirs = self
+            .hir
+            .into_iter()
+            .chain(self.module_hirs.values().copied());
+        for h in hirs {
+            if let Some(entity) = h.entities.iter().find(|e| e.id == id) {
+                return entity.specialized_type_args.get(name).cloned();
+            }
+        }
+        None
+    }
+
+    /// The name a type is looked up by in trait implementations and built-in
+    /// constants (`fp32`, `nat[8]`, `MyStruct`).
+    fn hir_type_lookup_name(ty: &hir::HirType) -> Option<String> {
+        match ty {
+            hir::HirType::Custom(name) => Some(name.clone()),
+            hir::HirType::Struct(s) => Some(s.name.clone()),
+            hir::HirType::Enum(e) => Some(e.name.clone()),
+            hir::HirType::Union(u) => Some(u.name.clone()),
+            hir::HirType::Float16 => Some("fp16".to_string()),
+            hir::HirType::Float32 => Some("fp32".to_string()),
+            hir::HirType::Float64 => Some("fp64".to_string()),
+            hir::HirType::Bit(w) => Some(format!("bit[{w}]")),
+            hir::HirType::Logic(w) => Some(format!("logic[{w}]")),
+            hir::HirType::Nat(w) => Some(format!("nat[{w}]")),
+            hir::HirType::Int(w) => Some(format!("int[{w}]")),
+            hir::HirType::Bool => Some("bool".to_string()),
+            _ => None,
+        }
+    }
+
+    /// Find `constant_name` among the associated constants of the traits that
+    /// `type_name` implements, in this design and in the loaded modules.
+    /// Returns the value expression and the type the trait declares for it.
+    ///
+    /// Two traits that both give the type a constant of that name make the
+    /// reference ambiguous, which is an error.
+    #[allow(clippy::type_complexity)]
+    fn find_trait_associated_constant(
+        &self,
+        type_name: &str,
+        constant_name: &str,
+    ) -> Result<Option<(&'hir hir::HirExpression, Option<&'hir hir::HirType>)>, String> {
+        let hirs: Vec<&'hir Hir> = self
+            .hir
+            .into_iter()
+            .chain(self.module_hirs.values().copied())
+            .collect();
+
+        let find_trait = |trait_name: &str| -> Option<&'hir hir::HirTraitDefinition> {
+            hirs.iter()
+                .flat_map(|h| h.trait_definitions.iter())
+                .find(|t| t.name == trait_name)
+        };
+
+        let mut found: Vec<(
+            &'hir str,
+            &'hir hir::HirExpression,
+            Option<&'hir hir::HirType>,
+        )> = Vec::new();
+        for h in &hirs {
+            for imp in &h.trait_implementations {
+                let hir::TraitImplTarget::Type(target) = &imp.target else {
+                    continue;
+                };
+                if !trait_impl_target_matches(target, type_name) {
+                    continue;
+                }
+                // Several loaded HIRs can carry the same impl (a module and
+                // the design that imports it); one trait counts once.
+                if found.iter().any(|(t, _, _)| *t == imp.trait_name) {
+                    continue;
+                }
+                let trait_def = find_trait(&imp.trait_name);
+                let declared = trait_def.and_then(|t| {
+                    t.associated_constants
+                        .iter()
+                        .find(|c| c.name == constant_name)
+                });
+                let value = imp
+                    .const_implementations
+                    .iter()
+                    .find(|c| c.name == constant_name)
+                    .map(|c| &c.value)
+                    .or_else(|| declared.and_then(|c| c.default_value.as_ref()));
+                if let Some(value) = value {
+                    found.push((
+                        imp.trait_name.as_str(),
+                        value,
+                        declared.map(|c| &c.const_type),
+                    ));
+                } else if declared.is_some() {
+                    return Err(format!(
+                        "`{type_name}::{constant_name}`: `impl {} for {type_name}` gives \
+                         no value for the constant, and the trait has no default",
+                        imp.trait_name
+                    ));
+                }
+            }
+        }
+
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(Some((found[0].1, found[0].2))),
+            _ => Err(format!(
+                "`{type_name}::{constant_name}` is ambiguous: it is defined by the traits {} \
+                 that `{type_name}` implements",
+                found
+                    .iter()
+                    .map(|(t, _, _)| format!("`{t}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+
+    /// The constants built into the numeric types: `ZERO`, `ONE`, `MAX_VALUE`
+    /// and `MIN_VALUE` on every numeric type, and `INFINITY`, `NEG_INFINITY`
+    /// and `NAN` on the IEEE 754 formats. A float constant is its exact bit
+    /// pattern in the format (`fp32::ONE` is `0x3F800000`).
+    fn builtin_associated_constant(type_name: &str, constant_name: &str) -> Option<Expression> {
+        // (exponent bits, mantissa bits) of each IEEE 754 binary format.
+        let float_format = match type_name {
+            "fp16" => Some((5u32, 10u32)),
+            "bf16" => Some((8, 7)),
+            "fp32" => Some((8, 23)),
+            "fp64" => Some((11, 52)),
+            _ => None,
+        };
+        if let Some((exp_bits, man_bits)) = float_format {
+            let width = 1 + exp_bits + man_bits;
+            let bias = (1u64 << (exp_bits - 1)) - 1;
+            let exp_all_ones = (1u64 << exp_bits) - 1;
+            let sign = 1u64 << (width - 1);
+            let man_all_ones = (1u64 << man_bits) - 1;
+            let pack = |exp: u64, man: u64| (exp << man_bits) | man;
+            let bits = match constant_name {
+                "ZERO" => 0,
+                "ONE" => pack(bias, 0),
+                // Largest finite value; MIN_VALUE is its negation (the most
+                // negative finite value), as with Rust's `f32::MIN`.
+                "MAX_VALUE" => pack(exp_all_ones - 1, man_all_ones),
+                "MIN_VALUE" => sign | pack(exp_all_ones - 1, man_all_ones),
+                "INFINITY" => pack(exp_all_ones, 0),
+                "NEG_INFINITY" => sign | pack(exp_all_ones, 0),
+                // The canonical quiet NaN.
+                "NAN" => pack(exp_all_ones, 1u64 << (man_bits - 1)),
+                _ => return None,
+            };
+            return Some(Expression::new(
+                ExpressionKind::Literal(Value::BitVector {
+                    width: width as usize,
+                    value: bits,
+                }),
+                Type::Bit(Width::Fixed(width)),
+            ));
+        }
+
+        // Integer types: `bit[N]`, `logic[N]` and `nat[N]` are unsigned,
+        // `int[N]` is two's complement; `bool` is one unsigned bit.
+        let (signed, width, ty) = if type_name == "bool" {
+            (false, 1u32, Type::Bool)
+        } else {
+            let (kind, rest) = type_name.split_once('[')?;
+            let width: u32 = rest.strip_suffix(']')?.parse().ok()?;
+            match kind {
+                "bit" => (false, width, Type::Bit(Width::Fixed(width))),
+                "logic" => (false, width, Type::Logic(Width::Fixed(width))),
+                "nat" => (false, width, Type::Nat(Width::Fixed(width))),
+                "int" => (true, width, Type::Int(Width::Fixed(width))),
+                _ => return None,
+            }
+        };
+        if width == 0 || width > 64 {
+            return None;
+        }
+        let mask = if width == 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        let bits = match (constant_name, signed) {
+            ("ZERO", _) => 0,
+            ("ONE", _) if width == 1 && signed => return None, // int[1] holds 0 and -1
+            ("ONE", _) => 1,
+            ("MAX_VALUE", false) => mask,
+            ("MAX_VALUE", true) => mask >> 1,
+            ("MIN_VALUE", false) => 0,
+            ("MIN_VALUE", true) => 1u64 << (width - 1),
+            _ => return None,
+        };
+        Some(Expression::new(
+            ExpressionKind::Literal(Value::BitVector {
+                width: width as usize,
+                value: bits,
+            }),
+            ty,
+        ))
+    }
+
     fn find_variant_value(&self, enum_def: &hir::HirEnumType, variant: &str) -> Option<Expression> {
         for (index, enum_variant) in enum_def.variants.iter().enumerate() {
             trace!(
@@ -23890,9 +24235,12 @@ impl<'hir> HirToMir<'hir> {
                 // Try to resolve the operator through trait implementations first.
                 // If a trait impl exists (e.g., `impl Add for fp32`), inline the trait method
                 // body instead of using a primitive binary operation.
-                if let Some((type_name, trait_name, method_name)) =
-                    self.try_resolve_trait_operator(&bin_expr.op, &bin_expr.left)
-                {
+                let module_resolution =
+                    self.try_resolve_trait_operator(&bin_expr.op, &bin_expr.left);
+                if module_resolution.is_none() && bin_expr.impl_style != hir::ImplStyle::Primitive {
+                    self.report_float_operator_without_impl(&bin_expr.op, &bin_expr.left);
+                }
+                if let Some((type_name, trait_name, method_name)) = module_resolution {
                     trace!(
                         "[MODULE_TRAIT_OP] Attempting to inline {}::{} for type '{}' (op: {:?})",
                         trait_name,
@@ -26787,5 +27135,45 @@ struct ArrayIndexWrites {
 impl Default for HirToMir<'_> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Whether `impl Trait for <target>` applies to the type looked up by
+/// `type_name` (`fp32`, `bit[8]`, `nat[16]`, `MyStruct`).
+///
+/// `impl Trait for bit` (no width, `Bit(1)`) and `impl<const N: nat> Trait for
+/// bit<N>` apply to every `bit[N]`; `bit[1]` itself still matches only them
+/// and `impl Trait for bit[1]`.
+fn trait_impl_target_matches(target: &hir::HirType, type_name: &str) -> bool {
+    match target {
+        hir::HirType::Custom(name) => name == type_name,
+        hir::HirType::Struct(s) => s.name == type_name,
+        hir::HirType::Enum(e) => e.name == type_name,
+        hir::HirType::Union(u) => u.name == type_name,
+        // Float types may be used due to fallback resolution in hir_builder
+        hir::HirType::Float32 => type_name == "fp32",
+        hir::HirType::Float64 => type_name == "fp64",
+        hir::HirType::Float16 => type_name == "fp16",
+        hir::HirType::Bit(width) => {
+            // Bit(1) from `impl Trait for bit` (no explicit width)
+            // acts as a wildcard matching any bit[N] query.
+            // Explicit widths (e.g., `impl Trait for bit[8]`) match exactly.
+            if *width == 1 && type_name.starts_with("bit[") {
+                true
+            } else {
+                type_name == format!("bit[{}]", width)
+            }
+        }
+        hir::HirType::BitParam(_) => {
+            // BitParam from `impl<const N: usize> Mul for bit<N>`
+            // matches any bit[X] query — the generic N will be bound
+            // to X during trait method inlining.
+            type_name.starts_with("bit[")
+        }
+        hir::HirType::Bool => type_name == "bool",
+        hir::HirType::Int(width) => type_name == format!("int[{}]", width),
+        hir::HirType::Nat(width) => type_name == format!("nat[{}]", width),
+        hir::HirType::Logic(width) => type_name == format!("logic[{}]", width),
+        _ => false,
     }
 }

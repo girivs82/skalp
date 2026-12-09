@@ -220,6 +220,12 @@ pub struct HirEntity {
     /// `Core_8`), set by monomorphization
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub specialized_from: Option<String>,
+    /// The type arguments this specialization was made with (`T` -> `fp32`
+    /// for `Scale<fp32>`), set by monomorphization. Expressions that name a
+    /// type parameter, such as the associated constant `T::ZERO`, are
+    /// resolved through this map when the entity is lowered.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub specialized_type_args: IndexMap<String, HirType>,
     /// SEooC (Safety Element out of Context) configuration
     /// When present, this entity is developed without full system knowledge.
     /// Skalp will calculate required DC for external mechanisms.
