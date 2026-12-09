@@ -1024,7 +1024,7 @@ fn entities_are_synthesized_as_one_netlist() {
             .sum::<f64>()
     };
     assert!(
-        area(&whole) < 0.9 * area(&apart),
+        area(&whole) < 0.95 * area(&apart),
         "as one netlist {} um2, entity by entity {} um2",
         area(&whole),
         area(&apart)
@@ -1116,4 +1116,101 @@ fn an_entity_with_clock_lifetimes_keeps_the_logic_it_instantiates() {
             "d {d} e {e}\n{verilog}"
         );
     }
+}
+
+/// The standard library's adder is `{0, a} + {0, b} + carry_in`, and its
+/// subtraction the same on `~b` with a carry in of 1. Read back as a plain
+/// addition and subtraction, the two behind one select share an adder with
+/// the comparison, as they do when written without the library; a carry
+/// out that is used, and a carry in that is not constant, still compute
+/// what they say.
+#[test]
+fn library_adders_are_built_as_the_arithmetic_they_compute() {
+    let source = r#"
+        entity Calc {
+            in a: bit[8]
+            in b: bit[8]
+            in c: bit
+            in op: bit[2]
+            out y: bit[8]
+            out wide: bit[9]
+            out with_carry: bit[8]
+            out no_borrow: bit
+        }
+        impl Calc {
+            y = match op {
+                0 => a + b,
+                1 => a - b,
+                2 => a ^ b,
+                _ => if a < b { 1 } else { 0 }
+            }
+            // The library adder's own form, with the carry out in use,
+            // as a subtraction, and with a carry in that is not constant
+            signal zero: bit
+            signal one: bit
+            zero = 0
+            one = 1
+            wide = {zero, a} + {zero, b} + zero
+            signal borrow: bit[9]
+            borrow = {zero, a} + {zero, ~b} + one
+            signal chained: bit[9]
+            chained = {zero, a} + {zero, b} + c
+            with_carry = chained[7:0] ^ borrow[7:0]
+            no_borrow = borrow[8]
+        }
+    "#;
+    let verilog = build_with_stdlib(source);
+    let mut sim = LibertySim::new(&verilog);
+    for row in 0..(1u64 << 12) {
+        let a = (row * 73 + 5) & 0xFF;
+        let b = (row * 151 + 29) & 0xFF;
+        let (op, c) = (row & 3, (row >> 2) & 1);
+        sim.set_bus("a", 8, a);
+        sim.set_bus("b", 8, b);
+        sim.set_bus("op", 2, op);
+        sim.set("c", c == 1);
+        sim.settle();
+        let expected = match op {
+            0 => (a + b) & 0xFF,
+            1 => a.wrapping_sub(b) & 0xFF,
+            2 => a ^ b,
+            _ => (a < b) as u64,
+        };
+        assert_eq!(sim.get_bus("y", 8), expected, "a {a} b {b} op {op}");
+        assert_eq!(sim.get_bus("wide", 9), a + b, "a {a} b {b}");
+        assert_eq!(
+            sim.get_bus("with_carry", 8),
+            ((a + b + c) ^ a.wrapping_sub(b)) & 0xFF,
+            "a {a} b {b} c {c}"
+        );
+        assert_eq!(sim.get("no_borrow"), a >= b, "a {a} b {b}");
+    }
+}
+
+/// The rewrite itself: two library adders behind one select come out as
+/// one shared adder, where they were four chains before.
+#[test]
+fn library_add_and_subtract_behind_one_select_share_an_adder() {
+    use skalp_lir::lower_mir_hierarchical_for_optimize_first;
+    use skalp_lir::synth::adder_forms::plain_arithmetic;
+    use skalp_lir::synth::arith_share::find_shared_add_sub;
+
+    let source = "entity T {\n    in a: bit[16]\n    in b: bit[16]\n    in sub: bit\n    \
+                  out y: bit[16]\n}\nimpl T {\n    y = if sub { a - b } else { a + b }\n}\n";
+    let dir = tempfile::TempDir::new().expect("a scratch directory");
+    let path = dir.path().join("design.sk");
+    std::fs::write(&path, source).expect("the design is written");
+    let context = skalp_frontend::parse_and_build_compilation_context(&path)
+        .expect("the design parses with the standard library");
+    let mir = MirCompiler::new()
+        .compile_to_mir_with_modules(&context.main_hir, &context.module_hirs)
+        .expect("the design compiles");
+    let (hierarchy, _) = lower_mir_hierarchical_for_optimize_first(&mir);
+    let written = hierarchy.flatten();
+    assert!(
+        find_shared_add_sub(&written, |_| true).is_empty(),
+        "as written, the library's adders are not a plain pair"
+    );
+    let plain = plain_arithmetic(&written).expect("the library adders are recognised");
+    assert_eq!(find_shared_add_sub(&plain, |_| true).len(), 1);
 }

@@ -980,6 +980,9 @@ impl MirCompiler {
             }
         }
 
+        // A timing exception must sit on a register
+        crate::path_exceptions::check(&mir)?;
+
         // Every instance of real hardware must name a module the design
         // has. A backend that meets one that does not can only leave it
         // out, and the logic it stood for is then silently gone (an adder

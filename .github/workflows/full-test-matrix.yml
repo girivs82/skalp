@@ -15,6 +15,7 @@ jobs:
     with:
       os: '["ubuntu-latest", "macos-latest"]'
       rust: '["stable", "beta"]'
+      shards: all
 
   # Informational (never fails the run) and slow, so it runs here rather
   # than on every change.

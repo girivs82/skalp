@@ -854,6 +854,7 @@ impl<'hir> HirToMir<'hir> {
                     if hir_signal.cdc_config.is_some() {
                         signal.cdc_config = hir_signal.cdc_config.clone();
                     }
+                    signal.path_exception = hir_signal.path_exception;
                     // Propagate breakpoint config from HIR signal to MIR signal
                     if hir_signal.breakpoint_config.is_some() {
                         signal.breakpoint_config = hir_signal.breakpoint_config.clone();
@@ -956,6 +957,7 @@ impl<'hir> HirToMir<'hir> {
                         memory_config: None,
                         trace_config: None,
                         cdc_config: None,
+                        path_exception: None,
                         breakpoint_config: None,
                         power_config: None,
                         safety_context: None,
@@ -1489,6 +1491,7 @@ impl<'hir> HirToMir<'hir> {
                             if hir_signal.cdc_config.is_some() {
                                 signal.cdc_config = hir_signal.cdc_config.clone();
                             }
+                            signal.path_exception = hir_signal.path_exception;
                             // TRIAGE #13: propagate the explicit clock-domain
                             // lifetime name for CDC analysis
                             signal.clock_domain_name = hir_signal.clock_domain_name.clone();
@@ -1619,6 +1622,7 @@ impl<'hir> HirToMir<'hir> {
                                                 memory_config: None,
                                                 trace_config: None,
                                                 cdc_config: None,
+                                                path_exception: None,
                                                 breakpoint_config: None,
                                                 power_config: None,
                                                 safety_context: None,
@@ -2272,6 +2276,7 @@ impl<'hir> HirToMir<'hir> {
                                 memory_config: None,
                                 trace_config: None,
                                 cdc_config: None,
+                                path_exception: None,
                                 breakpoint_config: None,
                                 power_config: None,
                                 safety_context: None,
@@ -25689,6 +25694,7 @@ impl<'hir> HirToMir<'hir> {
                 memory_config: None,
                 trace_config: None,
                 cdc_config: None,
+                path_exception: None,
                 breakpoint_config: None,
                 power_config: None,
                 safety_context: None,
@@ -25969,6 +25975,7 @@ impl<'hir> HirToMir<'hir> {
                                 memory_config: None,
                                 trace_config: None,
                                 cdc_config: None,
+                                path_exception: None,
                                 breakpoint_config: None,
                                 power_config: None,
                                 safety_context: None,
@@ -26294,6 +26301,7 @@ impl<'hir> HirToMir<'hir> {
                         memory_config: None,
                         trace_config: None,
                         cdc_config: None,
+                        path_exception: None,
                         breakpoint_config: None,
                         power_config: None,
                         safety_context: None,
@@ -26335,6 +26343,7 @@ impl<'hir> HirToMir<'hir> {
                     memory_config: None,
                     trace_config: None,
                     cdc_config: None,
+                    path_exception: None,
                     breakpoint_config: None,
                     power_config: None,
                     safety_context: None,
@@ -26425,6 +26434,7 @@ impl<'hir> HirToMir<'hir> {
                     memory_config: None,
                     trace_config: None,
                     cdc_config: None,
+                    path_exception: None,
                     breakpoint_config: None,
                     power_config: None,
                     safety_context: None,
@@ -26484,6 +26494,7 @@ impl<'hir> HirToMir<'hir> {
                     memory_config: None,
                     trace_config: None,
                     cdc_config: None,
+                    path_exception: None,
                     breakpoint_config: None,
                     power_config: None,
                     safety_context: None,
