@@ -187,6 +187,9 @@ pub(crate) struct NameResolver {
     pub in_assertion: std::cell::Cell<bool>,
     /// Return type of each function, by name
     pub function_returns: HashMap<String, HirType>,
+    /// Names of the non-generic functions (they shadow the bit builtins
+    /// `clz`, `ctz`, `popcount`, `is_power_of_2`, `min` and `max`)
+    pub plain_functions: std::collections::HashSet<String>,
 }
 
 impl NameResolver {
@@ -206,6 +209,7 @@ impl NameResolver {
             enum_members: HashMap::new(),
             in_assertion: std::cell::Cell::new(false),
             function_returns: HashMap::new(),
+            plain_functions: std::collections::HashSet::new(),
         };
 
         for entity in &hir.entities {
@@ -245,6 +249,9 @@ impl NameResolver {
             }
             for func in &imp.functions {
                 resolver.functions.insert(func.id, func.name.clone());
+                if func.generics.is_empty() {
+                    resolver.plain_functions.insert(func.name.clone());
+                }
                 if let Some(ret) = &func.return_type {
                     resolver
                         .function_returns
@@ -260,6 +267,9 @@ impl NameResolver {
 
         for func in &hir.functions {
             resolver.functions.insert(func.id, func.name.clone());
+            if func.generics.is_empty() {
+                resolver.plain_functions.insert(func.name.clone());
+            }
             if let Some(ret) = &func.return_type {
                 resolver
                     .function_returns
@@ -441,6 +451,7 @@ impl NameResolver {
             enums: HashMap::new(),
             in_assertion: std::cell::Cell::new(false),
             function_returns: HashMap::new(),
+            plain_functions: std::collections::HashSet::new(),
             enum_members: HashMap::new(),
         }
     }

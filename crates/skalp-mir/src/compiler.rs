@@ -237,21 +237,25 @@ impl MirCompiler {
             let others: Vec<&Hir> = module_hirs.values().collect();
             // Calls of functions that build hardware (`f(a, b)` whose body
             // has fp32 operators), inlined so their operators are expanded
-            let inlined =
+            let calls =
                 skalp_frontend::hardware_functions::inline_hardware_calls(&mut prepared, &others);
             let lowering =
                 skalp_frontend::trait_operators::lower_trait_operators(&mut prepared, &others);
-            if lowering.specializations.is_empty() {
-                if inlined == 0 && lowering.expanded == 0 {
+            // Both passes' instances may need the same specialization
+            let mut needed = calls.specializations;
+            for need in lowering.specializations {
+                match needed.iter_mut().find(|n| n.name == need.name) {
+                    Some(n) => n.instances.extend(need.instances),
+                    None => needed.push(need),
+                }
+            }
+            if needed.is_empty() {
+                if calls.inlined == 0 && lowering.expanded == 0 {
                     break;
                 }
                 continue;
             }
-            Self::add_needed_specializations(
-                &mut prepared,
-                &lowering.specializations,
-                module_hirs,
-            )?;
+            Self::add_needed_specializations(&mut prepared, &needed, module_hirs)?;
         }
         // The debug scan: step counters and channel phase bits up to the top
         if let Some(options) = &self.debug_scan {

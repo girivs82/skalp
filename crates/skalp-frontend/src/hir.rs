@@ -580,6 +580,11 @@ pub struct HirFunction {
     pub return_type: Option<HirType>,
     /// Function body
     pub body: Vec<HirStatement>,
+    /// The body's `const` declarations (`const W: nat = F.total_bits`), in
+    /// order. The body reads them by name, as `GenericParam("W")`, like the
+    /// function's const generics.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constants: Vec<HirConstant>,
     /// Source location span (for error reporting)
     pub span: Option<SourceSpan>,
     /// Pipeline configuration from `#[pipeline(stages=N)]` attribute

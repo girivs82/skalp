@@ -86,13 +86,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sees it: NCL handshake bridges and the coalesced async step clock,
   `#[pipeline]` stages, operators on types with operator traits (`fp32`
   arithmetic and comparisons, trait methods called by name) and calls of
-  functions whose bodies build such hardware. A design that still needs a
-  MIR-only pass (today: `sqrt` through the generic CORDIC helpers) is
-  emitted from MIR, with a header saying why. `-t sv-mir` asks for the MIR
+  functions whose bodies build such hardware, generic ones included
+  (`sqrt` through `FpSqrt`'s CORDIC helpers, chosen by intent). A design
+  that still needs a MIR-only pass (today: fp operators in a function with
+  mutable variables or control flow) is emitted from MIR, with a header
+  saying why. `-t sv-mir` asks for the MIR
   emitter; `-t sv-hir` writes one file per module.
 
 ### Fixed
 
+- HIR SystemVerilog: float literals (`0.25fp32`) are written as their IEEE
+  754 bits, not as real numbers (which a `logic` vector truncates to 0), and
+  `clz`, `ctz`, `popcount`, `is_power_of_2`, `min` and `max` on run-time
+  values are defined in the output
+- Function-local `const`s (`const W: nat = F.total_bits`) are kept in HIR,
+  and a generic function called with a const argument (`fast_sqrt<F>(x)`)
+  receives it as a value, not as a type
 - An entity whose only parameters are clock or power domain lifetimes is no
   longer copied for each instance: the copy had the same name (two modules
   of one name in the SystemVerilog), and the original could be built as the

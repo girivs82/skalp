@@ -1208,3 +1208,88 @@ fn test_fp32_functions_inlined_on_hir() {
         top.code
     );
 }
+
+/// `sqrt(x)` on fp32: `FpSqrt_fp32` picks `fast_sqrt<F>` for the default
+/// intent, and the generic `fast_sqrt` / `cordic_sqrt_fp` are inlined on
+/// HIR for fp32's format, with `CordicSqrt` instantiated and copied into
+/// the design. sv-hir needs no MIR fallback (issue #24).
+#[test]
+fn test_fp32_sqrt_inlined_on_hir() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fp_trait_method_calls.sk");
+    let ctx = skalp_frontend::parse_and_build_compilation_context(&path).unwrap();
+    let compiler = skalp_mir::MirCompiler::new();
+    compiler
+        .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
+        .unwrap();
+    assert_eq!(compiler.hardware_passes(), vec![]);
+    let files = skalp_hir_codegen::generate_systemverilog_files_for(
+        &compiler.prepared_hir().unwrap(),
+        &compiler.reachable_modules(),
+    )
+    .unwrap();
+    let sqrt = files.iter().find(|f| f.name == "FpSqrt_fp32").unwrap();
+    assert!(
+        sqrt.code
+            .contains("CordicSqrt __cordic_sqrt_fp1_sqrt_cordic ("),
+        "{}",
+        sqrt.code
+    );
+    for gone in ["fast_sqrt(", "is_latency_optimized", "function"] {
+        assert!(!sqrt.code.contains(gone), "{gone}:\n{}", sqrt.code);
+    }
+    // `F.bias` folded: the exponent re-biased by 127, `1 - BIAS` is -126
+    assert!(sqrt.code.contains("127"), "{}", sqrt.code);
+    assert!(sqrt.code.contains("-126"), "{}", sqrt.code);
+    // CordicSqrt's `value + 0.25fp32`: the literal as IEEE 754 bits
+    let cordic = files.iter().find(|f| f.name == "CordicSqrt").unwrap();
+    assert!(cordic.code.contains(".b(32'h3E800000)"), "{}", cordic.code);
+}
+
+/// `clz`, `ctz`, `popcount` and `is_power_of_2` on run-time values become
+/// module functions for the operand's width, `min`/`max` a select (as MIR
+/// lowers them); a design function of the same name is called as written
+#[test]
+fn test_bit_builtins_on_runtime_values() {
+    let sv = compile_hir_to_sv(
+        r#"
+entity Builtins {
+    in x: bit[12]
+    in y: bit[12]
+    out lead: nat[4]
+    out trail: nat[4]
+    out ones: nat[4]
+    out pow2: bit
+    out lo: bit[12]
+    out hi: bit[12]
+}
+
+impl Builtins {
+    lead = clz(x)
+    trail = ctz(x)
+    ones = popcount(x)
+    pow2 = is_power_of_2(x)
+    lo = min(x, y)
+    hi = max(x, y)
+}
+"#,
+    );
+    for call in [
+        "skalp_builtin_clz_w12(x)",
+        "skalp_builtin_ctz_w12(x)",
+        "skalp_builtin_popcount_w12(x)",
+        "skalp_builtin_is_power_of_2_w12(x)",
+        "((x < y) ? x : y)",
+        "((x < y) ? y : x)",
+    ] {
+        assert!(sv.contains(call), "{call}:\n{sv}");
+    }
+    for function in [
+        "function automatic logic [3:0] skalp_builtin_clz_w12(input logic [11:0] v);",
+        "function automatic logic [3:0] skalp_builtin_ctz_w12(input logic [11:0] v);",
+        "function automatic logic [3:0] skalp_builtin_popcount_w12(input logic [11:0] v);",
+        "function automatic logic skalp_builtin_is_power_of_2_w12(input logic [11:0] v);",
+    ] {
+        assert_eq!(sv.matches(function).count(), 1, "{function}:\n{sv}");
+    }
+}
