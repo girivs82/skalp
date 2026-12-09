@@ -640,20 +640,28 @@ pub fn write_sdc(
                     netlist.nets[output.0 as usize].name
                 )
             })?;
-        // What the design declares, or the most a register can do: its
-        // output changes at most once a period of its clock
-        let ratio = match ff_timing_exception(cell) {
-            Some(TimingException::DividesClock(ratio)) if ratio >= 2 => ratio,
-            _ => 2,
+        // As settled on the design's logic and named in its source
+        // (`half`). A divider nothing was settled for is named after its
+        // net and divides by what its flip-flop says, or by two, the most
+        // a register can do: its output rises at most every second period
+        let net_name = &netlist.nets[output.0 as usize].name;
+        let (name, ratio) = match constraints.made_clocks.get(net_name) {
+            Some(made) => (made.name.clone(), made.ratio),
+            None => (
+                ports
+                    .reference
+                    .get(&output)
+                    .cloned()
+                    .unwrap_or_else(|| verilog_name(net_name))
+                    .trim_start_matches('\\')
+                    .trim_end()
+                    .to_string(),
+                match ff_timing_exception(cell) {
+                    Some(TimingException::DividesClock(ratio)) if ratio >= 2 => ratio,
+                    _ => 2,
+                },
+            ),
         };
-        let name = ports
-            .reference
-            .get(&output)
-            .cloned()
-            .unwrap_or_else(|| verilog_name(&netlist.nets[output.0 as usize].name))
-            .trim_start_matches('\\')
-            .trim_end()
-            .to_string();
         let _ = writeln!(
             out,
             "create_generated_clock -name {{{name}}} -source [get_pins {{{}}}] -divide_by {ratio} \

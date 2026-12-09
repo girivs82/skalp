@@ -1341,6 +1341,12 @@ pub struct LirSignal {
     /// `#[false_path]`, `#[multicycle]` or `#[max_delay]`)
     #[serde(default)]
     pub timing_exception: Option<crate::gate_netlist::TimingException>,
+    /// The source types this signal as a clock
+    #[serde(default)]
+    pub is_clock: bool,
+    /// The frequency the source declares for this clock, in hertz
+    #[serde(default)]
+    pub clock_hz: Option<u64>,
 }
 
 /// NCL signal classification at LIR level.
@@ -1438,6 +1444,8 @@ impl Lir {
             ncl_info: None,
             initial: None,
             timing_exception: None,
+            is_clock: false,
+            clock_hz: None,
         });
         id
     }
