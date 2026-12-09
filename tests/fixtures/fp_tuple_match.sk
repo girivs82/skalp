@@ -1,0 +1,22 @@
+// fp32 operators in a function that matches on a tuple of values.
+// HIR does not inline such bodies yet, so MIR lowering inlines this call and
+// `-t sv` is emitted from MIR, with a note saying why (issue #24).
+
+pub fn by_signs(a: bit[32], b: bit[32]) -> bit[32] {
+    let mut r: bit[32] = b
+    match (a[31], b[31]) {
+        (0, 0) => { r = ((a as fp32) + (b as fp32)) as bit[32] }
+        _ => { r = ((a as fp32) * (b as fp32)) as bit[32] }
+    }
+    return r
+}
+
+entity FpTupleMatch {
+    in a: bit[32]
+    in b: bit[32]
+    out y: bit[32]
+}
+
+impl FpTupleMatch {
+    y = by_signs(a, b)
+}

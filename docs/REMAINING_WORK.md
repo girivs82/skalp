@@ -12,10 +12,10 @@ snapshots.
 - **Delete the MIR SystemVerilog emitter (#24).** `-t sv` emits from HIR.
   MIR SV remains only as the fallback for designs with hardware only a MIR
   pass adds: operators on types with operator traits (`fp32`) inside
-  functions HIR does not inline: those with an early `return`
-  (`tests/fixtures/fp_early_return.sk`), `match` or `for` statements, and
-  pipelined functions. About 28 test files assert on MIR SV text and must
-  move to HIR output first. Once those are lowered on HIR, the fallback and the
+  functions HIR does not inline: a `match` with tuple patterns
+  (`tests/fixtures/fp_tuple_match.sk`) or enum payload bindings. No
+  example or fixture needs the fallback any more. About 28 test files
+  assert on MIR SV text and must move to HIR output first. Once those are lowered on HIR, the fallback and the
   MIR emitter can go.
 - **Known bugs**
   - `y = a; y = b` at impl level silently keeps one assignment instead of

@@ -1,0 +1,87 @@
+// fp32 operators in functions with early returns, `match` and `for`.
+// All of these are inlined on HIR (issue #24): an `if` that returns becomes
+// a select of its branches' results, a `match` a chain of `if`s, and a `for`
+// over a constant range is unrolled.
+
+pub fn pick_early(a: bit[32], b: bit[32]) -> bit[32] {
+    if a[31] {
+        return ((a as fp32) * (b as fp32)) as bit[32]
+    }
+    return ((a as fp32) + (b as fp32)) as bit[32]
+}
+
+// Returns from a nested `if`; the statements after it run on the other paths
+pub fn nested(sel: bit[2], a: bit[32], b: bit[32]) -> bit[32] {
+    let mut acc: bit[32] = a
+    if sel[0] {
+        acc = ((acc as fp32) + (b as fp32)) as bit[32]
+        if sel[1] {
+            return ((acc as fp32) * (b as fp32)) as bit[32]
+        }
+    }
+    acc = ((acc as fp32) - (b as fp32)) as bit[32]
+    return acc
+}
+
+pub fn by_op(op: bit[2], a: bit[32], b: bit[32]) -> bit[32] {
+    match op {
+        0 => { return ((a as fp32) + (b as fp32)) as bit[32] }
+        1 => { return ((a as fp32) * (b as fp32)) as bit[32] }
+        _ => {}
+    }
+    return ((a as fp32) - (b as fp32)) as bit[32]
+}
+
+pub fn scaled(m: bit[4], a: bit[32], b: bit[32]) -> bit[32] {
+    let mut acc: bit[32] = a
+    for i in 0..4 {
+        if m[i] {
+            acc = ((acc as fp32) * (b as fp32)) as bit[32]
+        }
+    }
+    return acc
+}
+
+// A `return` inside a loop: the first set bit of `m` picks the result
+pub fn first_set(m: bit[4], a: bit[32], b: bit[32]) -> bit[32] {
+    let mut acc: bit[32] = a
+    for i in 0..4 {
+        acc = ((acc as fp32) + (b as fp32)) as bit[32]
+        if m[i] {
+            return ((acc as fp32) * (b as fp32)) as bit[32]
+        }
+    }
+    return acc
+}
+
+// A `match` on a computed value, with an arm that binds it to a name
+pub fn by_sign(a: bit[32], b: bit[32]) -> bit[32] {
+    let mut r: bit[32] = b
+    match a[31] ^ b[31] {
+        0 => { r = ((a as fp32) + (b as fp32)) as bit[32] }
+        n => { r = (((a as fp32) * (b as fp32)) as bit[32]) ^ n }
+    }
+    return r
+}
+
+entity FpControlFlow {
+    in sel: bit[2]
+    in m: bit[4]
+    in a: bit[32]
+    in b: bit[32]
+    out v: bit[32]
+    out w: bit[32]
+    out x: bit[32]
+    out y: bit[32]
+    out z: bit[32]
+    out s: bit[32]
+}
+
+impl FpControlFlow {
+    v = pick_early(a, b)
+    w = nested(sel, a, b)
+    x = by_op(sel, a, b)
+    y = scaled(m, a, b)
+    z = first_set(m, a, b)
+    s = by_sign(a, b)
+}

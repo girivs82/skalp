@@ -153,18 +153,26 @@ fn trait_calls_by_name_are_not_reported() {
 }
 
 #[test]
-fn operators_in_functions_with_early_returns_are_reported() {
-    // A function that returns from inside an `if` stays a call: MIR
+fn operators_in_functions_matching_tuples_are_reported() {
+    // A function that matches on a tuple stays a call: MIR
     // inlines it and expands its fp32 operators
-    let found = passes("tests/fixtures/fp_early_return.sk");
+    let found = passes("tests/fixtures/fp_tuple_match.sk");
     assert!(
         found.iter().any(|p| matches!(
             p,
             HardwarePass::TraitOperator { entity, type_name }
-                if entity == "FpEarlyReturn" && type_name == "fp32"
+                if entity == "FpTupleMatch" && type_name == "fp32"
         )),
         "{found:?}"
     );
+}
+
+#[test]
+fn operators_in_functions_with_returns_matches_and_loops_are_not_reported() {
+    // Early returns (from an `if`, a `match` arm or a loop), `match` (on a
+    // computed value, binding it in an arm too) and `for` over a constant
+    // range are inlined on HIR
+    assert_eq!(passes("tests/fixtures/fp_control_flow.sk"), vec![]);
 }
 
 #[test]
@@ -190,7 +198,7 @@ fn bit_operators_through_traits_are_not_reported() {
 #[test]
 fn passes_are_reset_for_each_compile() {
     let ncl = skalp_frontend::parse_and_build_compilation_context(&root(
-        "tests/fixtures/fp_early_return.sk",
+        "tests/fixtures/fp_tuple_match.sk",
     ))
     .unwrap();
     let plain =

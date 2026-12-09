@@ -88,13 +88,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   arithmetic and comparisons, trait methods called by name) and calls of
   functions whose bodies build such hardware, generic ones included
   (`sqrt` through `FpSqrt`'s CORDIC helpers, chosen by intent). Functions
-  with mutable variables and `if`/`else` are inlined too (each reassignment
-  becomes a new signal, branches merge through a select), trait associated
+  with mutable variables, `if`/`else`, early `return`s, `match` and `for`
+  over a constant range are inlined too (each reassignment becomes a new
+  signal, branches merge through a select, loops unroll), trait associated
   constants (`T::ONE`, `fp<F>::ZERO`) are resolved, and trait methods on
-  vector elements (`a[i].sub(b[i])`) are expanded. A design that still needs
-  a MIR-only pass (today: fp operators in a function with an early `return`,
-  `match` or `for`, and pipelined functions) is emitted from MIR, with a
-  header saying why. `-t sv-mir` asks for the MIR
+  vector elements (`a[i].sub(b[i])`) are expanded. No example or fixture in
+  the repository needs MIR any more. A design that still needs a MIR-only
+  pass (today: fp operators in a function that matches on a tuple or an
+  enum's payload) is emitted from MIR, with a header saying why. `-t sv-mir` asks for the MIR
   emitter; `-t sv-hir` writes one file per module.
 
 ### Fixed

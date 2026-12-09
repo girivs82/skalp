@@ -23,18 +23,24 @@
 //! name (`sqrt(x)`), has an entity literal, or calls such a function.
 //! Other functions stay functions: SystemVerilog has them.
 //!
-//! It inlines bodies that are a sequence of `let`s, assignments and `if`
-//! statements, and a result (blocks with `let`s inside expressions
+//! It inlines bodies made of `let`s, assignments, `if`, `match` and `for`
+//! statements and `return`s (blocks with `let`s inside expressions
 //! included). A `let mut` variable is a new signal at each assignment, and
-//! after an `if` a select of the values its branches leave. A generic
+//! after an `if` a select of the values its branches leave. A `return`
+//! inside an `if` makes the `if` a select of its branches' results, with
+//! the statements after it moved into each branch that does not return. A
+//! `match` is a chain of `if`s over its arms (the matched value built once,
+//! an arm binding it by name reads it), and a `for` over a constant range
+//! is unrolled. A generic
 //! function (`cordic_sqrt_fp<const F: FloatFormat>`) is inlined for the
 //! arguments of its call: the generics and the body's `const`s are
 //! evaluated, its types (`bit[E]`, `fp<F>`) made concrete, and constant
 //! expressions folded. An entity literal in the body (`inst c = CordicSqrt
 //! { .. }`) becomes an instance of the implementation; an entity the design
 //! does not hold yet, or a generic one, is asked for as a specialization,
-//! as `trait_operators` does. Anything else (a `return` inside an `if`,
-//! `match` and `for` statements, a variable left without a value on one
+//! as `trait_operators` does. Anything else (a `match` with tuple or enum
+//! payload patterns, or on a value with an instance in it, a loop with a
+//! bound known only at run time, a variable left without a value on one
 //! path) stays a call, and MIR lowering handles it as before.
 //!
 //! The intent queries (`is_latency_optimized(I)`, ...) fold to the
@@ -49,6 +55,8 @@ use std::collections::{HashMap, HashSet};
 
 /// How deep inlined calls may nest (a recursive function stays a call)
 const MAX_DEPTH: usize = 16;
+/// Most iterations of a `for` unrolled in an inlined body
+const MAX_UNROLL: usize = 1024;
 
 /// What [`inline_hardware_calls`] did
 #[derive(Debug, Default)]
@@ -320,13 +328,7 @@ fn for_each_statement_expression(
 ) {
     // `map_statements_mut` reaches every expression but a returned one;
     // the clone keeps the function untouched
-    let mut body: Vec<HirStatement> = body
-        .iter()
-        .map(|s| match s {
-            HirStatement::Return(Some(e)) => HirStatement::Expression(e.clone()),
-            other => other.clone(),
-        })
-        .collect();
+    let mut body = returns_as_expressions(body);
     crate::ncl_streams::map_statements_mut(&mut body, &mut |e| {
         if let HirExpression::Block { statements, .. } = e {
             walk_statements(statements, on_statement);
@@ -334,6 +336,209 @@ fn for_each_statement_expression(
         on_expression(e);
     });
     walk_statements(&body, on_statement);
+}
+
+/// `body` with each `return e` (nested ones too) as the statement `e`
+fn returns_as_expressions(body: &[HirStatement]) -> Vec<HirStatement> {
+    body.iter()
+        .map(|s| match s {
+            HirStatement::Return(Some(e)) => HirStatement::Expression(e.clone()),
+            HirStatement::Block(b) => HirStatement::Block(returns_as_expressions(b)),
+            HirStatement::If(i) => HirStatement::If(HirIfStatement {
+                then_statements: returns_as_expressions(&i.then_statements),
+                else_statements: i.else_statements.as_deref().map(returns_as_expressions),
+                ..i.clone()
+            }),
+            HirStatement::Match(m) => HirStatement::Match(HirMatchStatement {
+                arms: m
+                    .arms
+                    .iter()
+                    .map(|a| HirMatchArm {
+                        statements: returns_as_expressions(&a.statements),
+                        ..a.clone()
+                    })
+                    .collect(),
+                ..m.clone()
+            }),
+            HirStatement::For(l) => HirStatement::For(HirForStatement {
+                body: returns_as_expressions(&l.body),
+                ..l.clone()
+            }),
+            other => other.clone(),
+        })
+        .collect()
+}
+
+/// A `match` statement as a chain of `if`s over its arms, in order, each
+/// testing `scrutinee` (the matched expression, already lowered). `None`
+/// where an arm destructures a tuple or an enum's payload. An arm that
+/// binds the value to a name (`n => ..`) reads `scrutinee` for it.
+fn match_as_ifs(m: &HirMatchStatement, scrutinee: &HirExpression) -> Option<HirStatement> {
+    let binary = |left: HirExpression, op: HirBinaryOp, right: HirExpression| {
+        HirExpression::Binary(HirBinaryExpr {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+            is_trait_op: false,
+            impl_style: ImplStyle::default(),
+        })
+    };
+    // Built from the last arm up: what runs when no earlier arm matches
+    let mut rest: Option<Vec<HirStatement>> = None;
+    for arm in m.arms.iter().rev() {
+        let mut statements = arm.statements.clone();
+        let test = match &arm.pattern {
+            HirPattern::Wildcard => None,
+            HirPattern::Variable(name) => {
+                replace_reads(&mut statements, &|e| {
+                    matches!(e, HirExpression::GenericParam(n) if n == name)
+                        .then(|| scrutinee.clone())
+                });
+                None
+            }
+            HirPattern::Literal(lit) => Some(binary(
+                scrutinee.clone(),
+                HirBinaryOp::Equal,
+                HirExpression::Literal(lit.clone()),
+            )),
+            HirPattern::Path(enum_type, variant) => Some(binary(
+                scrutinee.clone(),
+                HirBinaryOp::Equal,
+                HirExpression::EnumVariant {
+                    enum_type: enum_type.clone(),
+                    variant: variant.clone(),
+                },
+            )),
+            _ => return None,
+        };
+        let condition = match (test, arm.guard.clone()) {
+            (None, None) => None,
+            (Some(t), None) => Some(t),
+            (None, Some(g)) => Some(g),
+            (Some(t), Some(g)) => Some(binary(t, HirBinaryOp::LogicalAnd, g)),
+        };
+        rest = Some(match condition {
+            // Matches everything: the arms after it never run
+            None => statements,
+            Some(condition) => vec![HirStatement::If(HirIfStatement {
+                condition,
+                then_statements: statements,
+                else_statements: rest,
+                mux_style: m.mux_style,
+            })],
+        });
+    }
+    Some(HirStatement::Block(rest.unwrap_or_default()))
+}
+
+/// Plain logic on wires: no instance or call is built again when each arm
+/// of a `match` tests it
+fn is_plain_logic(e: &HirExpression) -> bool {
+    match e {
+        HirExpression::Cast(_) | HirExpression::Call(_) | HirExpression::StructLiteral(_) => false,
+        HirExpression::Block { .. } | HirExpression::Match(_) => false,
+        _ => {
+            let mut e = e.clone();
+            children_mut(&mut e).into_iter().all(|c| is_plain_logic(c))
+        }
+    }
+}
+
+fn contains_return(body: &[HirStatement]) -> bool {
+    let mut found = false;
+    walk_statements(body, &mut |s| {
+        if matches!(s, HirStatement::Return(_)) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// One iteration of `l`'s body: its iterator read as `value` (by name or
+/// id) in every expression, returned ones and inner loops' ranges included
+fn bind_iterator(body: &mut [HirStatement], l: &HirForStatement, value: usize) {
+    let literal = HirExpression::Literal(HirLiteral::Integer(value as u64));
+    replace_reads(body, &|e| {
+        let is_iterator = match e {
+            HirExpression::Variable(v) => *v == l.iterator_var_id,
+            HirExpression::GenericParam(name) => *name == l.iterator,
+            _ => false,
+        };
+        is_iterator.then(|| literal.clone())
+    });
+}
+
+/// Each expression in `body` that `replacement` gives a value for replaced
+/// by it
+fn replace_reads(
+    body: &mut [HirStatement],
+    replacement: &dyn Fn(&HirExpression) -> Option<HirExpression>,
+) {
+    for_each_expression_mut(body, &mut |e| {
+        crate::ncl_streams::map_expr_mut(e, &mut |e| {
+            if let Some(value) = replacement(e) {
+                *e = value;
+            }
+        })
+    });
+}
+
+/// Every expression of `body`'s statements, nested ones and loop ranges
+/// included
+fn for_each_expression_mut(body: &mut [HirStatement], f: &mut dyn FnMut(&mut HirExpression)) {
+    for s in body {
+        match s {
+            HirStatement::Assignment(a) => f(&mut a.rhs),
+            HirStatement::Let(l) => f(&mut l.value),
+            HirStatement::Expression(e) | HirStatement::Return(Some(e)) => f(e),
+            HirStatement::Block(b) => for_each_expression_mut(b, f),
+            HirStatement::If(i) => {
+                f(&mut i.condition);
+                for_each_expression_mut(&mut i.then_statements, f);
+                if let Some(e) = &mut i.else_statements {
+                    for_each_expression_mut(e, f);
+                }
+            }
+            HirStatement::Match(m) => {
+                f(&mut m.expr);
+                for arm in &mut m.arms {
+                    if let Some(g) = &mut arm.guard {
+                        f(g);
+                    }
+                    for_each_expression_mut(&mut arm.statements, f);
+                }
+            }
+            HirStatement::For(l) => {
+                f(&mut l.range.start);
+                f(&mut l.range.end);
+                if let Some(step) = &mut l.range.step {
+                    f(step);
+                }
+                for_each_expression_mut(&mut l.body, f);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `e` with the names that stand for constants (an outer loop's iterator,
+/// a parameter given a literal) replaced
+fn substitute_values(e: &mut HirExpression, scope: &Scope) {
+    let value = match e {
+        HirExpression::Variable(v) => scope.values.get(v),
+        HirExpression::GenericParam(name) => scope
+            .params
+            .get(name)
+            .filter(|p| matches!(p, HirExpression::Literal(_))),
+        _ => None,
+    };
+    if let Some(value) = value {
+        *e = value.clone();
+        return;
+    }
+    for child in children_mut(e) {
+        substitute_values(child, scope);
+    }
 }
 
 fn walk_statements(body: &[HirStatement], f: &mut dyn FnMut(&HirStatement)) {
@@ -352,6 +557,7 @@ fn walk_statements(body: &[HirStatement], f: &mut dyn FnMut(&HirStatement)) {
                     walk_statements(&arm.statements, f);
                 }
             }
+            HirStatement::For(l) => walk_statements(&l.body, f),
             _ => {}
         }
     }
@@ -395,6 +601,8 @@ struct Scope {
     branches: usize,
     /// Signals made for new values so far (they are numbered by it)
     versions: usize,
+    /// Variables standing for a value: an unrolled loop's iterator
+    values: HashMap<VariableId, HirExpression>,
     depth: usize,
 }
 
@@ -493,13 +701,7 @@ impl Site<'_> {
                 };
                 scope.params.insert(p.name.clone(), value);
             }
-            let (last, rest) = f.body.split_last()?;
-            self.lower_body(rest, &mut scope)?;
-            let result = match last {
-                HirStatement::Return(Some(e)) | HirStatement::Expression(e) => e,
-                _ => return None,
-            };
-            let value = self.lower(result, &mut scope)?;
+            let value = self.lower_tail(&f.body, &mut scope)?;
             let name = format!("{}_result", scope.prefix);
             Some(HirExpression::Signal(self.add_signal(
                 name,
@@ -515,11 +717,161 @@ impl Site<'_> {
     }
 
     fn add_signal(&mut self, name: String, ty: HirType, value: Option<HirExpression>) -> SignalId {
+        let name = self.unique_name(name);
         let id = self.ids.signal();
         let mut signal = new_signal(id, name, ty, None);
         signal.initial_value = value;
         self.signals.push(signal);
         id
+    }
+
+    /// `name`, or `name_N` where a body inlined twice (a loop's iterations,
+    /// statements after an early `return` copied into both branches) has
+    /// already used it
+    fn unique_name(&self, name: String) -> String {
+        let used = |n: &str| {
+            self.signals.iter().any(|s| s.name == n) || self.instances.iter().any(|i| i.name == n)
+        };
+        if !used(&name) {
+            return name;
+        }
+        (2..)
+            .map(|k| format!("{}_{}", name, k))
+            .find(|n| !used(n))
+            .expect("an unused name")
+    }
+
+    /// A body, up to and including its result. An early `return` inside
+    /// an `if` makes the `if` a select between its branches' results, the
+    /// statements after the `if` running in each branch that does not
+    /// return; a `for` that returns is unrolled first.
+    fn lower_tail(&mut self, body: &[HirStatement], scope: &mut Scope) -> Option<HirExpression> {
+        for (k, s) in body.iter().enumerate() {
+            let rest = &body[k + 1..];
+            match s {
+                HirStatement::Return(Some(e)) => return self.lower(e, scope),
+                HirStatement::Expression(e) if rest.is_empty() => return self.lower(e, scope),
+                // A block's variables have ids of their own: no scope ends
+                HirStatement::Block(b) => {
+                    let mut joined = b.clone();
+                    joined.extend_from_slice(rest);
+                    return self.lower_tail(&joined, scope);
+                }
+                HirStatement::If(i)
+                    if contains_return(&i.then_statements)
+                        || i.else_statements.as_deref().is_some_and(contains_return) =>
+                {
+                    let condition = self.lower_condition(&i.condition, scope)?;
+                    let mut then_statements = i.then_statements.clone();
+                    then_statements.extend_from_slice(rest);
+                    let mut else_statements = i.else_statements.clone().unwrap_or_default();
+                    else_statements.extend_from_slice(rest);
+                    let before = scope.locals.clone();
+                    scope.branches += 1;
+                    let then_value = self.lower_tail(&then_statements, scope)?;
+                    scope.locals = before.clone();
+                    let else_value = self.lower_tail(&else_statements, scope)?;
+                    scope.branches -= 1;
+                    scope.locals = before;
+                    return Some(HirExpression::Ternary {
+                        condition: Box::new(condition),
+                        true_expr: Box::new(then_value),
+                        false_expr: Box::new(else_value),
+                    });
+                }
+                HirStatement::Match(m) => {
+                    let mut joined = vec![self.match_as_ifs(m, scope)?];
+                    joined.extend_from_slice(rest);
+                    return self.lower_tail(&joined, scope);
+                }
+                HirStatement::For(l) if contains_return(&l.body) => {
+                    let mut joined = Vec::new();
+                    for i in self.iterations(l, scope)? {
+                        let mut body = l.body.clone();
+                        bind_iterator(&mut body, l, i);
+                        joined.extend(body);
+                    }
+                    joined.extend_from_slice(rest);
+                    return self.lower_tail(&joined, scope);
+                }
+                _ => self.lower_body(std::slice::from_ref(s), scope)?,
+            }
+        }
+        // A path without a result
+        None
+    }
+
+    /// A `match` statement as a chain of `if`s. The matched expression is
+    /// lowered once; each arm tests the result, so it must be plain logic
+    /// (an instance in it would be built once per arm).
+    fn match_as_ifs(&mut self, m: &HirMatchStatement, scope: &mut Scope) -> Option<HirStatement> {
+        let scrutinee = self.lower(&m.expr, scope)?;
+        if !is_plain_logic(&scrutinee) {
+            return None;
+        }
+        match_as_ifs(m, &scrutinee)
+    }
+
+    /// A condition, held in a signal unless it is a wire already (both
+    /// branches and every select after them read it)
+    fn lower_condition(
+        &mut self,
+        condition: &HirExpression,
+        scope: &mut Scope,
+    ) -> Option<HirExpression> {
+        let condition = self.lower(condition, scope)?;
+        if is_wire(&condition) {
+            return Some(condition);
+        }
+        scope.versions += 1;
+        let name = format!("{}_cond{}", scope.prefix, scope.versions);
+        Some(HirExpression::Signal(self.add_signal(
+            name,
+            HirType::Bit(1),
+            Some(condition),
+        )))
+    }
+
+    /// A `for` over a constant range: the body once per value, the iterator
+    /// reading that value
+    fn lower_for(&mut self, l: &HirForStatement, scope: &mut Scope) -> Option<()> {
+        let iterations = self.iterations(l, scope)?;
+        // The body reads the iterator by name (like a parameter) or by id
+        let shadowed = scope.params.remove(&l.iterator);
+        for i in iterations {
+            let value = HirExpression::Literal(HirLiteral::Integer(i as u64));
+            scope.values.insert(l.iterator_var_id, value.clone());
+            scope.params.insert(l.iterator.clone(), value);
+            self.lower_body(&l.body, scope)?;
+        }
+        scope.values.remove(&l.iterator_var_id);
+        scope.params.remove(&l.iterator);
+        if let Some(p) = shadowed {
+            scope.params.insert(l.iterator.clone(), p);
+        }
+        Some(())
+    }
+
+    /// The iterator's values of a `for` over a constant range
+    fn iterations(&self, l: &HirForStatement, scope: &Scope) -> Option<Vec<usize>> {
+        let bound = |e: &HirExpression, scope: &Scope| -> Option<usize> {
+            let mut e = e.clone();
+            substitute_values(&mut e, scope);
+            evaluator(&scope.consts).eval(&e).ok()?.as_nat()
+        };
+        let start = bound(&l.range.start, scope)?;
+        let mut end = bound(&l.range.end, scope)?;
+        if l.range.inclusive {
+            end += 1;
+        }
+        let step = match &l.range.step {
+            Some(step) => bound(step, scope)?,
+            None => 1,
+        };
+        if step == 0 || end.saturating_sub(start) / step > MAX_UNROLL {
+            return None;
+        }
+        Some((start..end).step_by(step).collect())
     }
 
     /// The statements before a body's result: immutable `let`s become
@@ -573,6 +925,11 @@ impl Site<'_> {
                 }
                 HirStatement::If(i) => self.lower_if(i, scope)?,
                 HirStatement::Block(b) => self.lower_body(b, scope)?,
+                HirStatement::For(l) => self.lower_for(l, scope)?,
+                HirStatement::Match(m) => {
+                    let chain = self.match_as_ifs(m, scope)?;
+                    self.lower_body(std::slice::from_ref(&chain), scope)?
+                }
                 _ => return None,
             }
         }
@@ -582,13 +939,7 @@ impl Site<'_> {
     /// An `if` statement: both branches are built, and each variable a
     /// branch gives a new value is, after the `if`, a select of the two
     fn lower_if(&mut self, i: &HirIfStatement, scope: &mut Scope) -> Option<()> {
-        let mut condition = self.lower(&i.condition, scope)?;
-        if !is_wire(&condition) {
-            scope.versions += 1;
-            let name = format!("{}_cond{}", scope.prefix, scope.versions);
-            condition =
-                HirExpression::Signal(self.add_signal(name, HirType::Bit(1), Some(condition)));
-        }
+        let condition = self.lower_condition(&i.condition, scope)?;
         let before = scope.locals.clone();
         scope.branches += 1;
         self.lower_body(&i.then_statements, scope)?;
@@ -689,7 +1040,7 @@ impl Site<'_> {
             .strip_prefix("__")
             .and_then(|n| n.strip_suffix("_result"))
             .unwrap_or(&l.name);
-        let name = format!("{}_{}", scope.prefix, short);
+        let name = self.unique_name(format!("{}_{}", scope.prefix, short));
         let mut connections = Vec::new();
         let mut outputs = Vec::new();
         for field in &lit.fields {
@@ -859,7 +1210,10 @@ impl Site<'_> {
                 return Some(scope.params.get(name).cloned().unwrap_or_else(|| e.clone()))
             }
             HirExpression::Variable(v) => {
-                return Some(HirExpression::Signal(*scope.locals.get(v)?))
+                if let Some(value) = scope.values.get(v) {
+                    return Some(value.clone());
+                }
+                return Some(HirExpression::Signal(*scope.locals.get(v)?));
             }
             HirExpression::FieldAccess { base, field } => {
                 if let HirExpression::Variable(v) = base.as_ref() {
