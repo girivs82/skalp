@@ -207,4 +207,5 @@ mod test_waveform_capture;
 mod test_wide_arithmetic;
 mod test_wide_lut;
 mod test_wide_ncl;
+mod test_widen_add_generic;
 mod test_with_intent_assignment;

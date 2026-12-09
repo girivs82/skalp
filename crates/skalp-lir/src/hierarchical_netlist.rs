@@ -511,22 +511,13 @@ impl HierarchicalNetlist {
                             let mut parent_bits = result.find_bit_indexed_nets(&parent_net_name);
 
                             if !child_bits.is_empty() && !parent_bits.is_empty() {
-                                // Both have bit-indexed nets - stitch bit by bit
-                                // Convert parent_bits to HashMap for O(1) lookup
-                                let parent_map: HashMap<usize, &String> =
-                                    parent_bits.iter().map(|(idx, name)| (*idx, name)).collect();
-                                // Parent first so its name survives
-                                let mut stitched = 0;
-                                for (idx, child_bit_net) in &child_bits {
-                                    // Find matching parent bit - O(1) lookup
-                                    if let Some(parent_bit_net) = parent_map.get(idx) {
-                                        merge_pairs.push((
-                                            (*parent_bit_net).clone(),
-                                            child_bit_net.clone(),
-                                        ));
-                                        stitched += 1;
-                                    }
-                                }
+                                let stitched = stitch_bits(
+                                    result,
+                                    &mut merge_pairs,
+                                    &parent_bits,
+                                    &child_bits,
+                                    child_is_input(&inst.netlist, port_name),
+                                );
                                 trace!(
                                     "[STITCH]   ✓ {} <-> {} (bit-level: {} bits)",
                                     child_net_name,
@@ -716,6 +707,25 @@ impl HierarchicalNetlist {
                                     }
                                     trace!(
                                         "[STITCH]   ✓ {} <-> {} (NCL metadata decode: {} nets)",
+                                        child_net_name,
+                                        parent_net_name,
+                                        stitched
+                                    );
+                                } else if !child_bits.is_empty() && !parent_bits.is_empty() {
+                                    // Single-rail on both sides, one of them a
+                                    // one-bit net: a narrower signal on a wider
+                                    // port (`a + cin` feeds a one-bit `cin` to
+                                    // the adder's 8-bit `b`), or the reverse.
+                                    // Without this the port was left undriven.
+                                    let stitched = stitch_bits(
+                                        result,
+                                        &mut merge_pairs,
+                                        &parent_bits,
+                                        &child_bits,
+                                        child_is_input(&inst.netlist, port_name),
+                                    );
+                                    trace!(
+                                        "[STITCH]   ✓ {} <-> {} (bit-level, widths differ: {} bits)",
                                         child_net_name,
                                         parent_net_name,
                                         stitched
@@ -1068,6 +1078,43 @@ impl HierarchicalSynthResult {
         }
         lines.join("\n")
     }
+}
+
+/// Whether `port` is an input of a child's own netlist (its nets are named
+/// `port` or `port[i]` there)
+fn child_is_input(child: &GateNetlist, port: &str) -> bool {
+    let indexed = format!("{port}[");
+    child
+        .nets
+        .iter()
+        .any(|n| n.is_input && (n.name == port || n.name.starts_with(&indexed)))
+}
+
+/// Stitch a child port to a parent signal bit by bit (parent first, so its
+/// names survive). Where the port is a child input wider than the signal,
+/// its extra bits read 0, as the connection zero-extends; extra bits of a
+/// child output are simply not read. Returns the number of bits merged.
+fn stitch_bits(
+    result: &mut GateNetlist,
+    merge_pairs: &mut Vec<(String, String)>,
+    parent_bits: &[(usize, String)],
+    child_bits: &[(usize, String)],
+    child_input: bool,
+) -> usize {
+    let parent_map: HashMap<usize, &String> =
+        parent_bits.iter().map(|(idx, name)| (*idx, name)).collect();
+    let mut stitched = 0;
+    for (idx, child_bit_net) in child_bits {
+        match parent_map.get(idx) {
+            Some(parent_bit_net) => {
+                merge_pairs.push(((*parent_bit_net).clone(), child_bit_net.clone()));
+                stitched += 1;
+            }
+            None if child_input => result.add_tie_cell(child_bit_net, 0),
+            None => {}
+        }
+    }
+    stitched
 }
 
 #[cfg(test)]

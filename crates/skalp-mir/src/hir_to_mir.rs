@@ -18822,6 +18822,8 @@ impl<'hir> HirToMir<'hir> {
             ApplyIndex,
             // Apply Range post-processing: pop base_type from results (fallback only)
             ApplyRange,
+            // Apply widening add: pop both operand types, one bit wider than the wider
+            ApplyWidenAdd,
         }
 
         let mut work_stack: Vec<InferWork<'_>> = vec![InferWork::Infer(expr)];
@@ -18976,6 +18978,15 @@ impl<'hir> HirToMir<'hir> {
                             })();
                             result_stack.push(result);
                         }
+                        hir::HirExpression::Binary(binary)
+                            if matches!(binary.op, hir::HirBinaryOp::WidenAdd) =>
+                        {
+                            // `a +: b` keeps the carry: it is wider than its
+                            // left operand, so `(a +: b) + c` needs a wider adder
+                            work_stack.push(InferWork::ApplyWidenAdd);
+                            work_stack.push(InferWork::Infer(&binary.right));
+                            work_stack.push(InferWork::Infer(&binary.left));
+                        }
                         hir::HirExpression::Binary(binary) => {
                             // Infer from left operand - push continuation then child
                             work_stack.push(InferWork::Infer(&binary.left));
@@ -19091,6 +19102,23 @@ impl<'hir> HirToMir<'hir> {
                         // else indexed here is: one bit out of `bit[N]`.
                         _ => hir::HirType::Bit(1),
                     });
+                    result_stack.push(result);
+                }
+                InferWork::ApplyWidenAdd => {
+                    let right = result_stack.pop().unwrap_or(None);
+                    let left = result_stack.pop().unwrap_or(None);
+                    let width = |t: &Option<hir::HirType>| match t {
+                        Some(hir::HirType::Bit(w))
+                        | Some(hir::HirType::Logic(w))
+                        | Some(hir::HirType::Int(w))
+                        | Some(hir::HirType::Nat(w)) => Some(*w),
+                        Some(hir::HirType::Bool) => Some(1),
+                        _ => None,
+                    };
+                    let result = match (width(&left), width(&right)) {
+                        (Some(l), Some(r)) => Some(hir::HirType::Bit(l.max(r) + 1)),
+                        _ => left,
+                    };
                     result_stack.push(result);
                 }
                 InferWork::ApplyRange => {
