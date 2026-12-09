@@ -54,6 +54,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `skalp add --git/--path` and `skalp update` manage them, and
   `SKALP_OFFLINE=1` builds from the cache only
 - The standard library is embedded in the compiler
+- **Timing constraints in the source** — a design declares its timing and
+  `design.sdc` is generated from it
+  - A clock's frequency (`<'clk: 100MHz>`) or the clock it is made from
+    (`'slow: 'fast / 2`) on its domain; related clocks are timed together,
+    others are asynchronous
+  - Port delays in the port's block: `@ { input_delay: 0.5ns..2ns }`,
+    `@ { output_delay: 20% }`, `@ { static }`, against the clock of the
+    port's domain; `constraint timing { io_delay: 25% }` as the entity's
+    default
+  - A constraint that cannot be honoured is a compile error
+  - `--library-frequency` now sets only the clocks that declare no frequency
 
 ### Fixed
 

@@ -160,11 +160,14 @@ distinct_type = "distinct" "type" identifier "=" type [ ";" ] ;
 (* ============================================ *)
 
 generic_params = "<" generic_param { "," generic_param } ">" ;
-generic_param = lifetime [ ":" frequency ]
+generic_param = lifetime [ ":" ( frequency | clock_relation ) ]
               | "intent" identifier [ ":" type ] [ "=" type_arg_expr ]
               | "const" identifier ":" type [ "=" type_arg_expr ]
               | identifier ":" ( type [ "=" type_arg_expr ] | trait_bounds ) ;
-frequency = decimal_literal identifier ;     (* e.g. 100MHz, 48KHz *)
+frequency = ( decimal_literal | float_literal ) [ identifier ] ;
+                                             (* e.g. 100MHz, 12.5MHz; units Hz kHz MHz GHz *)
+(* the clock this one is made from: 'slow: 'fast / 2 *)
+clock_relation = lifetime [ ( "/" | "*" ) decimal_literal ] ;
 trait_bounds = trait_bound { "+" trait_bound } ;
 trait_bound = identifier [ generic_args ] ;
 
@@ -189,7 +192,10 @@ entity_decl = { attribute } [ "pub" ] [ "async" ] "entity" identifier
 entity_alias = [ "pub" ] [ "async" ] "entity" identifier "=" identifier
                [ generic_args ] [ ";" ] ;
 
-port_list = { port_decl [ "," | ";" ] } ;
+port_list = { ( port_decl | timing_constraint_block ) [ "," | ";" ] } ;
+(* an entity's timing defaults: constraint timing { io_delay: 20% } *)
+timing_constraint_block = "constraint" "timing"
+                          "{" { constraint_pair [ "," ] } "}" ;
 port_decl = { attribute } port_direction port_name ":" type
             [ "@" physical_constraint_block ] ;
 port_direction = "in" | "out" | "inout" | "port" ;
@@ -197,9 +203,12 @@ port_name = identifier | keyword_as_name ;
 keyword_as_name = ? any keyword; keywords are allowed as port names ? ;
 
 physical_constraint_block = "{" constraint_pair { "," constraint_pair } "}" ;
-constraint_pair = identifier ":" constraint_value ;
+constraint_pair = identifier ":" constraint_value
+                | identifier ;                (* a flag: static *)
 constraint_value = literal | identifier
-                 | "[" literal { "," literal } "]" ;
+                 | "[" literal { "," literal } "]"
+                 | measure [ ".." measure ] ;  (* 2ns, 20%, 0.5ns..3ns *)
+measure = [ "-" ] ( decimal_literal | float_literal ) ( identifier | "%" ) ;
 
 (* ============================================ *)
 (*               Implementation                 *)
