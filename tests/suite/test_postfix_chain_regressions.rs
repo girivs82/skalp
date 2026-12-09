@@ -29,8 +29,10 @@ fn compile_to_sv(source: &str) -> String {
     let hir = build_hir(&tree).expect("HIR building failed");
     let mut engine = MonomorphizationEngine::new();
     let hir = engine.monomorphize(&hir);
-    let mir = lower_to_mir(&hir).expect("MIR lowering failed");
-    skalp_codegen::generate_systemverilog_from_mir(&mir).expect("SystemVerilog generation failed")
+    let compiler =
+        skalp_mir::MirCompiler::new().with_optimization_level(skalp_mir::OptimizationLevel::None);
+    let mir = compiler.compile_to_mir(&hir).expect("MIR lowering failed");
+    crate::sv_output::systemverilog(&compiler, &mir).expect("SystemVerilog generation failed")
 }
 
 async fn simulator(source: &str) -> UnifiedSimulator {
@@ -77,9 +79,10 @@ impl A {
 #[test]
 fn test_param_in_replication_is_substituted() {
     let sv = squash(&compile_to_sv(SEXT_FN));
+    // `sext32` stays a SystemVerilog function; its body replicates x[31]
     assert!(
-        sv.contains("assignq={{32{a[31]}},a};"),
-        "sign extension through an inlined function must replicate a[31]:\n{}",
+        sv.contains("return{{32{x[31]}},x};") && sv.contains("assignq=sext32(a);"),
+        "sign extension through a function must replicate x[31]:\n{}",
         sv
     );
 }
@@ -130,10 +133,10 @@ impl R {
     for expected in [
         "assignq0={{32{a[31]}},a};",
         "assignq1={4{a[7:4]}};",
-        "assignq2={{(8-5){p__a[7]}},a[20:0]};",
-        "assignq3={2{p__b}};",
+        "assignq2={{32'(8-5){p.a[7]}},a[20:0]};",
+        "assignq3={2{p.b}};",
         "assignq4={8{sel}};",
-        "assignq5={2{(a[15:8]^p__a)}};",
+        "assignq5={2{(a[15:8]^p.a)}};",
     ] {
         assert!(sv.contains(expected), "missing `{}` in:\n{}", expected, sv);
     }
@@ -438,8 +441,8 @@ fn test_parenthesized_postfix_operand_keeps_its_postfix() {
         "assigno_dyn=(x[i]^z);",
         "assigno_slice=(x[7:4]^4'b0001);",
         "assigno_nested=(x[3]^z);",
-        "assigno_field=(p__b^p__a);",
-        "assigno_field_bit=(p__b[2]^z);",
+        "assigno_field=(p.b^p.a);",
+        "assigno_field_bit=(p.b[2]^z);",
         "assigno_not=!x[5];",
         "assigno_both=(x[3]&x[4]);",
         "r<=(x[i]^z);",

@@ -2,11 +2,10 @@
 // Design: main
 
 module FP32Test (
-    input [31:0] a,
-    input [31:0] b,
-    output [31:0] result
+    input logic [31:0] a,
+    input logic [31:0] b,
+    output logic [31:0] result
 );
 
     assign result = a;
-
 endmodule

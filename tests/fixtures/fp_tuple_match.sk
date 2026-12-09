@@ -1,6 +1,6 @@
 // fp32 operators in a function that matches on a tuple of values.
-// HIR does not inline such bodies yet, so MIR lowering inlines this call and
-// `-t sv` is emitted from MIR, with a note saying why (issue #24).
+// HIR does not inline such bodies yet: MIR lowering inlines this call (for
+// simulation and gates), and `-t sv` fails, saying why (issue #24).
 
 pub fn by_signs(a: bit[32], b: bit[32]) -> bit[32] {
     let mut r: bit[32] = b

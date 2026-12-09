@@ -25,10 +25,11 @@ fn build_sv(name: &str) -> String {
     let ctx =
         skalp_frontend::parse_and_build_compilation_context(std::path::Path::new(&fixture(name)))
             .expect("frontend");
-    let mir = skalp_mir::MirCompiler::new()
+    let compiler = skalp_mir::MirCompiler::new();
+    let mir = compiler
         .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
         .expect("lower to MIR");
-    skalp_codegen::generate_systemverilog_from_mir(&mir).expect("SystemVerilog")
+    crate::sv_output::systemverilog(&compiler, &mir).expect("SystemVerilog")
 }
 
 /// The text of `module name ( ... endmodule`
@@ -75,11 +76,11 @@ fn assert_both_units(sv: &str) {
     let by_one = module(sv, "counter_by_one_Unit");
     let by_step = module(sv, "counter_by_step_Unit");
     assert!(
-        by_one.contains("reg [7:0] c") && !by_one.contains("step"),
+        by_one.contains("logic [7:0] c") && !by_one.contains("step"),
         "{sv}"
     );
     assert!(
-        by_step.contains("input [7:0] step") && by_step.contains("acc"),
+        by_step.contains("input logic [7:0] step") && by_step.contains("acc"),
         "{sv}"
     );
     assert!(

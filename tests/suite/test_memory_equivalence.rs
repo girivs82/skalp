@@ -195,8 +195,10 @@ fn test_triage30_generic_generate_for_elaborated() {
     let hir = build_hir(&tree).expect("HIR building failed");
     let mut engine = MonomorphizationEngine::new();
     let hir = engine.monomorphize(&hir);
-    let mir = skalp_mir::lower_to_mir(&hir).expect("MIR lowering failed");
-    let sv = skalp_codegen::generate_systemverilog_from_mir(&mir).expect("codegen");
+    let compiler =
+        skalp_mir::MirCompiler::new().with_optimization_level(skalp_mir::OptimizationLevel::None);
+    let mir = compiler.compile_to_mir(&hir).expect("MIR lowering failed");
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("codegen");
 
     // Per-iteration signals exist for every iteration
     for i in 0..4 {

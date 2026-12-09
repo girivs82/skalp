@@ -21,8 +21,12 @@ fn compile_to_sv(source: &str) -> Result<String, String> {
     // Apply monomorphization to specialize generic entities
     let mut engine = MonomorphizationEngine::new();
     let hir = engine.monomorphize(&hir);
-    let mir = skalp_mir::lower_to_mir(&hir).map_err(|e| format!("MIR lowering failed: {}", e))?;
-    skalp_codegen::generate_systemverilog_from_mir(&mir).map_err(|e| e.to_string())
+    let compiler =
+        skalp_mir::MirCompiler::new().with_optimization_level(skalp_mir::OptimizationLevel::None);
+    let mir = compiler
+        .compile_to_mir(&hir)
+        .map_err(|e| format!("MIR lowering failed: {}", e))?;
+    crate::sv_output::systemverilog(&compiler, &mir).map_err(|e| e.to_string())
 }
 
 // =============================================================================
@@ -174,9 +178,7 @@ entity Counter<const WIDTH: nat> {
 }
 
 impl<const WIDTH: nat> Counter<WIDTH> {
-    signal count: nat[WIDTH];
-
-    @(posedge clk) {
+    on(clk.rise) {
         if reset {
             count = 0;
         } else {
@@ -192,7 +194,7 @@ entity Main {
 }
 
 impl Main {
-    let counter = Counter::<8> { clk, reset };
+    inst counter = Counter<8> { clk: clk, reset: reset }
     count = counter.count;
 }
 "#;
@@ -281,19 +283,30 @@ entity ArrayReader<const SIZE: nat, const INDEX: nat> {
 impl<const SIZE: nat, const INDEX: nat> ArrayReader<SIZE, INDEX> {
     value = data[INDEX];
 }
+
+entity ArrayTop {
+    in data: nat[8][4]
+    out value: nat[8]
+}
+
+impl ArrayTop {
+    inst reader = ArrayReader<4, 2> { data: data }
+    value = reader.value
+}
 "#;
 
     let result = compile_to_sv(code);
     assert!(
         result.is_ok(),
-        "Bug #30: Const generic in array index should compile"
+        "Bug #30: Const generic in array index should compile: {:?}",
+        result.err()
     );
 
     let sv = result.unwrap();
-    // Should use INDEX, not replace with 0
+    // The specialization reads element INDEX = 2, not 0
     assert!(
-        sv.contains("INDEX") || sv.contains("parameter"),
-        "Bug #30: INDEX parameter lost in array indexing"
+        sv.contains("assign value = data[2];"),
+        "Bug #30: INDEX parameter lost in array indexing:\n{sv}"
     );
 }
 
@@ -316,11 +329,12 @@ impl<const SIZE: nat> StructArrayReader<SIZE> {
     x_value = points[index].x;
 }
 "#;
-
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bug #31: Array index from flattened struct should compile"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!(
+            "{}: {e}",
+            "Bug #31: Array index from flattened struct should compile"
+        );
+    }
 }
 
 #[test]
@@ -350,11 +364,12 @@ impl ColorBuffer {
     read_color = buffer[index];
 }
 "#;
-
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bug #33: Multi-field struct array assignments should compile"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!(
+            "{}: {e}",
+            "Bug #33: Multi-field struct array assignments should compile"
+        );
+    }
 }
 
 // =============================================================================
@@ -388,11 +403,12 @@ impl ALU {
     };
 }
 "#;
-
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bug #38: Match guards with output assignments should compile"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!(
+            "{}: {e}",
+            "Bug #38: Match guards with output assignments should compile"
+        );
+    }
 }
 
 #[test]
@@ -457,11 +473,9 @@ impl LUT {
     value = TABLE[index];
 }
 "#;
-
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bug #34: Constant array indexing should compile"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!("{}: {e}", "Bug #34: Constant array indexing should compile");
+    }
 }
 
 #[test]
@@ -479,11 +493,12 @@ impl ArrayProcessor {
     element = data[index];
 }
 "#;
-
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bug #36: Array element reads should compile correctly"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!(
+            "{}: {e}",
+            "Bug #36: Array element reads should compile correctly"
+        );
+    }
 }
 
 // =============================================================================
@@ -512,11 +527,12 @@ impl Outer {
     result = inner.output;  // "output" is a keyword
 }
 "#;
-
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bug #11: Keyword port names in connections should work"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!(
+            "{}: {e}",
+            "Bug #11: Keyword port names in connections should work"
+        );
+    }
 }
 
 #[test]
@@ -525,21 +541,22 @@ fn test_bug12_keyword_port_names_in_assignments() {
     let code = r#"
 entity Test {
     out output: nat[8]  // "output" is a keyword
-    out signal: bit     // "signal" is also a keyword
+    out wire: bit       // "wire" is also a keyword
 }
 
 impl Test {
     signal temp: nat[8]
     output = temp;  // Assignment to keyword-named port
-    signal = 1;     // Assignment to another keyword-named port
+    wire = 1;       // Assignment to another keyword-named port
     temp = 42;
 }
 "#;
-
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bug #12: Assignments to keyword-named ports should work"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!(
+            "{}: {e}",
+            "Bug #12: Assignments to keyword-named ports should work"
+        );
+    }
 }
 
 // =============================================================================
@@ -568,15 +585,16 @@ entity Main {
 }
 
 impl Main {
-    let buf = GenericBuffer::<16> { data };
+    inst buf = GenericBuffer<16> { data: data }
     result = buf.stored;
 }
 "#;
-
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bug #17: Generic entity implementations should be available"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!(
+            "{}: {e}",
+            "Bug #17: Generic entity implementations should be available"
+        );
+    }
 }
 
 #[test]
@@ -590,9 +608,7 @@ entity Counter<const WIDTH: nat> {
 }
 
 impl<const WIDTH: nat> Counter<WIDTH> {
-    signal count: nat[WIDTH];
-
-    @(posedge clk) {
+    on(clk.rise) {
         count = count + 1;
     }
 }
@@ -604,18 +620,20 @@ entity Main {
 }
 
 impl Main {
-    let c8 = Counter::<8> { clk };
-    let c16 = Counter::<16> { clk };
+    inst c8 = Counter<8> { clk: clk }
+    inst c16 = Counter<16> { clk: clk }
     count8 = c8.count;
     count16 = c16.count;
 }
 "#;
 
     // Should compile deterministically without mixing up the instances
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bug #18: Multiple generic instantiations should work deterministically"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!(
+            "{}: {e}",
+            "Bug #18: Multiple generic instantiations should work deterministically"
+        );
+    }
 }
 
 #[test]
@@ -642,18 +660,19 @@ entity Main {
 }
 
 impl Main {
-    let fifo = GenericFifo::<nat[8], 16> {
+    inst fifo = GenericFifo<nat[8], 16> {
         write_data: data,
         read_enable: rd_en
-    };
+    }
     result = fifo.read_data;
 }
 "#;
-
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bugs #21, #22: Generic entity implementations should not be lost"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!(
+            "{}: {e}",
+            "Bugs #21, #22: Generic entity implementations should not be lost"
+        );
+    }
 }
 
 // =============================================================================
@@ -679,11 +698,12 @@ impl<const DEPTH: nat> CircularBuffer<DEPTH> {
     read_data = mem[read_ptr % DEPTH];    // Binary expression in index
 }
 "#;
-
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bug #26: Binary expressions in array indices should work"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!(
+            "{}: {e}",
+            "Bug #26: Binary expressions in array indices should work"
+        );
+    }
 }
 
 #[test]
@@ -735,11 +755,9 @@ impl<const SIZE: nat> ArrayPreserveTest<SIZE> {
     read_data = data[index];
 }
 "#;
-
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bug #29: Arrays of scalars should be preserved"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!("{}: {e}", "Bug #29: Arrays of scalars should be preserved");
+    }
 }
 
 // =============================================================================
@@ -777,11 +795,12 @@ impl NestedFieldTest {
     output_x = out_vertex.position.x;
 }
 "#;
-
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bug #35: Nested struct field assignments should work"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!(
+            "{}: {e}",
+            "Bug #35: Nested struct field assignments should work"
+        );
+    }
 }
 
 #[test]
@@ -832,7 +851,7 @@ entity Middle {
 }
 
 impl Middle {
-    let inner = Inner { data };
+    inst inner = Inner { data: data }
     result = inner.result;
 }
 
@@ -842,15 +861,16 @@ entity Outer {
 }
 
 impl Outer {
-    let middle = Middle { data };
+    inst middle = Middle { data: data }
     result = middle.result;
 }
 "#;
-
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bugs #13-16: Hierarchical elaboration should compile"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!(
+            "{}: {e}",
+            "Bugs #13-16: Hierarchical elaboration should compile"
+        );
+    }
 }
 
 #[test]
@@ -875,11 +895,12 @@ impl ArrayAssignTest {
     result = mem[index];
 }
 "#;
-
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bugs #19, #20: Sequential array assignments should compile"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!(
+            "{}: {e}",
+            "Bugs #19, #20: Sequential array assignments should compile"
+        );
+    }
 }
 
 #[test]
@@ -896,7 +917,7 @@ entity SyncStage {
 impl SyncStage {
     signal data_sync: nat[8];
 
-    @(posedge clk) {
+    on(clk.rise) {
         data_sync = data_in;
     }
 
@@ -910,16 +931,17 @@ entity MultiSync {
 }
 
 impl MultiSync {
-    let sync1 = SyncStage { clk, data_in: data };
-    let sync2 = SyncStage { clk, data_in: sync1.data_out };
+    inst sync1 = SyncStage { clk: clk, data_in: data }
+    inst sync2 = SyncStage { clk: clk, data_in: sync1.data_out }
     result = sync2.data_out;
 }
 "#;
-
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bug #23: Multiple instances with FlipFlops should compile"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!(
+            "{}: {e}",
+            "Bug #23: Multiple instances with FlipFlops should compile"
+        );
+    }
 }
 
 #[test]
@@ -949,11 +971,9 @@ impl DualClock {
     read_data = rd_data;
 }
 "#;
-
-    assert!(
-        compile_to_sv(code).is_ok(),
-        "Bug #24: Multiple clock domains should compile"
-    );
+    if let Err(e) = compile_to_sv(code) {
+        panic!("{}: {e}", "Bug #24: Multiple clock domains should compile");
+    }
 }
 
 // =============================================================================
@@ -1309,8 +1329,9 @@ impl MatchConstTest {
         sv.contains("case"),
         "Issue #10 Bug 4: should generate case statement"
     );
-    // Should have at least one non-default case arm (0, 1, or 2)
-    let has_case_value = sv.contains("0:") || sv.contains("1:") || sv.contains("2:");
+    // Each arm compares with its constant signal: `IDLE:`, not a catch-all
+    // binding that takes every value
+    let has_case_value = ["IDLE:", "RUN:", "DONE:"].iter().all(|l| sv.contains(l));
     assert!(has_case_value, "Issue #10 Bug 4: case statement should have specific value arms, not just default, got:\n{}", sv);
 }
 
@@ -1481,7 +1502,7 @@ impl CdcRepro {
     // The annotated signal is a normally-declared register (single driver:
     // the user's clocked chain), carrying the ASYNC_REG synthesis attribute.
     assert!(
-        sv.contains("reg [3:0] wr_ptr_gray_sync_rd"),
+        sv.contains("logic [3:0] wr_ptr_gray_sync_rd"),
         "Triage #5: annotated signal must declare as a normal reg:\n{}",
         sv
     );
@@ -2162,7 +2183,8 @@ impl Adder {
         "Triage #15: declared bit[9] must NOT be widened to 10 bits"
     );
 
-    // Inferred lets keep the carry-preserving widening.
+    // An inferred let takes its value's width: `+` keeps its operands'
+    // width, `+:` keeps the carry (examples/adder.sk)
     let inferred = r#"
 entity AdderInf {
     in a: bit[8]
@@ -2171,14 +2193,14 @@ entity AdderInf {
 }
 
 impl AdderInf {
-    let full_sum = a + b
+    let full_sum = a +: b
     sum = full_sum
 }
 "#;
     let sv = compile_to_sv(inferred).expect("inferred let must compile");
     assert!(
         sv.contains("[8:0] full_sum"),
-        "Triage #15: inferred a+b must still preserve the carry (9 bits), got:\n{}",
+        "Triage #15: inferred a +: b must preserve the carry (9 bits), got:\n{}",
         sv
     );
 }

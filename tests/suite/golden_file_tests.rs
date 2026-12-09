@@ -21,10 +21,14 @@ fn compile_to_verilog(source: &str) -> String {
     let hir = build_hir(&tree).expect("HIR building should succeed");
 
     // Lower to MIR
-    let mir = skalp_mir::lower_to_mir(&hir).expect("MIR lowering should succeed");
+    let compiler =
+        skalp_mir::MirCompiler::new().with_optimization_level(skalp_mir::OptimizationLevel::None);
+    let mir = compiler
+        .compile_to_mir(&hir)
+        .expect("MIR lowering should succeed");
 
     // Generate SystemVerilog directly from MIR
-    skalp_codegen::generate_systemverilog_from_mir(&mir).expect("Verilog generation should succeed")
+    crate::sv_output::systemverilog(&compiler, &mir).expect("Verilog generation should succeed")
 }
 
 #[test]

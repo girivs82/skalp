@@ -96,13 +96,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signal, branches merge through a select, loops unroll), trait associated
   constants (`T::ONE`, `fp<F>::ZERO`) are resolved, and trait methods on
   vector elements (`a[i].sub(b[i])`) are expanded. No example or fixture in
-  the repository needs MIR any more. A design that still needs a MIR-only
+  the repository needs MIR any more, and the MIR SystemVerilog emitter is
+  gone (`-t sv-mir` with it). A design that would still need a MIR-only
   pass (today: fp operators in a function that matches on a tuple or an
-  enum's payload) is emitted from MIR, with a header saying why. `-t sv-mir` asks for the MIR
-  emitter; `-t sv-hir` writes one file per module.
+  enum's payload) is a build error naming what is missing. `-t sv-hir`
+  writes one file per module.
 
 ### Fixed
 
+- HIR SystemVerilog, found moving the MIR emitter's tests over: vendor IP
+  wrappers carry everything the MIR wrapper did (`xpm_` names, `LOC` as a
+  placement comment, a primitive declared under its own name wrapped as
+  `NAME_wrap`, simulation-model clocks and model-only modules left out);
+  `#[memory]` signals are unpacked arrays with their initial contents;
+  array literals and repeats, part-selects of part-selects, bit 0 of a
+  one-bit signal, constants of host integer types (`usize`) and assertion
+  messages are written correctly
+- VHDL to SystemVerilog: generic-dependent widths are kept as parameter
+  expressions (`natural(ceil(log2(real(N))))` is `$clog2(N)`), constants
+  that copy a generic are the parameter itself and are declared before
+  use, enumeration literals assigned to enum signals are their members,
+  `unsigned(x)` keeps the width, and `(others => '1')` fits its
+  destination. All eight VHDL examples now pass Verilator lint (the MIR
+  output did not for `i2c_fsm` and `mux4`, and had no module for
+  `spi_master`)
 - HIR SystemVerilog: tuples are emitted as packed structs (`_0`, `_1`
   fields) instead of failing
 - HIR SystemVerilog: float literals (`0.25fp32`) are written as their IEEE

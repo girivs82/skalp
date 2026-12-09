@@ -3,7 +3,6 @@
 //! Tests the #[breakpoint] attribute for debug assertions and their propagation
 //! through HIR -> MIR -> SystemVerilog codegen.
 
-use skalp_codegen::generate_systemverilog_from_mir;
 use skalp_frontend::parse_and_build_hir;
 use skalp_mir::{MirCompiler, OptimizationLevel};
 
@@ -286,7 +285,7 @@ impl CodegenTest {
     let mir = compiler
         .compile_to_mir(&hir)
         .expect("MIR compilation should succeed");
-    let sv = generate_systemverilog_from_mir(&mir).expect("SV codegen should succeed");
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("SV codegen should succeed");
 
     println!("Generated SystemVerilog:\n{}", sv);
 
@@ -332,7 +331,7 @@ impl SimpleBreakpoint {
     let mir = compiler
         .compile_to_mir(&hir)
         .expect("MIR compilation should succeed");
-    let sv = generate_systemverilog_from_mir(&mir).expect("SV codegen should succeed");
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("SV codegen should succeed");
 
     println!("Generated SystemVerilog:\n{}", sv);
 

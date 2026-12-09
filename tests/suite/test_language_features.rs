@@ -16,8 +16,12 @@ fn compiles(source: &str) -> bool {
 fn compile_to_verilog(source: &str) -> Result<String, String> {
     let tree = parse(source);
     let hir = build_hir(&tree).map_err(|e| format!("HIR building failed: {:?}", e))?;
-    let mir = skalp_mir::lower_to_mir(&hir).map_err(|e| format!("MIR lowering failed: {}", e))?;
-    skalp_codegen::generate_systemverilog_from_mir(&mir).map_err(|e| e.to_string())
+    let compiler =
+        skalp_mir::MirCompiler::new().with_optimization_level(skalp_mir::OptimizationLevel::None);
+    let mir = compiler
+        .compile_to_mir(&hir)
+        .map_err(|e| format!("MIR lowering failed: {}", e))?;
+    crate::sv_output::systemverilog(&compiler, &mir).map_err(|e| e.to_string())
 }
 
 // ============================================================================

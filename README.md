@@ -152,7 +152,7 @@ skalp/
 │   ├── skalp-mir/                # Mid-level IR and optimization
 │   ├── skalp-lir/                # Low-level IR and netlist
 │   ├── skalp-sir/                # Simulation IR
-│   ├── skalp-codegen/            # Code generation (SystemVerilog, VHDL, Verilog)
+│   ├── skalp-codegen/            # Constraint outputs from MIR (constraints.toml, Lattice PDC)
 │   ├── skalp-hir-codegen/        # HIR-based codegen (skalp, VHDL, SystemVerilog)
 │   ├── skalp-backends/           # Backend trait and target definitions
 │   ├── skalp-sim/                # Simulation engine (CPU + GPU)

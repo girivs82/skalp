@@ -233,7 +233,6 @@ impl XpmFifoWrapper {
 }
 "#;
 
-    use skalp_codegen::generate_systemverilog_from_mir;
     use skalp_frontend::parse_and_build_hir;
     use skalp_mir::{MirCompiler, OptimizationLevel};
 
@@ -243,7 +242,7 @@ impl XpmFifoWrapper {
     let mir = compiler
         .compile_to_mir(&hir)
         .expect("Failed to compile to MIR");
-    let sv = generate_systemverilog_from_mir(&mir).expect("SV codegen should succeed");
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("SV codegen should succeed");
 
     println!("Generated SystemVerilog:\n{}", sv);
 
@@ -354,16 +353,15 @@ impl Top {
 }
 "#;
 
-    use skalp_codegen::generate_systemverilog_from_mir;
     use skalp_frontend::parse_and_build_hir;
     use skalp_mir::{MirCompiler, OptimizationLevel};
 
     let hir = parse_and_build_hir(source).expect("Failed to parse");
-    let mir = MirCompiler::new()
-        .with_optimization_level(OptimizationLevel::None)
+    let compiler = MirCompiler::new().with_optimization_level(OptimizationLevel::None);
+    let mir = compiler
         .compile_to_mir(&hir)
         .expect("Failed to compile to MIR");
-    let sv = generate_systemverilog_from_mir(&mir).expect("SV codegen should succeed");
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("SV codegen should succeed");
 
     assert!(
         !sv.contains("module GEARBOX "),
@@ -399,16 +397,15 @@ entity PllCore {
 impl PllCore {
 }
 "#;
-    use skalp_codegen::generate_systemverilog_from_mir;
     use skalp_frontend::parse_and_build_hir;
     use skalp_mir::{MirCompiler, OptimizationLevel};
 
     let hir = parse_and_build_hir(source).expect("Failed to parse");
-    let mir = MirCompiler::new()
-        .with_optimization_level(OptimizationLevel::None)
+    let compiler = MirCompiler::new().with_optimization_level(OptimizationLevel::None);
+    let mir = compiler
         .compile_to_mir(&hir)
         .expect("Failed to compile to MIR");
-    let sv = generate_systemverilog_from_mir(&mir).expect("SV codegen should succeed");
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("SV codegen should succeed");
     assert!(!sv.contains(".LOC("), "{sv}");
     assert!(sv.contains(".DIVA(\"2\")"), "{sv}");
     assert!(sv.contains("// placed by SKALP at"), "{sv}");

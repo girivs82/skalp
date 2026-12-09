@@ -2,10 +2,9 @@
 // Design: main
 
 module NestedIf (
-    input [3:0] a,
-    output [7:0] result
+    input logic [3:0] a,
+    output logic [7:0] result
 );
 
     assign result = ((a > 10) ? ((a > 12) ? 255 : 128) : 0);
-
 endmodule
