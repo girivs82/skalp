@@ -92,6 +92,16 @@ impl ClockTargets {
     /// already known on its input nets: a clock pad gives its board
     /// frequency, a PLL its outputs from its reference clock. Plain buffers
     /// pass their input's frequency on.
+    ///
+    /// So does a register the design divides a clock with
+    /// ([`TimingException::DividesClock`]): the registers on the clock it
+    /// makes are timed at the frequency of the clock it divides. The
+    /// analysis gives every path the period of the clock that captures
+    /// it, whatever clock launched it, and a path from the dividing clock
+    /// into the divided one has one period of the dividing clock, not of
+    /// the slower one. (Paths that stay on the divided clock have more
+    /// time than this allows them; giving it to them needs the launching
+    /// clock of each path.)
     pub fn derive(
         netlist: &GateNetlist,
         default_mhz: f64,
@@ -104,8 +114,13 @@ impl ClockTargets {
             let mut found = Vec::new();
             for cell in &netlist.cells {
                 let known = |net: GateNetId| per_net.get(&net).copied();
-                let driven: Vec<(usize, f64)> = match cell.function {
-                    Some(CellFunction::Buf) | Some(CellFunction::ClkBuf) => cell
+                let divided = match ff_timing_exception(cell) {
+                    Some(TimingException::DividesClock(_)) => cell.clock,
+                    _ => None,
+                };
+                let driven: Vec<(usize, f64)> = match (&cell.function, divided) {
+                    (_, Some(clock)) => known(clock).map(|mhz| vec![(0, mhz)]).unwrap_or_default(),
+                    (Some(CellFunction::Buf) | Some(CellFunction::ClkBuf), _) => cell
                         .inputs
                         .first()
                         .and_then(|&net| known(net))
@@ -187,5 +202,52 @@ mod tests {
         assert_eq!(targets.mhz(GateNetId(2)), 50.0);
         assert_eq!(targets.mhz(GateNetId(3)), 50.0, "unknown source: default");
         assert!(!targets.per_net.contains_key(&GateNetId(3)));
+    }
+
+    /// The clock a register makes by dividing another is timed at the
+    /// frequency of the clock it divides (a path from that clock into the
+    /// made one has one of its periods), through buffers and whatever the
+    /// order of the cells. A divider of a clock of unknown source makes
+    /// one of unknown source.
+    #[test]
+    fn a_divided_clock_is_timed_at_the_clock_it_divides() {
+        let divider = |id: u32, clock: u32, output: u32| {
+            let mut cell = Cell::new_seq(
+                CellId(id),
+                format!("C{id}"),
+                "lib".into(),
+                0.0,
+                format!("top.c{id}"),
+                vec![GateNetId(output)],
+                vec![GateNetId(output)],
+                GateNetId(clock),
+                None,
+            );
+            cell.function = Some(CellFunction::Dff);
+            cell.parameters.insert(
+                skalp_lir::gate_netlist::FF_TIMING_PARAM.to_string(),
+                TimingException::DividesClock(4).param(),
+            );
+            cell
+        };
+        // pad -> n0 -> divider -> n1 -> buffer -> n2 -> divider -> n3;
+        // n4 (unknown source) -> divider -> n5
+        let design = netlist(
+            vec![
+                divider(3, 2, 3),
+                cell(2, Some(CellFunction::ClkBuf), &[1], &[2]),
+                divider(1, 0, 1),
+                cell(0, Some(CellFunction::InputPad), &[], &[0]),
+                divider(4, 4, 5),
+            ],
+            6,
+        );
+        let targets = ClockTargets::derive(&design, 50.0, |cell, _| match cell.id.0 {
+            0 => vec![(0, 200.0)],
+            _ => vec![],
+        });
+        let mhz: Vec<f64> = (0..6).map(|n| targets.mhz(GateNetId(n))).collect();
+        assert_eq!(mhz, [200.0, 200.0, 200.0, 200.0, 50.0, 50.0]);
+        assert!(!targets.per_net.contains_key(&GateNetId(5)));
     }
 }

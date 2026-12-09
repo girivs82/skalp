@@ -6684,6 +6684,19 @@ impl HierarchicalMirToLirResult {
                     flat_lir.clocks.push(new_id);
                 }
             }
+            // And resets and detection outputs. (Left out, a reset was
+            // known only by a name like `rst`, with a warning, and one
+            // named otherwise was taken for a data input.)
+            for &reset_id in &lir.resets {
+                if let Some(&new_id) = signal_id_map.get(&("top".to_string(), reset_id)) {
+                    flat_lir.resets.push(new_id);
+                }
+            }
+            for &detection_id in &lir.detection_signals {
+                if let Some(&new_id) = signal_id_map.get(&("top".to_string(), detection_id)) {
+                    flat_lir.detection_signals.push(new_id);
+                }
+            }
         }
 
         // Build port aliasing map: child port signal -> parent signal (for input ports)
