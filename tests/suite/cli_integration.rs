@@ -280,6 +280,9 @@ impl Divider {{
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // The reset keeps its type through the flattened design
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("detected by name only"), "{stderr}");
     let sdc = fs::read_to_string(out.join("design.sdc")).unwrap();
     let generated: Vec<&str> = sdc
         .lines()

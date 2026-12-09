@@ -195,8 +195,21 @@ fn mark_register(lir: &mut Lir, register: usize, ratio: u32) {
 /// from, on the whole design.
 pub fn mark(lir: &mut Lir) {
     let driver = driver_of(lir);
+    // A register with several bits used as clocks carries the smallest
+    // ratio: the fastest of the clocks it makes
+    let mut ratios: Vec<(usize, u32)> = Vec::new();
     for source in sources(lir, &driver) {
-        mark_register(lir, source.register, source.declared.unwrap_or(2));
+        let ratio = source.declared.unwrap_or(2);
+        match ratios
+            .iter_mut()
+            .find(|(register, _)| *register == source.register)
+        {
+            Some((_, least)) => *least = (*least).min(ratio),
+            None => ratios.push((source.register, ratio)),
+        }
+    }
+    for (register, ratio) in ratios {
+        mark_register(lir, register, ratio);
     }
 }
 
