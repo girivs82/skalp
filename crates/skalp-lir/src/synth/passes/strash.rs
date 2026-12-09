@@ -121,6 +121,7 @@ impl Pass for Strash {
                         new_aig.mark_latch_clock_falling(new_id);
                     }
                     new_aig.set_latch_timing(new_id, *timing);
+                    new_aig.copy_latch_name(new_id, aig, id);
                     node_map.insert(id, AigLit::new(new_id));
                     latch_ids.push((id, *data, *init, *clock, *reset));
                 }

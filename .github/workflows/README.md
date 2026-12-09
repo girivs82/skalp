@@ -10,11 +10,14 @@ This directory contains GitHub Actions workflows for automated testing, building
 
 Runs comprehensive test suite and quality checks:
 
-- **Test Suite Job** (`test-suite.yml`, Linux, stable Rust)
-  - Formatting, clippy, then the tests
+- **Test Suite Jobs** (`test-suite.yml`, Linux, stable Rust)
+  - The tests, split over parallel jobs ("shards", see below), built at
+    opt-level 3 (`CARGO_PROFILE_TEST_OPT_LEVEL`)
   - On a pull request only the tests the change can affect run, as picked by
     `scripts/select_tests.py` (see below). Add the `full-tests` label to a pull
     request to run everything. Pushes to master always run everything.
+  - A new push to a pull request cancels the run still going for the previous
+    one
 
 - **Clippy Job**
   - Clippy on beta (its full test runs happen in `full-test-matrix.yml`
@@ -25,7 +28,8 @@ Runs comprehensive test suite and quality checks:
 
 - **Lint Job**
   - Formatting check (`cargo fmt`)
-  - Clippy lints with warnings as errors
+  - Clippy lints with warnings as errors (the only stable clippy run; the
+    test jobs no longer repeat it)
 
 - **Build Job**
   - Builds on Linux and Windows (macOS builds in `release.yml`)
@@ -39,18 +43,12 @@ Runs comprehensive test suite and quality checks:
   - Builds API documentation
   - Uploads as artifact
 
-### `quick-check.yml` - Fast Pre-Commit Checks
+### `nightly.yml` - Gate-Level Simulations
 
-**Triggers:** Pull requests, manual dispatch
+**Triggers:** Daily at 03:00 UTC, manual dispatch
 
-Runs fast essential checks:
-
-- Format checking
-- Clippy lints
-- Quick compilation check
-- Core regression tests only
-
-Use this for rapid feedback during development.
+Runs the LPDDR4 gate-level simulations, which are too slow for every pull
+request (see Test shards below).
 
 ### `release.yml` - Release Automation
 
@@ -78,6 +76,37 @@ Automates release process:
 
 Every file in `tests/suite/` must be declared in `tests/suite/main.rs`, or the
 script fails, so no test can drop out of the selection unnoticed.
+
+### Test shards
+
+Most of the suite's time goes to LPDDR4 simulations, so CI runs the tests in
+parallel jobs: `SHARDS` in `scripts/select_tests.py` gives the simulations
+jobs of their own (the behavioural Nexus ones split by test name) and puts
+every other test, doc tests included, in `main`. Each test runs in exactly one
+shard, whether the run is selective or full; the `main` job checks that
+(`--check-shards`), so a new test in a module split by name fails CI until it
+is given a shard. The workflow takes the shard list from the script.
+
+The two gate-level LPDDR4 simulations (the PHY and controller as synthesized
+for the Nexus device, 20 to 30 minutes each) run in `nightly.yml` (daily, and
+on demand from the Actions tab), with the `full-tests` label, and before a
+release, not on every pull request. Every pull request instead checks those
+same two netlists against their RTL with the equivalence checker
+(`tests/suite/test_lpddr4_formal.rs`, the `lpddr4-formal` shard, 5 to 10
+minutes each): a synthesis change that alters what they compute fails there.
+
+```bash
+scripts/select_tests.py --list-shards               # shards of every run
+scripts/select_tests.py --list-shards --nightly     # nightly-only shards
+scripts/select_tests.py --all --shard main          # print a shard's commands
+scripts/select_tests.py --shard lpddr4 --run        # run its part of a selection
+scripts/select_tests.py --check-shards              # every test in one shard?
+```
+
+The simulations compile each design to a C++ library, cached by a hash of its
+source in `~/.cache/skalp/compiled`. CI keeps that cache between runs (per
+shard), so a design a change leaves alone is not compiled again; a gate-level
+LPDDR4 design takes g++ over 15 minutes.
 
 ## Usage
 
@@ -125,7 +154,6 @@ Add these to your README.md:
 
 ```markdown
 ![CI](https://github.com/YOUR_ORG/skalp/workflows/CI/badge.svg)
-![Quick Check](https://github.com/YOUR_ORG/skalp/workflows/Quick%20Check/badge.svg)
 [![codecov](https://codecov.io/gh/YOUR_ORG/skalp/branch/main/graph/badge.svg)](https://codecov.io/gh/YOUR_ORG/skalp)
 ```
 
@@ -179,9 +207,9 @@ Check:
 
 ### Slow CI Builds
 
-- Check if caches are working
-- Consider splitting test jobs
-- Use `quick-check.yml` for rapid feedback
+- Check if caches are working (cargo, and the compiled simulations)
+- Look at which shard is the longest, and give its slowest tests a shard of
+  their own (`SHARDS` in `scripts/select_tests.py`)
 
 ### Release Failures
 

@@ -278,6 +278,17 @@ pub const TAKE_OP: &str = "NclTake";
 /// timed simulation, which reports any moment two of one merge are high.
 pub const EXCLUSIVE_OP: &str = "NclExclusive";
 
+/// Prefix of a blackbox cell's `source_op`, before the vendor cell's name
+pub const BLACKBOX_SOURCE_OP_PREFIX: &str = "blackbox:";
+
+/// The path of the blackbox cell for vendor cell `cell_name` in the netlist
+/// synthesis makes of module `module_name` (one cell); the instance's path
+/// goes in front when the netlist is flattened into its parent's
+/// ([`Cell::blackbox_instance_path`] undoes both).
+pub fn blackbox_cell_path(module_name: &str, cell_name: &str) -> String {
+    format!("{module_name}.{cell_name}")
+}
+
 /// Parameter naming a blackbox cell's input pins, comma-separated in
 /// `inputs` order (a bus bit as `NAME[i]`).
 pub const BLACKBOX_INPUTS_PARAM: &str = "BLACKBOX_INPUTS";
@@ -405,6 +416,37 @@ impl Cell {
             signed_b: signed_a + 1,
             product_width: bits(DSP_P_BITS_PARAM)?,
         })
+    }
+
+    /// Whether this is a vendor block with no model here: a blackbox cell
+    /// (a vendor primitive or IP block the netlist instantiates as it is)
+    /// that no function, truth table or hard-block port map describes.
+    pub fn is_blackbox(&self) -> bool {
+        (self.cell_type.starts_with("BLACKBOX_")
+            || self.parameters.contains_key(BLACKBOX_OUTPUTS_PARAM))
+            && self.function.is_none()
+            && self.lut_init.is_none()
+            && self.dsp_ports().is_none()
+    }
+
+    /// The path of the instance a blackbox cell stands for: its path less
+    /// the `<module>.<cell>` that [`blackbox_cell_path`] gave it inside the
+    /// module's own netlist (`top.lane0.dqs_odl` for the cell
+    /// `top.lane0.dqs_odl.OUTDELAYA.OUTDELAYA`). A blackbox cell made
+    /// otherwise keeps its whole path.
+    pub fn blackbox_instance_path(&self) -> &str {
+        let Some(name) = self
+            .source_op
+            .as_deref()
+            .and_then(|op| op.strip_prefix(BLACKBOX_SOURCE_OP_PREFIX))
+        else {
+            return &self.path;
+        };
+        self.path
+            .strip_suffix(name)
+            .and_then(|p| p.strip_suffix('.'))
+            .and_then(|p| p.rsplit_once('.'))
+            .map_or(&self.path, |(instance, _module)| instance)
     }
 
     /// The name of a blackbox cell's `index`-th input or output pin
@@ -2960,6 +3002,30 @@ mod tests {
 
     /// A latch bit's truth table is `en ? d : q` over `[d, en, q, -]`, the
     /// unused input a don't-care
+    #[test]
+    fn blackbox_cell_knows_its_instance() {
+        let mut cell = Cell::new_comb(
+            CellId(0),
+            "BLACKBOX_OUTDELAYA".to_string(),
+            "blackbox".to_string(),
+            0.0,
+            format!(
+                "top.lane0.dqs_odl.{}",
+                blackbox_cell_path("OUTDELAYA_3", "OUTDELAYA")
+            ),
+            vec![],
+            vec![],
+        );
+        cell.source_op = Some(format!("{BLACKBOX_SOURCE_OP_PREFIX}OUTDELAYA"));
+        assert_eq!(cell.blackbox_instance_path(), "top.lane0.dqs_odl");
+        // made some other way: its own path
+        cell.source_op = None;
+        assert_eq!(
+            cell.blackbox_instance_path(),
+            "top.lane0.dqs_odl.OUTDELAYA_3.OUTDELAYA"
+        );
+    }
+
     #[test]
     fn latch_lut_init_is_the_latch() {
         assert_eq!(LATCH_LUT_INIT, 0xb8b8);

@@ -1906,4 +1906,77 @@ impl Module {
             ncl_boundary_mode: None,
         }
     }
+
+    /// The signal with this id.
+    ///
+    /// Ids are unique within a module, and the compiler hands them out from
+    /// a counter, so a module's signals normally carry ascending (usually
+    /// consecutive) ids. The lookup uses that: it tries the index the first
+    /// signal's id puts this one at, then a binary search, and only then
+    /// scans. Any signal it finds carries the id, and only one does, so the
+    /// answer is the one `signals.iter().find(..)` gives; but on the
+    /// thousands of lookups a gate-level netlist makes, it costs a constant
+    /// or a logarithm instead of a scan each.
+    pub fn signal(&self, id: SignalId) -> Option<&Signal> {
+        lookup_by_id(&self.signals, id.0, |s| s.id.0)
+    }
+
+    /// The port with this id (looked up as [`Module::signal`] looks up a
+    /// signal)
+    pub fn port(&self, id: PortId) -> Option<&Port> {
+        lookup_by_id(&self.ports, id.0, |p| p.id.0)
+    }
+}
+
+/// The item of `items` with id `id` (see [`Module::signal`]): ids are unique,
+/// so whichever of the guesses finds an item carrying the id has the only
+/// one; the scan settles the cases the guesses miss (items out of order, or
+/// no such item).
+fn lookup_by_id<T>(items: &[T], id: u32, id_of: impl Fn(&T) -> u32) -> Option<&T> {
+    let first = id_of(items.first()?);
+    if let Some(item) = id
+        .checked_sub(first)
+        .and_then(|offset| items.get(offset as usize))
+    {
+        if id_of(item) == id {
+            return Some(item);
+        }
+    }
+    if let Ok(i) = items.binary_search_by_key(&id, &id_of) {
+        return Some(&items[i]);
+    }
+    items.iter().find(|item| id_of(item) == id)
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::lookup_by_id;
+
+    /// What a scan gives: the reference the fast paths must agree with
+    fn scan(ids: &[u32], id: u32) -> Option<usize> {
+        ids.iter().position(|&x| x == id)
+    }
+
+    fn found(ids: &[u32], id: u32) -> Option<usize> {
+        lookup_by_id(ids, id, |&x| x)
+            .map(|item| (item as *const u32 as usize - ids.as_ptr() as usize) / 4)
+    }
+
+    #[test]
+    fn finds_what_a_scan_finds_however_the_ids_are_laid_out() {
+        let layouts: [&[u32]; 7] = [
+            &[],
+            &[0, 1, 2, 3, 4],         // ids are the indices
+            &[40, 41, 42, 43],        // consecutive from an offset
+            &[3, 7, 8, 20, 21, 50],   // ascending with gaps
+            &[9, 2, 30, 4, 18, 0, 7], // no order
+            &[5, 6, 1, 2, 3],         // offset guess lands on a wrong id
+            &[2, 0, 1],               // index guess lands on a wrong id
+        ];
+        for ids in layouts {
+            for id in 0..60 {
+                assert_eq!(found(ids, id), scan(ids, id), "id {id} in {ids:?}");
+            }
+        }
+    }
 }

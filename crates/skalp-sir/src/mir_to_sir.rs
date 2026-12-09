@@ -98,6 +98,8 @@ struct MirToSirConverter<'a> {
     /// id, so lookups do not scan the whole SIR (see [`LookupIndex`])
     signal_index: std::cell::RefCell<LookupIndex<String>>,
     node_index: std::cell::RefCell<LookupIndex<usize>>,
+    /// Position of each sequential node by id (see [`LookupIndex`])
+    seq_node_index: std::cell::RefCell<LookupIndex<usize>>,
     /// Hierarchical paths (`<inst>.<name>`) of child-instance memories kept
     /// whole as one SIR array, read with ArrayRead and written with
     /// ArrayWrite instead of being flattened into one register per entry
@@ -173,6 +175,7 @@ impl<'a> MirToSirConverter<'a> {
             truncated_signal_reads: HashMap::new(),
             signal_index: std::cell::RefCell::new(LookupIndex::new()),
             node_index: std::cell::RefCell::new(LookupIndex::new()),
+            seq_node_index: std::cell::RefCell::new(LookupIndex::new()),
             instance_memories: std::collections::HashSet::new(),
         }
     }
@@ -196,12 +199,65 @@ impl<'a> MirToSirConverter<'a> {
         self.signal_position(name).map(|i| &mut self.sir.signals[i])
     }
 
+    /// Position of the first combinational node with this id
+    fn combinational_node_position(&self, id: usize) -> Option<usize> {
+        self.node_index.borrow_mut().position(
+            &self.sir.combinational_nodes,
+            |n: &SirNode| &n.id,
+            &id,
+        )
+    }
+
+    /// Position of the first sequential node with this id
+    fn sequential_node_position(&self, id: usize) -> Option<usize> {
+        self.seq_node_index.borrow_mut().position(
+            &self.sir.sequential_nodes,
+            |n: &SirNode| &n.id,
+            &id,
+        )
+    }
+
     /// The first combinational node with this id
     fn find_combinational_node(&self, id: usize) -> Option<&SirNode> {
-        self.node_index
-            .borrow_mut()
-            .position(&self.sir.combinational_nodes, |n: &SirNode| &n.id, &id)
+        self.combinational_node_position(id)
             .map(|i| &self.sir.combinational_nodes[i])
+    }
+
+    /// The first sequential node with this id
+    fn find_sequential_node(&self, id: usize) -> Option<&SirNode> {
+        self.sequential_node_position(id)
+            .map(|i| &self.sir.sequential_nodes[i])
+    }
+
+    /// The node with this id, combinational or sequential (node ids are
+    /// unique across both: they all come from [`Self::next_node_id`]'s
+    /// counter)
+    fn find_node(&self, id: usize) -> Option<&SirNode> {
+        self.find_combinational_node(id)
+            .or_else(|| self.find_sequential_node(id))
+    }
+
+    /// The node with this id, combinational or sequential, to change
+    fn find_node_mut(&mut self, id: usize) -> Option<&mut SirNode> {
+        if let Some(i) = self.combinational_node_position(id) {
+            return Some(&mut self.sir.combinational_nodes[i]);
+        }
+        let i = self.sequential_node_position(id)?;
+        Some(&mut self.sir.sequential_nodes[i])
+    }
+
+    /// The combinational node with this id, to change
+    fn find_combinational_node_mut(&mut self, id: usize) -> Option<&mut SirNode> {
+        let i = self.combinational_node_position(id)?;
+        Some(&mut self.sir.combinational_nodes[i])
+    }
+
+    /// Whether node `id` is a SignalRef of `target`: what a conditional
+    /// gives for a target none of its branches assigns (keep the value)
+    fn is_keep_value_ref(&self, id: usize, target: &str) -> bool {
+        self.find_combinational_node(id).is_some_and(
+            |n| matches!(n.kind, SirNodeKind::SignalRef { ref signal } if signal == target),
+        )
     }
 
     /// BUG FIX #85: Build a mapping of signal IDs to their module instance source
@@ -217,7 +273,7 @@ impl<'a> MirToSirConverter<'a> {
                 if let ExpressionKind::Ref(LValue::Signal(rhs_id)) = &assign.rhs.kind {
                     // Check if RHS signal name contains "_inst_" and "_result_"
                     // This indicates it's a module instance result signal
-                    if let Some(rhs_signal) = mir.signals.iter().find(|s| s.id == *rhs_id) {
+                    if let Some(rhs_signal) = mir.signal(*rhs_id) {
                         if rhs_signal.name.contains("_inst_")
                             && rhs_signal.name.contains("_result_")
                         {
@@ -234,9 +290,7 @@ impl<'a> MirToSirConverter<'a> {
                 if let ExpressionKind::Concat(parts) = &assign.rhs.kind {
                     if let Some(first) = parts.first() {
                         if let ExpressionKind::Ref(LValue::Signal(first_sig_id)) = &first.kind {
-                            if let Some(first_signal) =
-                                mir.signals.iter().find(|s| s.id == *first_sig_id)
-                            {
+                            if let Some(first_signal) = mir.signal(*first_sig_id) {
                                 if first_signal.name.contains("_inst_")
                                     && first_signal.name.contains("_result_")
                                 {
@@ -1690,9 +1744,7 @@ impl<'a> MirToSirConverter<'a> {
             LValue::Signal(id) => {
                 let mir_name = self
                     .mir
-                    .signals
-                    .iter()
-                    .find(|s| s.id == *id)
+                    .signal(*id)
                     .map(|s| s.name.clone())
                     .unwrap_or_else(|| format!("signal_{}", id.0));
                 // Translate to internal name
@@ -3005,10 +3057,7 @@ impl<'a> MirToSirConverter<'a> {
                     // Recurse into nested if - synthesize it as a conditional
                     let result = self.synthesize_conditional_assignment(nested_if, target);
                     // Check if the result is not just a keep-value SignalRef
-                    let is_keep_value = self.sir.combinational_nodes.iter().any(|n| {
-                        n.id == result
-                            && matches!(n.kind, SirNodeKind::SignalRef { ref signal } if signal == target)
-                    });
+                    let is_keep_value = self.is_keep_value_ref(result, target);
                     if !is_keep_value {
                         return Some(result);
                     }
@@ -3024,10 +3073,7 @@ impl<'a> MirToSirConverter<'a> {
                     if resolved_target == target {
                         let result =
                             self.synthesize_conditional_assignment(&resolved.original, target);
-                        let is_keep_value = self.sir.combinational_nodes.iter().any(|n| {
-                            n.id == result
-                                && matches!(n.kind, SirNodeKind::SignalRef { ref signal } if signal == target)
-                        });
+                        let is_keep_value = self.is_keep_value_ref(result, target);
                         if !is_keep_value {
                             return Some(result);
                         }
@@ -3128,10 +3174,7 @@ impl<'a> MirToSirConverter<'a> {
                         current_value.or(default_value),
                     );
                     // Check if the result is not just a keep-value SignalRef
-                    let is_keep_value = self.sir.combinational_nodes.iter().any(|n| {
-                        n.id == result
-                            && matches!(n.kind, SirNodeKind::SignalRef { ref signal } if signal == target)
-                    });
+                    let is_keep_value = self.is_keep_value_ref(result, target);
                     if !is_keep_value {
                         current_value = Some(result);
                         found_target = true;
@@ -3155,10 +3198,7 @@ impl<'a> MirToSirConverter<'a> {
                             target,
                             current_value.or(default_value),
                         );
-                        let is_keep_value = self.sir.combinational_nodes.iter().any(|n| {
-                            n.id == result
-                                && matches!(n.kind, SirNodeKind::SignalRef { ref signal } if signal == target)
-                        });
+                        let is_keep_value = self.is_keep_value_ref(result, target);
                         if !is_keep_value {
                             current_value = Some(result);
                             found_target = true;
@@ -3357,12 +3397,11 @@ impl<'a> MirToSirConverter<'a> {
         // - If neither, return None (no assignment to target in this branch)
 
         // Filter out "keep value" signal refs (conditions that don't actually assign)
-        let meaningful_results: Vec<usize> = conditional_results.into_iter()
+        let meaningful_results: Vec<usize> = conditional_results
+            .into_iter()
             .filter(|&node_id| {
                 // Check if this node is just a SignalRef to our target
-                let is_keep_value = self.sir.combinational_nodes.iter().any(|n| {
-                    n.id == node_id && matches!(n.kind, SirNodeKind::SignalRef { ref signal } if signal == target)
-                });
+                let is_keep_value = self.is_keep_value_ref(node_id, target);
                 !is_keep_value
             })
             .collect();
@@ -3512,7 +3551,7 @@ impl<'a> MirToSirConverter<'a> {
                     }
 
                     // Look up the signal name for direct module result signals
-                    if let Some(signal) = self.mir.signals.iter().find(|s| s.id == *sig_id) {
+                    if let Some(signal) = self.mir.signal(*sig_id) {
                         // Check if this is a module instance result signal (ends with _result_0)
                         if signal.name.ends_with("_result_0") || signal.name.contains("_inst_") {
                             // Derive the result_N signal name by replacing _result_0 with _result_N
@@ -3918,14 +3957,14 @@ impl<'a> MirToSirConverter<'a> {
     fn is_lvalue_typed_array(&self, lvalue: &LValue) -> bool {
         match lvalue {
             LValue::Signal(sig_id) => {
-                if let Some(signal) = self.mir.signals.iter().find(|s| s.id == *sig_id) {
+                if let Some(signal) = self.mir.signal(*sig_id) {
                     matches!(&signal.signal_type, DataType::Array(elem, _) if Self::data_type_width(elem) > 1)
                 } else {
                     false
                 }
             }
             LValue::Port(port_id) => {
-                if let Some(port) = self.mir.ports.iter().find(|p| p.id == *port_id) {
+                if let Some(port) = self.mir.port(*port_id) {
                     matches!(&port.port_type, DataType::Array(elem, _) if Self::data_type_width(elem) > 1)
                 } else {
                     false
@@ -3961,13 +4000,13 @@ impl<'a> MirToSirConverter<'a> {
                 // causing target comparisons to fail when searching for internal names.
 
                 // First try current module's ports
-                if let Some(port) = self.mir.ports.iter().find(|p| p.id == *port_id) {
+                if let Some(port) = self.mir.port(*port_id) {
                     return self.translate_to_internal_name(&port.name);
                 }
 
                 // BUG #233 FIX: Search child modules for the port (same as signal handling)
                 for child_module in &self.mir_design.modules {
-                    if let Some(port) = child_module.ports.iter().find(|p| p.id == *port_id) {
+                    if let Some(port) = child_module.port(*port_id) {
                         // Find instance of this module in current module
                         for instance in &self.mir.instances {
                             if instance.module == child_module.id {
@@ -3985,13 +4024,13 @@ impl<'a> MirToSirConverter<'a> {
             }
             LValue::Signal(sig_id) => {
                 // First try current module
-                if let Some(signal) = self.mir.signals.iter().find(|s| s.id == *sig_id) {
+                if let Some(signal) = self.mir.signal(*sig_id) {
                     return self.translate_to_internal_name(&signal.name);
                 }
 
                 // BUG #209 FIX: Search child modules for the signal
                 for child_module in &self.mir_design.modules {
-                    if let Some(signal) = child_module.signals.iter().find(|s| s.id == *sig_id) {
+                    if let Some(signal) = child_module.signal(*sig_id) {
                         // Find instance of this module in current module
                         for instance in &self.mir.instances {
                             if instance.module == child_module.id {
@@ -4154,7 +4193,7 @@ impl<'a> MirToSirConverter<'a> {
         match lvalue {
             LValue::Signal(signal_id) => {
                 // First try current module
-                if let Some(s) = self.mir.signals.iter().find(|s| &s.id == signal_id) {
+                if let Some(s) = self.mir.signal(*signal_id) {
                     return matches!(
                         s.signal_type,
                         DataType::Int(_) | DataType::IntParam { .. } | DataType::IntExpr { .. }
@@ -4162,7 +4201,7 @@ impl<'a> MirToSirConverter<'a> {
                 }
                 // Search across all modules in the design
                 for module in &self.mir_design.modules {
-                    if let Some(s) = module.signals.iter().find(|s| &s.id == signal_id) {
+                    if let Some(s) = module.signal(*signal_id) {
                         return matches!(
                             s.signal_type,
                             DataType::Int(_) | DataType::IntParam { .. } | DataType::IntExpr { .. }
@@ -4173,7 +4212,7 @@ impl<'a> MirToSirConverter<'a> {
             }
             LValue::Port(port_id) => {
                 // First try current module
-                if let Some(p) = self.mir.ports.iter().find(|p| &p.id == port_id) {
+                if let Some(p) = self.mir.port(*port_id) {
                     return matches!(
                         p.port_type,
                         DataType::Int(_) | DataType::IntParam { .. } | DataType::IntExpr { .. }
@@ -4181,7 +4220,7 @@ impl<'a> MirToSirConverter<'a> {
                 }
                 // Search across all modules in the design
                 for module in &self.mir_design.modules {
-                    if let Some(p) = module.ports.iter().find(|p| &p.id == port_id) {
+                    if let Some(p) = module.port(*port_id) {
                         return matches!(
                             p.port_type,
                             DataType::Int(_) | DataType::IntParam { .. } | DataType::IntExpr { .. }
@@ -4420,7 +4459,7 @@ impl<'a> MirToSirConverter<'a> {
                 // Check if the base is a Signal reference (module instance result)
                 if let ExpressionKind::Ref(LValue::Signal(sig_id)) = &base.kind {
                     // Look up the signal name
-                    if let Some(signal) = self.mir.signals.iter().find(|s| s.id == *sig_id) {
+                    if let Some(signal) = self.mir.signal(*sig_id) {
                         // Check if this is a module instance result signal
                         if signal.name.ends_with("_result_0") || signal.name.contains("_inst_") {
                             let base_name = if let Some(pos) = signal.name.rfind("_result_") {
@@ -4441,12 +4480,7 @@ impl<'a> MirToSirConverter<'a> {
                                         if let ExpressionKind::Ref(LValue::Signal(rhs_sig_id)) =
                                             &assign.rhs.kind
                                         {
-                                            if let Some(rhs_signal) = self
-                                                .mir
-                                                .signals
-                                                .iter()
-                                                .find(|s| s.id == *rhs_sig_id)
-                                            {
+                                            if let Some(rhs_signal) = self.mir.signal(*rhs_sig_id) {
                                                 if rhs_signal.name.contains("_result_") {
                                                     // Extract the base name (everything before _result_N)
                                                     if let Some(pos) =
@@ -4497,18 +4531,12 @@ impl<'a> MirToSirConverter<'a> {
                             // Found the root - construct the flattened signal name
                             let root_name =
                                 match lvalue {
-                                    LValue::Signal(sig_id) => self
-                                        .mir
-                                        .signals
-                                        .iter()
-                                        .find(|s| s.id == *sig_id)
-                                        .map(|s| s.name.clone()),
-                                    LValue::Port(port_id) => self
-                                        .mir
-                                        .ports
-                                        .iter()
-                                        .find(|p| p.id == *port_id)
-                                        .map(|p| p.name.clone()),
+                                    LValue::Signal(sig_id) => {
+                                        self.mir.signal(*sig_id).map(|s| s.name.clone())
+                                    }
+                                    LValue::Port(port_id) => {
+                                        self.mir.port(*port_id).map(|p| p.name.clone())
+                                    }
                                     LValue::Variable(var_id) => {
                                         self.mir.variables.iter().find(|v| v.id == *var_id).map(
                                             |v| {
@@ -4688,7 +4716,7 @@ impl<'a> MirToSirConverter<'a> {
         match lvalue {
             LValue::Signal(sig_id) => {
                 // First try to find signal in current (top-level) module
-                if let Some(signal) = self.mir.signals.iter().find(|s| s.id == *sig_id) {
+                if let Some(signal) = self.mir.signal(*sig_id) {
                     // Pass MIR name - get_or_create_signal_driver will translate to internal name
                     return self.get_or_create_signal_driver(&signal.name);
                 }
@@ -4703,7 +4731,7 @@ impl<'a> MirToSirConverter<'a> {
                 // 2. Which instance(s) of that module exist in the current module
                 // 3. Construct the prefixed signal name (e.g., "exec_inst.signal_name")
                 for child_module in &self.mir_design.modules {
-                    if let Some(signal) = child_module.signals.iter().find(|s| s.id == *sig_id) {
+                    if let Some(signal) = child_module.signal(*sig_id) {
                         // Found the signal in a child module
                         // Now find which instance(s) of this module exist in self.mir
                         for instance in &self.mir.instances {
@@ -4725,7 +4753,7 @@ impl<'a> MirToSirConverter<'a> {
             }
             LValue::Port(port_id) => {
                 // First try to find the port in the current (top-level) module
-                if let Some(port) = self.mir.ports.iter().find(|p| p.id == *port_id) {
+                if let Some(port) = self.mir.port(*port_id) {
                     // For input ports, create a direct signal reference node
                     // Pass MIR name - create_port_input_node will translate to internal name
                     if matches!(port.direction, MirPortDirection::Input) {
@@ -4743,7 +4771,7 @@ impl<'a> MirToSirConverter<'a> {
                 // were converted to signals during the merge, so we need to find the
                 // original port name and use it as a signal reference.
                 for child_module in &self.mir_design.modules {
-                    if let Some(port) = child_module.ports.iter().find(|p| p.id == *port_id) {
+                    if let Some(port) = child_module.port(*port_id) {
                         // The port has been merged as a signal - use get_or_create_signal_driver
                         return self.get_or_create_signal_driver(&port.name);
                     }
@@ -4811,9 +4839,7 @@ impl<'a> MirToSirConverter<'a> {
                                     if let ExpressionKind::Ref(LValue::Signal(rhs_sig_id)) =
                                         &assign.rhs.kind
                                     {
-                                        if let Some(rhs_sig) =
-                                            self.mir.signals.iter().find(|s| s.id == *rhs_sig_id)
-                                        {
+                                        if let Some(rhs_sig) = self.mir.signal(*rhs_sig_id) {
                                             if rhs_sig.name.contains("_result_") {
                                                 // Extract base name and compute index from range
                                                 let _high_val = self
@@ -5301,30 +5327,19 @@ impl<'a> MirToSirConverter<'a> {
     /// Check if a node is a zero constant and return its value
     #[allow(dead_code)]
     fn is_zero_constant_node(&self, node_id: usize) -> Option<u64> {
-        // Look through all combinational nodes to find this node
-        for node in &self.sir.combinational_nodes {
-            if node.id == node_id {
-                if let SirNodeKind::Constant { value, .. } = &node.kind {
-                    if *value == 0 {
-                        return Some(*value);
-                    }
-                }
-            }
+        match self.find_combinational_node(node_id)?.kind {
+            SirNodeKind::Constant { value: 0, .. } => Some(0),
+            _ => None,
         }
-        None
     }
 
     /// Check if a node is a constant (any value) and return its value
     /// BUG FIX #117: Used by mux width mismatch handler to widen narrow constants
     fn is_constant_node(&self, node_id: usize) -> Option<u64> {
-        for node in &self.sir.combinational_nodes {
-            if node.id == node_id {
-                if let SirNodeKind::Constant { value, .. } = &node.kind {
-                    return Some(*value);
-                }
-            }
+        match self.find_combinational_node(node_id)?.kind {
+            SirNodeKind::Constant { value, .. } => Some(value),
+            _ => None,
         }
-        None
     }
 
     /// `{count{value}}`: concatenate `count` copies of `value_node`.
@@ -5471,10 +5486,7 @@ impl<'a> MirToSirConverter<'a> {
     /// Make flip-flop `ff` take only the low `width` bits of its data input
     fn truncate_flipflop_data(&mut self, ff: usize, width: usize) {
         let Some(data) = self
-            .sir
-            .sequential_nodes
-            .iter()
-            .find(|n| n.id == ff)
+            .find_sequential_node(ff)
             .and_then(|n| n.inputs.get(1).cloned())
         else {
             return;
@@ -5484,7 +5496,10 @@ impl<'a> MirToSirConverter<'a> {
         }
         let slice = self.create_slice_of_signal(data, width - 1, 0);
         let sliced = self.node_to_signal_ref(slice);
-        if let Some(node) = self.sir.sequential_nodes.iter_mut().find(|n| n.id == ff) {
+        if let Some(node) = self
+            .sequential_node_position(ff)
+            .map(|i| &mut self.sir.sequential_nodes[i])
+        {
             node.inputs[1] = sliced;
         }
     }
@@ -6094,13 +6109,7 @@ impl<'a> MirToSirConverter<'a> {
         // BUG FIX #8: Get the node's output width BEFORE modifying the signal
         // The node was created with the correct expression width (e.g., 96 bits for concat of 3x32-bit values)
         // But the signal may have been declared with the wrong width (e.g., 32 bits from variable type)
-        let node_output_width = if let Some(node) = self
-            .sir
-            .combinational_nodes
-            .iter()
-            .chain(self.sir.sequential_nodes.iter())
-            .find(|n| n.id == node_id)
-        {
+        let node_output_width = if let Some(node) = self.find_node(node_id) {
             // Get the width of the node's output signal (node_X_out)
             if !node.outputs.is_empty() {
                 let output_signal_name = &node.outputs[0].signal_id;
@@ -6115,10 +6124,8 @@ impl<'a> MirToSirConverter<'a> {
         // Update signal to have this node as driver (using internal name for SIR lookup)
         // First check if the new node is a flip-flop (for state elements)
         let new_node_is_flipflop = self
-            .sir
-            .sequential_nodes
-            .iter()
-            .any(|n| n.id == node_id && matches!(n.kind, SirNodeKind::FlipFlop { .. }));
+            .find_sequential_node(node_id)
+            .is_some_and(|n| matches!(n.kind, SirNodeKind::FlipFlop { .. }));
 
         // Track the old driver that needs to have this signal removed from its outputs
         let mut old_driver_to_update: Option<usize> = None;
@@ -6128,6 +6135,13 @@ impl<'a> MirToSirConverter<'a> {
         let mut needs_truncation: Option<(usize, usize)> = None; // (declared_width, output_width)
 
         if let Some(signal_pos) = self.signal_position(&internal_name) {
+            // Whether the signal's present driver is a combinational node,
+            // and a constant one (looked up before the signal is borrowed to
+            // change it)
+            let existing_combinational = self.sir.signals[signal_pos]
+                .driver_node
+                .and_then(|d| self.find_combinational_node(d))
+                .map(|n| matches!(n.kind, SirNodeKind::Constant { .. }));
             let signal = &mut self.sir.signals[signal_pos];
             if let Some(existing_driver) = signal.driver_node {
                 // BUG FIX #117r: Allow flip-flops to overwrite continuous assignment drivers for state elements
@@ -6139,16 +6153,10 @@ impl<'a> MirToSirConverter<'a> {
                 // gets a constant driver from convert_signals(), but is then driven by a child
                 // instance's output port (e.g., Register's `data_out = reg`). The instance
                 // output should take priority over the default constant.
-                let existing_is_constant = self.sir.combinational_nodes.iter().any(|n| {
-                    n.id == existing_driver && matches!(n.kind, SirNodeKind::Constant { .. })
-                });
+                let existing_is_constant = existing_combinational == Some(true);
 
                 // Check if existing driver is also a combinational (non-flip-flop) node
-                let existing_is_combinational = self
-                    .sir
-                    .combinational_nodes
-                    .iter()
-                    .any(|n| n.id == existing_driver);
+                let existing_is_combinational = existing_combinational.is_some();
 
                 // Replace the old driver when: the new node is a flip-flop for a
                 // state signal, the old driver was a constant placeholder, or a
@@ -6188,12 +6196,7 @@ impl<'a> MirToSirConverter<'a> {
                     signal.driver_node = Some(slice_node);
                 }
                 // Add the signal name to the slice node's outputs
-                if let Some(slice) = self
-                    .sir
-                    .combinational_nodes
-                    .iter_mut()
-                    .find(|n| n.id == slice_node)
-                {
+                if let Some(slice) = self.find_combinational_node_mut(slice_node) {
                     slice.outputs.push(SignalRef {
                         signal_id: internal_name.clone(),
                         bit_range: None,
@@ -6202,13 +6205,7 @@ impl<'a> MirToSirConverter<'a> {
 
                 // Handle old driver cleanup then return early (skip normal output wiring)
                 if let Some(old_driver_id) = old_driver_to_update {
-                    if let Some(old_node) = self
-                        .sir
-                        .combinational_nodes
-                        .iter_mut()
-                        .chain(self.sir.sequential_nodes.iter_mut())
-                        .find(|n| n.id == old_driver_id)
-                    {
+                    if let Some(old_node) = self.find_node_mut(old_driver_id) {
                         old_node.outputs.retain(|o| o.signal_id != internal_name);
                     }
                 }
@@ -6226,24 +6223,13 @@ impl<'a> MirToSirConverter<'a> {
         // BUG FIX #117r: Remove signal from old driver's outputs when flip-flop takes over
         // This prevents the old initialization node from overwriting the flip-flop's value each cycle
         if let Some(old_driver_id) = old_driver_to_update {
-            if let Some(old_node) = self
-                .sir
-                .combinational_nodes
-                .iter_mut()
-                .find(|n| n.id == old_driver_id)
-            {
+            if let Some(old_node) = self.find_combinational_node_mut(old_driver_id) {
                 old_node.outputs.retain(|o| o.signal_id != internal_name);
             }
         }
 
         // Update node to output to this signal (using internal name)
-        if let Some(node) = self
-            .sir
-            .combinational_nodes
-            .iter_mut()
-            .chain(self.sir.sequential_nodes.iter_mut())
-            .find(|n| n.id == node_id)
-        {
+        if let Some(node) = self.find_node_mut(node_id) {
             // For sequential nodes (FlipFlops), replace the temporary output with the actual state signal
             // For combinational nodes, just add the output
             let is_sequential = matches!(node.kind, SirNodeKind::FlipFlop { .. });
@@ -6549,16 +6535,13 @@ impl<'a> MirToSirConverter<'a> {
                     let root_name = match lvalue {
                         LValue::Signal(sig_id) => {
                             // First try current module
-                            if let Some(signal) = self.mir.signals.iter().find(|s| s.id == *sig_id)
-                            {
+                            if let Some(signal) = self.mir.signal(*sig_id) {
                                 Some(signal.name.clone())
                             } else {
                                 // BUG #246: Search child modules and prefix with instance name
                                 let mut result = None;
                                 for child_module in &self.mir_design.modules {
-                                    if let Some(signal) =
-                                        child_module.signals.iter().find(|s| s.id == *sig_id)
-                                    {
+                                    if let Some(signal) = child_module.signal(*sig_id) {
                                         // Found in child module - look for instance of this module
                                         for instance in &self.mir.instances {
                                             if instance.module == child_module.id {
@@ -6579,15 +6562,13 @@ impl<'a> MirToSirConverter<'a> {
                         }
                         LValue::Port(port_id) => {
                             // First try current module
-                            if let Some(port) = self.mir.ports.iter().find(|p| p.id == *port_id) {
+                            if let Some(port) = self.mir.port(*port_id) {
                                 Some(port.name.clone())
                             } else {
                                 // BUG #246: Search child modules and prefix with instance name
                                 let mut result = None;
                                 for child_module in &self.mir_design.modules {
-                                    if let Some(port) =
-                                        child_module.ports.iter().find(|p| p.id == *port_id)
-                                    {
+                                    if let Some(port) = child_module.port(*port_id) {
                                         // Found in child module - look for instance of this module
                                         for instance in &self.mir.instances {
                                             if instance.module == child_module.id {
@@ -6885,12 +6866,11 @@ impl<'a> MirToSirConverter<'a> {
             }
         }
         // Check sequential nodes
-        for node in &self.sir.sequential_nodes {
-            if node.id == node_id {
-                if let Some(output) = node.outputs.first() {
-                    return self.get_signal_width(&output.signal_id);
-                }
-            }
+        if let Some(output) = self
+            .find_sequential_node(node_id)
+            .and_then(|n| n.outputs.first())
+        {
+            return self.get_signal_width(&output.signal_id);
         }
         // Default fallback
         32
@@ -7421,34 +7401,26 @@ impl<'a> MirToSirConverter<'a> {
     ) -> Option<String> {
         match &expr.kind {
             skalp_mir::ExpressionKind::Ref(lvalue) => match lvalue {
-                skalp_mir::LValue::Signal(sig_id) => module_for_lookup
-                    .signals
-                    .iter()
-                    .find(|s| s.id == *sig_id)
-                    .map(|s| {
-                        if parent_prefix.is_empty() {
-                            s.name.clone()
-                        } else if parent_prefix.ends_with('.') {
-                            // BUG #186 FIX: parent_prefix already has trailing dot, don't add another
-                            format!("{}{}", parent_prefix, s.name)
-                        } else {
-                            format!("{}.{}", parent_prefix, s.name)
-                        }
-                    }),
-                skalp_mir::LValue::Port(port_id) => module_for_lookup
-                    .ports
-                    .iter()
-                    .find(|p| p.id == *port_id)
-                    .map(|p| {
-                        if parent_prefix.is_empty() {
-                            p.name.clone()
-                        } else if parent_prefix.ends_with('.') {
-                            // BUG #186 FIX: parent_prefix already has trailing dot, don't add another
-                            format!("{}{}", parent_prefix, p.name)
-                        } else {
-                            format!("{}.{}", parent_prefix, p.name)
-                        }
-                    }),
+                skalp_mir::LValue::Signal(sig_id) => module_for_lookup.signal(*sig_id).map(|s| {
+                    if parent_prefix.is_empty() {
+                        s.name.clone()
+                    } else if parent_prefix.ends_with('.') {
+                        // BUG #186 FIX: parent_prefix already has trailing dot, don't add another
+                        format!("{}{}", parent_prefix, s.name)
+                    } else {
+                        format!("{}.{}", parent_prefix, s.name)
+                    }
+                }),
+                skalp_mir::LValue::Port(port_id) => module_for_lookup.port(*port_id).map(|p| {
+                    if parent_prefix.is_empty() {
+                        p.name.clone()
+                    } else if parent_prefix.ends_with('.') {
+                        // BUG #186 FIX: parent_prefix already has trailing dot, don't add another
+                        format!("{}{}", parent_prefix, p.name)
+                    } else {
+                        format!("{}.{}", parent_prefix, p.name)
+                    }
+                }),
                 skalp_mir::LValue::Variable(var_id) => module_for_lookup
                     .variables
                     .iter()
@@ -8034,8 +8006,7 @@ impl<'a> MirToSirConverter<'a> {
                     {
                         if let LValue::Signal(parent_sig_id) = lval {
                             // Find parent signal in MIR module
-                            let parent_sig_opt =
-                                self.mir.signals.iter().find(|s| s.id == *parent_sig_id);
+                            let parent_sig_opt = self.mir.signal(*parent_sig_id);
 
                             if let Some(parent_sig) = parent_sig_opt {
                                 // CRITICAL: The parent might ALREADY be flattened (e.g., "wr_data_x")
@@ -8078,8 +8049,7 @@ impl<'a> MirToSirConverter<'a> {
                             }
                         } else if let LValue::Port(parent_port_id) = lval {
                             // Find parent port in MIR module
-                            let orig_port_opt =
-                                self.mir.ports.iter().find(|p| p.id == *parent_port_id);
+                            let orig_port_opt = self.mir.port(*parent_port_id);
 
                             if let Some(orig_port) = orig_port_opt {
                                 // Same fix as for signals - check if already flattened
@@ -8128,11 +8098,7 @@ impl<'a> MirToSirConverter<'a> {
 
                             // Get the base port name
                             let base_port_name = if let LValue::Port(port_id) = base_lval.as_ref() {
-                                self.mir
-                                    .ports
-                                    .iter()
-                                    .find(|p| p.id == *port_id)
-                                    .map(|p| p.name.clone())
+                                self.mir.port(*port_id).map(|p| p.name.clone())
                             } else {
                                 None
                             };
@@ -8187,16 +8153,12 @@ impl<'a> MirToSirConverter<'a> {
                             mir: &skalp_mir::Module,
                         ) -> Option<String> {
                             match &expr.kind {
-                                ExpressionKind::Ref(LValue::Port(port_id)) => mir
-                                    .ports
-                                    .iter()
-                                    .find(|p| p.id == *port_id)
-                                    .map(|p| p.name.clone()),
-                                ExpressionKind::Ref(LValue::Signal(sig_id)) => mir
-                                    .signals
-                                    .iter()
-                                    .find(|s| s.id == *sig_id)
-                                    .map(|s| s.name.clone()),
+                                ExpressionKind::Ref(LValue::Port(port_id)) => {
+                                    mir.port(*port_id).map(|p| p.name.clone())
+                                }
+                                ExpressionKind::Ref(LValue::Signal(sig_id)) => {
+                                    mir.signal(*sig_id).map(|s| s.name.clone())
+                                }
                                 ExpressionKind::FieldAccess {
                                     base: inner_base,
                                     field: fname,
@@ -8315,7 +8277,7 @@ impl<'a> MirToSirConverter<'a> {
         // Otherwise prefix with instance name
         let lhs_signal = match &assign.lhs {
             LValue::Signal(sig_id) => {
-                if let Some(signal) = child_module.signals.iter().find(|s| s.id == *sig_id) {
+                if let Some(signal) = child_module.signal(*sig_id) {
                     // BUG #185 FIX: Check if this signal shares a name with a port that is in port_mapping
                     // This happens when an output port like 'result' is used as assignment LHS.
                     // If the port is mapped to a parent signal, use that instead of the instance-prefixed name.
@@ -8346,7 +8308,7 @@ impl<'a> MirToSirConverter<'a> {
             }
             LValue::Port(port_id) => {
                 // First try direct ID lookup
-                if let Some(port) = child_module.ports.iter().find(|p| p.id == *port_id) {
+                if let Some(port) = child_module.port(*port_id) {
                     if let Some(parent_expr) = port_mapping.get(&port.name) {
                         // Use context-aware lookup for nested instances
                         self.get_signal_name_from_expression_with_context(
@@ -8771,9 +8733,7 @@ impl<'a> MirToSirConverter<'a> {
             LValue::Signal(sig_id) => {
                 // Direct signal reference
                 child_module
-                    .signals
-                    .iter()
-                    .find(|s| s.id == *sig_id)
+                    .signal(*sig_id)
                     .map(|signal| format!("{}.{}", inst_prefix, signal.name))
             }
             LValue::BitSelect { base, index: _ } => {
@@ -8870,14 +8830,10 @@ impl<'a> MirToSirConverter<'a> {
                 // So we should collect the ACTUAL signal name, not the stripped base
                 let lhs_signal = match &assign.lhs {
                     LValue::Signal(sig_id) => child_module
-                        .signals
-                        .iter()
-                        .find(|s| s.id == *sig_id)
+                        .signal(*sig_id)
                         .map(|signal| format!("{}.{}", inst_prefix, signal.name)),
                     LValue::Port(port_id) => child_module
-                        .ports
-                        .iter()
-                        .find(|p| p.id == *port_id)
+                        .port(*port_id)
                         .map(|port| format!("{}.{}", inst_prefix, port.name)),
                     // TRIAGE #36: dynamic array-element writes (mem[ptr] = x)
                     // were NEVER collected, so no flip-flops were created for
@@ -8964,14 +8920,10 @@ impl<'a> MirToSirConverter<'a> {
                 // (e.g., `if rst { fault_reg = 0 } else { fault_reg = value > threshold }`).
                 let lhs_signal = match &resolved.target {
                     LValue::Signal(sig_id) => child_module
-                        .signals
-                        .iter()
-                        .find(|s| s.id == *sig_id)
+                        .signal(*sig_id)
                         .map(|signal| format!("{}.{}", inst_prefix, signal.name)),
                     LValue::Port(port_id) => child_module
-                        .ports
-                        .iter()
-                        .find(|p| p.id == *port_id)
+                        .port(*port_id)
                         .map(|port| format!("{}.{}", inst_prefix, port.name)),
                     // TRIAGE #36: same as the Assignment arm — collect the
                     // array base for dynamic element writes.
@@ -9014,17 +8966,14 @@ impl<'a> MirToSirConverter<'a> {
                     // Check if this assigns to our target
                     let lhs = match &assign.lhs {
                         LValue::Signal(sig_id) => {
-                            if let Some(signal) =
-                                child_module.signals.iter().find(|s| s.id == *sig_id)
-                            {
+                            if let Some(signal) = child_module.signal(*sig_id) {
                                 format!("{}.{}", inst_prefix, signal.name)
                             } else {
                                 continue;
                             }
                         }
                         LValue::Port(port_id) => {
-                            if let Some(port) = child_module.ports.iter().find(|p| p.id == *port_id)
-                            {
+                            if let Some(port) = child_module.port(*port_id) {
                                 format!("{}.{}", inst_prefix, port.name)
                             } else {
                                 continue;
@@ -9183,14 +9132,10 @@ impl<'a> MirToSirConverter<'a> {
                     // for synthesis (it has the same semantics as the resolved form).
                     let lhs = match &resolved.target {
                         LValue::Signal(sig_id) => child_module
-                            .signals
-                            .iter()
-                            .find(|s| s.id == *sig_id)
+                            .signal(*sig_id)
                             .map(|signal| format!("{}.{}", inst_prefix, signal.name)),
                         LValue::Port(port_id) => child_module
-                            .ports
-                            .iter()
-                            .find(|p| p.id == *port_id)
+                            .port(*port_id)
                             .map(|port| format!("{}.{}", inst_prefix, port.name)),
                         _ => None,
                     };
@@ -9659,14 +9604,10 @@ impl<'a> MirToSirConverter<'a> {
 
                     let lhs_signal = match &assign.lhs {
                         LValue::Signal(sig_id) => child_module
-                            .signals
-                            .iter()
-                            .find(|s| s.id == *sig_id)
+                            .signal(*sig_id)
                             .map(|signal| format!("{}.{}", inst_prefix, signal.name)),
                         LValue::Port(port_id) => child_module
-                            .ports
-                            .iter()
-                            .find(|p| p.id == *port_id)
+                            .port(*port_id)
                             .map(|port| format!("{}.{}", inst_prefix, port.name)),
                         _ => None,
                     };
@@ -9958,8 +9899,7 @@ impl<'a> MirToSirConverter<'a> {
                 // Get LHS signal name with prefix
                 let lhs_signal = match &assign.lhs {
                     LValue::Signal(sig_id) => {
-                        if let Some(signal) = child_module.signals.iter().find(|s| s.id == *sig_id)
-                        {
+                        if let Some(signal) = child_module.signal(*sig_id) {
                             format!("{}.{}", inst_prefix, signal.name)
                         } else if let Some(port) =
                             child_module.ports.iter().find(|p| p.id.0 == sig_id.0)
@@ -10355,9 +10295,7 @@ impl<'a> MirToSirConverter<'a> {
                     // the base signal name.
                     LValue::Port(port_id) => {
                         // Look up the port name in child_module
-                        let port_name = if let Some(port) =
-                            child_module.ports.iter().find(|p| p.id == *port_id)
-                        {
+                        let port_name = if let Some(port) = child_module.port(*port_id) {
                             Some(port.name.clone())
                         } else {
                             // Try by index (BUG #24 fallback)
@@ -10502,9 +10440,7 @@ impl<'a> MirToSirConverter<'a> {
                             // The Port reference is from child_module, but we need to look it up using
                             // parent context. Try parent_module_for_signals FIRST.
                             if let Some(parent_module) = parent_module_for_signals {
-                                if let Some(port) =
-                                    parent_module.ports.iter().find(|p| p.id == *port_id)
-                                {
+                                if let Some(port) = parent_module.port(*port_id) {
                                     let sig_name = format!("{}{}", parent_prefix, port.name);
                                     return self.get_or_create_signal_driver(&sig_name);
                                 }
@@ -10531,7 +10467,7 @@ impl<'a> MirToSirConverter<'a> {
                             }
 
                             // Try self.mir (top-level module) - ports here don't need prefix
-                            if let Some(port) = self.mir.ports.iter().find(|p| p.id == *port_id) {
+                            if let Some(port) = self.mir.port(*port_id) {
                                 return self.get_or_create_signal_driver(&port.name);
                             }
                             let port_index = port_id.0 as usize;
@@ -10562,9 +10498,7 @@ impl<'a> MirToSirConverter<'a> {
                             // This handles the case where a port ID from a parent module is referenced
                             // in a child context (common with deeply nested state machines)
                             if let Some(parent_module) = parent_module_for_signals {
-                                if let Some(parent_port) =
-                                    parent_module.ports.iter().find(|p| p.id == *port_id)
-                                {
+                                if let Some(parent_port) = parent_module.port(*port_id) {
                                     let sig_name = if parent_prefix.is_empty() {
                                         parent_port.name.clone()
                                     } else {
@@ -10574,8 +10508,7 @@ impl<'a> MirToSirConverter<'a> {
                                 }
                             }
                             // Also try self.mir (top-level)
-                            if let Some(mir_port) = self.mir.ports.iter().find(|p| p.id == *port_id)
-                            {
+                            if let Some(mir_port) = self.mir.port(*port_id) {
                                 return self.get_or_create_signal_driver(&mir_port.name);
                             }
                             self.create_constant_node(0, 1)
@@ -10697,7 +10630,7 @@ impl<'a> MirToSirConverter<'a> {
                 // Check if the base is a Signal reference (module instance result)
                 if let ExpressionKind::Ref(LValue::Signal(sig_id)) = &base.kind {
                     // Look up the signal name in child module
-                    if let Some(signal) = child_module.signals.iter().find(|s| s.id == *sig_id) {
+                    if let Some(signal) = child_module.signal(*sig_id) {
                         // BUG FIX #85: Check for _tuple_tmp_ pattern - this is a tuple temporary
                         // The _tuple_tmp_XX signals are intermediates that need to find the actual result signals
                         // For example, _tuple_tmp_76_76 -> look for assignments FROM quadratic_solve_inst_145_result_N
@@ -10713,10 +10646,8 @@ impl<'a> MirToSirConverter<'a> {
                                         if let ExpressionKind::Ref(LValue::Signal(src_sig_id)) =
                                             &assign.rhs.kind
                                         {
-                                            if let Some(src_signal) = child_module
-                                                .signals
-                                                .iter()
-                                                .find(|s| s.id == *src_sig_id)
+                                            if let Some(src_signal) =
+                                                child_module.signal(*src_sig_id)
                                             {
                                                 if src_signal.name.contains("_inst_")
                                                     && src_signal.name.contains("_result_")
@@ -10751,10 +10682,8 @@ impl<'a> MirToSirConverter<'a> {
                                                     part_sig_id,
                                                 )) = &target_part.kind
                                                 {
-                                                    if let Some(part_signal) = child_module
-                                                        .signals
-                                                        .iter()
-                                                        .find(|s| s.id == *part_sig_id)
+                                                    if let Some(part_signal) =
+                                                        child_module.signal(*part_sig_id)
                                                     {
                                                         // Found the signal for this index in the concat
                                                         let target_signal_name = format!(
@@ -10987,7 +10916,7 @@ impl<'a> MirToSirConverter<'a> {
                 // LValue::Signal should only match signals, not ports
                 // (ports have their own LValue::Port variant)
                 // First try child module
-                if let Some(signal) = child_module.signals.iter().find(|s| s.id == *sig_id) {
+                if let Some(signal) = child_module.signal(*sig_id) {
                     // BUG #117r FIX PART 2: Check if this signal shares a name with an output port
                     // that is in port_mapping. This happens when an output port is READ from
                     // in an expression (not just written to). If the port is connected to a parent
@@ -11015,7 +10944,7 @@ impl<'a> MirToSirConverter<'a> {
                 // BUG #186 FIX: If not found in child module, try parent module
                 // This handles signals from parent scope referenced in FP specialization context
                 if let Some(parent_mod) = parent_module_for_signals {
-                    if let Some(signal) = parent_mod.signals.iter().find(|s| s.id == *sig_id) {
+                    if let Some(signal) = parent_mod.signal(*sig_id) {
                         // Use parent_prefix for parent module signals
                         let result = if parent_prefix.is_empty() {
                             signal.name.clone()
@@ -11032,7 +10961,7 @@ impl<'a> MirToSirConverter<'a> {
             LValue::Port(port_id) => {
                 // Direct port reference - map to parent signal through port connections
                 // First try direct ID lookup
-                if let Some(port) = child_module.ports.iter().find(|p| p.id == *port_id) {
+                if let Some(port) = child_module.port(*port_id) {
                     if let Some(parent_expr) = port_mapping.get(&port.name) {
                         // Use context-aware lookup for nested instances
                         let mapped_name = self.get_signal_name_from_expression_with_context(
@@ -11088,7 +11017,7 @@ impl<'a> MirToSirConverter<'a> {
                         // BUG FIX: Port might belong to the parent module (func_quadratic_solve)
                         // when nested entity instances (FpSqrt) reference ports from the enclosing
                         // function module. Try parent module's ports.
-                        if let Some(port) = parent_mod.ports.iter().find(|p| p.id == *port_id) {
+                        if let Some(port) = parent_mod.port(*port_id) {
                             // Resolve through parent's port mapping (stored in instance_port_mappings)
                             let parent_key = parent_prefix.trim_end_matches('.');
                             if let Some(parent_port_mapping) =
@@ -11204,7 +11133,7 @@ impl<'a> MirToSirConverter<'a> {
                     LValue::Signal(sig_id) => {
                         // First try parent module if provided (for nested instances)
                         if let Some(parent) = parent_module {
-                            if let Some(signal) = parent.signals.iter().find(|s| s.id == *sig_id) {
+                            if let Some(signal) = parent.signal(*sig_id) {
                                 // Signal found in parent module - prepend instance prefix
                                 return format!("{}{}", inst_prefix, signal.name);
                             }
@@ -11214,7 +11143,7 @@ impl<'a> MirToSirConverter<'a> {
                         }
 
                         // Fall back to current top-level module
-                        if let Some(signal) = self.mir.signals.iter().find(|s| s.id == *sig_id) {
+                        if let Some(signal) = self.mir.signal(*sig_id) {
                             signal.name.clone()
                         } else if let Some(port) =
                             self.mir.ports.iter().find(|p| p.id.0 == sig_id.0)
@@ -11227,7 +11156,7 @@ impl<'a> MirToSirConverter<'a> {
                     LValue::Port(port_id) => {
                         // First try parent module if provided
                         if let Some(parent) = parent_module {
-                            if let Some(port) = parent.ports.iter().find(|p| p.id == *port_id) {
+                            if let Some(port) = parent.port(*port_id) {
                                 // BUG #185 FIX: Check if the parent instance has this port mapped
                                 // to yet another signal (nested port mapping chain).
                                 // The inst_prefix without trailing dot is the parent instance name.
@@ -11278,7 +11207,7 @@ impl<'a> MirToSirConverter<'a> {
                         }
 
                         // Find port by ID in current module (top-level)
-                        if let Some(port) = self.mir.ports.iter().find(|p| p.id == *port_id) {
+                        if let Some(port) = self.mir.port(*port_id) {
                             port.name.clone()
                         } else {
                             format!("unknown_port_{:?}", port_id)
@@ -11544,7 +11473,7 @@ impl<'a> MirToSirConverter<'a> {
         match lvalue {
             LValue::Signal(sig_id) => {
                 // Find the signal in the child module
-                if let Some(signal) = child_module.signals.iter().find(|s| s.id == *sig_id) {
+                if let Some(signal) = child_module.signal(*sig_id) {
                     // Check if this signal is a flattened element
                     if let Some((base, index, current_field)) =
                         self.parse_flattened_name(&signal.name)
@@ -11571,7 +11500,7 @@ impl<'a> MirToSirConverter<'a> {
             }
             LValue::Port(port_id) => {
                 // Similar logic for ports
-                if let Some(port) = child_module.ports.iter().find(|p| p.id == *port_id) {
+                if let Some(port) = child_module.port(*port_id) {
                     if let Some((base, index, current_field)) =
                         self.parse_flattened_name(&port.name)
                     {

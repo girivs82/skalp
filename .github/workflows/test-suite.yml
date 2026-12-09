@@ -1,6 +1,11 @@
 name: Test Suite
 
-# Full test run: fmt, clippy, every test target once, doc tests.
+# Every test target, built once per job and run in parallel jobs ("shards",
+# see SHARDS in scripts/select_tests.py): the LPDDR4 simulations, which take
+# most of the suite's time, run in jobs of their own and everything else in
+# `main`. The two gate-level LPDDR4 simulations run only when `shards` asks
+# for them (nightly.yml, the `full-tests` label, releases).
+# Formatting and clippy run in ci.yml's Lint job, not here.
 # Pull requests run it on Linux stable only (ci.yml), with only the tests the
 # change can affect (`selective`); pushes to master and releases run them all.
 # Beta and macOS run before a release (release.yml) or on demand
@@ -23,20 +28,57 @@ on:
           against the pull request's base); otherwise run everything
         type: boolean
         default: false
+      shards:
+        description: >-
+          Which shards: `regular` (every pull request and push), `nightly`
+          (the gate-level simulations alone) or `all`
+        type: string
+        default: regular
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Tests run the compiler on real designs and drive the simulations from
+  # Rust: built at opt-level 3 they run about twice as fast as at the
+  # profile's opt-level 1, for a build about a minute longer. Local
+  # `cargo test` keeps opt-level 1 (Cargo.toml) for faster rebuilds.
+  CARGO_PROFILE_TEST_OPT_LEVEL: 3
 
 jobs:
+  # The shard names, from scripts/select_tests.py, so the matrix cannot drift
+  # from the script
+  shards:
+    name: Plan test shards
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: List shards
+        id: list
+        run: |
+          case "${{ inputs.shards }}" in
+            regular) list=$(python3 scripts/select_tests.py --list-shards) ;;
+            nightly) list=$(python3 scripts/select_tests.py --list-shards --nightly) ;;
+            all) list=$(python3 -c 'import json,subprocess as s; r=lambda *a: json.loads(s.check_output(["python3","scripts/select_tests.py","--list-shards",*a])); print(json.dumps(r("--nightly")+r()))') ;;
+            *) echo "unknown shards input: ${{ inputs.shards }}"; exit 1 ;;
+          esac
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+          echo "$list"
+
   test:
-    name: Test Suite
+    name: Test Suite (${{ matrix.os }}, ${{ matrix.rust }}, ${{ matrix.shard }})
+    needs: shards
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(inputs.os) }}
         rust: ${{ fromJSON(inputs.rust) }}
+        shard: ${{ fromJSON(needs.shards.outputs.list) }}
     steps:
       - name: Free disk space (Ubuntu)
         if: runner.os == 'Linux'
@@ -59,46 +101,96 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.rust }}
-          components: rustfmt, clippy
 
+      # One cache for every shard (they build the same test targets); only
+      # one shard saves it, on master, so the shards do not race to write it
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.rust }}
+          shared-key: tests-${{ matrix.rust }}
+          save-if: ${{ matrix.shard == 'main' && github.ref == 'refs/heads/master' }}
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy
-        run: cargo clippy --workspace --exclude skalp-verify --exclude skalp-formal --lib --tests --bins --all-features -- -D warnings
-
-      # One test invocation with one feature set: every target is compiled
-      # once and every test runs once. (Separate per-crate steps with
-      # differing features used to rebuild the workspace and rerun the
-      # suite about 2.3 times.)
-      - name: Run all tests
-        if: ${{ !inputs.selective }}
-        run: cargo test --workspace --exclude skalp-verify --exclude skalp-formal --all-targets --all-features --no-fail-fast
-
-      - name: Run doc tests
-        if: ${{ !inputs.selective }}
-        run: cargo test --doc --workspace --all-features --exclude skalp --exclude skalp-verify --exclude skalp-formal
-
-      # Pull requests: the crates that depend on what changed, and the suite
-      # modules that use them (or the fixtures and library files that changed).
-      # Build, CI or unrecognised changes still run everything.
-      - name: Run affected tests
-        if: ${{ inputs.selective }}
+      # The simulations compile each design to a C++ library, cached by a hash
+      # of its source (skalp-sim's cpp_compiler): a gate-level LPDDR4 design
+      # takes g++ over 15 minutes. Keeping the libraries between runs skips
+      # that for every design a change leaves alone.
+      - name: Locate compiled simulation cache
+        id: simcache
+        shell: bash
         run: |
-          git fetch --no-tags origin "${{ github.base_ref }}"
-          python3 scripts/select_tests.py --base "origin/${{ github.base_ref }}"
-          python3 scripts/select_tests.py --base "origin/${{ github.base_ref }}" --run
+          if [ "$RUNNER_OS" = macOS ]; then
+            dir="$HOME/Library/Caches/skalp/compiled"
+          elif [ "$RUNNER_OS" = Windows ]; then
+            dir="$LOCALAPPDATA/skalp/compiled"
+          else
+            dir="${XDG_CACHE_HOME:-$HOME/.cache}/skalp/compiled"
+          fi
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - name: Restore compiled simulations
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.simcache.outputs.dir }}
+          key: sim-kernels-${{ runner.os }}-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: sim-kernels-${{ runner.os }}-${{ matrix.shard }}-
+
+      # Mark what was restored as old, so that what this run uses (loading a
+      # library reads it, which moves its access time) can be told from what
+      # it no longer needs; see "Prune compiled simulations"
+      - name: Age restored simulations
+        shell: bash
+        run: |
+          dir="${{ steps.simcache.outputs.dir }}"
+          mkdir -p "$dir"
+          find "$dir" -type f -exec touch -d '2000-01-01' {} +
+          ls "$dir" | wc -l
+
+      # Every suite test must run in exactly one shard (a test added to a
+      # module that is split by test name would otherwise run nowhere)
+      - name: Check every test is in one shard
+        if: matrix.shard == 'main'
+        run: python3 scripts/select_tests.py --check-shards
+
+      - name: Run tests (${{ matrix.shard }})
+        shell: bash
+        run: |
+          if [ "${{ inputs.selective }}" = true ]; then
+            git fetch --no-tags origin "${{ github.base_ref }}"
+            select=(--base "origin/${{ github.base_ref }}")
+          else
+            select=(--all)
+          fi
+          python3 scripts/select_tests.py "${select[@]}" --shard "${{ matrix.shard }}"
+          python3 scripts/select_tests.py "${select[@]}" --shard "${{ matrix.shard }}" --run
 
       - name: Run verification tests
-        if: runner.os == 'macOS'  # z3 only available on macOS
+        if: runner.os == 'macOS' && matrix.shard == 'main'  # z3 only available on macOS
         run: cargo test -p skalp-verify || echo "Skipping verification tests (z3 not installed)"
 
-      - name: Test Summary
+      # Keep the libraries this run loaded or built; drop the C++ sources
+      # (only the libraries are looked up) and the ones nothing loaded, so the
+      # cache does not grow with every design that ever changed. If nothing
+      # restored shows a new access time, access times are not kept on this
+      # file system: then only the sources go.
+      - name: Prune compiled simulations
         if: always()
+        shell: bash
         run: |
-          echo "Test run completed on ${{ matrix.os }} with Rust ${{ matrix.rust }}"
+          dir="${{ steps.simcache.outputs.dir }}"
+          [ -d "$dir" ] || exit 0
+          find "$dir" -name '*.cpp' -delete
+          find "$dir" -name '*.tmp.*' -delete
+          old=$(find "$dir" -type f -not -name '.*' -not -newermt '2000-01-02' | wc -l)
+          used_old=$(find "$dir" -type f -not -name '.*' -not -newermt '2000-01-02' -newerat '2000-01-02' | wc -l)
+          if [ "$used_old" -gt 0 ] || [ "$old" -eq 0 ]; then
+            find "$dir" -type f -not -name '.*' -not -newerat '2000-01-02' -delete
+          fi
+          ls -la "$dir"
+          du -sh "$dir"
+
+      - name: Save compiled simulations
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.simcache.outputs.dir }}
+          key: sim-kernels-${{ runner.os }}-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
