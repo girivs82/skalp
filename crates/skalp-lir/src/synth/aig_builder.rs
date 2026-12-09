@@ -145,6 +145,10 @@ impl<'a> AigBuilder<'a> {
                 }
                 self.aig
                     .set_latch_timing(latch_id, crate::gate_netlist::ff_timing_exception(cell));
+                if let Some(&q) = cell.outputs.first() {
+                    let name = self.netlist.nets[q.0 as usize].name.clone();
+                    self.aig.set_latch_name(latch_id, name);
+                }
                 let latch_lit = AigLit::new(latch_id);
 
                 // Map all output nets to this latch
@@ -632,6 +636,10 @@ impl<'a> AigBuilder<'a> {
                 }
                 self.aig
                     .set_latch_timing(latch_id, crate::gate_netlist::ff_timing_exception(cell));
+                if let Some(&q) = cell.outputs.first() {
+                    let name = self.netlist.nets[q.0 as usize].name.clone();
+                    self.aig.set_latch_name(latch_id, name);
+                }
                 AigLit::new(latch_id)
             }
 

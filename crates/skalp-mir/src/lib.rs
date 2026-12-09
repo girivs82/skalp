@@ -18,6 +18,7 @@ pub mod mir_validation;
 pub mod monomorphize;
 pub mod ncl_bridge;
 pub mod optimize;
+pub mod path_exceptions;
 pub mod pipelining;
 pub mod sim_clocks;
 pub mod ssa_conversion;

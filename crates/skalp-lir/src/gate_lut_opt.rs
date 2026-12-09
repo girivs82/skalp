@@ -10,6 +10,7 @@
 //! that the AIG framework doesn't model.
 
 use crate::gate_netlist::{CellId, GateNetId, GateNetlist};
+use crate::tech_library::CellFunction;
 use std::collections::{HashMap, HashSet};
 
 /// Statistics from LUT optimization passes.
@@ -250,6 +251,8 @@ fn project_constant_inputs(netlist: &mut GateNetlist) -> LutOptStats {
             // For simplicity, just leave the LUT with updated truth table
             // The dead cell elimination will handle it if output has no fanout
             cell.lut_init = Some(0);
+            // its function is now its truth table, whatever gate it was
+            cell.function = Some(CellFunction::Lut4);
             cell.inputs = remaining_inputs;
             stats.constants_projected += 1;
             stats.luts_eliminated += 1;
@@ -258,6 +261,8 @@ fn project_constant_inputs(netlist: &mut GateNetlist) -> LutOptStats {
         if projected == mask {
             // Output is always 1
             cell.lut_init = Some(mask);
+            // its function is now its truth table, whatever gate it was
+            cell.function = Some(CellFunction::Lut4);
             cell.inputs = remaining_inputs;
             stats.constants_projected += 1;
             stats.luts_eliminated += 1;
@@ -266,6 +271,8 @@ fn project_constant_inputs(netlist: &mut GateNetlist) -> LutOptStats {
 
         // Update the cell with projected truth table and fewer inputs
         cell.lut_init = Some(projected);
+        // its function is now its truth table, whatever gate it was
+        cell.function = Some(CellFunction::Lut4);
         cell.inputs = remaining_inputs;
         stats.constants_projected += 1;
     }
@@ -496,6 +503,8 @@ fn combine_lut_pairs(netlist: &mut GateNetlist) -> LutOptStats {
 
         // Update cell B to be the combined LUT
         netlist.cells[cell_b_idx].lut_init = Some(composed_tt & 0xFFFF);
+        // B's function is now the composed table, not the gate it was
+        netlist.cells[cell_b_idx].function = Some(CellFunction::Lut4);
         netlist.cells[cell_b_idx].inputs = combined_inputs;
         // Outputs remain the same (B's output)
 
@@ -647,6 +656,8 @@ fn absorb_flat_inverters(netlist: &mut GateNetlist) -> usize {
                 let init = cell.lut_init.unwrap_or(0);
                 let vars = cell.lut_variables().unwrap_or(4);
                 cell.lut_init = Some(complement_input(init, pin, vars));
+                // its function is now its truth table, whatever gate it was
+                cell.function = Some(CellFunction::Lut4);
                 cell.inputs[pin] = source;
             }
         }
@@ -751,6 +762,51 @@ mod tests {
         assert_eq!(netlist.cells.len(), 1);
         // Consumer should now use 'a' (I3 of the buffer) instead of buf_out
         assert_eq!(netlist.cells[0].inputs[0], a); // was buf_out, now 'a'
+    }
+
+    /// A LUT whose table a pass rewrites is no longer the gate it was mapped
+    /// as: its function says so, so nothing reads the old gate
+    #[test]
+    fn rewritten_lut_is_a_lut() {
+        let mut netlist = make_test_netlist();
+        let a = netlist.add_input("a".to_string());
+        let b = netlist.add_input("b".to_string());
+        let na = netlist.add_net(GateNet::new(GateNetId(0), "na".to_string()));
+        let y = netlist.add_output("y".to_string());
+        let mut inv = Cell::new_lut(
+            CellId(0),
+            "INV".to_string(),
+            "fpga".to_string(),
+            0.1,
+            "inv".to_string(),
+            vec![a],
+            vec![na],
+            0x5555,
+        );
+        inv.function = Some(CellFunction::Inv);
+        netlist.add_cell(inv);
+        let mut nor = Cell::new_lut(
+            CellId(0),
+            "NOR2".to_string(),
+            "fpga".to_string(),
+            0.1,
+            "nor".to_string(),
+            vec![na, b],
+            vec![y],
+            0x1111,
+        );
+        nor.function = Some(CellFunction::Nor2);
+        netlist.add_cell(nor);
+
+        assert_eq!(absorb_flat_inverters(&mut netlist), 1);
+        let lut = netlist.cells.iter().find(|c| c.outputs == [y]).unwrap();
+        assert_eq!(lut.inputs, [a, b]);
+        assert_eq!(lut.function, Some(CellFunction::Lut4));
+        // ~(~a | b) = a & ~b
+        for row in 0..4u64 {
+            let (va, vb) = (row & 1 == 1, row & 2 == 2);
+            assert_eq!((lut.lut_init.unwrap() >> row) & 1 == 1, va && !vb);
+        }
     }
 
     #[test]

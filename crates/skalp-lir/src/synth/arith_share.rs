@@ -80,8 +80,10 @@ impl<'a> Readers<'a> {
         if depth > MAX_DEPTH || signal == select || self.pinned.contains(&signal.0) {
             return false;
         }
+        // A signal nothing reads is observed at no time at all (the
+        // overflow flag of a library adder whose user takes only the sum)
         let Some(readers) = self.readers.get(&signal.0) else {
-            return false;
+            return true;
         };
         readers.iter().all(|&reader| {
             let node = &self.lir.nodes[reader];
@@ -115,6 +117,41 @@ impl<'a> Readers<'a> {
                 _ => false,
             }
         })
+    }
+}
+
+impl Readers<'_> {
+    /// The multiplexers that take `signal`, or plain logic of it, on one
+    /// side alone: each one's select, and whether that side is its `then`
+    fn gating_muxes(
+        &self,
+        signal: LirSignalId,
+        depth: usize,
+        found: &mut Vec<(LirSignalId, bool)>,
+    ) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        for &reader in self.readers.get(&signal.0).into_iter().flatten() {
+            let node = &self.lir.nodes[reader];
+            match &node.op {
+                LirOp::Mux2 { .. } if node.inputs.len() == 3 && node.inputs[0] != signal => {
+                    // Inputs: [sel, else_value, then_value]
+                    let on_else = node.inputs[1] == signal;
+                    let on_then = node.inputs[2] == signal;
+                    if on_else != on_then && !found.contains(&(node.inputs[0], on_then)) {
+                        found.push((node.inputs[0], on_then));
+                    }
+                }
+                LirOp::Buf { .. }
+                | LirOp::Buffer { .. }
+                | LirOp::Concat { .. }
+                | LirOp::RangeSelect { .. }
+                | LirOp::ZeroExtend { .. }
+                | LirOp::SignExtend { .. } => self.gating_muxes(node.output, depth + 1, found),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -186,22 +223,11 @@ pub fn find_shared_add_sub(lir: &Lir, eligible: impl Fn(&LirNode) -> bool) -> Ve
         }
         let sub_output = lir.nodes[sub].output;
 
-        // The select of a multiplexer that takes the sum on one side
-        let candidates: Vec<(LirSignalId, bool)> = readers
-            .readers
-            .get(&node.output.0)
-            .into_iter()
-            .flatten()
-            .filter_map(|&reader| {
-                let mux = &lir.nodes[reader];
-                if !matches!(mux.op, LirOp::Mux2 { .. }) || mux.inputs.len() != 3 {
-                    return None;
-                }
-                let on_else = mux.inputs[1] == node.output;
-                let on_then = mux.inputs[2] == node.output;
-                (on_else != on_then).then_some((mux.inputs[0], on_then))
-            })
-            .collect();
+        // The select of a multiplexer that takes the sum on one side,
+        // directly or behind plain logic (a library adder passes its sum
+        // through a selection and buffers)
+        let mut candidates: Vec<(LirSignalId, bool)> = Vec::new();
+        readers.gating_muxes(node.output, 0, &mut candidates);
         let Some(&(select, add_when)) = candidates.iter().find(|&&(select, add_when)| {
             readers.observed_only_when(node.output, select, add_when, 0)
                 && readers.observed_only_when(sub_output, select, !add_when, 0)
