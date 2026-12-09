@@ -63,11 +63,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `@ { output_delay: 20% }`, `@ { static }`, against the clock of the
     port's domain; `constraint timing { io_delay: 25% }` as the entity's
     default
+  - Exceptions on the register the paths end at: `#[multicycle(2)]`,
+    `#[false_path]`, `#[max_delay(3.5ns)]`, written on the pins of its
+    flip-flops; `#[cdc]` registers get the `set_false_path` they imply
   - A constraint that cannot be honoured is a compile error
   - `--library-frequency` now sets only the clocks that declare no frequency
 
 ### Fixed
 
+- An entity whose only parameters are clock or power domain lifetimes is no
+  longer copied for each instance: the copy had the same name (two modules
+  of one name in the SystemVerilog), and the original could be built as the
+  top of the design
+- A design flattened for a Liberty library keeps its registers' power-up
+  values and timing exceptions
 - Silent miscompiles in stdlib operators, concatenation and `match`, wide
   compiled simulation and gate-level stitching
 - Replication, call-result indexing, instance-slice indexing, operator

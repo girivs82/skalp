@@ -380,7 +380,7 @@ impl<'hir> MonomorphizationEngine<'hir> {
                 // Check if this instance uses a generic entity
                 // Look in both original and specialized entities
                 if let Some(entity) = all_entities_map.get(&instance.entity) {
-                    if !entity.generics.is_empty() {
+                    if entity.is_generic() {
                         // This is a generic instantiation - find the specialized entity
                         // BUG #239 FIX: Handle both explicit generic args AND default values.
                         // Previously only instances with explicit generic_args were matched,
@@ -3092,7 +3092,7 @@ impl<'hir> MonomorphizationEngine<'hir> {
                 let entity_opt = entity_map.values().find(|e| e.name == struct_lit.type_name);
 
                 if let Some(entity) = entity_opt {
-                    if !entity.generics.is_empty() {
+                    if entity.is_generic() {
                         // Evaluate the generic arguments to get const_args
                         let mut evaluator = self.create_evaluator_with_constants();
                         let mut const_args = IndexMap::new();

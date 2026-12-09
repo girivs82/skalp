@@ -556,7 +556,7 @@ impl<'hir> InstantiationCollector<'hir> {
             };
 
         // If entity has no generics, nothing to collect
-        if entity.generics.is_empty() {
+        if !entity.is_generic() {
             return;
         }
 
@@ -656,7 +656,7 @@ impl<'hir> InstantiationCollector<'hir> {
         };
 
         // If entity has no generics, nothing to collect
-        if entity.generics.is_empty() {
+        if !entity.is_generic() {
             return;
         }
 

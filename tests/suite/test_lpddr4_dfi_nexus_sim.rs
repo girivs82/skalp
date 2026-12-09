@@ -15,8 +15,8 @@ const LIB_FILES: [&str; 3] = [
     "crates/skalp-stdlib/skalp/memory/lpddr4_dfi_controller.sk",
 ];
 const FIXTURE: &str = "tests/fixtures/lpddr4_dfi_nexus_sim.sk";
-const TOP: &str = "Lpddr4DfiNexusSim";
-const DEVICE: &str = "lfcpnx-100";
+pub(crate) const TOP: &str = "Lpddr4DfiNexusSim";
+pub(crate) const DEVICE: &str = "lfcpnx-100";
 
 /// Simulation ticks (117.1875 ps) per tCK at 1066 Mbps
 const TICKS_PER_CK: u64 = 16;
@@ -63,7 +63,7 @@ fn path(rel: &str) -> String {
 
 /// The library files and the fixture as one source, with the fixture's top
 /// generics set from `generics`
-fn combined_source(generics: &[(&str, u64)]) -> String {
+pub(crate) fn combined_source(generics: &[(&str, u64)]) -> String {
     let mut src = String::new();
     for f in LIB_FILES.iter().chain([FIXTURE].iter()) {
         let text = std::fs::read_to_string(path(f)).expect("read source");
