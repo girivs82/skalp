@@ -23,6 +23,7 @@ use crate::gate_netlist::{
 use crate::tech_library::{CellFunction, LibraryCell, TechLibrary};
 use crate::timing_constraints::{default_io_delay, TimingConstraints};
 use indexmap::IndexMap;
+use skalp_frontend::hir::{DelayAmount, IoDelay};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -539,7 +540,8 @@ pub fn write_structural_verilog(
 ///   of the port's domain. A port with no domain is timed against the
 ///   clocks of the registers it reaches (every clock if it reaches none).
 ///   A delay declared as a range is written as its `-min` and `-max`.
-/// - A `set_false_path` through every port declared `static`.
+/// - A `set_false_path` through every port declared `static`, which also
+///   gets a delay of zero so that no port is left without one.
 ///
 /// Ports are named as the Verilog names them. Returns `Ok(None)` for a
 /// design with no clock port, which has nothing to constrain this way, and
@@ -615,9 +617,12 @@ pub fn write_sdc(
         let mut unchanging: Vec<String> = Vec::new();
         for net in nets.iter().filter(|net| !netlist.clocks.contains(net)) {
             let declared = constraints.port(&ports.source_name[net]);
-            if declared.is_some_and(|d| d.is_static) {
+            // A static port is on no timed path, but a port with no delay
+            // at all is reported as unconstrained by the tools that check
+            // the constraints: it gets a delay of zero as well
+            let is_static = declared.is_some_and(|d| d.is_static);
+            if is_static {
                 unchanging.push(port_of(net));
-                continue;
             }
             let own_clock = declared.and_then(|d| d.clock.as_ref()).and_then(|clock| {
                 netlist
@@ -645,6 +650,11 @@ pub fn write_sdc(
                     }
                 })
                 .unwrap_or(default_delay);
+            let delay = if is_static {
+                IoDelay::exactly(DelayAmount::Picoseconds(0.0))
+            } else {
+                delay
+            };
             let delays: Vec<ClockDelay> = clocks
                 .into_iter()
                 .map(|clock| {
@@ -1015,8 +1025,6 @@ mod tests {
     #[test]
     fn declared_clocks_and_port_delays_go_into_the_constraints() {
         use crate::timing_constraints::{ClockConstraint, PortConstraint};
-        use skalp_frontend::hir::{DelayAmount, IoDelay};
-
         let mut n = design();
         let slow = n.add_input("clk_slow".into());
         n.clocks.push(slow);
@@ -1073,6 +1081,7 @@ mod tests {
              create_clock -name {clk_other} -period 8 [get_ports {clk_other}]\n\
              set_clock_groups -asynchronous -group {clk clk_slow} -group {clk_other}\n\
              set_input_delay 1 -clock {clk} [get_ports {rst}]\n\
+             set_input_delay 0 -clock {clk} [get_ports {sel}]\n\
              set_input_delay -min 0.5 -clock {clk} [get_ports {d}]\n\
              set_input_delay -max 3 -clock {clk} [get_ports {d}]\n\
              set_false_path -from [get_ports {sel}]\n\

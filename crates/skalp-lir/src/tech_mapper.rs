@@ -200,6 +200,15 @@ pub fn synthesize(
     let carry_chain_min_width = library
         .find_best_cell(&CellFunction::Ccu2)
         .map(|_| crate::carry_chain::CARRY_CHAIN_MIN_WIDTH);
+    // Where arithmetic is built as logic, the standard library's adders
+    // (two additions each, for the carry in) are read back as the plain
+    // addition or subtraction they compute
+    let plain = if carry_chain_min_width.is_none() {
+        crate::synth::adder_forms::plain_arithmetic(lir)
+    } else {
+        None
+    };
+    let lir = plain.as_ref().unwrap_or(lir);
     let converter = LirToSynthAig::new(lir)
         .with_dsp_max_width(dsp_max_width)
         .with_carry_chain_min_width(carry_chain_min_width);

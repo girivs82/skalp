@@ -242,7 +242,7 @@ It writes:
 | File | Contents |
 |------|----------|
 | `design_gates.v` | Structural Verilog on the PDK's cells |
-| `design.sdc` | The timing constraints the source declares (language specification, section 17.2): a `create_clock` for each clock port at its domain's frequency; a `set_clock_groups -asynchronous` over clocks that are not made from one another; for every other port the `set_input_delay` or `set_output_delay` it declares (`@ { input_delay: 2ns }`), against the clock of its domain, or a fifth of the period where it declares nothing (a port without a delay is a path no tool checks); a `set_false_path` through ports declared `static`. Not written when a clock has no frequency |
+| `design.sdc` | The timing constraints the source declares (language specification, section 17.2): a `create_clock` for each clock port at its domain's frequency; a `set_clock_groups -asynchronous` over clocks that are not made from one another; for every other port the `set_input_delay` or `set_output_delay` it declares (`@ { input_delay: 2ns }`), against the clock of its domain, or a fifth of the period where it declares nothing (a port without a delay is a path no tool checks); a `set_false_path` through ports declared `static` (with a delay of zero, so that no port is left unconstrained). Not written when a clock has no frequency |
 | `liberty_cells_left_out.txt` | Each library cell not used for mapping, with the reason (a scan flip-flop, a tristate buffer, an excluded cell) |
 
 Every combinational cell with one output and at most six inputs is used:
@@ -270,7 +270,9 @@ entity is still synthesized on its own.)
 An addition and a subtraction of the same operands, of which a select
 picks one (`if sub { a - b } else { a + b }`, or two arms of a `match`),
 are built as one adder. An unsigned comparison of the same operands that
-is read only on the subtraction's side is that adder's carry out.
+is read only on the subtraction's side is that adder's carry out. This holds
+for `+` and `-` from the standard library too: its adder, written with a
+carry in, is built as the plain addition or subtraction it computes.
 
 Things a standard-cell library cannot build are reported as errors, not
 approximated: a register that loads on the falling clock edge is one today.

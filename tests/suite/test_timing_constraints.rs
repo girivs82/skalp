@@ -201,6 +201,7 @@ fn the_constraints_file_follows_the_declarations() {
          set_input_delay 20 -clock {aux_clk} [get_ports {a}]\n\
          set_input_delay -min 0.5 -clock {clk} [get_ports {d[0] d[1] d[2] d[3] d[4] d[5] d[6] d[7]}]\n\
          set_input_delay -max 2 -clock {clk} [get_ports {d[0] d[1] d[2] d[3] d[4] d[5] d[6] d[7]}]\n\
+         set_input_delay 0 -clock {clk} [get_ports {mode[0] mode[1]}]\n\
          set_input_delay 1.25 -clock {clk} [get_ports {rst}]\n\
          set_false_path -from [get_ports {mode[0] mode[1]}]\n\
          set_output_delay 3 -clock {clk_div} [get_ports {q[0] q[1] q[2] q[3] q[4] q[5] q[6] q[7]}]\n\
