@@ -1053,3 +1053,67 @@ fn entities_are_synthesized_as_one_netlist() {
         );
     }
 }
+
+/// Compile `source` the way `skalp build` does, with the standard library
+/// behind its operators (`+` is an instance of `std_adder`), and write the
+/// whole design as one netlist on the demo library's cells
+fn build_with_stdlib(source: &str) -> String {
+    use skalp_lir::lower_mir_hierarchical_for_optimize_first;
+
+    let dir = tempfile::TempDir::new().expect("a scratch directory");
+    let path = dir.path().join("design.sk");
+    std::fs::write(&path, source).expect("the design is written");
+    let context = skalp_frontend::parse_and_build_compilation_context(&path)
+        .expect("the design parses with the standard library");
+    let mir = MirCompiler::new()
+        .compile_to_mir_with_modules(&context.main_hir, &context.module_hirs)
+        .expect("the design compiles");
+
+    let liberty = parse_liberty(LIBERTY).expect("the fixture library parses");
+    let (library, _) = import_liberty(&liberty, &[]).expect("the fixture library imports");
+    let (hierarchy, _) = lower_mir_hierarchical_for_optimize_first(&mir);
+    let mut netlist = synthesize(&hierarchy.flatten(), &library, SynthPreset::Balanced).netlist;
+    fit_to_library(&mut netlist, &library).expect("the netlist fits the library");
+    write_structural_verilog(&netlist, &library).expect("the netlist can be written")
+}
+
+/// An entity whose only generic parameters are clock-domain lifetimes is
+/// hardware as it stands, not a template waiting to be specialized. Taken
+/// for a template, it did not keep the modules it instantiates alive: the
+/// adder behind `d + 1` was removed as unused, and the register was fed a
+/// constant 0 with no error.
+#[test]
+fn an_entity_with_clock_lifetimes_keeps_the_logic_it_instantiates() {
+    let source = r#"
+        entity Next<'f: 100MHz> {
+            in clk: clock<'f>
+            in d: bit[8]<'f>
+            in e: bit[8]<'f>
+            out q: bit[8]<'f>
+            out diff: bit[8]<'f>
+        }
+        impl Next {
+            signal r: bit[8]<'f> = 0
+            on(clk.rise) {
+                r = d + 1
+            }
+            q = r
+            diff = d - e
+        }
+    "#;
+    let verilog = build_with_stdlib(source);
+    let mut sim = LibertySim::new(&verilog);
+    for d in 0..256u64 {
+        let e = (d * 37 + 11) & 0xFF;
+        sim.set_bus("d", 8, d);
+        sim.set_bus("e", 8, e);
+        sim.settle();
+        sim.rising_edge("clk");
+        assert_eq!(sim.get_bus("q", 8), (d + 1) & 0xFF, "d {d}\n{verilog}");
+        assert_eq!(
+            sim.get_bus("diff", 8),
+            d.wrapping_sub(e) & 0xFF,
+            "d {d} e {e}\n{verilog}"
+        );
+    }
+}

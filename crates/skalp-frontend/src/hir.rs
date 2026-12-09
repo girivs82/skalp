@@ -2208,6 +2208,21 @@ pub struct HirClockDomain {
     /// Target frequency in Hz (from `'clk: 100MHz` or VHDL `clock_frequency` attribute)
     #[serde(default)]
     pub frequency_hz: Option<u64>,
+    /// The clock this one is made from (`'slow: 'fast / 2`): the two keep a
+    /// fixed phase, so paths between them are timed
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from: Option<ClockRelation>,
+}
+
+/// A clock made from another by a whole-number ratio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockRelation {
+    /// Name of the domain it is made from
+    pub source: String,
+    /// Its frequency is the source's times this
+    pub multiply: u32,
+    /// and divided by this
+    pub divide: u32,
 }
 
 /// Struct type in HIR
@@ -3458,6 +3473,110 @@ pub struct PhysicalConstraints {
     /// refuses one it does not have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub odt_ohms: Option<u32>,
+    /// When the port's value arrives or is needed, against the clock of its
+    /// domain (`input_delay`, `output_delay`, `static`). Timing analysis
+    /// constraints (SDC) are written from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<PortTiming>,
+}
+
+impl PhysicalConstraints {
+    /// Constraints that say nothing
+    pub fn empty() -> Self {
+        Self {
+            pin_location: None,
+            io_standard: None,
+            drive_strength: None,
+            slew_rate: None,
+            termination: None,
+            schmitt_trigger: None,
+            bank: None,
+            diff_term: None,
+            pad_type: None,
+            pad_cell: None,
+            ldo_config: None,
+            drive_override: None,
+            board_pin: None,
+            vref_level: None,
+            odt_ohms: None,
+            timing: None,
+        }
+    }
+}
+
+/// An amount of time in a timing constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum DelayAmount {
+    /// A time, in picoseconds (`2ns` is 2000)
+    Picoseconds(f64),
+    /// A share of the clock's period (`20%` is 0.2)
+    ShareOfPeriod(f64),
+}
+
+impl DelayAmount {
+    /// The time in picoseconds, for a clock of the given period
+    pub fn picoseconds(self, period_ps: f64) -> f64 {
+        match self {
+            Self::Picoseconds(ps) => ps,
+            Self::ShareOfPeriod(share) => share * period_ps,
+        }
+    }
+
+    /// Read `<number><unit>`, the unit one of `ps`, `ns`, `us`, `ms` or `%`.
+    pub fn parse(number: f64, unit: &str) -> Result<Self, String> {
+        if !number.is_finite() {
+            return Err("a delay must be a finite number".to_string());
+        }
+        match unit {
+            "ps" => Ok(Self::Picoseconds(number)),
+            "ns" => Ok(Self::Picoseconds(number * 1e3)),
+            "us" => Ok(Self::Picoseconds(number * 1e6)),
+            "ms" => Ok(Self::Picoseconds(number * 1e9)),
+            "%" => Ok(Self::ShareOfPeriod(number / 100.0)),
+            "" => Err(format!(
+                "a delay needs a unit: a time (`{number}ns`) or a share of the clock period \
+                 (`{number}%`)"
+            )),
+            other => Err(format!(
+                "`{other}` is not a unit of a delay: use ps, ns, us, ms, or % of the clock period"
+            )),
+        }
+    }
+}
+
+/// The delay outside the design on a port's path: the earliest and the
+/// latest it can be (`0.5ns..3ns`), equal when one value is given.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct IoDelay {
+    pub min: DelayAmount,
+    pub max: DelayAmount,
+}
+
+impl IoDelay {
+    /// The same delay at its earliest and its latest
+    pub fn exactly(amount: DelayAmount) -> Self {
+        Self {
+            min: amount,
+            max: amount,
+        }
+    }
+}
+
+/// A port's timing against the clock of its domain.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PortTiming {
+    /// How long after the clock edge an input's value arrives
+    /// (`input_delay: 2ns`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_delay: Option<IoDelay>,
+    /// How long before the clock edge whatever reads an output needs its
+    /// value (`output_delay: 3ns`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_delay: Option<IoDelay>,
+    /// The port does not change while the design runs (`static`), so no
+    /// path through it is timed
+    #[serde(default)]
+    pub is_static: bool,
 }
 
 /// Parse an on-die termination value: a whole number of ohms with its

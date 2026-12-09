@@ -614,7 +614,7 @@ impl MirCompiler {
             let is_template: std::collections::HashMap<crate::mir::ModuleId, bool> = mir
                 .modules
                 .iter()
-                .map(|m| (m.id, !m.parameters.is_empty()))
+                .map(|m| (m.id, m.is_template()))
                 .collect();
             // Entities preloaded from module HIRs (the stdlib) are library code,
             // not the user's hardware: they are monomorphized wholesale whether
@@ -648,7 +648,7 @@ impl MirCompiler {
             let mut reachable: std::collections::HashSet<crate::mir::ModuleId> = mir
                 .modules
                 .iter()
-                .filter(|m| m.parameters.is_empty() && !is_library[&m.id])
+                .filter(|m| !m.is_template() && !is_library[&m.id])
                 .map(|m| m.id)
                 .collect();
             let mut queue: std::collections::VecDeque<crate::mir::ModuleId> =
@@ -708,6 +708,32 @@ impl MirCompiler {
                         .as_deref()
                         .is_some_and(declared_here);
             }
+        }
+
+        // Every instance of real hardware must name a module the design
+        // has. A backend that meets one that does not can only leave it
+        // out, and the logic it stood for is then silently gone (an adder
+        // dropped this way left its register fed a constant).
+        let present: std::collections::HashSet<crate::mir::ModuleId> =
+            mir.modules.iter().map(|m| m.id).collect();
+        let missing: Vec<String> = mir
+            .modules
+            .iter()
+            .filter(|m| !m.is_template())
+            .flat_map(|m| {
+                m.instances
+                    .iter()
+                    .filter(|inst| !present.contains(&inst.module))
+                    .map(move |inst| format!("`{}` in `{}`", inst.name, m.name))
+            })
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "internal error: the module of an instance was removed from the design ({}). \
+                 The hardware it stands for would be missing from the output; please report \
+                 this.",
+                missing.join(", ")
+            ));
         }
 
         Ok(mir)

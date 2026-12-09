@@ -208,6 +208,22 @@ pub struct Port {
     pub detection_config: Option<DetectionConfig>,
 }
 
+impl Module {
+    /// Whether the module is a generic template: it has a parameter that a
+    /// use must give a value (a type, a constant, a width), so its body is
+    /// not hardware until it is specialized. Clock and power domain
+    /// lifetimes (`entity Fifo<'wr, 'rd>`) are not such parameters: they
+    /// name domains, and the module is the hardware as it stands.
+    pub fn is_template(&self) -> bool {
+        self.parameters.iter().any(|p| {
+            !matches!(
+                p.param_type,
+                GenericParameterType::ClockDomain | GenericParameterType::PowerDomain
+            )
+        })
+    }
+}
+
 impl Port {
     /// Returns true if this port is a detection signal
     pub fn is_detection_signal(&self) -> bool {
@@ -476,6 +492,9 @@ pub struct ClockDomain {
     /// Target frequency in Hz (from `'clk: 100MHz` or VHDL `clock_frequency` attribute)
     #[serde(default)]
     pub frequency_hz: Option<u64>,
+    /// The clock this one is made from (`'slow: 'fast / 2`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from: Option<skalp_frontend::hir::ClockRelation>,
 }
 
 /// Process block (maps to always block)
@@ -1803,7 +1822,7 @@ impl Mir {
         };
         // A generic entity used only through its specialized copies.
         let is_template = |m: &Module| {
-            !m.parameters.is_empty()
+            m.is_template()
                 && self
                     .modules
                     .iter()
@@ -1816,7 +1835,7 @@ impl Mir {
                 || self
                     .modules
                     .iter()
-                    .any(|template| !template.parameters.is_empty() && is_copy_of(m, template))
+                    .any(|template| template.is_template() && is_copy_of(m, template))
         };
         let candidates: Vec<&Module> = self
             .modules
