@@ -228,10 +228,20 @@ impl MirCompiler {
             }
         }
         // Operators on types with operator traits (`fp32 * fp32`) become
-        // instances of their impl's hardware
-        {
+        // instances of their impl's hardware; the entities those need are
+        // specialized (or copied from their module), and expanded in turn
+        for _round in 0..8 {
             let others: Vec<&Hir> = module_hirs.values().collect();
-            skalp_frontend::trait_operators::lower_trait_operators(&mut prepared, &others);
+            let lowering =
+                skalp_frontend::trait_operators::lower_trait_operators(&mut prepared, &others);
+            if lowering.specializations.is_empty() {
+                break;
+            }
+            Self::add_needed_specializations(
+                &mut prepared,
+                &lowering.specializations,
+                module_hirs,
+            )?;
         }
         // The debug scan: step counters and channel phase bits up to the top
         if let Some(options) = &self.debug_scan {
@@ -254,6 +264,83 @@ impl MirCompiler {
         }
         Self::add_pipeline_stages(&mut prepared, module_hirs)?;
         Ok(prepared)
+    }
+
+    /// Specialize the generic entities the expanded trait operators
+    /// instantiate (`FpMul<IEEE754_32>` from an impl in a module the design
+    /// never imported) and point their instances at them
+    fn add_needed_specializations(
+        prepared: &mut Hir,
+        needed: &[skalp_frontend::trait_operators::NeededSpecialization],
+        module_hirs: &IndexMap<PathBuf, Hir>,
+    ) -> Result<(), String> {
+        if needed.is_empty() {
+            return Ok(());
+        }
+        let pending: PendingSpecializations = needed
+            .iter()
+            .map(|n| (n.name.clone(), (n.generic.clone(), n.const_args.clone())))
+            .collect();
+        let before = prepared.entities.len();
+        Self::apply_pending_specializations(prepared, &pending, module_hirs);
+        // The free functions the new specializations call come from the
+        // modules they were specialized from, as importing them would bring
+        // them (`clz32` in `FpAdd`)
+        let added: std::collections::HashSet<skalp_frontend::hir::EntityId> =
+            prepared.entities[before..].iter().map(|e| e.id).collect();
+        let mut wanted: Vec<String> = prepared
+            .implementations
+            .iter()
+            .filter(|i| added.contains(&i.entity))
+            .flat_map(|i| {
+                let own: std::collections::HashSet<&str> =
+                    i.functions.iter().map(|f| f.name.as_str()).collect();
+                skalp_frontend::hir_calls::called_in_implementation(i)
+                    .into_iter()
+                    .filter(|c| !own.contains(c.as_str()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        while let Some(name) = wanted.pop() {
+            if prepared.functions.iter().any(|f| f.name == name) {
+                continue;
+            }
+            let Some(function) = module_hirs
+                .values()
+                .flat_map(|h| h.functions.iter())
+                .find(|f| f.name == name)
+                .cloned()
+            else {
+                continue;
+            };
+            wanted.extend(skalp_frontend::hir_calls::called_in_function(&function));
+            prepared.functions.push(function);
+        }
+        for n in needed {
+            let id = prepared
+                .entities
+                .iter()
+                .find(|e| e.name == n.name)
+                .map(|e| e.id)
+                .ok_or_else(|| {
+                    format!(
+                        "could not specialize `{}` as `{}` for an operator's trait impl",
+                        n.generic, n.name
+                    )
+                })?;
+            for (owner, instance) in &n.instances {
+                for imp in prepared
+                    .implementations
+                    .iter_mut()
+                    .filter(|i| i.entity == *owner)
+                {
+                    for inst in imp.instances.iter_mut().filter(|i| &i.name == instance) {
+                        inst.entity = id;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The stages `#[pipeline(stages = N)]` asks for
@@ -2015,9 +2102,25 @@ impl MirCompiler {
                             &mut next_entity_id,
                             &mut queue,
                         );
+                        // The specialization takes no generic arguments
+                        instance.generic_args.clear();
+                        instance.named_generic_args.clear();
                     } else if let Some(&id) = planned.get(&child_name) {
                         // Non-generic child that `base` already knows by name.
                         instance.entity = id;
+                    } else if child_generics.is_empty() {
+                        // A non-generic child only the source module has
+                        // (`CordicSqrt` under `FpSqrt`): copied into `base`
+                        // like a specialization with no arguments, so the
+                        // design holds every entity it instantiates
+                        instance.entity = enqueue(
+                            child_name.clone(),
+                            child_name,
+                            Vec::new(),
+                            &mut planned,
+                            &mut next_entity_id,
+                            &mut queue,
+                        );
                     }
                     // Otherwise the id stays as-is and the mis-resolution guard
                     // in hir_to_mir reports it rather than wiring the wrong

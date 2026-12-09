@@ -17,31 +17,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use tracing::trace;
 
-/// The name suffix a const generic argument contributes to a specialized
-/// entity name — `FpAdd` + `IEEE754_32` becomes `FpAdd_fp32`.
-///
-/// Two places construct these names: the instantiation site here, and
-/// `apply_pending_specializations` in compiler.rs when it redirects a
-/// specialized implementation's child instances. They must agree exactly —
-/// the specialized entity is looked up by name — so they share one function
-/// rather than two copies that can drift.
-pub(crate) fn specialized_name_suffix(value: &ConstValue) -> String {
-    match value {
-        ConstValue::Nat(n) => n.to_string(),
-        ConstValue::Int(i) => {
-            if *i >= 0 {
-                i.to_string()
-            } else {
-                format!("n{}", i.abs())
-            }
-        }
-        ConstValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-        ConstValue::String(s) => s.replace([' ', '-'], "_"),
-        ConstValue::Float(f) => format!("f{}", f.to_bits()),
-        ConstValue::FloatFormat(fmt) => format!("fp{}", fmt.total_bits),
-        ConstValue::Struct(_) => "struct".to_string(),
-    }
-}
+pub(crate) use skalp_frontend::const_eval::specialized_name_suffix;
 
 // Stack growth constants for deeply recursive expression conversion
 // Red zone: minimum stack space before growing (256KB)
@@ -8969,6 +8945,11 @@ impl<'hir> HirToMir<'hir> {
                     } else {
                         None
                     }
+                } else if self.current_entity_declares_signal(id) {
+                    // A signal of this entity that is not converted yet (an
+                    // initializer reading a signal declared after it): not a
+                    // port with the same number. The caller retries later.
+                    None
                 } else {
                     // If not found in signals, check if it's a port masquerading as a signal
                     // (due to HIR builder converting ports to signals in expressions)
@@ -26996,6 +26977,25 @@ impl<'hir> HirToMir<'hir> {
         }
         // Can't verify, allow for legacy behavior
         true
+    }
+
+    /// Whether the entity being converted declares HIR signal `signal_id`,
+    /// in its body or its implementation
+    fn current_entity_declares_signal(&self, signal_id: &hir::SignalId) -> bool {
+        let (Some(entity_id), Some(hir)) = (self.current_entity_id, self.hir) else {
+            return false;
+        };
+        hir.entities
+            .iter()
+            .filter(|e| e.id == entity_id)
+            .flat_map(|e| e.signals.iter())
+            .chain(
+                hir.implementations
+                    .iter()
+                    .filter(|i| i.entity == entity_id)
+                    .flat_map(|i| i.signals.iter()),
+            )
+            .any(|s| s.id == *signal_id)
     }
 
     fn next_signal_id(&mut self) -> SignalId {

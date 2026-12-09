@@ -27,17 +27,40 @@
 //! lowering inlines it as before (`skalp_mir`'s `trait_operators`).
 //! Operators on `bit` types stay operators: SystemVerilog has them.
 
+use crate::const_eval::{specialized_name_suffix, ConstEvaluator, ConstValue};
 use crate::hir::*;
 use crate::ncl_streams::Ids;
 use std::collections::HashMap;
 
+/// A specialization of a generic entity an expansion instantiates, which
+/// the design does not have yet (`FpMul<IEEE754_32>` from an impl in a
+/// module the design never imported): the caller specializes `generic`
+/// as `name` and points `instances` at it
+#[derive(Debug, Clone)]
+pub struct NeededSpecialization {
+    pub name: String,
+    pub generic: String,
+    pub const_args: Vec<(String, ConstValue)>,
+    /// (the implementation's entity, instance name)
+    pub instances: Vec<(EntityId, String)>,
+}
+
+/// What [`lower_trait_operators`] did
+#[derive(Debug, Default)]
+pub struct TraitLowering {
+    /// How many operators it expanded
+    pub expanded: usize,
+    /// Specializations its instances need
+    pub specializations: Vec<NeededSpecialization>,
+}
+
 /// Expand the operators of every non-generic implementation of `hir`.
 /// `others` are the loaded module HIRs, searched for trait impls and
-/// definitions after `hir`. Returns how many operators it expanded.
-pub fn lower_trait_operators(hir: &mut Hir, others: &[&Hir]) -> usize {
+/// definitions after `hir`.
+pub fn lower_trait_operators(hir: &mut Hir, others: &[&Hir]) -> TraitLowering {
     let traits = TraitIndex::new(hir, others);
     if traits.impls.is_empty() {
-        return 0;
+        return TraitLowering::default();
     }
     let entity_ports: HashMap<String, (EntityId, Vec<HirPort>)> = hir
         .entities
@@ -64,7 +87,7 @@ pub fn lower_trait_operators(hir: &mut Hir, others: &[&Hir]) -> usize {
         .max()
         .unwrap_or(0);
 
-    let mut expanded = 0;
+    let mut lowering = TraitLowering::default();
     for imp in hir
         .implementations
         .iter_mut()
@@ -85,6 +108,8 @@ pub fn lower_trait_operators(hir: &mut Hir, others: &[&Hir]) -> usize {
             signals: Vec::new(),
             instances: Vec::new(),
             count: 0,
+            owner: imp.entity,
+            specializations: &mut lowering.specializations,
         };
         for a in &mut imp.assignments {
             site.expand(&mut a.rhs);
@@ -107,15 +132,22 @@ pub fn lower_trait_operators(hir: &mut Hir, others: &[&Hir]) -> usize {
         } = site;
         imp.signals.extend(signals);
         imp.instances.extend(instances);
-        expanded += count;
+        lowering.expanded += count;
     }
-    expanded
+    lowering
 }
 
 /// The trait impls and definitions a design can use, by name
 struct TraitIndex {
-    /// (trait, type name) -> the method bodies of that impl
-    impls: HashMap<(String, String), Vec<HirTraitMethodImpl>>,
+    /// (trait, type name) -> the method bodies of that impl, and the index
+    /// (in `constants`) of the HIR that defines it
+    impls: HashMap<(String, String), (Vec<HirTraitMethodImpl>, usize)>,
+    /// The top-level constants of each HIR (the design's first)
+    constants: Vec<Vec<HirConstant>>,
+    /// Generic entities by name: their generics and ports
+    generics: HashMap<String, (Vec<HirGeneric>, Vec<HirPort>)>,
+    /// Functions the design defines: a call to one is not a trait method
+    functions: std::collections::HashSet<String>,
     /// (trait, method) -> its parameter names
     params: HashMap<(String, String), Vec<String>>,
 }
@@ -124,7 +156,29 @@ impl TraitIndex {
     fn new(hir: &Hir, others: &[&Hir]) -> Self {
         let mut impls = HashMap::new();
         let mut params = HashMap::new();
-        for h in std::iter::once(hir).chain(others.iter().copied()) {
+        let mut functions = std::collections::HashSet::new();
+        let mut constants = Vec::new();
+        let mut generics = HashMap::new();
+        for (origin, h) in std::iter::once(hir)
+            .chain(others.iter().copied())
+            .enumerate()
+        {
+            constants.push(
+                h.implementations
+                    .iter()
+                    .filter(|i| i.entity == EntityId::GLOBAL_IMPL)
+                    .flat_map(|i| i.constants.iter().cloned())
+                    .collect(),
+            );
+            for e in h.entities.iter().filter(|e| !e.generics.is_empty()) {
+                generics
+                    .entry(e.name.clone())
+                    .or_insert_with(|| (e.generics.clone(), e.ports.clone()));
+            }
+            functions.extend(h.functions.iter().map(|f| f.name.clone()));
+            for imp in &h.implementations {
+                functions.extend(imp.functions.iter().map(|f| f.name.clone()));
+            }
             for t in &h.trait_implementations {
                 if !t.generics.is_empty() {
                     continue;
@@ -137,7 +191,7 @@ impl TraitIndex {
                 };
                 impls
                     .entry((t.trait_name.clone(), name))
-                    .or_insert_with(|| t.method_implementations.clone());
+                    .or_insert_with(|| (t.method_implementations.clone(), origin));
             }
             for d in &h.trait_definitions {
                 for m in &d.methods {
@@ -147,7 +201,13 @@ impl TraitIndex {
                 }
             }
         }
-        TraitIndex { impls, params }
+        TraitIndex {
+            impls,
+            constants,
+            generics,
+            params,
+            functions,
+        }
     }
 }
 
@@ -162,16 +222,50 @@ fn custom_type_name(ty: &HirType) -> Option<String> {
     }
 }
 
-/// The trait and method of an operator that has one
+/// The trait and method of an operator that has one (as MIR lowering
+/// resolves them)
 fn operator_trait(op: &HirBinaryOp) -> Option<(&'static str, &'static str)> {
     Some(match op {
-        HirBinaryOp::Add => ("Add", "add"),
+        HirBinaryOp::Add | HirBinaryOp::WidenAdd => ("Add", "add"),
         HirBinaryOp::Sub => ("Sub", "sub"),
         HirBinaryOp::Mul => ("Mul", "mul"),
         HirBinaryOp::Div => ("Div", "div"),
         HirBinaryOp::Mod => ("Rem", "rem"),
+        HirBinaryOp::Less => ("PartialOrd", "lt"),
+        HirBinaryOp::LessEqual => ("PartialOrd", "le"),
+        HirBinaryOp::Greater => ("PartialOrd", "gt"),
+        HirBinaryOp::GreaterEqual => ("PartialOrd", "ge"),
+        HirBinaryOp::Equal => ("PartialEq", "eq"),
+        HirBinaryOp::NotEqual => ("PartialEq", "ne"),
+        HirBinaryOp::And => ("BitAnd", "bitand"),
+        HirBinaryOp::Or => ("BitOr", "bitor"),
+        HirBinaryOp::Xor => ("BitXor", "bitxor"),
+        HirBinaryOp::LeftShift => ("Shl", "shl"),
+        HirBinaryOp::RightShift => ("Shr", "shr"),
+        HirBinaryOp::LogicalAnd | HirBinaryOp::LogicalOr => return None,
+    })
+}
+
+/// The trait of a method called by name (`sqrt(x)`, `x.add(y)`)
+fn call_trait(function: &str) -> Option<&'static str> {
+    Some(match function {
+        "sqrt" => "Sqrt",
+        "abs" => "Abs",
+        "neg" => "Neg",
+        "add" => "Add",
+        "sub" => "Sub",
+        "mul" => "Mul",
+        "div" => "Div",
         _ => return None,
     })
+}
+
+/// What an entity literal instantiates
+enum Target {
+    Entity(EntityId, Vec<HirPort>),
+    /// A specialization to make; the generic's ports (same names and
+    /// directions)
+    Specialize(NeededSpecialization, Vec<HirPort>),
 }
 
 /// One implementation being expanded
@@ -185,6 +279,9 @@ struct Site<'a> {
     signals: Vec<HirSignal>,
     instances: Vec<HirInstance>,
     count: usize,
+    /// The entity whose implementation this is
+    owner: EntityId,
+    specializations: &'a mut Vec<NeededSpecialization>,
 }
 
 impl Site<'_> {
@@ -197,6 +294,7 @@ impl Site<'_> {
             }
             HirExpression::Unary(u) => self.expand(&mut u.operand),
             HirExpression::Cast(c) => self.expand(&mut c.expr),
+            HirExpression::Call(c) => c.args.iter_mut().for_each(|a| self.expand(a)),
             HirExpression::Index(a, i) => {
                 self.expand(a);
                 self.expand(i);
@@ -224,13 +322,22 @@ impl Site<'_> {
             }
             _ => {}
         }
-        if let HirExpression::Binary(b) = expr {
-            if b.impl_style == ImplStyle::Primitive {
-                return;
+        let expanded = match expr {
+            HirExpression::Binary(b) if b.impl_style != ImplStyle::Primitive => {
+                operator_trait(&b.op).and_then(|(trait_name, method)| {
+                    self.expand_method(trait_name, method, &[&b.left, &b.right])
+                })
             }
-            if let Some(result) = self.expand_operator(b) {
-                *expr = result;
+            HirExpression::Call(c) if !self.traits.functions.contains(&c.function) => {
+                call_trait(&c.function).and_then(|trait_name| {
+                    let args: Vec<&HirExpression> = c.args.iter().collect();
+                    self.expand_method(trait_name, &c.function, &args)
+                })
             }
+            _ => None,
+        };
+        if let Some(result) = expanded {
+            *expr = result;
         }
     }
 
@@ -248,31 +355,34 @@ impl Site<'_> {
         }
     }
 
-    /// `left op right` as an instance of its trait impl's hardware
-    fn expand_operator(&mut self, b: &HirBinaryExpr) -> Option<HirExpression> {
-        let (trait_name, method) = operator_trait(&b.op)?;
-        let self_type = self.type_of(&b.left)?;
+    /// `method(args)` of `trait_name`, the trait of the first argument's
+    /// type, as instances of its impl's hardware
+    fn expand_method(
+        &mut self,
+        trait_name: &str,
+        method: &str,
+        args: &[&HirExpression],
+    ) -> Option<HirExpression> {
+        let self_type = self.type_of(args.first()?)?;
         let type_name = custom_type_name(&self_type)?;
-        let body = &self
+        let (methods, origin) = self
             .traits
             .impls
-            .get(&(trait_name.to_string(), type_name.clone()))?
-            .iter()
-            .find(|m| m.name == method)?
-            .body;
+            .get(&(trait_name.to_string(), type_name.clone()))?;
+        let body = &methods.iter().find(|m| m.name == method)?.body;
+        let origin = *origin;
         let params = self
             .traits
             .params
             .get(&(trait_name.to_string(), method.to_string()))?;
-        if params.len() != 2 || !reads_only_wires(&b.left) || !reads_only_wires(&b.right) {
+        if params.len() != args.len() || !args.iter().all(|a| reads_only_wires(a)) {
             return None;
         }
-        let operands: HashMap<&str, &HirExpression> = [
-            (params[0].as_str(), b.left.as_ref()),
-            (params[1].as_str(), b.right.as_ref()),
-        ]
-        .into_iter()
-        .collect();
+        let operands: HashMap<&str, &HirExpression> = params
+            .iter()
+            .map(String::as_str)
+            .zip(args.iter().copied())
+            .collect();
 
         // The body: signals, entity literals, then the result
         let (last, rest) = body.split_last()?;
@@ -305,7 +415,10 @@ impl Site<'_> {
                 _ => return None,
             };
             match &l.value {
-                HirExpression::StructLiteral(lit) if self.entities.contains_key(&lit.type_name) => {
+                HirExpression::StructLiteral(lit)
+                    if self.entities.contains_key(&lit.type_name)
+                        || self.traits.generics.contains_key(&lit.type_name) =>
+                {
                     literals.push((l.id, l.name.clone(), lit))
                 }
                 _ if l.is_placeholder => {
@@ -327,8 +440,19 @@ impl Site<'_> {
         }
 
         let mut instances = Vec::new();
+        // (instance, specialization it needs)
+        let mut needs: Vec<(String, NeededSpecialization)> = Vec::new();
         for (var, name, lit) in literals {
-            let (entity, ports) = &self.entities[&lit.type_name];
+            let instance_name = format!("{prefix}_{name}");
+            let (entity, ports) = match self.target(lit, origin)? {
+                Target::Entity(id, ports) => (id, ports),
+                Target::Specialize(need, ports) => {
+                    needs.push((instance_name.clone(), need));
+                    // Pointed at the specialization once it exists
+                    (EntityId::GLOBAL_IMPL, ports)
+                }
+            };
+            let ports = &ports;
             let mut connections: Vec<HirConnection> = Vec::new();
             for field in &lit.fields {
                 let port = ports.iter().find(|p| p.name == field.name)?;
@@ -366,9 +490,9 @@ impl Site<'_> {
             instances.push(HirInstance {
                 is_inst: true,
                 id: InstanceId(*self.next_instance),
-                name: format!("{prefix}_{name}"),
+                name: instance_name,
                 comments: vec![format!("{trait_name}::{method} for {type_name}")],
-                entity: *entity,
+                entity,
                 generic_args: Vec::new(),
                 named_generic_args: Default::default(),
                 connections,
@@ -385,8 +509,77 @@ impl Site<'_> {
         }
         self.signals.extend(signals);
         self.instances.extend(instances);
+        for (instance, need) in needs {
+            let owner = self.owner;
+            match self
+                .specializations
+                .iter_mut()
+                .find(|n| n.name == need.name)
+            {
+                Some(n) => n.instances.push((owner, instance)),
+                None => self.specializations.push(NeededSpecialization {
+                    instances: vec![(owner, instance)],
+                    ..need
+                }),
+            }
+        }
         self.count += 1;
         Some(result)
+    }
+
+    /// The entity an impl body's entity literal instantiates: a
+    /// non-generic entity of the design, or the specialization of a generic
+    /// one for the literal's arguments (evaluated with the constants of the
+    /// HIR the impl comes from)
+    fn target(&self, lit: &HirStructLiteral, origin: usize) -> Option<Target> {
+        if lit.generic_args.is_empty() {
+            let (id, ports) = self.entities.get(&lit.type_name)?;
+            return Some(Target::Entity(*id, ports.clone()));
+        }
+        let (generics, ports) = self.traits.generics.get(&lit.type_name)?;
+        let mut eval = ConstEvaluator::new();
+        eval.register_constants(&self.traits.constants[origin]);
+        if origin != 0 {
+            eval.register_constants(&self.traits.constants[0]);
+        }
+        // Arguments left out take their defaults; an intent needs none
+        if lit.generic_args.len() > generics.len() {
+            return None;
+        }
+        let mut const_args = Vec::new();
+        for (g, arg) in generics.iter().zip(&lit.generic_args) {
+            const_args.push((g.name.clone(), eval.eval(arg).ok()?));
+        }
+        for g in &generics[lit.generic_args.len()..] {
+            match (&g.param_type, &g.default_value) {
+                (HirGenericType::Intent, _) => {}
+                (HirGenericType::Const(_), Some(default)) => {
+                    const_args.push((g.name.clone(), eval.eval(default).ok()?))
+                }
+                _ => return None,
+            }
+        }
+        let name = std::iter::once(lit.type_name.clone())
+            .chain(
+                const_args
+                    .iter()
+                    .take(lit.generic_args.len())
+                    .map(|(_, v)| specialized_name_suffix(v)),
+            )
+            .collect::<Vec<_>>()
+            .join("_");
+        if let Some((id, ports)) = self.entities.get(&name) {
+            return Some(Target::Entity(*id, ports.clone()));
+        }
+        Some(Target::Specialize(
+            NeededSpecialization {
+                name,
+                generic: lit.type_name.clone(),
+                const_args,
+                instances: Vec::new(),
+            },
+            ports.clone(),
+        ))
     }
 }
 
