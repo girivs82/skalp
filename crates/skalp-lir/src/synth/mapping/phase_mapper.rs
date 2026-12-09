@@ -19,8 +19,9 @@
 //! The passes are those of the single-phase mapper in `cut_mapper`: a
 //! delay-first forward pass, then area recovery under required times.
 
-use super::cut_mapper::{CutMapper, MappingResult};
+use super::cut_mapper::{CutMapper, MappingResult, CELL_SHARE_OF_PERIOD};
 use super::{MappedNode, PhasedMatch};
+use crate::gate_netlist::TimingException;
 use crate::synth::cuts::CutEnumeration;
 use crate::synth::{Aig, AigLit, AigNode, AigNodeId};
 use std::collections::HashMap;
@@ -153,7 +154,7 @@ impl CutMapper {
                 fanout[lit.node.0 as usize] += 1.0;
             }
         }
-        let roots = Self::root_literals(aig);
+        let (roots, exceptions) = Self::root_literals(aig);
         for root in &roots {
             fanout[root.node.0 as usize] += 1.0;
         }
@@ -177,11 +178,12 @@ impl CutMapper {
             false,
             &mut phases,
         );
-        let fastest = roots
+        let fastest: Vec<f64> = roots
             .iter()
             .map(|root| phases[root.node.0 as usize][root.inverted as usize].arrival)
-            .fold(0.0f64, f64::max);
-        let target = self.required_delay(fastest);
+            .collect();
+        let targets = self.root_targets(&fastest, &exceptions);
+        let target = targets.as_slice();
 
         let mut best = self.phased_cover(aig, &order, &roots, &candidates, &phases, target);
         let mut best_phases = phases.clone();
@@ -263,17 +265,25 @@ impl CutMapper {
     }
 
     /// The literals the cover must compute: outputs, and what registers
-    /// and barriers read
-    fn root_literals(aig: &Aig) -> Vec<AigLit> {
-        let mut roots: Vec<AigLit> = aig.outputs().iter().map(|(_, lit)| *lit).collect();
+    /// and barriers read. With each, the timing exception of the register
+    /// whose data it is, when the design declares one: the paths that end
+    /// there have their own time.
+    fn root_literals(aig: &Aig) -> (Vec<AigLit>, Vec<Option<TimingException>>) {
+        let mut roots: Vec<(AigLit, Option<TimingException>)> =
+            aig.outputs().iter().map(|(_, lit)| (*lit, None)).collect();
+        let plain = |lit: AigLit| (lit, None);
         for (_, node) in aig.iter_nodes() {
             match node {
                 AigNode::Latch {
-                    data, clock, reset, ..
+                    data,
+                    clock,
+                    reset,
+                    timing,
+                    ..
                 } => {
-                    roots.push(*data);
-                    roots.extend(clock.iter().map(|&c| AigLit::new(c)));
-                    roots.extend(reset.iter().copied());
+                    roots.push((*data, *timing));
+                    roots.extend(clock.iter().map(|&c| plain(AigLit::new(c))));
+                    roots.extend(reset.iter().copied().map(plain));
                 }
                 AigNode::Barrier {
                     data,
@@ -282,16 +292,58 @@ impl CutMapper {
                     reset,
                     ..
                 } => {
-                    roots.push(*data);
-                    roots.extend(enable.iter().copied());
-                    roots.extend(clock.iter().map(|&c| AigLit::new(c)));
-                    roots.extend(reset.iter().copied());
+                    roots.push(plain(*data));
+                    roots.extend(enable.iter().copied().map(plain));
+                    roots.extend(clock.iter().map(|&c| plain(AigLit::new(c))));
+                    roots.extend(reset.iter().copied().map(plain));
                 }
                 _ => {}
             }
         }
-        roots.retain(|lit| lit.node != AigNodeId::FALSE);
-        roots
+        roots.retain(|(lit, _)| lit.node != AigNodeId::FALSE);
+        roots.into_iter().unzip()
+    }
+
+    /// The delay the cover may take to each root, given the fastest cover's
+    /// delay to it.
+    ///
+    /// Roots share one delay (see [`CutMapper::required_delay`]) unless the
+    /// library has real delays and the design a clock period. Then the
+    /// paths into a register have the cells' share of the time its
+    /// declaration gives them: `N` periods for `#[multicycle(N)]`, the
+    /// time itself for `#[max_delay]`, any time for `#[false_path]` and
+    /// the first register of a synchronizer, one period otherwise. Where
+    /// even the fastest cover takes longer than the period allows, every
+    /// clocked path gets the period the slowest of them allows (a path
+    /// with `N` periods allows an `N`th of its delay), so that no cell is
+    /// spent on making a path faster than the design can run.
+    fn root_targets(&self, fastest: &[f64], exceptions: &[Option<TimingException>]) -> Vec<f64> {
+        let slowest = fastest.iter().copied().fold(0.0f64, f64::max);
+        let period = match self.config.target_delay {
+            Some(period) if self.matcher.has_real_delays() => period,
+            _ => return vec![self.required_delay(slowest); fastest.len()],
+        };
+        let periods = |exception: &Option<TimingException>| match exception {
+            Some(TimingException::Multicycle(cycles)) => Some((*cycles).max(1) as f64),
+            Some(TimingException::MaxDelay(_) | TimingException::UntimedTo) => None,
+            Some(TimingException::UntimedFrom) | None => Some(1.0),
+        };
+        let allowed = fastest
+            .iter()
+            .zip(exceptions)
+            .filter_map(|(delay, exception)| Some(delay / periods(exception)?))
+            .fold(period, f64::max);
+        fastest
+            .iter()
+            .zip(exceptions)
+            .map(|(&delay, exception)| match exception {
+                Some(TimingException::UntimedTo) => f64::INFINITY,
+                Some(TimingException::MaxDelay(picoseconds)) => {
+                    delay.max(*picoseconds as f64 * CELL_SHARE_OF_PERIOD)
+                }
+                _ => allowed * periods(exception).unwrap_or(1.0),
+            })
+            .collect()
     }
 
     /// Choose the source of both phases of every node, in topological
@@ -493,7 +545,7 @@ impl CutMapper {
         roots: &[AigLit],
         candidates: &[Vec<Candidate>],
         phases: &[[Phase; 2]],
-        target: f64,
+        targets: &[f64],
     ) -> Cover {
         let size = phases.len();
         let (inverter_area, inverter_delay) = self.matcher.inverter();
@@ -504,7 +556,7 @@ impl CutMapper {
             required: vec![[f64::INFINITY; 2]; size],
             area: 0.0,
         };
-        for root in roots {
+        for (root, &target) in roots.iter().zip(targets) {
             let (n, phase) = (root.node.0 as usize, root.inverted as usize);
             cover.wanted[n][phase] = true;
             cover.refs[n][phase] += 1.0;
@@ -845,9 +897,14 @@ impl<'a> Exact<'a> {
     }
 
     /// Latest time each phase in the netlist may be ready
-    fn required_times(&self, order: &[AigNodeId], roots: &[AigLit], target: f64) -> Vec<[f64; 2]> {
+    fn required_times(
+        &self,
+        order: &[AigNodeId],
+        roots: &[AigLit],
+        targets: &[f64],
+    ) -> Vec<[f64; 2]> {
         let mut required = vec![[f64::INFINITY; 2]; self.build.len()];
-        for root in roots {
+        for (root, &target) in roots.iter().zip(targets) {
             let slot = &mut required[root.node.0 as usize][root.inverted as usize];
             *slot = slot.min(target);
         }
@@ -880,8 +937,8 @@ impl<'a> Exact<'a> {
 
     /// One pass of exact area recovery: each node in the netlist, taken out
     /// and put back the way that adds the least area and is still in time
-    fn improve(&mut self, order: &[AigNodeId], roots: &[AigLit], target: f64) {
-        let required = self.required_times(order, roots, target);
+    fn improve(&mut self, order: &[AigNodeId], roots: &[AigLit], targets: &[f64]) {
+        let required = self.required_times(order, roots, targets);
         for &id in order {
             let n = id.0 as usize;
             if !matches!(self.aig.get_node(id), Some(AigNode::And { .. }))

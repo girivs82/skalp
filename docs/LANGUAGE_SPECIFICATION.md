@@ -1612,6 +1612,14 @@ block assigns (it is not a register, so no timed path ends at it), on a
 port or an instance, with `N` below 2, or with a time that has no unit.
 Registers with an exception are not moved by retiming.
 
+Technology mapping for a Liberty library fits the logic before each
+register to the time that register's paths have, and takes the smallest
+cells that meet it: the logic before a `#[multicycle(4)]` register is
+built as for a clock four times slower, and the logic before a
+`#[false_path]` register for area alone. (A 16 by 16 multiply-accumulate
+on sky130 at 250 MHz: 23,983 um2 as written, 16,771 with
+`#[multicycle(4)]` on the accumulator.)
+
 The FPGA flows read the same exceptions from the netlist. Their timing
 analysis after routing gives the paths into a `#[multicycle(N)]` register
 `N` periods and those into a `#[max_delay(T)]` register the time `T`,
@@ -1624,9 +1632,7 @@ same budgets.
 Not yet covered: a clock made inside the design by a divider register or
 a PLL (only clocks that enter on a port are constrained); the FPGA flows'
 clock frequencies, which still come from the board and the command line;
-technology mapping for a Liberty library, which fits all logic to the
-fastest clock's period whatever the exceptions; and exceptions in
-self-timed (`async`) entities.
+and exceptions in self-timed (`async`) entities.
 
 ## 18. Power Domains
 
