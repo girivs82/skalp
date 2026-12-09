@@ -409,6 +409,7 @@ fn extract_skalp_constraint_from_comment(comment_text: &str) -> Option<PhysicalC
         board_pin: None,
         vref_level: None,
         odt_ohms: None,
+        timing: None,
     })
 }
 
@@ -737,6 +738,7 @@ impl VhdlHirBuilder {
                         id: domain_id,
                         name: signal_name.clone(),
                         frequency_hz: Some(*freq_hz),
+                        derived_from: None,
                     });
                 }
             }

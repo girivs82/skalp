@@ -244,6 +244,14 @@ pub struct HirBuilderContext {
     context_stack: Vec<BuilderContext>,
 }
 
+/// What a clock-domain lifetime is bound to in a generic parameter list
+enum ClockBound {
+    /// Its frequency, in hertz
+    Frequency(u64),
+    /// The clock it is made from
+    Derived(ClockRelation),
+}
+
 /// Symbol table for name resolution
 #[derive(Debug, Clone)]
 struct SymbolTable {
@@ -256,6 +264,10 @@ struct SymbolTable {
     clock_domains: IndexMap<String, ClockDomainId>,
     /// Frequency constraints for clock domains (name → Hz)
     clock_domain_frequencies: IndexMap<String, u64>,
+    /// Clock domains made from another (name → what it is made from)
+    clock_domain_relations: IndexMap<String, ClockRelation>,
+    /// Lifetimes of the generic parameter list being read, in order
+    entity_lifetimes: Vec<String>,
     power_domains: IndexMap<String, PowerDomainId>,
 
     /// User-defined types (struct, enum, union)
@@ -1589,6 +1601,11 @@ impl HirBuilderContext {
         // Otherwise build_port() will steal it via its own .take()
         let entity_power_domain_config = self.pending_power_domain_config.take();
 
+        // Clock bounds belong to the entity that declares them; domains are
+        // known by name, and another entity may have bound the same name
+        self.symbols.clock_domain_frequencies.clear();
+        self.symbols.clock_domain_relations.clear();
+
         // Build generics first - this must come before ports since ports may reference generic parameters
         let generics =
             if let Some(generic_list) = node.first_child_of_kind(SyntaxKind::GenericParamList) {
@@ -1620,6 +1637,7 @@ impl HirBuilderContext {
 
         // Build ports after generics so they can reference generic clock domains
         let mut ports = Vec::new();
+        let mut port_spans = Vec::new();
         let mut signals = Vec::new();
         let mut assignments = Vec::new();
 
@@ -1635,11 +1653,14 @@ impl HirBuilderContext {
                     SyntaxKind::PortDecl => {
                         if let Some(port) = self.build_port(&child) {
                             ports.push(port);
+                            port_spans.push(self.make_span(&child));
                         }
                     }
                     _ => {}
                 }
             }
+            let io_delay = self.extract_entity_io_delay(&port_list);
+            self.settle_port_timing(&mut ports, &port_spans, io_delay);
 
             // `async` entities get the implicit handshake ports a clocked
             // parent uses to drive them (four-phase req/ack, see
@@ -1836,13 +1857,40 @@ impl HirBuilderContext {
                             (name.clone(), freq)
                         })
                         .unwrap_or_else(|| (format!("clk_{}", domain_id.0), None));
+                    let derived_from = self
+                        .symbols
+                        .clock_domain_relations
+                        .get(&domain_name)
+                        .cloned();
 
                     clock_domains.push(HirClockDomain {
                         id: domain_id,
                         name: domain_name,
                         frequency_hz,
+                        derived_from,
                     });
                 }
+            }
+        }
+
+        // A domain made from another is recorded even when the entity has
+        // no clock port of it: the relation says its data is timed with the
+        // source clock's
+        for (domain_name, relation) in &self.symbols.clock_domain_relations {
+            let Some(&id) = self.symbols.clock_domains.get(domain_name) else {
+                continue;
+            };
+            if seen_domains.insert(id) {
+                clock_domains.push(HirClockDomain {
+                    id,
+                    name: domain_name.clone(),
+                    frequency_hz: self
+                        .symbols
+                        .clock_domain_frequencies
+                        .get(domain_name)
+                        .copied(),
+                    derived_from: Some(relation.clone()),
+                });
             }
         }
 
@@ -2073,6 +2121,7 @@ impl HirBuilderContext {
             board_pin: Some(crate::hir::BoardPinRef { board, pin, bits }),
             vref_level: None,
             odt_ohms: None,
+            timing: None,
         })
     }
 
@@ -2145,6 +2194,14 @@ impl HirBuilderContext {
                 let binding = node.first_child_of_kind(SyntaxKind::BoardPinBinding)?;
                 self.extract_board_pin_binding(&binding)
             });
+
+        if let Some(timing) = physical_constraints
+            .as_ref()
+            .and_then(|c| c.timing.as_ref())
+        {
+            let span = self.make_span(node);
+            self.check_port_timing(&name, &direction, &port_type, timing, span);
+        }
 
         // Register in symbol table
         self.symbols.ports.insert(name.clone(), id);
@@ -14785,23 +14842,7 @@ impl HirBuilderContext {
 
     /// Extract physical constraints from constraint block
     fn extract_physical_constraints(&mut self, node: &SyntaxNode) -> Option<PhysicalConstraints> {
-        let mut constraints = PhysicalConstraints {
-            pin_location: None,
-            io_standard: None,
-            drive_strength: None,
-            slew_rate: None,
-            termination: None,
-            schmitt_trigger: None,
-            bank: None,
-            diff_term: None,
-            pad_type: None,
-            pad_cell: None,
-            ldo_config: None,
-            drive_override: None,
-            board_pin: None,
-            vref_level: None,
-            odt_ohms: None,
-        };
+        let mut constraints = PhysicalConstraints::empty();
 
         for pair in node
             .children()
@@ -15026,11 +15067,275 @@ impl HirBuilderContext {
                         ldo.max_current_ma = current;
                     }
                 }
+                "input_delay" | "output_delay" => match Self::parse_io_delay(&pair) {
+                    Ok(delay) => {
+                        let timing = constraints.timing.get_or_insert_with(PortTiming::default);
+                        let slot = if key_text == "input_delay" {
+                            &mut timing.input_delay
+                        } else {
+                            &mut timing.output_delay
+                        };
+                        if slot.replace(delay).is_some() {
+                            self.errors.push(HirError {
+                                message: format!("`{key_text}` is given twice"),
+                                span: self.make_span(&pair),
+                            });
+                        }
+                    }
+                    Err(message) => self.errors.push(HirError {
+                        message: format!("{key_text}: {message}"),
+                        span: self.make_span(&pair),
+                    }),
+                },
+                "static" => {
+                    if value_kind.is_some() {
+                        self.errors.push(HirError {
+                            message: "`static` takes no value: write it alone, as `@ { static }`"
+                                .to_string(),
+                            span: self.make_span(&pair),
+                        });
+                    }
+                    constraints
+                        .timing
+                        .get_or_insert_with(PortTiming::default)
+                        .is_static = true;
+                }
+                "io_delay" => self.errors.push(HirError {
+                    message: "`io_delay` is an entity's default (`constraint timing { io_delay: \
+                              20% }`); a port takes `input_delay` or `output_delay`"
+                        .to_string(),
+                    span: self.make_span(&pair),
+                }),
                 _ => {}
             }
         }
 
         Some(constraints)
+    }
+
+    /// The delay a constraint pair gives: `key: 2ns`, `key: 20%`, or a
+    /// range from its earliest to its latest, `key: 0.5ns..3ns`.
+    fn parse_io_delay(pair: &SyntaxNode) -> Result<IoDelay, String> {
+        let tokens: Vec<_> = pair
+            .children_with_tokens()
+            .filter_map(|elem| elem.into_token())
+            .filter(|t| !t.kind().is_trivia())
+            .skip(2) // the key and its colon
+            .collect();
+        let mut position = 0;
+        let amount = |position: &mut usize| -> Result<DelayAmount, String> {
+            let negative = tokens
+                .get(*position)
+                .is_some_and(|t| t.kind() == SyntaxKind::Minus);
+            if negative {
+                *position += 1;
+            }
+            let number: f64 = tokens
+                .get(*position)
+                .filter(|t| matches!(t.kind(), SyntaxKind::IntLiteral | SyntaxKind::FloatLiteral))
+                .and_then(|t| t.text().replace('_', "").parse().ok())
+                .ok_or("expected a delay, as `2ns` or `20%`")?;
+            *position += 1;
+            let unit = match tokens.get(*position) {
+                Some(t) if matches!(t.kind(), SyntaxKind::Ident | SyntaxKind::Percent) => {
+                    *position += 1;
+                    t.text().to_string()
+                }
+                _ => String::new(),
+            };
+            DelayAmount::parse(if negative { -number } else { number }, &unit)
+        };
+        let min = amount(&mut position)?;
+        let is_range = tokens
+            .get(position)
+            .is_some_and(|t| t.kind() == SyntaxKind::DotDot);
+        if !is_range {
+            return match tokens.get(position) {
+                None => Ok(IoDelay::exactly(min)),
+                Some(extra) => Err(format!("unexpected `{}` after the delay", extra.text())),
+            };
+        }
+        position += 1;
+        let max = amount(&mut position)?;
+        if let Some(extra) = tokens.get(position) {
+            return Err(format!("unexpected `{}` after the range", extra.text()));
+        }
+        match (min, max) {
+            (DelayAmount::Picoseconds(low), DelayAmount::Picoseconds(high))
+            | (DelayAmount::ShareOfPeriod(low), DelayAmount::ShareOfPeriod(high)) => {
+                if low > high {
+                    return Err(
+                        "a range runs from the earliest delay to the latest: this one starts \
+                         at the larger value"
+                            .to_string(),
+                    );
+                }
+            }
+            _ => {
+                return Err(
+                    "both ends of a range are times, or both are shares of the period".to_string(),
+                )
+            }
+        }
+        Ok(IoDelay { min, max })
+    }
+
+    /// Check a port's timing settings against what the port is.
+    fn check_port_timing(
+        &mut self,
+        name: &str,
+        direction: &HirPortDirection,
+        port_type: &HirType,
+        timing: &PortTiming,
+        span: Option<SourceSpan>,
+    ) {
+        let mut problems = Vec::new();
+        if matches!(port_type, HirType::Clock(_)) {
+            problems.push(format!(
+                "`{name}` is a clock: other ports are timed against it, and it takes no \
+                 timing setting of its own"
+            ));
+        } else {
+            if timing.input_delay.is_some() && matches!(direction, HirPortDirection::Output) {
+                problems.push(format!(
+                    "`{name}` is an output: it takes `output_delay`, not `input_delay`"
+                ));
+            }
+            if timing.output_delay.is_some() && matches!(direction, HirPortDirection::Input) {
+                problems.push(format!(
+                    "`{name}` is an input: it takes `input_delay`, not `output_delay`"
+                ));
+            }
+            if timing.is_static && (timing.input_delay.is_some() || timing.output_delay.is_some()) {
+                problems.push(format!(
+                    "`{name}` is `static`, so no path through it is timed: it takes no delay"
+                ));
+            }
+        }
+        for message in problems {
+            self.errors.push(HirError {
+                message,
+                span: span.clone(),
+            });
+        }
+    }
+
+    /// An entity's `constraint timing { io_delay: ... }`: the delay of its
+    /// ports that give none.
+    fn extract_entity_io_delay(&mut self, port_list: &SyntaxNode) -> Option<IoDelay> {
+        let mut io_delay = None;
+        let blocks: Vec<_> = port_list
+            .children()
+            .filter(|c| c.kind() == SyntaxKind::TimingConstraintBlock)
+            .collect();
+        for block in blocks.iter().skip(1) {
+            self.errors.push(HirError {
+                message: "an entity has one `constraint timing` block".to_string(),
+                span: self.make_span(block),
+            });
+        }
+        let block = blocks.first()?;
+        for pair in block
+            .children()
+            .filter(|c| c.kind() == SyntaxKind::ConstraintPair)
+        {
+            let key = pair
+                .children_with_tokens()
+                .filter_map(|elem| elem.into_token())
+                .find(|t| !t.kind().is_trivia())
+                .map(|t| t.text().to_string())
+                .unwrap_or_default();
+            if key != "io_delay" {
+                self.errors.push(HirError {
+                    message: format!(
+                        "`{key}` is not a timing setting of an entity: it has `io_delay`"
+                    ),
+                    span: self.make_span(&pair),
+                });
+                continue;
+            }
+            match Self::parse_io_delay(&pair) {
+                Ok(delay) if io_delay.is_none() => io_delay = Some(delay),
+                Ok(_) => self.errors.push(HirError {
+                    message: "`io_delay` is given twice".to_string(),
+                    span: self.make_span(&pair),
+                }),
+                Err(message) => self.errors.push(HirError {
+                    message: format!("io_delay: {message}"),
+                    span: self.make_span(&pair),
+                }),
+            }
+        }
+        io_delay
+    }
+
+    /// Settle the timing of an entity's ports: every port with a delay must
+    /// have a clock to measure it against, and ports that say nothing take
+    /// the entity's `io_delay`.
+    fn settle_port_timing(
+        &mut self,
+        ports: &mut [HirPort],
+        spans: &[Option<SourceSpan>],
+        io_delay: Option<IoDelay>,
+    ) {
+        let clock_domains: Vec<Option<String>> = ports
+            .iter()
+            .filter(|p| matches!(p.port_type, HirType::Clock(_)))
+            .map(|p| p.clock_domain_name.clone())
+            .collect();
+        for (index, port) in ports.iter_mut().enumerate() {
+            if matches!(port.port_type, HirType::Clock(_)) {
+                continue;
+            }
+            let timing = port
+                .physical_constraints
+                .as_ref()
+                .and_then(|c| c.timing.as_ref());
+            let has_delay =
+                timing.is_some_and(|t| t.input_delay.is_some() || t.output_delay.is_some());
+            if has_delay {
+                let problem = match &port.clock_domain_name {
+                    Some(domain) if !clock_domains.contains(&Some(domain.clone())) => {
+                        Some(format!(
+                            "`{}` has a delay against the clock of '{domain}, but the entity \
+                             has no clock port of that domain",
+                            port.name
+                        ))
+                    }
+                    None if clock_domains.len() != 1 => Some(format!(
+                        "`{}` has a delay, but no clock to measure it against: the entity has \
+                         {} clock ports, so give the port its clock's domain, as `bit<'clk>`",
+                        port.name,
+                        clock_domains.len()
+                    )),
+                    _ => None,
+                };
+                if let Some(message) = problem {
+                    self.errors.push(HirError {
+                        message,
+                        span: spans.get(index).cloned().flatten(),
+                    });
+                }
+                continue;
+            }
+            let (Some(delay), false) = (io_delay, timing.is_some_and(|t| t.is_static)) else {
+                continue;
+            };
+            let timing = port
+                .physical_constraints
+                .get_or_insert_with(PhysicalConstraints::empty)
+                .timing
+                .get_or_insert_with(PortTiming::default);
+            match port.direction {
+                HirPortDirection::Input => timing.input_delay = Some(delay),
+                HirPortDirection::Output => timing.output_delay = Some(delay),
+                HirPortDirection::Bidirectional => {
+                    timing.input_delay = Some(delay);
+                    timing.output_delay = Some(delay);
+                }
+                HirPortDirection::Protocol => {}
+            }
+        }
     }
 
     /// Extract string literal from node
@@ -16350,6 +16655,8 @@ impl SymbolTable {
             constants: IndexMap::new(),
             clock_domains: IndexMap::new(),
             clock_domain_frequencies: IndexMap::new(),
+            clock_domain_relations: IndexMap::new(),
+            entity_lifetimes: Vec::new(),
             power_domains: IndexMap::new(),
             user_types: IndexMap::new(),
             variable_types: IndexMap::new(),
@@ -16568,6 +16875,7 @@ impl HirBuilderContext {
     /// Parse generic parameters from list
     fn parse_generic_params(&mut self, node: &SyntaxNode) -> Vec<HirGeneric> {
         let mut generics = Vec::new();
+        self.symbols.entity_lifetimes.clear();
 
         for param_node in node.children_of_kind(SyntaxKind::GenericParam) {
             if let Some(generic) = self.build_generic_param(&param_node) {
@@ -16578,42 +16886,84 @@ impl HirBuilderContext {
         generics
     }
 
-    /// Parse a frequency bound from a generic parameter node.
-    ///
-    /// Looks for the pattern `: <number> <unit>` after a lifetime token.
-    /// Returns the frequency in Hz if found.
-    fn parse_frequency_bound(&self, node: &SyntaxNode) -> Option<u64> {
+    /// The bound of a clock-domain lifetime in a generic parameter: its
+    /// frequency (`'clk: 100MHz`), or the clock it is made from
+    /// (`'slow: 'fast / 2`). `Ok(None)` when the lifetime has no bound.
+    fn parse_clock_bound(&self, node: &SyntaxNode) -> Result<Option<ClockBound>, String> {
         let tokens: Vec<_> = node
             .children_with_tokens()
             .filter_map(|elem| elem.into_token())
+            .filter(|t| !t.kind().is_trivia())
             .collect();
+        let Some(colon) = tokens.iter().position(|t| t.kind() == SyntaxKind::Colon) else {
+            return Ok(None);
+        };
+        let Some(first) = tokens.get(colon + 1) else {
+            return Ok(None);
+        };
 
-        // Look for Colon → IntLiteral → Ident(unit) sequence
-        let colon_pos = tokens.iter().position(|t| t.kind() == SyntaxKind::Colon)?;
-        let number_token = tokens.get(colon_pos + 1)?;
-        if number_token.kind() != SyntaxKind::IntLiteral {
-            return None;
-        }
-
-        let number_text = number_token.text().replace('_', "");
-        let number: u64 = number_text.parse().ok()?;
-
-        // Check for unit identifier
-        if let Some(unit_token) = tokens.get(colon_pos + 2) {
-            if unit_token.kind() == SyntaxKind::Ident {
-                let unit = unit_token.text();
-                match unit.to_lowercase().as_str() {
-                    "ghz" => return Some(number * 1_000_000_000),
-                    "mhz" => return Some(number * 1_000_000),
-                    "khz" => return Some(number * 1_000),
-                    "hz" => return Some(number),
-                    _ => return None,
+        if first.kind() == SyntaxKind::Lifetime {
+            let source = first.text().trim_start_matches('\'').to_string();
+            let (mut multiply, mut divide) = (1u32, 1u32);
+            if let Some(operator) = tokens.get(colon + 2) {
+                let factor: u32 = tokens
+                    .get(colon + 3)
+                    .and_then(|t| t.text().replace('_', "").parse().ok())
+                    .filter(|factor| *factor > 0)
+                    .ok_or_else(|| {
+                        format!(
+                            "a clock made from '{source} needs a whole ratio of at least 1 \
+                             after `{}`",
+                            operator.text()
+                        )
+                    })?;
+                match operator.kind() {
+                    SyntaxKind::Slash => divide = factor,
+                    SyntaxKind::Star => multiply = factor,
+                    _ => {
+                        return Err(format!(
+                            "a clock is made from '{source} by `/ N` or `* N`, not `{}`",
+                            operator.text()
+                        ))
+                    }
                 }
             }
+            return Ok(Some(ClockBound::Derived(ClockRelation {
+                source,
+                multiply,
+                divide,
+            })));
         }
 
-        // No unit — treat as Hz
-        Some(number)
+        let number: f64 = match first.kind() {
+            SyntaxKind::IntLiteral | SyntaxKind::FloatLiteral => first
+                .text()
+                .replace('_', "")
+                .parse()
+                .map_err(|_| format!("`{}` is not a clock frequency", first.text()))?,
+            _ => return Ok(None),
+        };
+        // A number with no unit is in hertz
+        let unit = tokens
+            .get(colon + 2)
+            .filter(|t| t.kind() == SyntaxKind::Ident)
+            .map(|t| t.text().to_lowercase());
+        let scale = match unit.as_deref() {
+            Some("ghz") => 1e9,
+            Some("mhz") => 1e6,
+            Some("khz") => 1e3,
+            Some("hz") | None => 1.0,
+            Some(other) => {
+                return Err(format!(
+                    "`{other}` is not a unit of clock frequency: use Hz, kHz, MHz or GHz"
+                ))
+            }
+        };
+        let hertz = (number * scale).round();
+        if !(hertz >= 1.0 && hertz <= u64::MAX as f64) {
+            return Err("a clock frequency must be at least 1 Hz".to_string());
+        }
+        Ok(Some(ClockBound::Frequency(hertz as u64)))
     }
 
     /// Build generic parameter
@@ -16625,15 +16975,65 @@ impl HirBuilderContext {
             // Strip the leading apostrophe from the lifetime name
             let name = lifetime_token.text().trim_start_matches('\'').to_string();
 
-            // Check for frequency bound ('clk: 100MHz → ClockDomain)
-            let frequency_hz = self.parse_frequency_bound(node);
-            if let Some(freq) = frequency_hz {
-                // Lifetime with frequency → clock domain
-                let domain_id = ClockDomainId(self.symbols.clock_domains.len() as u32);
-                self.symbols.clock_domains.insert(name.clone(), domain_id);
-                self.symbols
-                    .clock_domain_frequencies
-                    .insert(name.clone(), freq);
+            // A bound makes the lifetime a clock domain: its frequency
+            // ('clk: 100MHz) or the clock it is made from ('slow: 'fast / 2)
+            let bound = match self.parse_clock_bound(node) {
+                Ok(bound) => bound,
+                Err(message) => {
+                    self.errors.push(HirError {
+                        message,
+                        span: self.make_span(node),
+                    });
+                    None
+                }
+            };
+            let declared_before = self.symbols.entity_lifetimes.clone();
+            self.symbols.entity_lifetimes.push(name.clone());
+            if let Some(bound) = bound {
+                match bound {
+                    ClockBound::Frequency(hertz) => {
+                        self.symbols
+                            .clock_domain_frequencies
+                            .insert(name.clone(), hertz);
+                    }
+                    ClockBound::Derived(relation) => {
+                        if relation.source == name {
+                            self.errors.push(HirError {
+                                message: format!("clock '{name} cannot be made from itself"),
+                                span: self.make_span(node),
+                            });
+                        } else if !declared_before.contains(&relation.source) {
+                            self.errors.push(HirError {
+                                message: format!(
+                                    "clock '{name} is made from '{}, which is not a clock \
+                                     domain declared before it",
+                                    relation.source
+                                ),
+                                span: self.make_span(node),
+                            });
+                        } else {
+                            let source_hz = self
+                                .symbols
+                                .clock_domain_frequencies
+                                .get(&relation.source)
+                                .copied();
+                            if let Some(source_hz) = source_hz {
+                                let hertz = source_hz as f64 * relation.multiply as f64
+                                    / relation.divide as f64;
+                                self.symbols
+                                    .clock_domain_frequencies
+                                    .insert(name.clone(), hertz.round().max(1.0) as u64);
+                            }
+                            self.symbols
+                                .clock_domain_relations
+                                .insert(name.clone(), relation);
+                        }
+                    }
+                }
+                if !self.symbols.clock_domains.contains_key(&name) {
+                    let domain_id = ClockDomainId(self.symbols.clock_domains.len() as u32);
+                    self.symbols.clock_domains.insert(name.clone(), domain_id);
+                }
 
                 return Some(HirGeneric {
                     name,

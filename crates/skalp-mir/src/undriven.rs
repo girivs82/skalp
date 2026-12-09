@@ -34,7 +34,7 @@ pub fn find_undriven_outputs(mir: &Mir) -> Vec<UndrivenOutput> {
         // Skip unspecialized generic templates: they keep unresolved parameters
         // and their bodies are not fully lowered — the monomorphized
         // specializations are the modules that actually get emitted.
-        if !module.parameters.is_empty() {
+        if module.is_template() {
             continue;
         }
 
