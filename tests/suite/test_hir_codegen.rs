@@ -281,7 +281,7 @@ impl AsyncResetLowTest {
     signal state: nat[8]
 
     on(clk.rise | rst_n.active) {
-        if rst_n {
+        if !rst_n {
             state = 0
         } else {
             state = data

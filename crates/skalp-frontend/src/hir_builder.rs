@@ -4101,12 +4101,198 @@ impl HirBuilderContext {
             statements.len()
         );
 
+        self.check_reset_branch_level(node, &triggers, &statements);
+
         Some(HirEventBlock {
             id,
             triggers,
             statements,
             comments: Self::collect_leading_comments(node),
         })
+    }
+
+    /// Reject an event block whose reset branch tests the reset at the level
+    /// opposite to the one its trigger fires on.
+    ///
+    /// A reset in a condition reads as its raw level: `if rst_n` holds while
+    /// the wire is high, whatever polarity the port declares. A block
+    /// triggered by `rst_n.active` on a `reset(active_low)` port therefore
+    /// resets under `if !rst_n` (or `if rst_n.active`). Written as
+    /// `if rst_n`, the branch would run while the reset is released: the
+    /// flop would have no asynchronous reset and load its reset value on
+    /// every clock edge out of reset.
+    fn check_reset_branch_level(
+        &mut self,
+        node: &SyntaxNode,
+        triggers: &[HirEventTrigger],
+        statements: &[HirStatement],
+    ) {
+        for trigger in triggers {
+            let on_active = match trigger.edge {
+                HirEdgeType::Active => true,
+                HirEdgeType::Inactive => false,
+                _ => continue,
+            };
+            let Some(polarity) = self.reset_polarity_of(&trigger.signal) else {
+                continue;
+            };
+            let active_high = matches!(polarity, HirResetPolarity::ActiveHigh);
+            // The level of the wire the trigger fires on
+            let trigger_high = active_high == on_active;
+
+            let levels: Vec<bool> = Self::top_level_conditions(statements)
+                .into_iter()
+                .filter_map(|condition| {
+                    Self::reset_level_tested(condition, &trigger.signal, active_high)
+                })
+                .collect();
+            if levels.is_empty() || levels.contains(&trigger_high) {
+                continue;
+            }
+
+            let name = self.event_signal_name(&trigger.signal);
+            let (declared, edge) = (
+                if active_high {
+                    "active_high"
+                } else {
+                    "active_low"
+                },
+                if on_active { "active" } else { "inactive" },
+            );
+            let (level, written, wanted) = if trigger_high {
+                ("high", format!("!{name}"), name.clone())
+            } else {
+                ("low", name.clone(), format!("!{name}"))
+            };
+            let span = node
+                .first_child_of_kind(SyntaxKind::EventTriggerList)
+                .and_then(|list| self.make_span(&list))
+                .or_else(|| self.make_span(node));
+            self.errors.push(HirError {
+                message: format!(
+                    "`{name}` is reset({declared}), so `{name}.{edge}` fires while it is {level}, \
+                     but the block tests `if {written}`, which holds at the other level: \
+                     a reset in a condition reads as its raw level. \
+                     Write `if {wanted}` or `if {name}.{edge}`"
+                ),
+                span,
+            });
+        }
+    }
+
+    /// Declared polarity of a reset port or signal; `None` for other types
+    fn reset_polarity_of(&self, signal: &HirEventSignal) -> Option<HirResetPolarity> {
+        let ty = match signal {
+            HirEventSignal::Port(id) => self.symbols.port_types.get(id),
+            HirEventSignal::Signal(id) => self.symbols.signal_types.get(id),
+        }?;
+        match ty {
+            HirType::Reset { polarity, .. } => Some(*polarity),
+            _ => None,
+        }
+    }
+
+    /// Name of a port or signal used as an event trigger
+    fn event_signal_name(&self, signal: &HirEventSignal) -> String {
+        let scoped = self.symbols.scopes.iter().rev().find_map(|scope| {
+            scope
+                .iter()
+                .find_map(|(name, symbol)| match (symbol, signal) {
+                    (SymbolId::Port(a), HirEventSignal::Port(b)) if a == b => Some(name.clone()),
+                    (SymbolId::Signal(a), HirEventSignal::Signal(b)) if a == b => {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                })
+        });
+        scoped
+            .or_else(|| match signal {
+                HirEventSignal::Port(id) => self
+                    .symbols
+                    .ports
+                    .iter()
+                    .find(|(_, port)| *port == id)
+                    .map(|(name, _)| name.clone()),
+                HirEventSignal::Signal(id) => self
+                    .symbols
+                    .signals
+                    .iter()
+                    .find(|(_, sig)| *sig == id)
+                    .map(|(name, _)| name.clone()),
+            })
+            .unwrap_or_else(|| "reset".to_string())
+    }
+
+    /// Conditions of the `if` statements a block runs unconditionally: its
+    /// own statements and those of plain nested blocks
+    fn top_level_conditions(statements: &[HirStatement]) -> Vec<&HirExpression> {
+        let mut conditions = Vec::new();
+        for statement in statements {
+            match statement {
+                HirStatement::If(if_stmt) => conditions.push(&if_stmt.condition),
+                HirStatement::Block(inner) => conditions.extend(Self::top_level_conditions(inner)),
+                _ => {}
+            }
+        }
+        conditions
+    }
+
+    /// The wire level at which `condition` holds, when it is nothing but a
+    /// test of `reset`: `rst` (high), `!rst` (low), `rst == 0`, and
+    /// `rst.active` / `rst.inactive` by the declared polarity
+    fn reset_level_tested(
+        condition: &HirExpression,
+        reset: &HirEventSignal,
+        active_high: bool,
+    ) -> Option<bool> {
+        let recurse = |expr: &HirExpression| Self::reset_level_tested(expr, reset, active_high);
+        match condition {
+            HirExpression::Port(id) => {
+                matches!(reset, HirEventSignal::Port(r) if r == id).then_some(true)
+            }
+            HirExpression::Signal(id) => {
+                matches!(reset, HirEventSignal::Signal(r) if r == id).then_some(true)
+            }
+            HirExpression::Unary(unary)
+                if matches!(unary.op, HirUnaryOp::Not | HirUnaryOp::BitwiseNot) =>
+            {
+                recurse(&unary.operand).map(|high| !high)
+            }
+            HirExpression::FieldAccess { base, field } => {
+                let raw_high = recurse(base)?;
+                // `.active` of the bare reset holds at its active level
+                match (raw_high, field.as_str()) {
+                    (true, "active") => Some(active_high),
+                    (true, "inactive") => Some(!active_high),
+                    _ => None,
+                }
+            }
+            HirExpression::Binary(binary)
+                if matches!(binary.op, HirBinaryOp::Equal | HirBinaryOp::NotEqual) =>
+            {
+                let literal = |expr: &HirExpression| match expr {
+                    HirExpression::Literal(HirLiteral::Integer(0))
+                    | HirExpression::Literal(HirLiteral::Boolean(false)) => Some(false),
+                    HirExpression::Literal(HirLiteral::Integer(1))
+                    | HirExpression::Literal(HirLiteral::Boolean(true)) => Some(true),
+                    _ => None,
+                };
+                let (high, compared) = match (
+                    recurse(&binary.left),
+                    literal(&binary.right),
+                    recurse(&binary.right),
+                    literal(&binary.left),
+                ) {
+                    (Some(high), Some(value), _, _) | (_, _, Some(high), Some(value)) => {
+                        (high, value)
+                    }
+                    _ => return None,
+                };
+                let equal = matches!(binary.op, HirBinaryOp::Equal);
+                Some(high == (compared == equal))
+            }
+            _ => None,
+        }
     }
 
     /// Build event trigger

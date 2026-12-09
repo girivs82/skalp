@@ -149,6 +149,37 @@ pub struct LibraryCell {
     /// `None` means no feedback (normal combinational cell).
     #[serde(default)]
     pub feedback_input: Option<usize>,
+
+    /// How this entry connects to a physical library cell whose pins are
+    /// not the conventional ones (a cell read from a PDK's Liberty file).
+    /// `None` for the built-in libraries, whose netlists use generic pin
+    /// names.
+    #[serde(default)]
+    pub pins: Option<CellPins>,
+}
+
+/// The pins of a physical library cell, for an entry read from a PDK
+///
+/// The entry's `inputs` and `outputs` already name the cell's data pins in
+/// the order a netlist cell lists its connections (a flip-flop's are `[D]`,
+/// or `[D, E]` with an enable). This adds what that order cannot say.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellPins {
+    /// The cell to instantiate, when it is not the entry's name: a cell
+    /// with two useful outputs (a tie cell with a high and a low output)
+    /// is one entry per output, both instantiating the same cell.
+    #[serde(default)]
+    pub physical_cell: Option<String>,
+    /// Clock pin of a flip-flop, or gate pin of a latch
+    #[serde(default)]
+    pub clock: Option<String>,
+    /// Asynchronous reset pin
+    #[serde(default)]
+    pub reset: Option<String>,
+    /// The reset pin resets the cell when low. A netlist cell's reset net
+    /// is active high, so the net reaches such a pin through an inverter.
+    #[serde(default)]
+    pub reset_active_low: bool,
 }
 
 /// RAM cell capabilities — technology-specific, queried by tech mapper
@@ -652,7 +683,16 @@ impl LibraryCell {
             io_info: None,
             lut_init: None,
             feedback_input: None,
+            pins: None,
         }
+    }
+
+    /// The name of the cell a netlist instantiates for this entry
+    pub fn physical_name(&self) -> &str {
+        self.pins
+            .as_ref()
+            .and_then(|p| p.physical_cell.as_deref())
+            .unwrap_or(&self.name)
     }
 
     /// Create a cell with specified drive strength
@@ -856,6 +896,17 @@ pub enum CellFunction {
     // Multiplexers
     Mux2,
     Mux4,
+
+    /// A single-output combinational cell given by its truth table, for
+    /// the cells of a standard cell library that none of the named gates
+    /// describes (`a21o`, `o211ai`, `nand2b`, `mux2i`, ...). Bit `r` of
+    /// `table` is the output at input row `r`, where bit `k` of `r` is the
+    /// cell's input `k` in the order the library lists its pins. At most 6
+    /// inputs.
+    Table {
+        inputs: u8,
+        table: u64,
+    },
 
     // Arithmetic
     HalfAdder,
@@ -1156,6 +1207,10 @@ impl CellFunction {
             ),
             CellFunction::Mux2 => (
                 vec!["sel".into(), "d0".into(), "d1".into()],
+                vec!["y".into()],
+            ),
+            CellFunction::Table { inputs, .. } => (
+                (0..*inputs).map(|i| format!("i{i}")).collect(),
                 vec!["y".into()],
             ),
             CellFunction::Mux4 => (
@@ -1777,6 +1832,12 @@ pub struct TechLibrary {
     /// When set, the synthesis engine uses this for cut enumeration.
     /// For ASIC libraries, this should be None.
     pub lut_size: Option<u32>,
+    /// Clock period (ps) of the design being mapped onto this library, when
+    /// the build knows it. With real cell delays the mapper then builds the
+    /// smallest logic that fits the period, instead of the fastest it can.
+    /// A constraint of the run, not a property of the cells: never saved.
+    #[serde(skip)]
+    pub mapping_clock_period_ps: Option<f64>,
     /// All library cells indexed by name
     cells: IndexMap<String, LibraryCell>,
     /// Cells indexed by function
@@ -1795,6 +1856,7 @@ impl TechLibrary {
             reference_temperature: None,
             reference_voltage: None,
             lut_size: None,
+            mapping_clock_period_ps: None,
             cells: IndexMap::new(),
             cells_by_function: IndexMap::new(),
             decomposition_rules: Vec::new(),
@@ -2676,6 +2738,9 @@ struct TomlCell {
     // Feedback input pin index (for C-elements / LUTs with combinational feedback)
     #[serde(default)]
     feedback_input: Option<usize>,
+    // Pins of the physical cell (for cells read from a PDK)
+    #[serde(default)]
+    pins: Option<CellPins>,
 }
 
 /// Timing information in TOML format
@@ -3184,6 +3249,7 @@ impl TomlCell {
                 }
             }),
             feedback_input: self.feedback_input,
+            pins: self.pins,
         })
     }
 
@@ -3363,6 +3429,7 @@ impl TomlCell {
             failure_modes,
             lut_init: cell.lut_init.map(|v| format!("0x{:X}", v)),
             feedback_input: cell.feedback_input,
+            pins: cell.pins.clone(),
         }
     }
 }
@@ -3370,6 +3437,17 @@ impl TomlCell {
 /// Parse a function name string to CellFunction
 fn parse_cell_function(s: &str) -> Result<CellFunction, LibraryLoadError> {
     let lower = s.to_lowercase();
+    // `table3:e8`: a truth table over that many inputs, in hexadecimal
+    if let Some((inputs, table)) = lower
+        .strip_prefix("table")
+        .and_then(|rest| rest.split_once(':'))
+    {
+        if let (Ok(inputs @ 1..=6), Ok(table)) =
+            (inputs.parse::<u8>(), u64::from_str_radix(table, 16))
+        {
+            return Ok(CellFunction::Table { inputs, table });
+        }
+    }
     match lower.as_str() {
         "inv" | "not" => Ok(CellFunction::Inv),
         "buf" | "buffer" => Ok(CellFunction::Buf),
@@ -3494,6 +3572,7 @@ fn format_cell_function(f: &CellFunction) -> String {
         CellFunction::Lut6 => "lut6".to_string(),
         CellFunction::Mux2 => "mux2".to_string(),
         CellFunction::Mux4 => "mux4".to_string(),
+        CellFunction::Table { inputs, table } => format!("table{inputs}:{table:x}"),
         CellFunction::HalfAdder => "half_adder".to_string(),
         CellFunction::FullAdder => "full_adder".to_string(),
         CellFunction::Carry => "carry".to_string(),

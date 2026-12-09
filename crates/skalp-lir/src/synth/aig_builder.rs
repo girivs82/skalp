@@ -512,6 +512,16 @@ impl<'a> AigBuilder<'a> {
                 self.aig.add_mux(sel, d1, d0)
             }
 
+            // A truth table: Shannon expansion, last input first
+            CellFunction::Table {
+                inputs: count,
+                table,
+            } => {
+                let mut pins = inputs.clone();
+                pins.resize(count as usize, AigLit::false_lit());
+                self.table_lit(table, &pins)
+            }
+
             // Carry cell: CO = majority(I0, I1, CI) = (I0 & I1) | (I0 & CI) | (I1 & CI)
             CellFunction::Carry => {
                 let i0 = inputs.first().copied().unwrap_or(AigLit::false_lit());
@@ -977,6 +987,30 @@ impl<'a> AigBuilder<'a> {
     }
 
     /// Get or create a literal for a net
+    /// The function `table` of `pins` (bit `k` of a row is pin `k`)
+    fn table_lit(&mut self, table: u64, pins: &[AigLit]) -> AigLit {
+        let Some((&last, rest)) = pins.split_last() else {
+            return if table & 1 == 1 {
+                AigLit::true_lit()
+            } else {
+                AigLit::false_lit()
+            };
+        };
+        let half = 1u32 << rest.len();
+        let mask = if half >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << half) - 1
+        };
+        let low = self.table_lit(table & mask, rest);
+        let high = self.table_lit((table >> half) & mask, rest);
+        if low == high {
+            low
+        } else {
+            self.aig.add_mux(last, high, low)
+        }
+    }
+
     fn get_or_create_net_lit(&mut self, net_id: GateNetId) -> AigLit {
         if let Some(lit) = self.net_map[net_id.0 as usize] {
             return lit;

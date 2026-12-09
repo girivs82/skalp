@@ -1,0 +1,957 @@
+//! Gate netlists on a PDK's cells: making one physical, and writing it out
+//!
+//! A netlist mapped onto a library read from a PDK's Liberty file
+//! ([`crate::liberty`]) still follows the mapper's conventions: every reset
+//! is active high, and a cell's pins are implied by the order of its
+//! connections. Two steps turn it into what place and route, static timing
+//! and equivalence checking tools read:
+//!
+//! - [`fit_to_library`] checks that every cell exists in the library with
+//!   the pins the netlist connects, and makes the netlist match the
+//!   cells' electrical behaviour (an inverter in front of an active-low
+//!   reset pin).
+//! - [`write_structural_verilog`] writes the netlist as structural Verilog,
+//!   each instance connected by the library cell's real pin names.
+//!
+//! Both report everything they cannot express as errors, so a netlist that
+//! is written is one the PDK's own tools will read the same way.
+
+use crate::gate_netlist::{
+    Cell, CellId, GateNet, GateNetId, GateNetlist, FF_CLOCK_EDGE_PARAM, FF_CLOCK_FALLING,
+    FF_INIT_PARAM,
+};
+use crate::tech_library::{CellFunction, LibraryCell, TechLibrary};
+use indexmap::IndexMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+
+/// Parameter set to "1" on a flip-flop whose reset net is active low,
+/// because [`fit_to_library`] wired it to an active-low reset pin. (Before
+/// that step every reset net is active high.)
+pub const FF_RESET_ACTIVE_LOW_PARAM: &str = "RESET_ACTIVE_LOW";
+
+/// Make a mapped netlist match the library's physical cells
+///
+/// Fails, listing every problem, when the netlist holds something the
+/// library cannot build: a cell type the library lacks, a flip-flop that
+/// loads on the falling edge, a connection the cell has no pin for. On
+/// success the netlist's flip-flops on active-low reset pins have their
+/// reset inverted (reusing the inverter's input when the reset was already
+/// an inverted signal) and carry [`FF_RESET_ACTIVE_LOW_PARAM`].
+///
+/// The warnings returned say where the chip will differ from simulation: a
+/// standard cell powers up holding an unknown value, so a register whose
+/// start value is 1 holds it only once it has been reset.
+pub fn fit_to_library(
+    netlist: &mut GateNetlist,
+    library: &TechLibrary,
+) -> Result<Vec<String>, Vec<String>> {
+    let mut problems = Problems::default();
+
+    // Passes that add a cell after mapping (a tie for a constant port of a
+    // sub-module) name it generically and say what it is by its function:
+    // such a cell becomes the library's cell of that function.
+    for cell in &mut netlist.cells {
+        if library.get_cell(&cell.cell_type).is_some() {
+            continue;
+        }
+        let replacement = cell
+            .function
+            .as_ref()
+            .and_then(|function| library.find_cells_by_function(function).into_iter().next());
+        if let Some(entry) = replacement {
+            cell.cell_type = entry.name.clone();
+            cell.library = library.name.clone();
+        }
+    }
+
+    for cell in &netlist.cells {
+        let Some(entry) = library.get_cell(&cell.cell_type) else {
+            problems.add(format!(
+                "no cell `{}` in library `{}`",
+                cell.cell_type, library.name
+            ));
+            continue;
+        };
+        check_cell(cell, entry, &mut problems);
+    }
+    problems.finish()?;
+
+    let power_up_high = netlist
+        .cells
+        .iter()
+        .filter(|cell| cell.parameters.get(FF_INIT_PARAM).map(String::as_str) == Some("1"))
+        .count();
+    let mut warnings = Vec::new();
+    if power_up_high > 0 {
+        warnings.push(format!(
+            "{power_up_high} register bits start at 1, and a standard cell has no power-up \
+             value: they (like every register) hold an unknown value until reset"
+        ));
+    }
+
+    // Resets: a netlist cell's reset net is active high. Give each cell on
+    // an active-low reset pin the inverse of its net, made once per net.
+    let active_low = |cell: &Cell| {
+        cell.reset.is_some()
+            && !cell.parameters.contains_key(FF_RESET_ACTIVE_LOW_PARAM)
+            && library
+                .get_cell(&cell.cell_type)
+                .and_then(|entry| entry.pins.as_ref())
+                .is_some_and(|pins| pins.reset_active_low)
+    };
+    let nets_to_invert: Vec<GateNetId> = {
+        let mut seen = HashSet::new();
+        netlist
+            .cells
+            .iter()
+            .filter(|cell| active_low(cell))
+            .filter_map(|cell| cell.reset)
+            .filter(|net| seen.insert(*net))
+            .collect()
+    };
+    if nets_to_invert.is_empty() {
+        return Ok(warnings);
+    }
+    let inverter = library
+        .find_cells_by_function(&CellFunction::Inv)
+        .first()
+        .map(|entry| (entry.name.clone(), entry.fit))
+        .ok_or_else(|| vec![format!("library `{}` has no inverter", library.name)])?;
+
+    let mut inverse: HashMap<GateNetId, GateNetId> = HashMap::new();
+    for net in nets_to_invert {
+        // An active-low reset in the design reached the mapper as an
+        // inverted signal: its inverter's input is the net wanted
+        let driver = netlist.nets[net.0 as usize]
+            .driver
+            .map(|id| &netlist.cells[id.0 as usize])
+            .filter(|cell| cell.function == Some(CellFunction::Inv) && cell.inputs.len() == 1);
+        let inverted = match driver {
+            Some(cell) => cell.inputs[0],
+            None => {
+                let name =
+                    unused_net_name(netlist, &format!("{}_n", netlist.nets[net.0 as usize].name));
+                let inverted = netlist.add_net(GateNet::new(GateNetId(0), name));
+                let mut cell = Cell::new_comb(
+                    CellId(0),
+                    inverter.0.clone(),
+                    library.name.clone(),
+                    inverter.1,
+                    format!("{}.reset_inv", netlist.nets[net.0 as usize].name),
+                    vec![net],
+                    vec![inverted],
+                )
+                .with_function(CellFunction::Inv);
+                cell.source_op = Some("ActiveLowResetInv".to_string());
+                netlist.add_cell(cell);
+                inverted
+            }
+        };
+        inverse.insert(net, inverted);
+    }
+    for cell in &mut netlist.cells {
+        if active_low(cell) {
+            cell.reset = cell.reset.map(|net| inverse[&net]);
+            cell.parameters
+                .insert(FF_RESET_ACTIVE_LOW_PARAM.to_string(), "1".to_string());
+        }
+    }
+    // Inverters whose only loads were the resets just moved off them
+    netlist.rebuild_net_connectivity();
+    netlist.remove_dead_cells();
+    netlist.rebuild_net_connectivity();
+    Ok(warnings)
+}
+
+/// A name no net of the netlist has yet, starting from `wanted`
+fn unused_net_name(netlist: &GateNetlist, wanted: &str) -> String {
+    let mut name = wanted.to_string();
+    let mut suffix = 1;
+    while netlist.get_net_id(&name).is_some() {
+        suffix += 1;
+        name = format!("{wanted}{suffix}");
+    }
+    name
+}
+
+/// What a netlist cell asks of its library cell that the cell cannot do
+fn check_cell(cell: &Cell, entry: &LibraryCell, problems: &mut Problems) {
+    let kind = &cell.cell_type;
+    if cell.inputs.len() != entry.inputs.len() || cell.outputs.len() != entry.outputs.len() {
+        problems.add(format!(
+            "`{kind}` is connected with {} inputs and {} outputs, but the cell has {} and {}",
+            cell.inputs.len(),
+            cell.outputs.len(),
+            entry.inputs.len(),
+            entry.outputs.len()
+        ));
+    }
+    let pins = entry.pins.as_ref();
+    if cell.clock.is_some() && pins.and_then(|p| p.clock.as_ref()).is_none() {
+        problems.add(format!(
+            "`{kind}` is clocked, but the cell has no clock pin"
+        ));
+    }
+    if cell.reset.is_some() && pins.and_then(|p| p.reset.as_ref()).is_none() {
+        problems.add(format!("`{kind}` is reset, but the cell has no reset pin"));
+    }
+    if cell.parameters.get(FF_CLOCK_EDGE_PARAM).map(String::as_str) == Some(FF_CLOCK_FALLING) {
+        problems.add(format!(
+            "a register loads on the falling clock edge, and `{kind}` loads on the rising one \
+             (falling-edge flip-flops are not supported for this library yet)"
+        ));
+    }
+}
+
+/// Problems found, each kind once with how many times it occurred
+#[derive(Default)]
+struct Problems {
+    counts: IndexMap<String, usize>,
+}
+
+impl Problems {
+    fn add(&mut self, problem: String) {
+        *self.counts.entry(problem).or_default() += 1;
+    }
+
+    fn finish(self) -> Result<(), Vec<String>> {
+        if self.counts.is_empty() {
+            return Ok(());
+        }
+        Err(self
+            .counts
+            .into_iter()
+            .map(|(problem, count)| match count {
+                1 => problem,
+                n => format!("{problem} ({n} cells)"),
+            })
+            .collect())
+    }
+}
+
+/// Words a Verilog identifier may not be, among the names a design uses
+const VERILOG_KEYWORDS: &[&str] = &[
+    "always",
+    "and",
+    "assign",
+    "begin",
+    "buf",
+    "case",
+    "default",
+    "else",
+    "end",
+    "endcase",
+    "endmodule",
+    "for",
+    "function",
+    "if",
+    "initial",
+    "inout",
+    "input",
+    "integer",
+    "module",
+    "nand",
+    "negedge",
+    "nor",
+    "not",
+    "or",
+    "output",
+    "parameter",
+    "posedge",
+    "reg",
+    "signed",
+    "supply0",
+    "supply1",
+    "tri",
+    "wire",
+    "xnor",
+    "xor",
+];
+
+/// A name as Verilog source: itself when it is a plain identifier, an
+/// escaped identifier (`\name `, which may hold any printable character)
+/// otherwise
+fn verilog_name(name: &str) -> String {
+    let mut chars = name.chars();
+    let plain = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        && !VERILOG_KEYWORDS.contains(&name);
+    if plain {
+        name.to_string()
+    } else {
+        // An escaped identifier ends at the first white space
+        let escaped: String = name
+            .chars()
+            .map(|c| if c.is_whitespace() { '_' } else { c })
+            .collect();
+        format!("\\{escaped} ")
+    }
+}
+
+/// `count[3]` is bit 3 of `count`
+fn bus_bit(name: &str) -> Option<(&str, usize)> {
+    let (base, rest) = name.rsplit_once('[')?;
+    let index = rest.strip_suffix(']')?.parse().ok()?;
+    Some((base, index))
+}
+
+/// The module's ports: each a scalar or a bus, and how every port net is
+/// referred to inside the module
+struct Ports {
+    /// Declarations, in port order: (direction, name, width if a bus)
+    declarations: Vec<(&'static str, String, Option<usize>)>,
+    /// A port net's reference: `clk` or `count[3]`
+    reference: HashMap<GateNetId, String>,
+}
+
+impl Ports {
+    fn of(netlist: &GateNetlist) -> Self {
+        let mut ports = Ports {
+            declarations: Vec::new(),
+            reference: HashMap::new(),
+        };
+        // A flattened hierarchy names every net by its instance path, the
+        // top's ports included (`top.clk`). A port is known outside the
+        // module by its own name, so the path all ports share is dropped.
+        let prefix = {
+            let mut names = netlist
+                .inputs
+                .iter()
+                .chain(&netlist.outputs)
+                .map(|id| netlist.nets[id.0 as usize].name.as_str());
+            let first = names.next().and_then(|name| name.split_once('.'));
+            match first {
+                Some((path, _))
+                    if names.all(|n| n.split_once('.').is_some_and(|(p, _)| p == path)) =>
+                {
+                    path.len() + 1
+                }
+                _ => 0,
+            }
+        };
+        let port_name = |id: &GateNetId| &netlist.nets[id.0 as usize].name[prefix..];
+        for (direction, nets) in [("input", &netlist.inputs), ("output", &netlist.outputs)] {
+            // Bits of one base name, to see which bases are whole buses
+            let mut bits: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+            for id in nets {
+                if let Some((base, index)) = bus_bit(port_name(id)) {
+                    bits.entry(base).or_default().push(index);
+                }
+            }
+            let whole_bus = |base: &str| {
+                let mut indices = bits[base].clone();
+                indices.sort_unstable();
+                indices.iter().copied().eq(0..indices.len())
+            };
+            let mut declared: HashSet<&str> = HashSet::new();
+            for id in nets {
+                let name = port_name(id);
+                match bus_bit(name).filter(|(base, _)| whole_bus(base)) {
+                    Some((base, index)) => {
+                        if declared.insert(base) {
+                            ports.declarations.push((
+                                direction,
+                                verilog_name(base),
+                                Some(bits[base].len()),
+                            ));
+                        }
+                        ports
+                            .reference
+                            .insert(*id, format!("{}[{index}]", verilog_name(base)));
+                    }
+                    None => {
+                        ports
+                            .declarations
+                            .push((direction, verilog_name(name), None));
+                        ports.reference.insert(*id, verilog_name(name));
+                    }
+                }
+            }
+        }
+        ports
+    }
+}
+
+/// Write a netlist as structural Verilog on the library's physical cells
+///
+/// The netlist must have been through [`fit_to_library`]. Ports whose bits
+/// are all present (`count[0]` to `count[7]`) are declared as buses; any
+/// other name that is not a plain identifier is written escaped. Fails,
+/// listing every problem, on a net that is read but never driven and on a
+/// port name used twice.
+pub fn write_structural_verilog(
+    netlist: &GateNetlist,
+    library: &TechLibrary,
+) -> Result<String, Vec<String>> {
+    let mut problems = Problems::default();
+    let ports = Ports::of(netlist);
+
+    let mut port_names = HashSet::new();
+    for (_, name, _) in &ports.declarations {
+        if !port_names.insert(name.as_str()) {
+            problems.add(format!("`{}` is the name of two ports", name.trim()));
+        }
+    }
+
+    // Nets some cell connects to
+    let mut connected: HashSet<GateNetId> = HashSet::new();
+    let mut driven: HashSet<GateNetId> = netlist.inputs.iter().copied().collect();
+    for cell in &netlist.cells {
+        connected.extend(cell.inputs.iter().chain(&cell.outputs));
+        connected.extend(cell.clock.iter().chain(cell.reset.iter()));
+        driven.extend(&cell.outputs);
+    }
+    for id in connected.iter().chain(&netlist.outputs) {
+        if !driven.contains(id) {
+            problems.add(format!(
+                "net `{}` is read but nothing drives it",
+                netlist.nets[id.0 as usize].name
+            ));
+        }
+    }
+
+    let reference = |id: GateNetId| -> String {
+        ports
+            .reference
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| verilog_name(&netlist.nets[id.0 as usize].name))
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "// Generated by SKALP: gate-level netlist on library {}",
+        library.name
+    );
+    let _ = writeln!(out, "module {} (", verilog_name(&netlist.name));
+    for (i, (direction, name, width)) in ports.declarations.iter().enumerate() {
+        let range = match width {
+            Some(width) => format!(" [{}:0]", width - 1),
+            None => String::new(),
+        };
+        let comma = if i + 1 < ports.declarations.len() {
+            ","
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "    {direction}{range} {name}{comma}");
+    }
+    out.push_str(");\n\n");
+
+    let mut wires: Vec<GateNetId> = connected
+        .iter()
+        .copied()
+        .filter(|id| !ports.reference.contains_key(id))
+        .collect();
+    wires.sort_unstable_by_key(|id| id.0);
+    let mut wire_names = HashSet::new();
+    for id in &wires {
+        let name = reference(*id);
+        if !wire_names.insert(name.clone()) || port_names.contains(name.as_str()) {
+            problems.add(format!("`{}` is the name of two nets", name.trim()));
+        }
+        let _ = writeln!(out, "    wire {name};");
+    }
+    out.push('\n');
+
+    for cell in &netlist.cells {
+        let Some(entry) = library.get_cell(&cell.cell_type) else {
+            problems.add(format!(
+                "no cell `{}` in library `{}`",
+                cell.cell_type, library.name
+            ));
+            continue;
+        };
+        let pins = entry.pins.clone().unwrap_or_default();
+        let mut connections: Vec<(&str, GateNetId)> = Vec::new();
+        connections.extend(
+            entry
+                .inputs
+                .iter()
+                .map(String::as_str)
+                .zip(cell.inputs.iter().copied()),
+        );
+        if let (Some(pin), Some(net)) = (pins.clock.as_deref(), cell.clock) {
+            connections.push((pin, net));
+        }
+        if let (Some(pin), Some(net)) = (pins.reset.as_deref(), cell.reset) {
+            connections.push((pin, net));
+        }
+        connections.extend(
+            entry
+                .outputs
+                .iter()
+                .map(String::as_str)
+                .zip(cell.outputs.iter().copied()),
+        );
+        let expected = cell.inputs.len()
+            + cell.outputs.len()
+            + cell.clock.iter().count()
+            + cell.reset.iter().count();
+        if connections.len() != expected {
+            problems.add(format!(
+                "`{}` has connections its cell has no pin for",
+                cell.cell_type
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "    {} U{} (",
+            verilog_name(entry.physical_name()),
+            cell.id.0
+        );
+        for (i, (pin, net)) in connections.iter().enumerate() {
+            let comma = if i + 1 < connections.len() { "," } else { "" };
+            let _ = writeln!(
+                out,
+                "        .{}({}){comma}",
+                verilog_name(pin),
+                reference(*net)
+            );
+        }
+        out.push_str("    );\n");
+    }
+    out.push_str("endmodule\n");
+
+    problems.finish()?;
+    Ok(out)
+}
+
+/// Timing constraints for a netlist written by
+/// [`write_structural_verilog`], as an SDC file: a clock of `period_ps` on
+/// every clock port, and the clocks of a design with several declared
+/// asynchronous to one another. Static timing and place and route tools
+/// read it beside the Verilog.
+///
+/// Ports are named as the Verilog names them. Returns `None` for a design
+/// with no clock port, which has nothing to constrain this way.
+pub fn write_sdc(netlist: &GateNetlist, period_ps: u64) -> Option<String> {
+    if netlist.clocks.is_empty() {
+        return None;
+    }
+    let ports = Ports::of(netlist);
+    let mut out = String::from("# Generated by SKALP: timing constraints\n");
+    let period_ns = period_ps as f64 / 1e3;
+    let mut names: Vec<String> = Vec::new();
+    for clock in &netlist.clocks {
+        // SDC is Tcl: braces keep a bus bit's brackets literal
+        let port = ports.reference[clock].trim_start_matches('\\').trim_end();
+        let _ = writeln!(
+            out,
+            "create_clock -name {{{port}}} -period {period_ns} [get_ports {{{port}}}]"
+        );
+        names.push(port.to_string());
+    }
+    // Each clock port is a clock domain of its own (a crossing between two
+    // is a synchronizer, checked by the CDC analysis), so no path from one
+    // to another is to be timed as if their edges were aligned
+    if names.len() > 1 {
+        out.push_str("set_clock_groups -asynchronous");
+        for name in &names {
+            let _ = write!(out, " -group {{{name}}}");
+        }
+        out.push('\n');
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::liberty::{import_liberty, parse_liberty};
+
+    const LIBRARY: &str = r#"
+    library (demo) {
+        cell ("demo__inv_1") {
+            area : 3.75;
+            pin (A) { direction : input; }
+            pin (Y) { direction : output; function : "!A"; }
+        }
+        cell ("demo__mux2_1") {
+            area : 11.0;
+            pin (A0) { direction : input; }
+            pin (A1) { direction : input; }
+            pin (S) { direction : input; }
+            pin (X) { direction : output; function : "(A0&!S) | (A1&S)"; }
+        }
+        cell ("demo__conb_1") {
+            area : 3.75;
+            pin (HI) { direction : output; function : "1"; }
+            pin (LO) { direction : output; function : "0"; }
+        }
+        cell ("demo__dfxtp_1") {
+            area : 20.0;
+            ff (IQ, IQ_N) { clocked_on : "CLK"; next_state : "D"; }
+            pin (CLK) { direction : input; }
+            pin (D) { direction : input; }
+            pin (Q) { direction : output; function : "IQ"; }
+        }
+        cell ("demo__dfrtp_1") {
+            area : 25.0;
+            ff (IQ, IQ_N) { clear : "!RESET_B"; clocked_on : "CLK"; next_state : "D"; }
+            pin (CLK) { direction : input; }
+            pin (D) { direction : input; }
+            pin (RESET_B) { direction : input; }
+            pin (Q) { direction : output; function : "IQ"; }
+        }
+    }"#;
+
+    fn library() -> TechLibrary {
+        import_liberty(&parse_liberty(LIBRARY).unwrap(), &[])
+            .unwrap()
+            .0
+    }
+
+    fn comb(
+        netlist: &mut GateNetlist,
+        kind: &str,
+        function: CellFunction,
+        inputs: Vec<GateNetId>,
+        output: GateNetId,
+    ) {
+        let cell = Cell::new_comb(
+            CellId(0),
+            kind.into(),
+            "demo".into(),
+            0.0,
+            kind.into(),
+            inputs,
+            vec![output],
+        )
+        .with_function(function);
+        netlist.add_cell(cell);
+    }
+
+    fn flop(
+        netlist: &mut GateNetlist,
+        kind: &str,
+        function: CellFunction,
+        d: GateNetId,
+        q: GateNetId,
+        clk: GateNetId,
+        reset: Option<GateNetId>,
+    ) -> CellId {
+        let cell = Cell::new_seq(
+            CellId(0),
+            kind.into(),
+            "demo".into(),
+            0.0,
+            kind.into(),
+            vec![d],
+            vec![q],
+            clk,
+            reset,
+        )
+        .with_function(function);
+        netlist.add_cell(cell)
+    }
+
+    /// Two reset flip-flops and a mux, with a bus output
+    fn design() -> GateNetlist {
+        let mut n = GateNetlist::new("top".into(), "demo".into());
+        let clk = n.add_clock("clk".into());
+        let rst = n.add_reset("rst".into());
+        let sel = n.add_input("sel".into());
+        let d = n.add_input("d".into());
+        let q0 = n.add_output("q[0]".into());
+        let q1 = n.add_output("q[1]".into());
+        let next = n.add_net(GateNet::new(GateNetId(0), "top.next".into()));
+        let one = n.add_net(GateNet::new(GateNetId(0), "const_1".into()));
+        let tie = Cell::new_comb(
+            CellId(0),
+            "demo__conb_1:HI".into(),
+            "demo".into(),
+            0.0,
+            "tie".into(),
+            vec![],
+            vec![one],
+        )
+        .with_function(CellFunction::TieHigh);
+        n.add_cell(tie);
+        comb(
+            &mut n,
+            "demo__mux2_1",
+            CellFunction::Mux2,
+            vec![sel, d, one],
+            next,
+        );
+        flop(
+            &mut n,
+            "demo__dfrtp_1",
+            CellFunction::DffR,
+            next,
+            q0,
+            clk,
+            Some(rst),
+        );
+        flop(
+            &mut n,
+            "demo__dfrtp_1",
+            CellFunction::DffR,
+            q0,
+            q1,
+            clk,
+            Some(rst),
+        );
+        n
+    }
+
+    #[test]
+    fn an_active_low_reset_pin_gets_the_inverted_reset_once() {
+        let lib = library();
+        let mut n = design();
+        fit_to_library(&mut n, &lib).unwrap();
+
+        let inverters: Vec<&Cell> = n
+            .cells
+            .iter()
+            .filter(|c| c.function == Some(CellFunction::Inv))
+            .collect();
+        assert_eq!(inverters.len(), 1, "one inverter serves both flip-flops");
+        let rst = n.get_net_id("rst").unwrap();
+        assert_eq!(inverters[0].inputs, [rst]);
+        let rst_n = inverters[0].outputs[0];
+        for flop in n
+            .cells
+            .iter()
+            .filter(|c| c.function == Some(CellFunction::DffR))
+        {
+            assert_eq!(flop.reset, Some(rst_n));
+            assert_eq!(
+                flop.parameters
+                    .get(FF_RESET_ACTIVE_LOW_PARAM)
+                    .map(String::as_str),
+                Some("1")
+            );
+        }
+
+        // Fitting again changes nothing
+        let cells = n.cells.len();
+        fit_to_library(&mut n, &lib).unwrap();
+        assert_eq!(n.cells.len(), cells);
+    }
+
+    #[test]
+    fn a_reset_that_was_already_inverted_loses_its_inverter() {
+        let lib = library();
+        let mut n = GateNetlist::new("top".into(), "demo".into());
+        let clk = n.add_clock("clk".into());
+        let rst_n = n.add_reset("rst_n".into());
+        let d = n.add_input("d".into());
+        let q = n.add_output("q".into());
+        let rst = n.add_net(GateNet::new(GateNetId(0), "rst".into()));
+        comb(&mut n, "demo__inv_1", CellFunction::Inv, vec![rst_n], rst);
+        flop(
+            &mut n,
+            "demo__dfrtp_1",
+            CellFunction::DffR,
+            d,
+            q,
+            clk,
+            Some(rst),
+        );
+
+        fit_to_library(&mut n, &lib).unwrap();
+        assert!(n
+            .cells
+            .iter()
+            .all(|c| c.function != Some(CellFunction::Inv)));
+        assert_eq!(n.cells.len(), 1);
+        assert_eq!(n.cells[0].reset, Some(rst_n));
+    }
+
+    #[test]
+    fn writes_real_cell_and_pin_names() {
+        let lib = library();
+        let mut n = design();
+        fit_to_library(&mut n, &lib).unwrap();
+        let verilog = write_structural_verilog(&n, &lib).unwrap();
+
+        assert!(verilog.contains("module top ("), "{verilog}");
+        assert!(verilog.contains("    input clk,"), "{verilog}");
+        assert!(verilog.contains("    output [1:0] q\n"), "{verilog}");
+        // A name with a dot is escaped; a plain one is not
+        assert!(verilog.contains("    wire \\top.next ;"), "{verilog}");
+        assert!(verilog.contains("    wire const_1;"), "{verilog}");
+        // The tie entry instantiates the physical cell, by its own output
+        assert!(
+            verilog.contains("demo__conb_1 U0 (\n        .HI(const_1)\n    );"),
+            "{verilog}"
+        );
+        // Mux2 lists [sel, d0, d1]: S, A0, A1 on this cell
+        assert!(
+            verilog.contains(
+                ".S(sel),\n        .A0(d),\n        .A1(const_1),\n        .X(\\top.next )"
+            ),
+            "{verilog}"
+        );
+        assert!(
+            verilog.contains(
+                ".D(\\top.next ),\n        .CLK(clk),\n        .RESET_B(rst_n),\n        .Q(q[0])"
+            ),
+            "{verilog}"
+        );
+        assert!(verilog.trim_end().ends_with("endmodule"));
+    }
+
+    #[test]
+    fn writes_a_clock_constraint_for_each_clock_port() {
+        let n = design();
+        assert_eq!(
+            write_sdc(&n, 12_500).unwrap(),
+            "# Generated by SKALP: timing constraints\n\
+             create_clock -name {clk} -period 12.5 [get_ports {clk}]\n"
+        );
+        // Two clock ports are two domains
+        let mut two = design();
+        let other = two.add_input("clk_b".into());
+        two.clocks.push(other);
+        assert_eq!(
+            write_sdc(&two, 10_000).unwrap(),
+            "# Generated by SKALP: timing constraints\n\
+             create_clock -name {clk} -period 10 [get_ports {clk}]\n\
+             create_clock -name {clk_b} -period 10 [get_ports {clk_b}]\n\
+             set_clock_groups -asynchronous -group {clk} -group {clk_b}\n"
+        );
+        let mut combinational = GateNetlist::new("top".into(), "demo".into());
+        combinational.add_input("a".into());
+        assert_eq!(write_sdc(&combinational, 10_000), None);
+    }
+
+    #[test]
+    fn refuses_what_the_library_cannot_build() {
+        let lib = library();
+
+        let mut n = design();
+        let (clk, d) = (n.get_net_id("clk").unwrap(), n.get_net_id("d").unwrap());
+        let q = n.add_output("extra".into());
+        flop(&mut n, "DFFE_X1", CellFunction::DffE, d, q, clk, None);
+        let errors = fit_to_library(&mut n, &lib).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("no cell `DFFE_X1`")),
+            "{errors:?}"
+        );
+
+        let mut n = design();
+        let q = n.add_output("extra".into());
+        let id = flop(&mut n, "demo__dfxtp_1", CellFunction::Dff, d, q, clk, None);
+        n.cells[id.0 as usize]
+            .parameters
+            .insert(FF_INIT_PARAM.into(), "1".into());
+        let warnings = fit_to_library(&mut n, &lib).unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("1 register bits start at 1")),
+            "{warnings:?}"
+        );
+
+        let mut n = design();
+        let q = n.add_output("extra".into());
+        let id = flop(&mut n, "demo__dfxtp_1", CellFunction::Dff, d, q, clk, None);
+        n.cells[id.0 as usize]
+            .parameters
+            .insert(FF_CLOCK_EDGE_PARAM.into(), FF_CLOCK_FALLING.into());
+        let errors = fit_to_library(&mut n, &lib).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("falling clock edge")),
+            "{errors:?}"
+        );
+
+        // A plain flip-flop cell cannot take a reset
+        let mut n = design();
+        let (q, rst) = (n.add_output("extra".into()), n.get_net_id("rst").unwrap());
+        flop(
+            &mut n,
+            "demo__dfxtp_1",
+            CellFunction::Dff,
+            d,
+            q,
+            clk,
+            Some(rst),
+        );
+        let errors = fit_to_library(&mut n, &lib).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("no reset pin")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn a_generic_cell_becomes_the_library_cell_of_its_function() {
+        let lib = library();
+        let mut n = design();
+        n.add_tie_cell("zero", 0);
+        let (zero, y) = (n.get_net_id("zero").unwrap(), n.add_output("y".into()));
+        comb(&mut n, "INV_X1", CellFunction::Inv, vec![zero], y);
+        fit_to_library(&mut n, &lib).unwrap();
+        let verilog = write_structural_verilog(&n, &lib).unwrap();
+        assert!(verilog.contains(".LO(zero)"), "{verilog}");
+        assert!(verilog.contains("demo__inv_1 U"), "{verilog}");
+        assert!(
+            !verilog.contains("TIE0_X1") && !verilog.contains("INV_X1"),
+            "{verilog}"
+        );
+    }
+
+    #[test]
+    fn ports_of_a_flattened_hierarchy_keep_their_own_names() {
+        let lib = library();
+        let mut n = GateNetlist::new("top_design".into(), "demo".into());
+        let clk = n.add_clock("top.clk".into());
+        let d = n.add_input("top.d[0]".into());
+        let q = n.add_output("top.q[0]".into());
+        let inner = n.add_net(GateNet::new(GateNetId(0), "top.u1.x".into()));
+        comb(&mut n, "demo__inv_1", CellFunction::Inv, vec![d], inner);
+        flop(
+            &mut n,
+            "demo__dfxtp_1",
+            CellFunction::Dff,
+            inner,
+            q,
+            clk,
+            None,
+        );
+        fit_to_library(&mut n, &lib).unwrap();
+        let verilog = write_structural_verilog(&n, &lib).unwrap();
+        assert!(verilog.contains("    input clk,"), "{verilog}");
+        assert!(verilog.contains("    input [0:0] d,"), "{verilog}");
+        assert!(verilog.contains("    output [0:0] q\n"), "{verilog}");
+        assert!(verilog.contains(".A(d[0])"), "{verilog}");
+        assert!(verilog.contains("wire \\top.u1.x ;"), "{verilog}");
+        assert_eq!(
+            write_sdc(&n, 10_000).unwrap().lines().nth(1).unwrap(),
+            "create_clock -name {clk} -period 10 [get_ports {clk}]"
+        );
+    }
+
+    #[test]
+    fn refuses_to_write_a_net_nothing_drives() {
+        let lib = library();
+        let mut n = design();
+        let floating = n.add_net(GateNet::new(GateNetId(0), "floating".into()));
+        let y = n.add_output("y".into());
+        comb(&mut n, "demo__inv_1", CellFunction::Inv, vec![floating], y);
+        fit_to_library(&mut n, &lib).unwrap();
+        let errors = write_structural_verilog(&n, &lib).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("`floating` is read but nothing drives it")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn names_that_are_not_identifiers_are_escaped() {
+        assert_eq!(verilog_name("clk"), "clk");
+        assert_eq!(verilog_name("top.u1.n3"), "\\top.u1.n3 ");
+        assert_eq!(verilog_name("count[3]"), "\\count[3] ");
+        assert_eq!(verilog_name("wire"), "\\wire ");
+        assert_eq!(verilog_name("3x"), "\\3x ");
+    }
+}

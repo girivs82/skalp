@@ -126,6 +126,116 @@ pub fn decompose_latches(aig: &mut Aig) -> HashMap<AigNodeId, LatchDecomp> {
     results
 }
 
+/// Most AND nodes above the reset that `release_async_resets` rebuilds for
+/// one latch. A reset used deeper than that in the data logic is shared
+/// with other readers more often than not, and a second copy of that logic
+/// would cost more than the gate it saves.
+const MAX_RELEASED_NODES: usize = 16;
+
+/// Free the data of asynchronously reset latches from their reset.
+///
+/// A latch's data is its whole next-state function, reset included
+/// (`!rst & d`), which is what the optimization passes reason about. The
+/// flip-flop the writer builds for an asynchronous reset has a reset pin
+/// that overrides its data, so the data only matters while the reset is
+/// released: `d`. Feeding the pin and also gating the data costs a gate per
+/// bit.
+///
+/// For every such latch not in `decomps` already, adds a decomposition with
+/// no enable whose data is the latch's data with the reset read as released.
+/// Only builds new nodes; the latches keep their data.
+pub fn release_async_resets(aig: &mut Aig, decomps: &mut HashMap<AigNodeId, LatchDecomp>) {
+    let latches: Vec<(AigNodeId, AigLit, AigLit)> = aig
+        .iter_latches()
+        .filter_map(|(id, node)| match node {
+            AigNode::Latch {
+                data,
+                reset: Some(reset),
+                sync_reset: false,
+                ..
+            } => Some((id, *data, *reset)),
+            _ => None,
+        })
+        .collect();
+
+    // Which nodes read each reset, shared by the latches it resets
+    let mut readers: HashMap<AigNodeId, Peeler> = HashMap::new();
+    for (latch, data, reset) in latches {
+        if decomps.contains_key(&latch) || reset.is_const() || reset.node == latch {
+            continue;
+        }
+        let reads = readers
+            .entry(reset.node)
+            .or_insert_with(|| Peeler::new(reset.node, None));
+        if !reads.depends_on_q(aig, data.node) {
+            continue;
+        }
+        let mut rebuilt = HashMap::new();
+        let mut budget = MAX_RELEASED_NODES;
+        let Some(released) = released_lit(aig, data, reset, reads, &mut rebuilt, &mut budget)
+        else {
+            continue;
+        };
+        if !verify_equivalence(aig, data, released, latch, Some(reset)) {
+            // The substitution is exact; a mismatch is a bug, never a
+            // reason to build a wrong register
+            tracing::warn!(
+                "[DFF_RESET] latch {:?}: data with the reset released failed simulation, kept as is",
+                latch
+            );
+            continue;
+        }
+        decomps.insert(
+            latch,
+            LatchDecomp {
+                enable: None,
+                data: released,
+                sync_reset: None,
+                reset_value: false,
+            },
+        );
+    }
+}
+
+/// `lit` with the literal `reset` read as 0. `None` when more than
+/// `MAX_RELEASED_NODES` nodes would have to be rebuilt.
+fn released_lit(
+    aig: &mut Aig,
+    lit: AigLit,
+    reset: AigLit,
+    reads: &mut Peeler,
+    rebuilt: &mut HashMap<AigNodeId, AigLit>,
+    budget: &mut usize,
+) -> Option<AigLit> {
+    if lit.node == reset.node {
+        // The node value at which the reset literal is 0
+        let node_value = reset.inverted;
+        return Some(if node_value != lit.inverted {
+            AigLit::true_lit()
+        } else {
+            AigLit::false_lit()
+        });
+    }
+    if !reads.depends_on_q(aig, lit.node) {
+        return Some(lit);
+    }
+    if let Some(&new) = rebuilt.get(&lit.node) {
+        return Some(new.invert_if(lit.inverted));
+    }
+    let Some(&AigNode::And { left, right }) = aig.get_node(lit.node) else {
+        return None;
+    };
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    let new_left = released_lit(aig, left, reset, reads, rebuilt, budget)?;
+    let new_right = released_lit(aig, right, reset, reads, rebuilt, budget)?;
+    let new = aig.add_and(new_left, new_right);
+    rebuilt.insert(lit.node, new);
+    Some(new.invert_if(lit.inverted))
+}
+
 /// A function written as `enable ? data : Q ^ polarity`, where `polarity`
 /// is `None` for a function that never passes `Q` through (`enable` is 1).
 #[derive(Debug, Clone, Copy)]
@@ -508,6 +618,81 @@ fn loaded_constant(aig: &Aig, enable: AigLit, data: AigLit) -> Option<bool> {
     }
 }
 
+/// Most AND nodes `value_while` evaluates for one literal
+const MAX_IMPLIED_NODES: usize = 256;
+
+/// The value `lit` is forced to wherever `condition` is 1, found by
+/// propagating that through the AND nodes above `lit`: `!rst & d` is 0 while
+/// `rst` is 1, whatever `d` is. `None` when the value is free there or the
+/// walk passes `MAX_IMPLIED_NODES` nodes. A structural answer, so unlike
+/// `loaded_constant` it does not depend on how many inputs `d` has.
+pub fn value_while(aig: &Aig, condition: AigLit, lit: AigLit) -> Option<bool> {
+    let mut known: HashMap<AigNodeId, Option<bool>> = HashMap::new();
+    known.insert(AigNodeId::FALSE, Some(false));
+    assume(aig, condition, &mut known);
+    let mut budget = MAX_IMPLIED_NODES;
+    implied_lit(aig, lit, &mut known, &mut budget)
+}
+
+/// Record that `lit` is 1, and with it both inputs of an AND that is 1
+fn assume(aig: &Aig, lit: AigLit, known: &mut HashMap<AigNodeId, Option<bool>>) {
+    let mut pending = vec![lit];
+    while let Some(lit) = pending.pop() {
+        if lit.node == AigNodeId::FALSE || known.len() > MAX_IMPLIED_NODES {
+            continue;
+        }
+        if known.insert(lit.node, Some(!lit.inverted)).is_some() {
+            continue;
+        }
+        if !lit.inverted {
+            if let Some(AigNode::And { left, right }) = aig.get_node(lit.node) {
+                pending.extend([*left, *right]);
+            }
+        }
+    }
+}
+
+fn implied_lit(
+    aig: &Aig,
+    lit: AigLit,
+    known: &mut HashMap<AigNodeId, Option<bool>>,
+    budget: &mut usize,
+) -> Option<bool> {
+    if let Some(&value) = known.get(&lit.node) {
+        return value.map(|v| v != lit.inverted);
+    }
+    let value = match aig.get_node(lit.node) {
+        Some(AigNode::And { left, right }) if *budget > 0 => {
+            *budget -= 1;
+            let (left, right) = (*left, *right);
+            // An input already known to be 0 decides the AND without
+            // walking the other one
+            let direct = |known: &HashMap<AigNodeId, Option<bool>>, input: AigLit| {
+                known
+                    .get(&input.node)
+                    .copied()
+                    .flatten()
+                    .map(|v| v != input.inverted)
+            };
+            if direct(known, left) == Some(false) || direct(known, right) == Some(false) {
+                Some(false)
+            } else {
+                match implied_lit(aig, left, known, budget) {
+                    Some(false) => Some(false),
+                    left_value => match (left_value, implied_lit(aig, right, known, budget)) {
+                        (_, Some(false)) => Some(false),
+                        (Some(true), Some(true)) => Some(true),
+                        _ => None,
+                    },
+                }
+            }
+        }
+        _ => None,
+    };
+    known.insert(lit.node, value);
+    value.map(|v| v != lit.inverted)
+}
+
 /// Collect all primary input and latch nodes in the transitive fanin of a node.
 fn collect_inputs(
     aig: &Aig,
@@ -757,6 +942,122 @@ mod tests {
         let decomps = decompose_latches(&mut aig);
         let decomp = &decomps[&q_node];
         assert_exact(&aig, q_node, latch_data(&aig, q_node), decomp);
+    }
+
+    /// A latch with data `f(inputs, Q)` and an asynchronous reset
+    fn async_latch(
+        aig: &mut Aig,
+        reset: AigLit,
+        data: impl FnOnce(&mut Aig, AigLit) -> AigLit,
+    ) -> AigNodeId {
+        let latch = aig.add_latch(AigLit::false_lit(), Some(false), None, Some(reset));
+        let data = data(aig, AigLit::new(latch));
+        aig.update_latch_data(latch, data);
+        latch
+    }
+
+    #[test]
+    fn test_released_data_drops_the_reset_gate() {
+        let mut aig = Aig::new("test".to_string());
+        let [rst, a, b] =
+            ["rst", "a", "b"].map(|n| AigLit::new(aig.add_input(n.to_string(), None)));
+        let ab = aig.add_and(a, b);
+        // Reset to 0: !rst & (a & b)
+        let zero = async_latch(&mut aig, rst, |aig, _| aig.add_and(rst.invert(), ab));
+        // Reset to 1: rst | (a & b)
+        let one = async_latch(&mut aig, rst, |aig, _| aig.add_or(rst, ab));
+        // The data does not read the reset
+        let plain = async_latch(&mut aig, rst, |_, _| ab);
+        // A toggle: !rst & !Q
+        let toggle = async_latch(&mut aig, rst, |aig, q| {
+            aig.add_and(rst.invert(), q.invert())
+        });
+
+        let mut decomps = HashMap::new();
+        release_async_resets(&mut aig, &mut decomps);
+        assert_eq!(decomps[&zero].data, ab);
+        assert_eq!(decomps[&zero].enable, None);
+        assert_eq!(decomps[&one].data, ab);
+        assert!(!decomps.contains_key(&plain));
+        assert_eq!(decomps[&toggle].data, AigLit::new(toggle).invert());
+    }
+
+    #[test]
+    fn test_released_data_of_an_active_low_reset() {
+        let mut aig = Aig::new("test".to_string());
+        let [rst_n, load, a, b] =
+            ["rst_n", "load", "a", "b"].map(|n| AigLit::new(aig.add_input(n.to_string(), None)));
+        // The reset literal is !rst_n; the gate sits below the select:
+        // load ? (rst_n & a) : (rst_n & b)
+        let latch = async_latch(&mut aig, rst_n.invert(), |aig, _| {
+            let then_ = aig.add_and(rst_n, a);
+            let else_ = aig.add_and(rst_n, b);
+            build_mux(aig, load, then_, else_)
+        });
+        let expected = build_mux(&mut aig, load, a, b);
+
+        let mut decomps = HashMap::new();
+        release_async_resets(&mut aig, &mut decomps);
+        assert_eq!(decomps[&latch].data, expected);
+    }
+
+    #[test]
+    fn test_released_data_leaves_other_latches_alone() {
+        let mut aig = Aig::new("test".to_string());
+        let [rst, d] = ["rst", "d"].map(|n| AigLit::new(aig.add_input(n.to_string(), None)));
+        // A synchronous reset has no pin: its data keeps the reset
+        let sync = async_latch(&mut aig, rst, |aig, _| aig.add_and(rst.invert(), d));
+        aig.mark_latch_sync_reset(sync);
+        // A latch that already has a decomposition keeps it
+        let held = async_latch(&mut aig, rst, |aig, _| aig.add_and(rst.invert(), d));
+        // A reset read through more logic than is worth a second copy
+        let deep = async_latch(&mut aig, rst, |aig, _| {
+            let mut chain = rst.invert();
+            for i in 0..=MAX_RELEASED_NODES {
+                let x = AigLit::new(aig.add_input(format!("x{i}"), None));
+                chain = aig.add_and(chain, x).invert();
+            }
+            chain
+        });
+
+        let existing = LatchDecomp {
+            enable: Some(d),
+            data: d,
+            sync_reset: None,
+            reset_value: false,
+        };
+        let mut decomps = HashMap::from([(held, existing)]);
+        release_async_resets(&mut aig, &mut decomps);
+        assert!(!decomps.contains_key(&sync));
+        assert_eq!(decomps[&held].enable, Some(d));
+        assert!(!decomps.contains_key(&deep));
+    }
+
+    #[test]
+    fn test_value_while_follows_and_gates() {
+        let mut aig = Aig::new("test".to_string());
+        let [rst, a, b] =
+            ["rst", "a", "b"].map(|n| AigLit::new(aig.add_input(n.to_string(), None)));
+        let ab = aig.add_and(a, b);
+        // !rst & (a & b) is 0 while rst is 1, and free while it is 0
+        let gated = aig.add_and(rst.invert(), ab);
+        assert_eq!(value_while(&aig, rst, gated), Some(false));
+        assert_eq!(value_while(&aig, rst, gated.invert()), Some(true));
+        assert_eq!(value_while(&aig, rst.invert(), gated), None);
+        // rst | a is 1 while rst is 1
+        let set = aig.add_or(rst, a);
+        assert_eq!(value_while(&aig, rst, set), Some(true));
+        // The gate may sit below other logic: b & (a & !rst)
+        let inner = aig.add_and(a, rst.invert());
+        let deep = aig.add_and(b, inner);
+        assert_eq!(value_while(&aig, rst, deep), Some(false));
+        // Logic that does not read rst is free
+        assert_eq!(value_while(&aig, rst, ab), None);
+        // A condition that is an AND makes both its inputs 1
+        let both = aig.add_and(rst, a);
+        assert_eq!(value_while(&aig, both, gated), Some(false));
+        assert_eq!(value_while(&aig, both, ab), None);
+        assert_eq!(value_while(&aig, both, a), Some(true));
     }
 
     #[test]

@@ -210,3 +210,51 @@ fn more_positional_generics_than_the_entity_has_is_an_error() {
         "unexpected error: {msg}"
     );
 }
+
+#[test]
+fn a_generic_top_over_generic_parts_is_the_top() {
+    // Every entity is generic, so every module is a default-parameter copy:
+    // the top is the one nothing instantiates, not the last by name.
+    let source = r#"
+entity Outer<const WIDTH: nat = 8> {
+    in a: bit[WIDTH]
+    in b: bit[WIDTH]
+    out y: bit[WIDTH]
+}
+impl Outer {
+    inst add = Plus<WIDTH> { a: a, b: b }
+    inst flip = Zebra<WIDTH> { a: add.y }
+    y = flip.y
+}
+
+entity Plus<const WIDTH: nat = 8> {
+    in a: bit[WIDTH]
+    in b: bit[WIDTH]
+    out y: bit[WIDTH]
+}
+impl Plus {
+    y = a + b
+}
+
+entity Zebra<const WIDTH: nat = 8> {
+    in a: bit[WIDTH]
+    out y: bit[WIDTH]
+}
+impl Zebra {
+    y = ~a
+}
+"#;
+    let path = write("generic_top", source);
+    let mir = compile(&parse_and_build_compilation_context(&path).unwrap());
+    assert_eq!(mir.top_module().unwrap().name, "Outer_8");
+    assert_eq!(
+        skalp_lir::lower_mir_hierarchical(&mir).top_module,
+        "Outer_8"
+    );
+    assert_eq!(
+        skalp_lir::lower_mir_hierarchical_for_optimize_first(&mir)
+            .0
+            .top_module,
+        "Outer_8"
+    );
+}

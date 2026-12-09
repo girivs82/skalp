@@ -31,6 +31,23 @@ pub struct CutMapperConfig {
     pub recovery_iterations: usize,
     /// Whether to use choice nodes for exploration
     pub use_choices: bool,
+    /// Delay (ps) the logic between registers may take, on a library whose
+    /// cells give real delays: the mapper takes the smallest cover that
+    /// meets it, or its fastest cover where that is slower still. `None`
+    /// there asks for the smallest cover at any speed. Unused on libraries
+    /// without real delays, which are mapped as fast as they go.
+    pub target_delay: Option<f64>,
+}
+
+/// Share of the clock period the mapper gives to the cells of a path. The
+/// rest is left for what it cannot see: wires, the capturing register's
+/// setup time, clock skew and delays at the design's inputs and outputs.
+const CELL_SHARE_OF_PERIOD: f64 = 0.7;
+
+fn target_delay_for(library: &crate::tech_library::TechLibrary) -> Option<f64> {
+    library
+        .mapping_clock_period_ps
+        .map(|period| period * CELL_SHARE_OF_PERIOD)
 }
 
 impl Default for CutMapperConfig {
@@ -42,6 +59,7 @@ impl Default for CutMapperConfig {
             area_recovery: true,
             recovery_iterations: 4,
             use_choices: false,
+            target_delay: None,
         }
     }
 }
@@ -56,6 +74,7 @@ impl CutMapperConfig {
             area_recovery: false,
             recovery_iterations: 0,
             use_choices: false,
+            target_delay: None,
         }
     }
 
@@ -68,6 +87,7 @@ impl CutMapperConfig {
             area_recovery: true,
             recovery_iterations: 3,
             use_choices: true,
+            target_delay: None,
         }
     }
 
@@ -90,6 +110,7 @@ impl CutMapperConfig {
             area_recovery: true,
             recovery_iterations: 5,
             use_choices: false,
+            target_delay: target_delay_for(library),
         }
     }
 
@@ -102,6 +123,7 @@ impl CutMapperConfig {
             area_recovery: false,
             recovery_iterations: 0,
             use_choices: false,
+            target_delay: target_delay_for(library),
         }
     }
 
@@ -115,6 +137,7 @@ impl CutMapperConfig {
             area_recovery: true,
             recovery_iterations: 8,
             use_choices: true,
+            target_delay: target_delay_for(library),
         }
     }
 }
@@ -122,7 +145,7 @@ impl CutMapperConfig {
 /// Cut-based technology mapper
 pub struct CutMapper {
     /// Cell matcher
-    matcher: CellMatcher,
+    pub(super) matcher: CellMatcher,
     /// Cut parameters
     cut_params: CutParams,
     /// Mapping objective
@@ -132,7 +155,7 @@ pub struct CutMapper {
     /// Delay weight (for balanced objective)
     delay_weight: f64,
     /// Mapper configuration
-    config: CutMapperConfig,
+    pub(super) config: CutMapperConfig,
 }
 
 impl CutMapper {
@@ -279,7 +302,7 @@ impl CutMapper {
         if self.config.area_recovery && self.config.recovery_iterations > 0 {
             // Area is recovered at the delay-optimal depth: a slower
             // mapping is a lower Fmax, which area cannot buy back.
-            let delay_bound = initial_delay + 1e-6;
+            let delay_bound = self.required_delay(initial_delay) + 1e-6;
 
             for _ in 0..self.config.recovery_iterations {
                 params.priority = CutPriority::AreaWithDelayBound;
@@ -343,6 +366,9 @@ impl CutMapper {
     /// Reference: Mishchenko, Chatterjee, Brayton. "Combinational and sequential
     /// mapping with priority cuts." DAC 2007.
     fn map_internal(&self, aig: &Aig, cuts: &CutEnumeration) -> MappingResult {
+        if self.matcher.maps_phases() {
+            return self.map_phased(aig, cuts);
+        }
         let topo_order = self.topological_sort(aig);
 
         // ──────────────────────────────────────────────────────────────
@@ -445,11 +471,12 @@ impl CutMapper {
         // area flow that still arrives by the node's required time. A node's
         // previous cut always still meets it, so recovery never makes the
         // mapping deeper than the delay-optimal one.
-        let target = roots
+        let fastest = roots
             .iter()
             .filter_map(|n| node_delay.get(n))
             .copied()
             .fold(0.0f64, f64::max);
+        let target = self.required_delay(fastest);
         let recovery_iters = self.config.recovery_iterations.min(8);
         const EPS: f64 = 1e-6;
 
@@ -565,6 +592,8 @@ impl CutMapper {
             }
         }
 
+        self.complement_nodes_read_inverted(aig, &required_nodes, &mut node_best_cut);
+
         // ──────────────────────────────────────────────────────────────
         // Phase 4: Build result — only map required AND nodes
         // ──────────────────────────────────────────────────────────────
@@ -667,6 +696,110 @@ impl CutMapper {
             .fold(0.0, f64::max);
 
         result
+    }
+
+    /// The delay the cover may take, given the fastest cover's: that delay,
+    /// or with real cell delays the target where it is slower (any delay
+    /// without a target)
+    pub(super) fn required_delay(&self, fastest: f64) -> f64 {
+        if !self.matcher.has_real_delays() {
+            return fastest;
+        }
+        match self.config.target_delay {
+            Some(target) => fastest.max(target),
+            None => f64::INFINITY,
+        }
+    }
+
+    /// Give a node that is only ever read inverted the cell of its
+    /// complement, where the library has one.
+    ///
+    /// Cuts are functions of their leaves' own values, so a node that feeds
+    /// other cells is needed as it is. A node read only by outputs and
+    /// register pins, and by all of them inverted (`q = !(a & b)`), is
+    /// different: built as it is, it needs an inverter after its cell, while
+    /// the cell of its complement (a NAND) drives those readers directly.
+    fn complement_nodes_read_inverted(
+        &self,
+        aig: &Aig,
+        covered: &HashSet<AigNodeId>,
+        best_cut: &mut IndexMap<AigNodeId, Option<CutMatch>>,
+    ) {
+        if self.matcher.has_universal_lut() {
+            // A LUT computes either polarity
+            return;
+        }
+        let mut plain: HashSet<AigNodeId> = HashSet::new();
+        let mut inverted: HashSet<AigNodeId> = HashSet::new();
+        let mut read = |lit: AigLit| {
+            if lit.inverted {
+                inverted.insert(lit.node);
+            } else {
+                plain.insert(lit.node);
+            }
+        };
+        for &node_id in covered {
+            if let Some(Some(m)) = best_cut.get(&node_id) {
+                m.cut
+                    .leaves
+                    .iter()
+                    .for_each(|&leaf| read(AigLit::new(leaf)));
+            } else if let Some(AigNode::And { left, right }) = aig.get_node(node_id) {
+                read(*left);
+                read(*right);
+            }
+        }
+        for (_, lit) in aig.outputs() {
+            read(*lit);
+        }
+        for (_, node) in aig.iter_nodes() {
+            match node {
+                AigNode::Latch {
+                    data, clock, reset, ..
+                } => {
+                    read(*data);
+                    clock.iter().for_each(|&c| read(AigLit::new(c)));
+                    reset.iter().for_each(|&r| read(r));
+                }
+                AigNode::Barrier {
+                    data,
+                    enable,
+                    clock,
+                    reset,
+                    ..
+                } => {
+                    read(*data);
+                    enable.iter().for_each(|&e| read(e));
+                    clock.iter().for_each(|&c| read(AigLit::new(c)));
+                    reset.iter().for_each(|&r| read(r));
+                }
+                _ => {}
+            }
+        }
+
+        for &node_id in covered {
+            if plain.contains(&node_id) || !inverted.contains(&node_id) {
+                continue;
+            }
+            let Some(Some(current)) = best_cut.get(&node_id) else {
+                continue;
+            };
+            if current.output_inverted {
+                continue;
+            }
+            let leaves = current.cut.leaves.len();
+            let Some(mut complement) = self
+                .matcher
+                .find_complement_cell(current.cut.truth_table, leaves)
+            else {
+                continue;
+            };
+            if complement.area >= current.area + self.matcher.inverter_area() {
+                continue;
+            }
+            complement.cut = current.cut.clone();
+            best_cut.insert(node_id, Some(complement));
+        }
     }
 
     /// Nodes the cover must compute: output drivers and the data, enable,
@@ -933,7 +1066,7 @@ impl CutMapper {
     }
 
     /// Topological sort of AIG nodes
-    fn topological_sort(&self, aig: &Aig) -> Vec<AigNodeId> {
+    pub(super) fn topological_sort(&self, aig: &Aig) -> Vec<AigNodeId> {
         // A node's chosen cut may read its alternatives' nodes, which are
         // newer than it: order by choices too
         if self.config.use_choices && aig.choice_node_count() > 0 {
@@ -978,6 +1111,10 @@ impl CutMapper {
 pub struct MappingResult {
     /// Mapped nodes
     pub mapped_nodes: IndexMap<AigNodeId, MappedNode>,
+    /// A second cell for a node, computing the polarity its cell in
+    /// `mapped_nodes` does not: where both polarities are read and an
+    /// inverter after the one cell would be too slow
+    pub complements: IndexMap<AigNodeId, MappedNode>,
     /// Mapping statistics
     pub stats: MappingStats,
 }
@@ -987,6 +1124,7 @@ impl MappingResult {
     pub fn new() -> Self {
         Self {
             mapped_nodes: IndexMap::new(),
+            complements: IndexMap::new(),
             stats: MappingStats::new(),
         }
     }

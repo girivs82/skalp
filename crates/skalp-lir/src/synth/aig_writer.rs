@@ -63,7 +63,11 @@ impl<'a> AigWriter<'a> {
         let mut required_unmapped = HashSet::new();
         if let Some(mapping) = self.mapping_result {
             // Collect all cut leaves from mapped nodes
-            for mapped in mapping.mapped_nodes.values() {
+            for mapped in mapping
+                .mapped_nodes
+                .values()
+                .chain(mapping.complements.values())
+            {
                 for &(leaf_id, _inverted) in &mapped.inputs {
                     if matches!(aig.get_node(leaf_id), Some(AigNode::And { .. }))
                         && !mapping.mapped_nodes.contains_key(&leaf_id)
@@ -434,7 +438,13 @@ impl AigWriterState<'_> {
 
         let fanins = |id: AigNodeId| -> Vec<AigNodeId> {
             if let Some(mapped) = mapping.and_then(|m| m.mapped_nodes.get(&id)) {
-                return mapped.inputs.iter().map(|&(leaf, _)| leaf).collect();
+                let second = mapping.and_then(|m| m.complements.get(&id));
+                return mapped
+                    .inputs
+                    .iter()
+                    .chain(second.iter().flat_map(|s| s.inputs.iter()))
+                    .map(|&(leaf, _)| leaf)
+                    .collect();
             }
             aig.get_node(id)
                 .map(|node| node.fanins().iter().map(|f| f.node).collect())
@@ -515,7 +525,10 @@ impl AigWriterState<'_> {
         // Check if we have a technology-mapped cell for this node
         if let Some(mapping) = self.mapping_result {
             if let Some(mapped) = mapping.mapped_nodes.get(&id) {
-                self.emit_mapped_cell(aig, id, mapped);
+                self.emit_mapped_cell(aig, id, mapped, false);
+                if let Some(second) = mapping.complements.get(&id) {
+                    self.emit_mapped_cell(aig, id, second, true);
+                }
                 return;
             }
             // Unmapped AND node — might be interior to a cut, or might be needed
@@ -574,11 +587,17 @@ impl AigWriterState<'_> {
     }
 
     /// Emit a technology-mapped cell (NAND2, XOR2, MUX2, etc.)
-    fn emit_mapped_cell(&mut self, aig: &Aig, id: AigNodeId, mapped: &MappedNode) {
+    ///
+    /// `second` is for a node's second cell, which computes the polarity its
+    /// first does not (`MappingResult::complements`).
+    fn emit_mapped_cell(&mut self, aig: &Aig, id: AigNodeId, mapped: &MappedNode, second: bool) {
         // Create output net
-        let output_net = self
-            .netlist
-            .add_net(GateNet::new(GateNetId(0), format!("n{}", id.0)));
+        let (net_name, path) = if second {
+            (format!("n{}_c", id.0), format!("aig.c{}", id.0))
+        } else {
+            (format!("n{}", id.0), format!("aig.n{}", id.0))
+        };
+        let output_net = self.netlist.add_net(GateNet::new(GateNetId(0), net_name));
 
         // Get safety info
         let safety = aig
@@ -615,10 +634,19 @@ impl AigWriterState<'_> {
         // in the eval order — driven by pin function, not alphabetical sorting.
         let leaf_order_nets = raw_input_nets.clone();
         let input_nets: Vec<GateNetId> = if let Some(ref pm) = mapped.pin_mapping {
-            let eval_order = self
-                .lookup_cell_function(&mapped.cell_type)
-                .as_ref()
-                .and_then(|f| eval_pin_order(f));
+            let function = self.lookup_cell_function(&mapped.cell_type);
+            // A truth-table cell takes its inputs in the library's pin order
+            let table_order: Option<Vec<&str>> = match function {
+                Some(CellFunction::Table { .. }) => self
+                    .library
+                    .get_cell(&mapped.cell_type)
+                    .map(|cell| cell.inputs.iter().map(String::as_str).collect()),
+                _ => None,
+            };
+            let eval_order: Option<&[&str]> = match &table_order {
+                Some(order) => Some(order.as_slice()),
+                None => function.as_ref().and_then(|f| eval_pin_order(f)),
+            };
             if let Some(order) = eval_order {
                 if order.len() == raw_input_nets.len() && pm.len() == raw_input_nets.len() {
                     let mut reordered = vec![raw_input_nets[0]; order.len()];
@@ -679,7 +707,7 @@ impl AigWriterState<'_> {
                     mapped.cell_type.clone(),
                     self.library.name.clone(),
                     mapped.area,
-                    format!("aig.n{}", id.0),
+                    path.clone(),
                     padded_inputs,
                     vec![output_net],
                     lut_init,
@@ -691,7 +719,7 @@ impl AigWriterState<'_> {
                     mapped.cell_type.clone(),
                     self.library.name.clone(),
                     mapped.area,
-                    format!("aig.n{}", id.0),
+                    path.clone(),
                     input_nets,
                     vec![output_net],
                 )
@@ -703,7 +731,7 @@ impl AigWriterState<'_> {
                 mapped.cell_type.clone(),
                 self.library.name.clone(),
                 mapped.area,
-                format!("aig.n{}", id.0),
+                path.clone(),
                 input_nets,
                 vec![output_net],
             )
@@ -721,7 +749,10 @@ impl AigWriterState<'_> {
         self.netlist.add_cell(cell);
 
         // Store mapping based on output polarity
-        if is_fpga_lut {
+        if second {
+            self.lit_to_net
+                .insert((id, mapped.output_inverted), output_net);
+        } else if is_fpga_lut {
             // For FPGA LUTs, output inversion was absorbed into the truth table
             self.node_to_net.insert(id, output_net);
             self.lit_to_net.insert((id, false), output_net);
@@ -791,7 +822,12 @@ impl AigWriterState<'_> {
         // The reset pin takes the literal with its polarity: an active-low
         // reset reaches it through an inverter (or the inverting cell the
         // mapper chose)
-        let reset_net = reset.map(|r| self.get_or_create_lit_net(aig, r));
+        // (made on use for a synchronous reset, which may need no net: an
+        // enable or the data itself can carry it)
+        let sync_reset = reset.is_some() && aig.is_latch_sync_reset(id);
+        let reset_net = reset
+            .filter(|_| !sync_reset)
+            .map(|r| self.get_or_create_lit_net(aig, r));
 
         // Get safety info
         let safety = aig
@@ -823,12 +859,11 @@ impl AigWriterState<'_> {
 
         // dff_decompose folds a synchronous reset into the enable and data;
         // an asynchronous one stays on the reset pin of a DffRE
-        let sync_reset = reset_net.is_some() && aig.is_latch_sync_reset(id);
-        let async_reset = reset_net.filter(|_| !sync_reset);
+        let async_reset = reset_net;
         let enable_pattern = enable_pattern.and_then(|pattern| {
             let cell = match async_reset {
                 Some(_) => self.find_dffre_cell()?,
-                None => self.find_sdffe_cell(),
+                None => self.find_sdffe_cell()?,
             };
             Some((pattern, cell))
         });
@@ -878,10 +913,31 @@ impl AigWriterState<'_> {
                 self.add_output_inverter(id, q_net, output_net);
             }
         } else {
+            // With an asynchronous reset pin, the data dff_decompose freed
+            // of the reset (when its node got a cell or a net)
+            let data = self
+                .latch_decomps
+                .get(&id)
+                .filter(|decomp| decomp.enable.is_none() && reset_net.is_some())
+                .map(|decomp| decomp.data)
+                .filter(|released| {
+                    released.is_const() || self.node_to_net.contains_key(&released.node)
+                })
+                .unwrap_or(data);
             let data_net = self.get_or_create_lit_net(aig, data);
-            let reset_to_one = reset_net.is_some() && !sync_reset && _init == Some(true);
+            let reset_to_one = reset_net.is_some() && _init == Some(true);
+            // The data of a register built from RTL already carries its
+            // synchronous reset (`!rst & d`): a reset multiplexer after it
+            // would apply the reset a second time. Only for a reset to 0:
+            // the multiplexer of a reset to 1 is also how the simulator and
+            // the equivalence checker learn the reset value.
+            let reset_in_data = sync_reset
+                && _init != Some(true)
+                && reset.is_some_and(|rst| {
+                    super::dff_decompose::value_while(aig, rst, data) == Some(false)
+                });
 
-            if sync_reset {
+            if sync_reset && !reset_in_data {
                 // AUDIT-2 #4: SYNC reset — plain DFF with the reset folded
                 // into the D input: D_eff = reset ? reset_value : data.
                 // Using DFFR here would reset ASYNCHRONOUSLY — different
@@ -892,6 +948,10 @@ impl AigWriterState<'_> {
                     AigLit::false_lit()
                 };
                 let init_net = self.get_or_create_lit_net(aig, init_lit);
+                let sync_reset_net = self.get_or_create_lit_net(
+                    aig,
+                    reset.expect("a synchronous reset has a reset literal"),
+                );
                 let mux_out = self
                     .netlist
                     .add_net(GateNet::new(GateNetId(0), format!("latch{}_rstmux", id.0)));
@@ -906,9 +966,9 @@ impl AigWriterState<'_> {
                     // A generic MUX2 takes [sel, d0, d1]; an FPGA MUX2 is a LUT
                     // whose truth table reads [d0, d1, sel].
                     if library_init.is_some() {
-                        vec![data_net, init_net, reset_net.unwrap()]
+                        vec![data_net, init_net, sync_reset_net]
                     } else {
-                        vec![reset_net.unwrap(), data_net, init_net]
+                        vec![sync_reset_net, data_net, init_net]
                     },
                     vec![mux_out],
                 );
@@ -987,7 +1047,8 @@ impl AigWriterState<'_> {
 
                 self.add_output_inverter(id, q_int, output_net);
             } else {
-                // Async reset to 0 (or no reset): DFFR/DFF directly.
+                // Async reset to 0, a synchronous reset the data carries,
+                // or no reset: DFFR/DFF directly.
                 let (cell_type, cell_fit) = if reset_net.is_some() {
                     self.find_dffr_cell()
                 } else {
@@ -1482,20 +1543,14 @@ impl AigWriterState<'_> {
         )
     }
 
-    /// Find a SDFFE cell (DFF with synchronous enable) in the library
-    ///
-    /// Panics if the library doesn't contain a DFFE cell.
-    fn find_sdffe_cell(&self) -> (String, f64) {
-        // Try to find DFFE in library (DFF with synchronous enable)
-        let sdffe_cells = self.library.find_cells_by_function(&CellFunction::DffE);
-        if let Some(cell) = sdffe_cells.first() {
-            return (cell.name.clone(), cell.fit);
-        }
-        panic!(
-            "Technology library '{}' does not contain DFFE (DFF with enable) cell. \
-             Cannot synthesize latches with enable pattern without this primitive.",
-            self.library.name
-        )
+    /// Find a DffE cell (DFF with synchronous enable) in the library. A
+    /// library without one (a PDK whose enable flip-flop is excluded from
+    /// synthesis) keeps the enable as logic on a plain flip-flop's data.
+    fn find_sdffe_cell(&self) -> Option<(String, f64)> {
+        self.library
+            .find_cells_by_function(&CellFunction::DffE)
+            .first()
+            .map(|cell| (cell.name.clone(), cell.fit))
     }
 
     /// Find a DffRE cell (DFF with enable and reset) in the library.

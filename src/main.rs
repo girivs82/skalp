@@ -160,10 +160,25 @@ enum Commands {
         collect_training_data: Option<PathBuf>,
 
         // === Technology Library Options ===
-        /// Path to technology library file (.skalib format)
+        /// Path to technology library file: Skalp's own format (.sklib), or
+        /// a PDK's Liberty file (.lib), whose cells the design is then
+        /// mapped onto and written out with their real pin names.
         /// If not specified, uses the built-in generic ASIC library
         #[arg(long, value_name = "PATH")]
         library: Option<PathBuf>,
+
+        /// File of cell names (one per line, `*` matches any text, `#`
+        /// starts a comment) that a Liberty library's mapping must not
+        /// use, such as a flow's list of cells kept out of synthesis.
+        /// May be given more than once
+        #[arg(long, value_name = "PATH")]
+        library_exclude: Vec<PathBuf>,
+
+        /// Clock frequency in MHz for the timing constraints (SDC) written
+        /// beside a netlist on a Liberty library, overriding the frequency
+        /// of the top entity's clock domain (`'clk: 100MHz`)
+        #[arg(long, value_name = "MHZ")]
+        library_frequency: Option<f64>,
 
         // === Gate-Level Optimization ===
         /// Gate optimization level (0=none, 1=basic, 2=full). Default: 1
@@ -1021,6 +1036,8 @@ fn main() -> Result<()> {
             ml_policy,
             collect_training_data,
             library,
+            library_exclude,
+            library_frequency,
             gate_opt_level,
             architecture,
             emit,
@@ -1095,6 +1112,8 @@ fn main() -> Result<()> {
                 safety_options,
                 optimization_options,
                 library.as_ref(),
+                &library_exclude,
+                library_frequency,
                 no_async_sta,
                 architecture.as_deref(),
                 emit.as_deref(),
@@ -1780,6 +1799,8 @@ fn build_design(
     safety_options: Option<SafetyBuildOptions>,
     optimization_options: OptimizationOptions,
     library_path: Option<&PathBuf>,
+    library_exclude: &[PathBuf],
+    library_frequency_mhz: Option<f64>,
     skip_async_sta: bool,
     architecture: Option<&str>,
     emit: Option<&str>,
@@ -1997,8 +2018,28 @@ fn build_design(
 
             info!("Generating optimized gate-level netlist...");
 
-            // Get technology library
-            let library = if let Some(path) = library_path {
+            // Get technology library. A Liberty file is a PDK's own cell
+            // library: the netlist is then made physical and written with
+            // the cells' real pins (see `skalp_lir::pdk_netlist`).
+            let is_liberty =
+                library_path.is_some_and(|path| path.extension().is_some_and(|ext| ext == "lib"));
+            if !library_exclude.is_empty() && !is_liberty {
+                anyhow::bail!("--library-exclude applies only to a Liberty (.lib) --library");
+            }
+            let library = if let (true, Some(path)) = (is_liberty, library_path) {
+                let exclude = read_cell_lists(library_exclude)?;
+                info!("Reading Liberty library from {:?}", path);
+                let (library, report) = skalp_lir::liberty::import_liberty_file(path, &exclude)
+                    .with_context(|| format!("Failed to read Liberty library {path:?}"))?;
+                println!("📚 Liberty library {}: {}", library.name, report.summary());
+                let skipped: String = report
+                    .skipped
+                    .iter()
+                    .map(|(cell, reason)| format!("{cell}: {reason}\n"))
+                    .collect();
+                fs::write(output_dir.join("liberty_cells_left_out.txt"), skipped)?;
+                library
+            } else if let Some(path) = library_path {
                 info!("Loading technology library from {:?}", path);
                 skalp_lir::TechLibrary::load_from_file(path)
                     .context("Failed to load technology library")?
@@ -2006,6 +2047,28 @@ fn build_design(
                 get_stdlib_library("generic_asic")
                     .context("Failed to load default technology library")?
             };
+
+            // The clock frequency, from the flag or the top entity's one
+            // clock domain: the mapper sizes the logic for it, and it goes
+            // into the SDC file
+            let clock_hz: Option<f64> = {
+                let domain_hz: Vec<u64> = find_top_level_module(&mir)
+                    .map(|top| {
+                        top.clock_domains
+                            .iter()
+                            .filter_map(|d| d.frequency_hz)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match (library_frequency_mhz, domain_hz.as_slice()) {
+                    (Some(mhz), _) => Some(mhz * 1e6),
+                    (None, [hz]) => Some(*hz as f64),
+                    (None, _) => None,
+                }
+                .filter(|hz| *hz > 0.0)
+            };
+            let mut library = library;
+            library.mapping_clock_period_ps = clock_hz.map(|hz| 1e12 / hz);
 
             // Check if design has multiple modules/instances for hierarchical synthesis
             let has_hierarchy =
@@ -2250,9 +2313,46 @@ fn build_design(
             }
 
             // Generate Verilog from gate netlist
-            let verilog = optimized_netlist.to_verilog();
+            let verilog = if is_liberty {
+                let describe = |problems: Vec<String>| {
+                    anyhow::anyhow!(
+                        "the design cannot be built from library {}:\n  {}",
+                        library.name,
+                        problems.join("\n  ")
+                    )
+                };
+                let warnings =
+                    skalp_lir::pdk_netlist::fit_to_library(&mut optimized_netlist, &library)
+                        .map_err(describe)?;
+                for warning in warnings {
+                    eprintln!("⚠️  {warning}");
+                }
+                skalp_lir::pdk_netlist::write_structural_verilog(&optimized_netlist, &library)
+                    .map_err(describe)?
+            } else {
+                optimized_netlist.to_verilog()
+            };
             let verilog_path = output_dir.join("design_gates.v");
             fs::write(&verilog_path, &verilog)?;
+
+            // Timing constraints for the tools that read the netlist
+            if is_liberty && !optimized_netlist.clocks.is_empty() {
+                match clock_hz {
+                    Some(hz) => {
+                        let period_ps = (1e12 / hz).round() as u64;
+                        if let Some(sdc) =
+                            skalp_lir::pdk_netlist::write_sdc(&optimized_netlist, period_ps)
+                        {
+                            fs::write(output_dir.join("design.sdc"), sdc)?;
+                        }
+                    }
+                    None => eprintln!(
+                        "⚠️  No design.sdc written, and the logic is mapped for area alone: the \
+                         clock frequency is not known. Give the clock a frequency \
+                         (`'clk: 100MHz`) or pass --library-frequency"
+                    ),
+                }
+            }
 
             check_net_drivers(&optimized_netlist)?;
 
@@ -2284,6 +2384,23 @@ fn build_design(
     println!("📄 Output: {:?}", output_file);
 
     Ok(())
+}
+
+/// Cell-name patterns from `--library-exclude` files: one per line, blank
+/// lines and `#` comments skipped
+fn read_cell_lists(paths: &[PathBuf]) -> Result<Vec<String>> {
+    let mut patterns = Vec::new();
+    for path in paths {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read cell list {path:?}"))?;
+        patterns.extend(
+            text.lines()
+                .map(|line| line.split('#').next().unwrap_or("").trim())
+                .filter(|line| !line.is_empty())
+                .map(str::to_string),
+        );
+    }
+    Ok(patterns)
 }
 
 /// Build a SynthConfig from optimization options

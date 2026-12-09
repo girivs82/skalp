@@ -860,6 +860,9 @@ impl Aig {
 
     /// Build a MUX: sel ? then : else = (sel & then) | (!sel & else)
     pub fn add_mux(&mut self, sel: AigLit, then_lit: AigLit, else_lit: AigLit) -> AigLit {
+        if then_lit == else_lit {
+            return then_lit;
+        }
         let sel_then = self.add_and(sel, then_lit);
         let not_sel_else = self.add_and(sel.invert(), else_lit);
         self.add_or(sel_then, not_sel_else)
