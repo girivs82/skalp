@@ -105,9 +105,10 @@ pub const FF_CLOCK_FALLING: &str = "FALL";
 /// [`TimingException`]): absent for a flip-flop timed as usual.
 pub const FF_TIMING_PARAM: &str = "TIMING";
 
-/// How static timing treats the paths of a flip-flop, when not as usual:
-/// as the design says of its register (`#[cdc]`, `#[false_path]`,
-/// `#[multicycle(N)]`, `#[max_delay(T)]`).
+/// How static timing treats a flip-flop, when not as usual: as the design
+/// says of its register's paths (`#[cdc]`, `#[false_path]`,
+/// `#[multicycle(N)]`, `#[max_delay(T)]`), or because its output is a
+/// clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TimingException {
     /// No path from it is timed: it changes only while every clock that
@@ -122,6 +123,11 @@ pub enum TimingException {
     /// The paths into it have this long, in picoseconds, whatever the clock
     /// (`#[max_delay(T)]`)
     MaxDelay(u32),
+    /// Its output is a clock, made by dividing its own clock by this much:
+    /// a divider register that other registers are clocked from. Static
+    /// timing needs the clock declared at its output, and it stays where
+    /// it is like any register with an exception.
+    DividesClock(u32),
 }
 
 impl TimingException {
@@ -132,6 +138,7 @@ impl TimingException {
             TimingException::UntimedTo => "UNTIMED_TO".to_string(),
             TimingException::Multicycle(cycles) => format!("MULTICYCLE_{cycles}"),
             TimingException::MaxDelay(picoseconds) => format!("MAX_DELAY_PS_{picoseconds}"),
+            TimingException::DividesClock(ratio) => format!("CLOCK_DIVIDE_{ratio}"),
         }
     }
 
@@ -143,6 +150,8 @@ impl TimingException {
             _ => {
                 if let Some(cycles) = value.strip_prefix("MULTICYCLE_") {
                     cycles.parse().ok().map(TimingException::Multicycle)
+                } else if let Some(ratio) = value.strip_prefix("CLOCK_DIVIDE_") {
+                    ratio.parse().ok().map(TimingException::DividesClock)
                 } else {
                     let picoseconds = value.strip_prefix("MAX_DELAY_PS_")?;
                     picoseconds.parse().ok().map(TimingException::MaxDelay)
@@ -2942,6 +2951,7 @@ mod tests {
             TimingException::Multicycle(2),
             TimingException::Multicycle(16),
             TimingException::MaxDelay(3500),
+            TimingException::DividesClock(2),
         ] {
             assert_eq!(
                 TimingException::from_param(&exception.param()),

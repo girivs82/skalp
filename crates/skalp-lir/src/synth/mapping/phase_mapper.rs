@@ -326,7 +326,9 @@ impl CutMapper {
         let periods = |exception: &Option<TimingException>| match exception {
             Some(TimingException::Multicycle(cycles)) => Some((*cycles).max(1) as f64),
             Some(TimingException::MaxDelay(_) | TimingException::UntimedTo) => None,
-            Some(TimingException::UntimedFrom) | None => Some(1.0),
+            Some(TimingException::UntimedFrom | TimingException::DividesClock(_)) | None => {
+                Some(1.0)
+            }
         };
         let allowed = fastest
             .iter()

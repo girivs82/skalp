@@ -673,3 +673,114 @@ fn a_timing_exception_that_cannot_be_honoured_is_refused() {
         "{message}"
     );
 }
+
+/// A register divides `clk`, and its output clocks the registers of the
+/// slow side. `relation` is the slow domain's bound, `slow_clock` the type
+/// of the divided clock's signal.
+fn divided(relation: &str, slow_clock: &str) -> String {
+    format!(
+        r#"
+entity Div<'fast: 200MHz{relation}, 'aux: 10MHz> {{
+    in clk: clock<'fast>
+    in aux_clk: clock<'aux>
+    in rst: reset
+    in d: bit[4]<'fast>
+    in a: bit<'aux>
+    out q: bit[4]
+    out flag: bit<'aux>
+}}
+impl Div {{
+    signal half: {slow_clock}
+    signal toggle: bit = 0
+    signal stage: bit[4]<'fast> = 0
+    signal held: bit[4] = 0
+    signal seen: bit<'aux> = 0
+    on(clk.rise) {{
+        if (rst) {{
+            toggle = 0
+        }} else {{
+            toggle = !toggle
+        }}
+        stage = d
+    }}
+    half = toggle as clock
+    on(half.rise) {{
+        held = stage
+    }}
+    on(aux_clk.rise) {{
+        seen = a
+    }}
+    q = held
+    flag = seen
+}}
+"#
+    )
+}
+
+/// The one line of the SDC file that starts with `command`
+fn line_of<'a>(sdc: &'a str, command: &str) -> &'a str {
+    let lines: Vec<&str> = sdc.lines().filter(|l| l.starts_with(command)).collect();
+    assert_eq!(lines.len(), 1, "one `{command}` line in:\n{sdc}");
+    lines[0]
+}
+
+/// A clock made inside the design by a divider register is declared at
+/// that register's output: the tools time nothing on a clock they are not
+/// told of. Its ratio is the one the domains declare, and two (the most a
+/// register can do) where they declare none. It is timed together with
+/// the clock it is made from, and the ports whose registers it clocks are
+/// measured against it.
+#[test]
+fn a_clock_made_by_a_divider_register_is_declared() {
+    for (relation, slow_clock, ratio, period) in [
+        (", 'slow: 'fast / 2", "clock<'slow>", 2, 10.0),
+        (", 'slow: 'fast / 4", "clock<'slow>", 4, 20.0),
+        (", 'slow: 'fast / 8", "clock<'slow>", 8, 40.0),
+        // Nothing declared: half the clock, the most one register does
+        ("", "clock", 2, 10.0),
+    ] {
+        let source = divided(relation, slow_clock);
+        let sdc = sdc_of(&source, None).unwrap().unwrap();
+        let generated = line_of(&sdc, "create_generated_clock ");
+        let (head, pins) = generated
+            .split_once(" -source ")
+            .unwrap_or_else(|| panic!("{generated}"));
+        let name = head
+            .strip_prefix("create_generated_clock -name {")
+            .and_then(|rest| rest.strip_suffix('}'))
+            .unwrap_or_else(|| panic!("{generated}"));
+        // From the divider's clock pin to its output pin
+        let parts: Vec<&str> = pins.split(' ').collect();
+        assert_eq!(parts.len(), 6, "{generated}");
+        assert_eq!(
+            (parts[0], parts[2]),
+            ("[get_pins", "-divide_by"),
+            "{generated}"
+        );
+        assert_eq!(parts[3], ratio.to_string(), "{relation}: {generated}");
+        let instance = parts[1]
+            .strip_prefix('{')
+            .and_then(|pin| pin.strip_suffix("/CLK}]"))
+            .unwrap_or_else(|| panic!("{generated}"));
+        assert_eq!(parts[5], format!("{{{instance}/Q}}]"), "{generated}");
+
+        // After the clock it divides, and in its group
+        let clock = sdc
+            .find("create_clock -name {clk} -period 5 ")
+            .expect("clk");
+        assert!(clock < sdc.find(generated).unwrap(), "{sdc}");
+        assert_eq!(
+            line_of(&sdc, "set_clock_groups "),
+            format!("set_clock_groups -asynchronous -group {{clk {name}}} -group {{aux_clk}}"),
+            "{sdc}"
+        );
+        // `q` leaves registers on the divided clock: a fifth of its period
+        assert!(
+            sdc.contains(&format!(
+                "set_output_delay {} -clock {{{name}}} [get_ports {{q[0] q[1] q[2] q[3]}}]\n",
+                period / 5.0
+            )),
+            "{relation}: {sdc}"
+        );
+    }
+}

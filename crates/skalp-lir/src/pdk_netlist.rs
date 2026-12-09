@@ -602,6 +602,76 @@ pub fn write_sdc(
         names.push(port);
         periods.push(period_ps);
     }
+    // A register whose output clocks other registers makes a clock of its
+    // own there, a whole number of its own clock's periods long. The
+    // tools time nothing on it unless it is declared.
+    let reach = PortClocks::of(netlist);
+    for &divider in &reach.dividers {
+        let cell = &netlist.cells[divider];
+        let entry = library
+            .get_cell(&cell.cell_type)
+            .ok_or_else(|| format!("no cell `{}` in library `{}`", cell.cell_type, library.name))?;
+        let pin = |name: &str| {
+            let name = verilog_name(name);
+            format!(
+                "U{}/{}",
+                cell.id.0,
+                name.trim_start_matches('\\').trim_end()
+            )
+        };
+        let clock_pin = entry
+            .pins
+            .as_ref()
+            .and_then(|pins| pins.clock.as_deref())
+            .ok_or_else(|| format!("cell `{}` has no clock pin", cell.cell_type))?;
+        let output = cell.outputs[0];
+        let output_pin = entry
+            .outputs
+            .first()
+            .ok_or_else(|| format!("cell `{}` has no output pin", cell.cell_type))?;
+        // The clock it divides: the one its own clock pin is on
+        let master = cell
+            .clock
+            .and_then(|net| reach.clock_ports(net).into_iter().next())
+            .filter(|&master| master < names.len())
+            .ok_or_else(|| {
+                format!(
+                    "register `{}` drives a clock, but its own clock comes from no clock port",
+                    netlist.nets[output.0 as usize].name
+                )
+            })?;
+        // What the design declares, or the most a register can do: its
+        // output changes at most once a period of its clock
+        let ratio = match ff_timing_exception(cell) {
+            Some(TimingException::DividesClock(ratio)) if ratio >= 2 => ratio,
+            _ => 2,
+        };
+        let name = ports
+            .reference
+            .get(&output)
+            .cloned()
+            .unwrap_or_else(|| verilog_name(&netlist.nets[output.0 as usize].name))
+            .trim_start_matches('\\')
+            .trim_end()
+            .to_string();
+        let _ = writeln!(
+            out,
+            "create_generated_clock -name {{{name}}} -source [get_pins {{{}}}] -divide_by {ratio} \
+             [get_pins {{{}}}]",
+            pin(clock_pin),
+            pin(output_pin)
+        );
+        // It keeps a fixed phase to the clock it is made from
+        if let Some((_, members)) = groups
+            .iter_mut()
+            .find(|(_, members)| members.contains(&names[master]))
+        {
+            members.push(name.clone());
+        }
+        periods.push(periods[master] * ratio as f64);
+        names.push(name);
+    }
+
     // No path from one group to another is to be timed as if their edges
     // were aligned (a crossing between two is a synchronizer, checked by
     // the CDC analysis)
@@ -613,7 +683,6 @@ pub fn write_sdc(
         out.push('\n');
     }
 
-    let reach = PortClocks::of(netlist);
     let default_delay = default_io_delay();
     for (command, path_end, nets, is_input) in [
         ("set_input_delay", "-from", &netlist.inputs, true),
@@ -643,7 +712,7 @@ pub fn write_sdc(
                 None => {
                     let reached = reach.reached_from(*net, is_input);
                     if reached.is_empty() {
-                        (0..netlist.clocks.len()).collect()
+                        (0..names.len()).collect()
                     } else {
                         reached
                     }
@@ -725,6 +794,10 @@ fn write_register_exceptions(
         let Some(exception) = ff_timing_exception(cell) else {
             continue;
         };
+        // A divider's clock is declared with the clocks
+        if matches!(exception, TimingException::DividesClock(_)) {
+            continue;
+        }
         let entry = library
             .get_cell(&cell.cell_type)
             .ok_or_else(|| format!("no cell `{}` in library `{}`", cell.cell_type, library.name))?;
@@ -744,7 +817,8 @@ fn write_register_exceptions(
             }
             TimingException::UntimedTo
             | TimingException::Multicycle(_)
-            | TimingException::MaxDelay(_) => entry
+            | TimingException::MaxDelay(_)
+            | TimingException::DividesClock(_) => entry
                 .inputs
                 .iter()
                 .take(cell.inputs.len())
@@ -785,6 +859,7 @@ fn write_register_exceptions(
             TimingException::MaxDelay(picoseconds) => {
                 let _ = writeln!(out, "set_max_delay {} -to {pins}", ns(picoseconds as f64));
             }
+            TimingException::DividesClock(_) => {}
         }
     }
     Ok(())
@@ -794,13 +869,18 @@ fn write_register_exceptions(
 /// netlist's clocks), then its earliest and latest value in picoseconds
 type ClockDelay = (usize, i64, i64);
 
-/// Which clock ports time the registers a port's logic reaches
+/// Which clocks time the registers a port's logic reaches. A clock is a
+/// clock port (by its index in the netlist's clocks) or the output of a
+/// divider register (after the ports, in the order of `dividers`).
 struct PortClocks<'a> {
     netlist: &'a GateNetlist,
     /// Cells that read each net (data and reset pins)
     readers: HashMap<GateNetId, Vec<usize>>,
     /// The cell that drives each net
     driver: HashMap<GateNetId, usize>,
+    /// Registers (cell indices) whose output is the clock of other
+    /// registers, each after the divider its own clock comes from
+    dividers: Vec<usize>,
 }
 
 impl<'a> PortClocks<'a> {
@@ -815,17 +895,46 @@ impl<'a> PortClocks<'a> {
                 driver.insert(*net, index);
             }
         }
-        Self {
+        let mut clocks = Self {
             netlist,
             readers,
             driver,
+            dividers: Vec::new(),
+        };
+        // The registers behind other registers' clock pins, those nearest
+        // the clock ports first: a divider of a divided clock comes after
+        // the divider that makes that clock
+        let mut pending: Vec<usize> = Vec::new();
+        for cell in netlist.cells.iter().filter(|c| c.is_sequential()) {
+            for source in cell.clock.map_or(Vec::new(), |net| clocks.sources(net).1) {
+                if !pending.contains(&source) {
+                    pending.push(source);
+                }
+            }
         }
+        while !pending.is_empty() {
+            let ready = |divider: &usize, placed: &[usize]| {
+                let own = netlist.cells[*divider].clock;
+                own.map_or(Vec::new(), |net| clocks.sources(net).1)
+                    .iter()
+                    .all(|source| placed.contains(source))
+            };
+            let next = pending
+                .iter()
+                .position(|divider| ready(divider, &clocks.dividers))
+                // Dividers that clock one another in a ring: any order
+                .unwrap_or(0);
+            let divider = pending.remove(next);
+            clocks.dividers.push(divider);
+        }
+        clocks
     }
 
-    /// The clock ports (indices into `netlist.clocks`) behind a register's
-    /// clock net: the port itself, or the ports its gating logic reads
-    fn clock_ports(&self, clock_net: GateNetId) -> Vec<usize> {
-        let mut found = Vec::new();
+    /// What is behind a register's clock net, through any gating logic:
+    /// the clock ports (indices into `netlist.clocks`) and the registers
+    /// (cell indices) whose outputs it comes from
+    fn sources(&self, clock_net: GateNetId) -> (Vec<usize>, Vec<usize>) {
+        let (mut ports, mut registers) = (Vec::new(), Vec::new());
         let mut seen = std::collections::HashSet::new();
         let mut stack = vec![clock_net];
         while let Some(net) = stack.pop() {
@@ -833,15 +942,28 @@ impl<'a> PortClocks<'a> {
                 continue;
             }
             if let Some(port) = self.netlist.clocks.iter().position(|c| *c == net) {
-                found.push(port);
-            } else if let Some(&cell) = self.driver.get(&net) {
-                let cell = &self.netlist.cells[cell];
-                if !cell.is_sequential() {
+                ports.push(port);
+            } else if let Some(&index) = self.driver.get(&net) {
+                let cell = &self.netlist.cells[index];
+                if cell.is_sequential() {
+                    registers.push(index);
+                } else {
                     stack.extend(cell.inputs.iter().copied());
                 }
             }
         }
-        found
+        (ports, registers)
+    }
+
+    /// The clocks behind a register's clock net: clock ports, and the
+    /// clocks divider registers make
+    fn clock_ports(&self, clock_net: GateNetId) -> Vec<usize> {
+        let (mut clocks, registers) = self.sources(clock_net);
+        clocks.extend(registers.iter().filter_map(|register| {
+            let position = self.dividers.iter().position(|d| d == register)?;
+            Some(self.netlist.clocks.len() + position)
+        }));
+        clocks
     }
 
     /// Clocks of the registers that logic from an input port reaches
@@ -1251,6 +1373,66 @@ mod tests {
         assert!(
             bounded.contains(&format!("set_max_delay 0.8 -to [get_pins {{U{b}/D}}]\n")),
             "{bounded}"
+        );
+    }
+
+    /// A divider of a divider: each is declared from the clock on its own
+    /// clock pin, the first one first whatever the order of the cells, and
+    /// the registers on the last one are timed at its period. A divider
+    /// that states its ratio is believed; one that does not halves.
+    #[test]
+    fn a_chain_of_divider_registers_is_declared_master_first() {
+        let lib = library();
+        let mut n = GateNetlist::new("top".into(), "demo".into());
+        let clk = n.add_clock("clk".into());
+        let d = n.add_input("d".into());
+        let q = n.add_output("q".into());
+        let half = n.add_net(GateNet::new(GateNetId(0), "top.half".into()));
+        let half_n = n.add_net(GateNet::new(GateNetId(0), "top.half_n".into()));
+        let slow = n.add_net(GateNet::new(GateNetId(0), "top.slow".into()));
+        let slow_n = n.add_net(GateNet::new(GateNetId(0), "top.slow_n".into()));
+        // Cells in the order that would be wrong: user, second, first
+        flop(&mut n, "demo__dfxtp_1", CellFunction::Dff, d, q, slow, None);
+        let second = flop(
+            &mut n,
+            "demo__dfxtp_1",
+            CellFunction::Dff,
+            slow_n,
+            slow,
+            half,
+            None,
+        );
+        let first = flop(
+            &mut n,
+            "demo__dfxtp_1",
+            CellFunction::Dff,
+            half_n,
+            half,
+            clk,
+            None,
+        );
+        comb(&mut n, "demo__inv_1", CellFunction::Inv, vec![half], half_n);
+        comb(&mut n, "demo__inv_1", CellFunction::Inv, vec![slow], slow_n);
+        let position = n.cells.iter().position(|c| c.id == second).unwrap();
+        n.cells[position].parameters.insert(
+            FF_TIMING_PARAM.to_string(),
+            TimingException::DividesClock(3).param(),
+        );
+        let (first, second) = (first.0, second.0);
+        assert_eq!(
+            write_sdc(&n, &lib, &TimingConstraints::uniform(10_000.0))
+                .unwrap()
+                .unwrap(),
+            format!(
+                "# Generated by SKALP: timing constraints\n\
+                 create_clock -name {{clk}} -period 10 [get_ports {{clk}}]\n\
+                 create_generated_clock -name {{top.half}} -source [get_pins {{U{first}/CLK}}] \
+                 -divide_by 2 [get_pins {{U{first}/Q}}]\n\
+                 create_generated_clock -name {{top.slow}} -source [get_pins {{U{second}/CLK}}] \
+                 -divide_by 3 [get_pins {{U{second}/Q}}]\n\
+                 set_input_delay 12 -clock {{top.slow}} [get_ports {{d}}]\n\
+                 set_output_delay 12 -clock {{top.slow}} [get_ports {{q}}]\n"
+            )
         );
     }
 

@@ -1629,10 +1629,31 @@ of 9 ns allows 4.5 ns). Hold is checked at the edge that launched the
 data in every case. Timing-driven placement weighs connections by the
 same budgets.
 
-Not yet covered: a clock made inside the design by a divider register or
-a PLL (only clocks that enter on a port are constrained); the FPGA flows'
-clock frequencies, which still come from the board and the command line;
-and exceptions in self-timed (`async`) entities.
+A clock made inside the design by a register (a divider: `half = toggle
+as clock`, with `toggle` assigned in a clocked block) is declared at that
+register's output, from the clock on its clock pin:
+
+```text
+create_clock -name {clk} -period 5 [get_ports {clk}]
+create_generated_clock -name {toggle} -source [get_pins {U1/CLK}] -divide_by 2 [get_pins {U1/Q}]
+```
+
+The ratio is the one the domains declare (`<'fast: 200MHz, 'slow: 'fast /
+4>` with `signal half: clock<'slow>` gives `-divide_by 4`), and two, the
+most one register can do, where the made clock has no declared
+frequency. A declared ratio is taken as given: the compiler does not
+count the divider's states. The made clock is grouped with the clock it
+divides, the ports whose registers it clocks are measured against it,
+and a divider of a divider is declared after the one it divides. Its
+domain has to be declared as made from the other (`'slow: 'fast / 4`): a
+domain with a frequency of its own is asynchronous to `'fast`, and
+driving its clock from a `'fast` register is a clock-domain crossing
+error.
+
+Not yet covered: a clock made by a PLL or by gating; the FPGA flows'
+clock frequencies, which still come from the board and the command line
+(their timing analysis does not follow divider registers); and
+exceptions in self-timed (`async`) entities.
 
 ## 18. Power Domains
 
