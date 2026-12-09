@@ -710,6 +710,93 @@ fn the_clock_period_trades_area_for_speed() {
     );
 }
 
+/// The paths into a register have the time its declaration gives them. At
+/// a clock period no cover meets, a register that takes two periods or
+/// that no path is timed into does not have its logic built for speed: a
+/// `#[false_path]` register's logic is the smallest there is, as with no
+/// clock at all, and a `#[multicycle(N)]` one's is what a clock `N` times
+/// slower would get.
+#[test]
+fn a_registers_exception_relaxes_the_logic_before_it() {
+    use skalp_formal::{check_sequential_equivalence_sat, GateNetlistToAig, LirToAig};
+
+    let liberty = parse_liberty(LIBERTY).expect("the fixture library parses");
+    let (mut library, _) = import_liberty(&liberty, &[]).expect("the fixture library imports");
+    let mut area_of = |attribute: &str, period_ps: Option<f64>| {
+        let source = format!(
+            r#"
+            entity Sum {{
+                in clk: clock
+                in a: bit[8]
+                in b: bit[8]
+                in c: bit[8]
+                out y: bit[8]
+            }}
+            impl Sum {{
+                {attribute}
+                signal r: bit[8] = 0
+                on(clk.rise) {{
+                    r = a + b + c
+                }}
+                y = r
+            }}
+        "#
+        );
+        let hir = parse_and_build_hir(&source).expect("the design parses");
+        let mir = MirCompiler::new()
+            .compile(&hir)
+            .expect("the design compiles");
+        let lir = lower_mir_module_to_lir(mir.modules.first().expect("a module"));
+        let lir_aig = LirToAig::new().convert_sequential(&lir.lir);
+        library.mapping_clock_period_ps = period_ps;
+        let netlist = synthesize(&lir.lir, &library, SynthPreset::Balanced).netlist;
+        let gate_aig = GateNetlistToAig::new().convert_sequential(&netlist);
+        let result =
+            check_sequential_equivalence_sat(&lir_aig, &gate_aig, false).expect("the check runs");
+        assert!(result.equivalent, "{attribute} at {period_ps:?} differs");
+        netlist
+            .cells
+            .iter()
+            .map(|cell| {
+                library
+                    .get_cell(&cell.cell_type)
+                    .and_then(|c| c.area)
+                    .unwrap_or_else(|| panic!("{} has no area", cell.cell_type))
+            })
+            .sum::<f64>()
+    };
+    // A period of 1 ps: every single-cycle path is built as fast as it goes
+    let tight = Some(1.0);
+    let smallest = area_of("", None);
+    let fastest = area_of("", tight);
+    let untimed = area_of("#[false_path]", tight);
+    let own_time = area_of("#[max_delay(1ms)]", tight);
+    assert!(
+        smallest < fastest,
+        "the test needs a design whose fastest logic is larger: {smallest} and {fastest}"
+    );
+    assert_eq!(untimed, smallest, "no timed path ends at the register");
+    assert_eq!(own_time, smallest, "a millisecond is met by any logic");
+
+    // Four periods of a clock are one period of a clock four times slower
+    let mut relaxed_somewhere = false;
+    for period_ps in [200.0, 1000.0, 5000.0] {
+        let single = area_of("", Some(period_ps));
+        let four = area_of("#[multicycle(4)]", Some(period_ps));
+        assert_eq!(
+            four,
+            area_of("", Some(4.0 * period_ps)),
+            "four periods of {period_ps} ps"
+        );
+        assert!(four <= single, "{period_ps} ps: {four} against {single}");
+        relaxed_somewhere |= four < single;
+    }
+    assert!(
+        relaxed_somewhere,
+        "no period at which four periods saved area"
+    );
+}
+
 /// A multiplexer in the logic graph is an AND node whose value is the
 /// complement of the selected input, so each stage of a chain reads the
 /// complement of the one before. The mapper builds each signal in the
