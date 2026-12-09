@@ -594,7 +594,6 @@ enum Commands {
         gate_net: Vec<String>,
     },
 
-    /// Read a logic analyzer capture from a board running a `synth --debug` build
     /// Read the debug scan of a board running a `synth --debug-scan` build:
     /// which async blocks still step, and what the stopped ones wait on
     Scan {
@@ -608,6 +607,7 @@ enum Commands {
         interval_ms: u64,
     },
 
+    /// Read a logic analyzer capture from a board running a `synth --debug` build
     Debug {
         /// Build directory of the `synth --debug` run
         dir: PathBuf,
