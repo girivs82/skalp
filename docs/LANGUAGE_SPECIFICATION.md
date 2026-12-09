@@ -1528,7 +1528,7 @@ the same `@ { ... }` block as their pins:
 |---------|----|---------|
 | `input_delay: <delay>` | `in`, `inout` | The value arrives this long after the clock edge |
 | `output_delay: <delay>` | `out`, `inout` | Whatever reads the value needs it this long before the clock edge |
-| `static` | `in`, `out` | The port does not change while the design runs (a mode strap, a configuration value): no path through it is timed |
+| `static` | `in`, `out` | The port does not change while the design runs (a mode strap, a configuration value): no path through it is timed (it is written as a false path, with a delay of zero so that no port is left unconstrained) |
 
 A delay is a time (`2ns`, `500ps`; units `ps`, `ns`, `us`, `ms`) or a
 share of the clock period (`20%`), and may be negative. A range,
@@ -1563,6 +1563,7 @@ set_clock_groups -asynchronous -group {aux_clk} -group {clk clk_div}
 set_input_delay 20 -clock {aux_clk} [get_ports {a}]
 set_input_delay -min 0.5 -clock {clk} [get_ports {d[0] ... d[7]}]
 set_input_delay -max 2 -clock {clk} [get_ports {d[0] ... d[7]}]
+set_input_delay 0 -clock {clk} [get_ports {mode[0] mode[1]}]
 set_false_path -from [get_ports {mode[0] mode[1]}]
 set_output_delay 3 -clock {clk_div} [get_ports {q[0] ... q[7]}]
 set_output_delay 20 -clock {aux_clk} [get_ports {flag}]
