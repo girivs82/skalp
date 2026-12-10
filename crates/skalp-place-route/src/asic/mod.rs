@@ -404,7 +404,7 @@ pub fn build_clock_trees(
     netlist: &mut skalp_lir::GateNetlist,
     library: &skalp_lir::TechLibrary,
     lef: &Lef,
-    mut placed: Placed,
+    placed: Placed,
     repair_options: &RepairOptions,
     clock_slew_ps: Option<f64>,
     constraints: &skalp_lir::timing_constraints::TimingConstraints,
@@ -419,6 +419,72 @@ pub fn build_clock_trees(
         }
         None => repair::slew_target_ps(library, repair_options)?,
     };
+    let start = (netlist.clone(), placed);
+    let mut aims: HashMap<String, f64> = HashMap::default();
+    let mut round = 0;
+    loop {
+        round += 1;
+        *netlist = start.0.clone();
+        let (mut placed, trees, ideal) = clock_tree_round(
+            netlist,
+            library,
+            lef,
+            start.1.clone(),
+            repair_options,
+            slew_ps,
+            &aims,
+            constraints,
+            timing_options,
+        )?;
+        // A tree is built to its limit on the wire its groups are
+        // estimated to take, with each buffer at the middle of its group;
+        // the tree as placed is what timing analysis measures. A clock
+        // that comes out slower than the limit is built again from the
+        // same placement, to a limit tighter by as much as it was over.
+        let mut over = false;
+        for tree in &trees {
+            let measured = placed
+                .timing
+                .iter()
+                .flat_map(|timing| &timing.clocks)
+                .find(|clock| clock.name == tree.net)
+                .and_then(|clock| clock.slew_ps);
+            if let Some(measured) = measured {
+                if measured > slew_ps && !tree.overloaded && !tree.levels.is_empty() {
+                    *aims.entry(tree.net.clone()).or_insert(slew_ps) *= slew_ps / measured;
+                    over = true;
+                }
+            }
+        }
+        if !over || round == CLOCK_TREE_ROUNDS {
+            placed.clock_trees = Some(ClockTreeReport {
+                max_slew_ps: slew_ps,
+                trees,
+                ideal,
+            });
+            return Ok(placed);
+        }
+    }
+}
+
+/// How often a clock's tree is built again to a tighter limit when the
+/// tree as placed is slower than asked
+const CLOCK_TREE_ROUNDS: usize = 4;
+
+/// One building of the clock trees of [`build_clock_trees`]: the placement
+/// with the trees, the trees, and the timing with ideal clocks from before
+#[allow(clippy::too_many_arguments)]
+fn clock_tree_round(
+    netlist: &mut skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    mut placed: Placed,
+    repair_options: &RepairOptions,
+    slew_ps: f64,
+    aims: &HashMap<String, f64>,
+    constraints: &skalp_lir::timing_constraints::TimingConstraints,
+    timing_options: &TimingOptions,
+) -> Result<(Placed, Vec<clock_tree::Tree>, Option<TimingReport>)> {
     let view = view_of(netlist, library)?;
     let built = clock_tree::build(
         netlist,
@@ -427,6 +493,7 @@ pub fn build_clock_trees(
         &placed.design,
         lef,
         slew_ps,
+        aims,
         repair_options.rules.as_ref(),
     )?;
     let view = view_of(netlist, library)?;
@@ -480,12 +547,7 @@ pub fn build_clock_trees(
         )?),
         _ => None,
     };
-    placed.clock_trees = Some(ClockTreeReport {
-        max_slew_ps: slew_ps,
-        trees: built.trees,
-        ideal,
-    });
-    Ok(placed)
+    Ok((placed, built.trees, ideal))
 }
 
 /// [`place_and_repair`] (or [`place`] alone, without `repair_options`),

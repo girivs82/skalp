@@ -2921,6 +2921,22 @@ fn place_on_pdk(
                     (most - least) / 1e3
                 );
             }
+            // The trees are built to a limit with the wires as estimated
+            // then; this is the transition measured on the tree as placed
+            if let (Some(slew), Some(trees)) = (clock.slew_ps, &clock_trees) {
+                println!(
+                    "      its transition at the flip-flops: at most {:.3} ns",
+                    slew / 1e3
+                );
+                if slew > trees.max_slew_ps {
+                    println!(
+                        "⚠️  Clock {} is slower at its flip-flops than the {:.2} ns its tree \
+                         was built to",
+                        clock.name,
+                        trees.max_slew_ps / 1e3
+                    );
+                }
+            }
         }
     } else {
         println!("⏱️  Timing after placement (ideal clocks):");

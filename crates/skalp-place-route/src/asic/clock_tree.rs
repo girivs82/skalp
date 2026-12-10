@@ -15,12 +15,13 @@
 //!   around them is cut at its middle pin across its longer side, and each
 //!   half again, to the same depth everywhere, so that the groups hold the
 //!   same number of pins (to within one) and cover areas of like size.
-//!   The depth is the least at which every group, with the wire that
-//!   joins it, loads a buffer no more than the strongest buffer drives
-//!   within the slew target (see [`super::repair`] for that target and
-//!   the load model);
+//!   The depth is the least at which the strongest buffer brings the
+//!   clock to every pin of every group within the slew target: its own
+//!   transition into the group's pins and wire, made slower on the way to
+//!   the farthest pin by the wire's resistance (see [`super::repair`] for
+//!   the target and the load model, [`super::wires`] for the wire);
 //! - each group gets a buffer at its middle, the same cell for the whole
-//!   level: the smallest that drives the level's heaviest group;
+//!   level: the smallest that does the same for every group;
 //! - the buffers are the pins of the next level up, until what is left
 //!   loads the clock's source no more than it drives. A clock that comes
 //!   in at a port is given a single buffer to drive: what is outside the
@@ -45,12 +46,12 @@
 
 use super::design::{Design, NetPin, Terminals};
 use super::lef::{Lef, PinDirection};
-use super::wires::{ExtractionRules, Footprint, WireModel};
+use super::wires::{elmore_ps, ramp_through, ExtractionRules, Footprint, WireModel};
 use super::Result;
 use crate::collections::HashMap;
 use skalp_lir::gate_netlist::{Cell, CellId, GateNet, GateNetId, GateNetlist};
 use skalp_lir::pdk_netlist::{instance_name, PhysicalNetlist};
-use skalp_lir::tech_library::{CellFunction, LibraryCell, TechLibrary};
+use skalp_lir::tech_library::{CellDrive, CellFunction, LibraryCell, TechLibrary};
 
 /// One clock's tree
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -117,6 +118,10 @@ struct Builder<'a> {
     wires: WireModel<'a>,
     /// The clock net's wire as placed, which the tree replaces
     own: Footprint,
+    /// The shares of the swing a transition is timed between
+    thresholds: (f64, f64),
+    /// The slowest transition a clock pin may see, in picoseconds
+    slew_ps: f64,
 }
 
 impl Builder<'_> {
@@ -126,6 +131,36 @@ impl Builder<'_> {
         points.extend(group.iter().map(|l| l.at));
         group.iter().map(|l| l.capacitance_ff).sum::<f64>()
             + self.wires.estimate(&points, Some(&self.own)).capacitance_ff
+    }
+
+    /// The slowest transition a pin of a group sees when a cell with
+    /// `drive` at `from` drives the group, in picoseconds: the cell's own
+    /// transition into the pins and the wire that joins them, made slower
+    /// on the way to each pin by the wire's resistance, as timing analysis
+    /// will find it ([`super::wires::ramp_through`] over the Elmore delay
+    /// to the pin)
+    fn slew_at_pins(&self, drive: &CellDrive, from: (i64, i64), group: &[Load]) -> f64 {
+        let mut points = vec![from];
+        points.extend(group.iter().map(|l| l.at));
+        let mut pins = vec![0.0];
+        pins.extend(group.iter().map(|l| l.capacitance_ff));
+        let branches = self.wires.branches(&points, Some(&self.own));
+        let load =
+            pins.iter().sum::<f64>() + branches.iter().map(|b| b.capacitance_ff).sum::<f64>();
+        let leaves = drive.slew_ps(load);
+        let farthest = elmore_ps(&branches, &pins)
+            .into_iter()
+            .fold(0.0_f64, f64::max);
+        let (lower, upper) = self.thresholds;
+        ramp_through(farthest, leaves, lower, upper).1
+    }
+
+    /// Whether a cell with `drive` at `from` brings the clock to every
+    /// pin of a group within the slew target, with a load its library
+    /// allows
+    fn drives(&self, drive: &CellDrive, from: (i64, i64), group: &[Load]) -> bool {
+        self.load(from, group) <= drive.max_capacitance_ff.unwrap_or(f64::INFINITY)
+            && self.slew_at_pins(drive, from, group) <= self.slew_ps
     }
 
     /// The loads in `2^depth` groups by where they are
@@ -161,17 +196,17 @@ impl Builder<'_> {
         Self::split(upper, depth - 1, out);
     }
 
-    /// The loads in the fewest even groups that each load a buffer at
-    /// their middle no more than `limit`. Groups of one pin are as far as
-    /// splitting goes.
-    fn groups(&self, loads: &[Load], limit: f64) -> Vec<Vec<Load>> {
+    /// The loads in the fewest even groups that a buffer with `drive` at
+    /// each group's middle drives within the slew target. Groups of one
+    /// pin are as far as splitting goes.
+    fn groups(&self, loads: &[Load], drive: &CellDrive) -> Vec<Vec<Load>> {
         let mut depth = 0;
         loop {
             let mut groups = Vec::new();
             Self::split(loads.to_vec(), depth, &mut groups);
             let fits = groups
                 .iter()
-                .all(|group| group.len() == 1 || self.load(middle(group), group) <= limit);
+                .all(|group| group.len() == 1 || self.drives(drive, middle(group), group));
             if fits {
                 return groups;
             }
@@ -231,7 +266,10 @@ fn tree_buffers<'a>(
 /// Build the tree of every clock net of a placed design. `view` is the
 /// netlist as the design was built from it; `slew_ps` the slowest
 /// transition a clock net may have. The netlist is changed; the design is
-/// not (see [`ClockTrees::hints`]).
+/// not (see [`ClockTrees::hints`]). `aims` names clock nets to be built to
+/// a tighter transition than `slew_ps`: the caller's, when a tree as
+/// placed and timed came out slower than it was built to.
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     netlist: &mut GateNetlist,
     library: &TechLibrary,
@@ -239,11 +277,12 @@ pub fn build(
     design: &Design,
     lef: &Lef,
     slew_ps: f64,
+    aims: &HashMap<String, f64>,
     rules: Option<&ExtractionRules>,
 ) -> Result<ClockTrees> {
     let terminals = Terminals::of(design, lef);
-    let buffers = tree_buffers(library, design, lef, slew_ps);
-    let strongest = buffers.iter().map(|b| b.1).fold(0.0_f64, f64::max);
+    let limit_ps = slew_ps;
+    let thresholds = library.slew_thresholds.unwrap_or((0.2, 0.8));
     let mut built = ClockTrees::default();
     let mut names: std::collections::HashSet<String> =
         netlist.nets.iter().map(|n| n.name.clone()).collect();
@@ -253,6 +292,14 @@ pub fn build(
         if !net.is_clock {
             continue;
         }
+        let slew_ps = aims.get(&net.name).copied().unwrap_or(limit_ps);
+        let buffers = tree_buffers(library, design, lef, slew_ps);
+        // The buffer that drives the most within the target decides how
+        // far the pins are split
+        let strongest = buffers
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .and_then(|(cell, _)| cell.drive.as_ref());
         // The source (a cell's output or an input port) and the pins the
         // clock is brought to
         let mut source: Option<(Option<usize>, (i64, i64))> = None;
@@ -306,23 +353,22 @@ pub fn build(
         // port is not the design's to know: a port is given one pin to
         // drive and no more, so that the tree behind it is the design's
         // own whatever is outside.
-        let source_limit = match source {
+        let source_drive = match source {
             Some(component) => {
-                let limit = netlist
+                let drive = netlist
                     .cells
                     .get(component)
                     .and_then(|cell| library.get_cell(&cell.cell_type))
-                    .and_then(|e| e.drive.as_ref())
-                    .map(|d| d.load_limit_ff(slew_ps));
-                match limit {
-                    Some(limit) => Some(limit),
+                    .and_then(|e| e.drive.as_ref());
+                match drive {
+                    Some(drive) => Some(drive),
                     None => continue,
                 }
             }
             None => None,
         };
-        let source_drives = |builder: &Builder, level: &[Load]| match source_limit {
-            Some(limit) => builder.load(source_at, level) <= limit,
+        let source_drives = |builder: &Builder, level: &[Load]| match source_drive {
+            Some(drive) => builder.drives(drive, source_at, level),
             None => level.len() == 1,
         };
         let all: Vec<(i64, i64)> = terminals.nets[n]
@@ -333,6 +379,8 @@ pub fn build(
         let builder = Builder {
             own: wires.footprint(&all),
             wires,
+            thresholds,
+            slew_ps,
         };
 
         let mut tree = Tree {
@@ -346,10 +394,10 @@ pub fn build(
             if source_drives(&builder, &level) {
                 break;
             }
-            if buffers.is_empty() {
+            let Some(strongest) = strongest else {
                 tree.overloaded = true;
                 break;
-            }
+            };
             let groups = builder.groups(&level, strongest);
             if groups.len() >= level.len() && level.len() > 1 {
                 // A buffer for every pin moves the load without
@@ -357,13 +405,16 @@ pub fn build(
                 tree.overloaded = true;
                 break;
             }
-            let heaviest = groups
-                .iter()
-                .map(|group| builder.load(middle(group), group))
-                .fold(0.0_f64, f64::max);
+            // The smallest buffer that drives every group of the level
             let (cell, _) = buffers
                 .iter()
-                .find(|(_, limit)| *limit >= heaviest)
+                .find(|(cell, _)| {
+                    cell.drive.as_ref().is_some_and(|drive| {
+                        groups
+                            .iter()
+                            .all(|group| builder.drives(drive, middle(group), group))
+                    })
+                })
                 .or(buffers.iter().max_by(|a, b| a.1.total_cmp(&b.1)))
                 .expect("there are buffers");
             let input_ff = cell

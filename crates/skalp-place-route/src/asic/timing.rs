@@ -138,6 +138,9 @@ pub struct ClockReport {
     /// reaches a flip-flop after leaving its source, in picoseconds. The
     /// difference is the clock's skew.
     pub latency_ps: Option<(f64, f64)>,
+    /// With propagated clocks: the slowest transition its edge has at a
+    /// flip-flop's clock pin, in picoseconds
+    pub slew_ps: Option<f64>,
 }
 
 /// What timing analysis found
@@ -1345,6 +1348,7 @@ pub fn analyze(
     let longest_path_ps = worst[LATE].values().map(|w| w.arrival).fold(0.0, f64::max);
     let mut registers = vec![0usize; timed.clocks.len()];
     let mut latency: Vec<Option<(f64, f64)>> = vec![None; timed.clocks.len()];
+    let mut slowest: Vec<Option<f64>> = vec![None; timed.clocks.len()];
     // A flip-flop is counted once for each output its clock launches
     for arcs in &analysis.launches {
         let Some((clock_pin, arc)) = arcs.first() else {
@@ -1357,7 +1361,9 @@ pub fn analyze(
             }
             let edge = active(arc.clock_rising == Some(true));
             let early = analysis.clock_edge(clock, EARLY, *clock_pin, edge).0;
-            let late = analysis.clock_edge(clock, LATE, *clock_pin, edge).0;
+            let (late, slew) = analysis.clock_edge(clock, LATE, *clock_pin, edge);
+            let slowest = slowest[clock].get_or_insert(slew);
+            *slowest = slowest.max(slew);
             let (least, most) = latency[clock].get_or_insert((early, late));
             *least = least.min(early);
             *most = most.max(late);
@@ -1368,12 +1374,13 @@ pub fn analyze(
             .clocks
             .iter()
             .zip(registers)
-            .zip(latency)
-            .map(|((clock, registers), latency_ps)| ClockReport {
+            .zip(latency.into_iter().zip(slowest))
+            .map(|((clock, registers), (latency_ps, slew_ps))| ClockReport {
                 name: clock.name.clone(),
                 period_ps: clock.period_ps,
                 registers,
                 latency_ps,
+                slew_ps,
             })
             .collect(),
         setup: analysis.slacks(LATE, &worst[LATE], &passes, options.paths),
@@ -1423,6 +1430,9 @@ impl TimingReport {
                     ns(most),
                     ns(most - least)
                 );
+            }
+            if let Some(slew) = clock.slew_ps {
+                let _ = write!(out, ", its transition there at most {:.3} ns", ns(slew));
             }
             let _ = writeln!(out);
         }

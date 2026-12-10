@@ -531,6 +531,11 @@ impl Counter {
         "{stdout}"
     );
     assert!(
+        stdout.contains("its transition at the flip-flops: at most 0."),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("is slower at its flip-flops"), "{stdout}");
+    assert!(
         stdout.contains("With ideal clocks, before the trees: setup "),
         "{stdout}"
     );

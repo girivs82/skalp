@@ -505,18 +505,25 @@ from the paths between them. Once the placement is settled, each clock
 net is replaced by a tree of buffers:
 
 - the clock's pins are halved by position, across the longer side of the
-  box around them, again and again until one buffer drives each group
-  with its transition inside the limit (pin and wire capacitance against
-  the buffer's own curve, as in the load repair). Every group is halved
+  box around them, again and again until one buffer brings the clock
+  to every pin of each group with its transition inside the limit: the
+  buffer's own transition into the pins and the wire of the group (as in
+  the load repair), made slower on the way to the farthest pin by the
+  wire's resistance. Every group is halved
   the same number of times, so the groups of a level hold the same number
   of pins to within one;
-- every group gets the same buffer cell, the smallest that drives the
-  heaviest group, placed at the middle of its pins; the buffers are the
+- every group gets the same buffer cell, the smallest that does so for
+  every group, placed at the middle of its pins; the buffers are the
   pins of the next level, which is built the same way, up to a single
   buffer at the clock's source. A clock port always drives exactly one
   buffer, since nothing is known about what drives the port;
 - the buffers are legalized into the rows with as little movement of the
-  other cells as possible.
+  other cells as possible;
+- the design is timed with the trees as placed. A clock whose edge is
+  slower at a flip-flop than the limit (a tree is built on estimates of
+  its groups' wires) gets its tree built again from the same placement,
+  to a limit tighter by as much as it was over, up to four times. If it
+  is still over, the build says so.
 
 Every flip-flop is then behind the same number of the same cells, and the
 levels carry nearly equal loads, which is what keeps the edge's arrival
@@ -528,9 +535,10 @@ register beyond the limit.
 ```
 🌳 Clock trees (transitions within 0.75 ns): 2 buffers added
    rd_clk: 37 pins behind 1 sky130_fd_sc_hd__clkbuf_1
-   wr_clk: 148 pins behind 1 sky130_fd_sc_hd__clkbuf_8
+   wr_clk: 148 pins behind 1 sky130_fd_sc_hd__clkbuf_16
 ⏱️  Timing after placement (clocks through their trees):
-   Clock wr_clk: reaches 148 flip-flops 0.570 to 0.656 ns after its source (skew 0.086 ns)
+   Clock wr_clk: reaches 148 flip-flops 0.365 to 0.453 ns after its source (skew 0.088 ns)
+      its transition at the flip-flops: at most 0.459 ns
 ```
 
 The timing analysis then follows each clock's edge from its source

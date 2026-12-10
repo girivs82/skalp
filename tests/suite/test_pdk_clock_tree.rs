@@ -365,7 +365,8 @@ fn a_looser_limit_takes_a_shallower_tree() {
     // From a limit one buffer meets for all ninety-six flip-flops, down
     // to one that takes three levels: the tree never gets smaller as the
     // limit tightens, and ends up deeper
-    let built: Vec<Built> = [2000.0, 400.0, 150.0]
+    let limits = [2000.0, 400.0, 150.0];
+    let built: Vec<Built> = limits
         .into_iter()
         .map(|slew_ps| build(Some(slew_ps)))
         .collect();
@@ -378,7 +379,7 @@ fn a_looser_limit_takes_a_shallower_tree() {
         assert!(pair[0].buffers() < pair[1].buffers());
     }
     assert!(trees[0].levels.len() < trees[2].levels.len());
-    for (built, tree) in built.iter().zip(&trees) {
+    for ((built, tree), limit) in built.iter().zip(&trees).zip(limits) {
         // Either way the port drives one buffer, and no buffer is asked
         // for more than the limit allows
         assert_eq!(tree.levels.last().map(|(_, count)| *count), Some(1));
@@ -389,7 +390,15 @@ fn a_looser_limit_takes_a_shallower_tree() {
         let timing = built.placed.timing.as_ref().unwrap();
         assert!(timing.propagated);
         assert_eq!(timing.clocks[0].registers, 96);
-        assert!(report.max_slew_ps > 0.0);
+        assert_eq!(report.max_slew_ps, limit);
+        // ... measured on the tree as placed, at the flip-flop the
+        // edge is slowest at: not sharp, and no slower than asked
+        let slowest = timing.clocks[0].slew_ps.expect("the edge is followed");
+        assert!(
+            slowest > 0.0 && slowest <= limit,
+            "{slowest} against {limit}"
+        );
+        assert!(timing.text().contains("its transition there at most"));
     }
     // Without a limit of its own a clock takes the one data nets are
     // repaired to
