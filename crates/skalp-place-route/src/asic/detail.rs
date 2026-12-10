@@ -63,17 +63,25 @@ impl Refiner<'_> {
         (c.x, c.y, c.orient) = (place.x, place.y, place.orient);
     }
 
+    /// A net's wirelength as it counts here: by the net's weight
+    fn weighed(&self, net: usize) -> i64 {
+        let length = self.terminals.net_hpwl(self.design, net);
+        let weight = self.design.nets[net].weight;
+        if weight == 1.0 {
+            length
+        } else {
+            (weight * length as f64).round() as i64
+        }
+    }
+
     /// Wirelength of the nets of one or two cells, each net once
     fn wirelength(&self, a: usize, b: Option<usize>) -> i64 {
-        let mut total: i64 = self.nets_of[a]
-            .iter()
-            .map(|&n| self.terminals.net_hpwl(self.design, n))
-            .sum();
+        let mut total: i64 = self.nets_of[a].iter().map(|&n| self.weighed(n)).sum();
         if let Some(b) = b {
             total += self.nets_of[b]
                 .iter()
                 .filter(|n| !self.nets_of[a].contains(n))
-                .map(|&n| self.terminals.net_hpwl(self.design, n))
+                .map(|&n| self.weighed(n))
                 .sum::<i64>();
         }
         total

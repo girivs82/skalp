@@ -303,6 +303,7 @@ skalp build design.sk -t gates -o build/gates \
 | `--max-slew <ns>` | The slowest transition a cell's output may have once the design is placed (default: half the library's `default_max_transition`). See "Repairing the loads" below |
 | `--extraction-rules <file>` | The PDK's parasitic extraction rules in OpenRCX's format (sky130: `libs.tech/openlane/rules.openrcx.sky130A.nom.calibre`), from which each net's wire is weighed. See "What a wire weighs" below |
 | `--no-repair` | Place the netlist as synthesized: no drivers sized up, no buffers added |
+| `--no-timing-driven` | Place for the least wire alone: do not place again with the nets weighed by their timing slack. See "Placing for timing" below |
 
 It writes `design_placed.def`: the die, the rows, the routing tracks, every
 cell of `design_gates.v` under the same instance name on a site of a row,
@@ -461,9 +462,39 @@ read_spef build/gates/design_placed.spef
 report_checks
 ```
 
-Placement itself minimizes wirelength alone. It does not yet use this
-timing or look at routing congestion, and clock trees, routing and power
-grids are still the work of the PDK's own flow.
+**Placing for timing.** The first placement is for the least wire. When
+a setup check fails on it, the design is then placed again for timing,
+for up to eight rounds or until every setup check is met (a design that
+meets its timing keeps the placement for the least wire: slack it does
+not need is not worth longer wires):
+
+- the placed netlist is timed, which gives every net its slack: how much
+  later its driver could switch with every check beyond it still met;
+- a net's weight grows by how close its slack is to the worst (a net on
+  the longest path is multiplied by five, one with a whole path's delay
+  to spare keeps its weight, and the fourth power of that scale between,
+  so that the few nets that decide the timing are the ones pulled short).
+  A net that stays critical gains weight round after round;
+- the cells are placed again on the same floorplan with those weights
+  (global placement, legalization and the local moves all count a net's
+  wire by its weight), the loads are repaired, and the result is timed.
+
+The placement written is the one of all rounds with the best timing it
+measured (worst setup slack, then total negative slack), so it is never
+worse than the placement for the least wire. The gain is paid for with
+longer wires on the nets that had time to spare, and the build prints
+both:
+
+```
+🎯 Placed for timing: worst setup slack 0.125 ns, from -0.288 ns placed for the least wire (1 rounds; wirelength 21022 um, from 19257 um)
+```
+
+`--no-timing-driven` keeps the placement for the least wire. The weights
+and the number of rounds are the placer's own choices, not measurements;
+what they gain is measured by the timing analysis above each round.
+
+Placement does not yet look at routing congestion, and clock trees,
+routing and power grids are still the work of the PDK's own flow.
 
 Two commands work on DEF files directly, with the same `--lef` options:
 

@@ -51,6 +51,7 @@ pub use repair::{RepairOptions, RepairReport};
 pub use timing::{TimingOptions, TimingReport};
 pub use wires::{ExtractionRules, WireEstimate, WireModel};
 
+use crate::collections::HashMap;
 use skalp_lir::pdk_netlist::PhysicalNetlist;
 
 /// What went wrong in physical design
@@ -192,18 +193,49 @@ pub fn place_and_repair(
     options: &FloorplanOptions,
     repair_options: &RepairOptions,
 ) -> Result<(Design, PlacementReport, RepairReport)> {
-    let view_of = |netlist: &skalp_lir::GateNetlist| {
-        skalp_lir::pdk_netlist::physical_netlist(netlist, library).map_err(|problems| {
-            AsicError::Design(format!(
-                "the design cannot be placed on library {}:\n  {}",
-                library.name,
-                problems.join("\n  ")
-            ))
-        })
-    };
+    let view = view_of(netlist, library)?;
+    let (design, mut report) = place(&view, lef, options)?;
+    let (design, repaired) = repair_placed(netlist, library, lef, design, repair_options)?;
+    finish_report(&mut report, &design, lef);
+    Ok((design, report, repaired))
+}
+
+fn view_of(
+    netlist: &skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+) -> Result<PhysicalNetlist> {
+    skalp_lir::pdk_netlist::physical_netlist(netlist, library).map_err(|problems| {
+        AsicError::Design(format!(
+            "the design cannot be placed on library {}:\n  {}",
+            library.name,
+            problems.join("\n  ")
+        ))
+    })
+}
+
+/// A placement report's figures that repair changes
+fn finish_report(report: &mut PlacementReport, design: &Design, lef: &Lef) {
+    report.cells = design
+        .components
+        .iter()
+        .filter(|c| !c.physical_only)
+        .count();
+    report.utilization = design.utilization();
+    report.hpwl_um = design.hpwl(lef) as f64 / design.dbu as f64;
+}
+
+/// Repair the loads of a placed netlist (see [`place_and_repair`]):
+/// `design` is the placement of `netlist`, and the design returned that
+/// of the netlist as repaired.
+fn repair_placed(
+    netlist: &mut skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    mut design: Design,
+    repair_options: &RepairOptions,
+) -> Result<(Design, RepairReport)> {
     let slew_ps = repair::slew_target_ps(library, repair_options)?;
-    let mut view = view_of(netlist)?;
-    let (mut design, mut report) = place(&view, lef, options)?;
+    let mut view = view_of(netlist, library)?;
     let mut repaired = RepairReport {
         max_slew_ps: slew_ps,
         ..Default::default()
@@ -238,7 +270,7 @@ pub fn place_and_repair(
 
         // The changed netlist on the same floorplan: every cell where it
         // was, the new buffers where repair wants them
-        view = view_of(netlist)?;
+        view = view_of(netlist, library)?;
         let mut next = Design::from_netlist(&view, lef)?;
         next.die = design.die;
         next.rows = design.rows.clone();
@@ -285,12 +317,202 @@ pub fn place_and_repair(
                 .join("; ")
         )));
     }
-    report.cells = design
-        .components
-        .iter()
-        .filter(|c| !c.physical_only)
-        .count();
-    report.utilization = design.utilization();
-    report.hpwl_um = design.hpwl(lef) as f64 / design.dbu as f64;
-    Ok((design, report, repaired))
+    Ok((design, repaired))
+}
+
+/// Rounds of placing again with the nets weighed by how little time
+/// their paths have to spare
+const MAX_TIMING_ROUNDS: usize = 8;
+
+/// Each round a net on the longest path has its weight multiplied by one
+/// more than this; a net with a whole path's delay to spare keeps its own
+const CRITICAL_NET_GAIN: f64 = 4.0;
+
+/// How sharply a net's share of that falls off with its slack: the gain
+/// goes with this power of how critical the net is (1 on the worst path,
+/// 0 with the longest path's whole delay to spare), so that the nets
+/// pulled shorter are the few that decide the timing
+const CRITICALITY_POWER: i32 = 4;
+
+/// A round must gain at least this much worst slack (or, at the same
+/// worst slack, total negative slack) to be kept, in picoseconds
+const SMALLEST_TIMING_GAIN_PS: f64 = 1.0;
+
+/// What placing for timing did
+#[derive(Debug, Clone, Default)]
+pub struct TimingPlacementReport {
+    /// The round whose placement is returned: 0 for the placement for
+    /// wirelength alone
+    pub rounds: usize,
+    /// Worst setup slack and total negative slack, in picoseconds, of the
+    /// placement for wirelength alone, and at the end
+    pub before_ps: Option<(f64, f64)>,
+    pub after_ps: Option<(f64, f64)>,
+    /// Half-perimeter wirelength in microns of the placement for
+    /// wirelength alone: what the timing gained was paid for with (the
+    /// final figure is in the [`PlacementReport`])
+    pub wirelength_before_um: f64,
+}
+
+/// A netlist placed, with what each step reports
+#[derive(Debug, Clone)]
+pub struct Placed {
+    pub design: Design,
+    pub placement: PlacementReport,
+    /// When the loads were repaired
+    pub repair: Option<RepairReport>,
+    /// When the design has clocks to time it against
+    pub timing: Option<TimingReport>,
+    pub for_timing: TimingPlacementReport,
+}
+
+/// [`place_and_repair`] (or [`place`] alone, without `repair_options`),
+/// then, with `timing_driven`, placement again for timing while a setup
+/// check fails (a design that meets its timing keeps the placement for
+/// the least wire: slack it does not need is not worth longer wires).
+/// Each round
+/// the placed netlist is timed (see [`timing`]), every net's weight grows
+/// by how close its slack is to the worst, and the cells are placed again
+/// with those weights (the floorplan and pins as they are), repaired and
+/// timed. A net that stays critical gains weight round after round. The
+/// design returned is the one of all rounds whose measured timing is
+/// best (worst setup slack, then total negative slack), with its timing:
+/// never worse than the placement for wirelength alone, at the price of
+/// longer wires elsewhere.
+///
+/// `constraints` give the clocks; a design with no clock, or a clock of
+/// unknown period, is placed for wirelength and comes back with no
+/// timing.
+#[allow(clippy::too_many_arguments)]
+pub fn place_for_timing(
+    netlist: &mut skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    options: &FloorplanOptions,
+    repair_options: Option<&RepairOptions>,
+    constraints: &skalp_lir::timing_constraints::TimingConstraints,
+    timing_options: &TimingOptions,
+    timing_driven: bool,
+) -> Result<Placed> {
+    let (mut design, mut report, mut repaired) = match repair_options {
+        Some(repair_options) => {
+            let (design, report, repaired) =
+                place_and_repair(netlist, library, lef, options, repair_options)?;
+            (design, report, Some(repaired))
+        }
+        None => {
+            let (design, report) = place(&view_of(netlist, library)?, lef, options)?;
+            (design, report, None)
+        }
+    };
+    let time =
+        |netlist: &skalp_lir::GateNetlist, design: &Design| -> Result<Option<TimingReport>> {
+            match skalp_lir::pdk_netlist::TimedDesign::of(netlist, constraints) {
+                Ok(Some(timed)) => {
+                    timing::analyze(netlist, library, design, lef, &timed, timing_options).map(Some)
+                }
+                _ => Ok(None),
+            }
+        };
+    let figures = |timing: &TimingReport| {
+        (
+            timing.setup.worst_ps.unwrap_or(f64::INFINITY),
+            timing.setup.total_negative_ps,
+        )
+    };
+    let mut timed = time(netlist, &design)?;
+    let mut outcome = TimingPlacementReport {
+        before_ps: timed.as_ref().map(figures),
+        wirelength_before_um: design.hpwl(lef) as f64 / design.dbu as f64,
+        ..Default::default()
+    };
+    // What the search works on: the last placement tried, whether kept
+    // or not, with the weights its timing added to
+    let mut trial = (netlist.clone(), design.clone(), timed.clone());
+    let mut round = 0;
+    while round < MAX_TIMING_ROUNDS && timing_driven {
+        // Timing that is met is not bought more slack with wire
+        let enough = timed.as_ref().is_none_or(|best| figures(best).0 >= 0.0);
+        if enough {
+            break;
+        }
+        round += 1;
+        let Some(now) = trial.2.as_ref() else {
+            break;
+        };
+        let (worst, _) = figures(now);
+        if !worst.is_finite() || now.longest_path_ps <= 0.0 {
+            break;
+        }
+        // The same cells and floorplan, placed again with the nets on
+        // the paths nearest the worst pulled shorter. A net that stays
+        // critical round after round gains weight each time.
+        let mut candidate = trial.1.clone();
+        for (net, slack) in candidate.nets.iter_mut().zip(&now.net_slack_ps) {
+            let critical = slack.map_or(0.0, |slack| {
+                (1.0 - (slack - worst) / now.longest_path_ps).clamp(0.0, 1.0)
+            });
+            net.weight *= 1.0 + CRITICAL_NET_GAIN * critical.powi(CRITICALITY_POWER);
+        }
+        let weights: HashMap<String, f64> = candidate
+            .nets
+            .iter()
+            .map(|net| (net.name.clone(), net.weight))
+            .collect();
+        let mut candidate_netlist = trial.0.clone();
+        place_design(&mut candidate, lef, false)?;
+        let mut candidate_repair = None;
+        if let Some(repair_options) = repair_options {
+            let (design, repair) = repair_placed(
+                &mut candidate_netlist,
+                library,
+                lef,
+                candidate,
+                repair_options,
+            )?;
+            candidate = design;
+            candidate_repair = Some(repair);
+        }
+        // Repair builds the design anew: the weights go back on by name
+        for net in &mut candidate.nets {
+            if let Some(weight) = weights.get(&net.name) {
+                net.weight = *weight;
+            }
+        }
+        let Some(then) = time(&candidate_netlist, &candidate)? else {
+            break;
+        };
+        let best = timed
+            .as_ref()
+            .map(figures)
+            .unwrap_or((f64::NEG_INFINITY, 0.0));
+        let (new_worst, new_total) = figures(&then);
+        let better = new_worst > best.0 + SMALLEST_TIMING_GAIN_PS
+            || (new_worst >= best.0 && new_total > best.1 + SMALLEST_TIMING_GAIN_PS);
+        if better {
+            *netlist = candidate_netlist.clone();
+            design = candidate.clone();
+            if let (Some(total), Some(round)) = (repaired.as_mut(), candidate_repair) {
+                total.resized += round.resized;
+                total.buffers += round.buffers;
+                total.unrepaired = round.unrepaired;
+            }
+            timed = Some(then.clone());
+            outcome.rounds = round;
+        }
+        trial = (candidate_netlist, candidate, Some(then));
+    }
+    // Weights are the placer's own business: what is written is the nets
+    for net in &mut design.nets {
+        net.weight = 1.0;
+    }
+    finish_report(&mut report, &design, lef);
+    outcome.after_ps = timed.as_ref().map(figures);
+    Ok(Placed {
+        design,
+        placement: report,
+        repair: repaired,
+        timing: timed,
+        for_timing: outcome,
+    })
 }

@@ -172,6 +172,10 @@ pub struct Net {
     pub pins: Vec<NetPin>,
     /// Carries a clock: some cell reads it on a clock pin
     pub is_clock: bool,
+    /// How much its wire counts beside other nets' when cells are placed:
+    /// 1 for every net when only wirelength matters, more for a net on a
+    /// path with little time to spare
+    pub weight: f64,
 }
 
 /// A design being placed
@@ -352,6 +356,7 @@ impl Design {
                 name: name.clone(),
                 pins: Vec::new(),
                 is_clock: false,
+                weight: 1.0,
             })
             .collect();
         let pins = netlist
