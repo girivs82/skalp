@@ -149,6 +149,7 @@ mod test_package_dependencies;
 mod test_parametric_types_parsing;
 mod test_partitionable_adder;
 mod test_pdk_liberty_flow;
+mod test_pdk_placement;
 mod test_phase10_backends;
 mod test_phase8_area_target;
 mod test_phase8_final_success;

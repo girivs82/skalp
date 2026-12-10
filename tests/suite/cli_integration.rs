@@ -161,6 +161,189 @@ impl Counter {
     );
 }
 
+/// `--lef` with a Liberty library also places the design: the placement is
+/// written as DEF, `check-placement` finds it legal, and `place-def` places
+/// the cells of a DEF again
+#[test]
+fn test_build_places_the_design_on_a_pdk() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = temp_dir.path().join("counter.sk");
+    fs::write(
+        &source,
+        r#"
+entity Counter {
+    in clk: clock
+    in rst: reset
+    out count: bit[4]
+}
+
+impl Counter {
+    signal c: bit[4] = 0
+    on(clk.rise) {
+        if (rst) {
+            c = 0
+        } else {
+            c = c + 1
+        }
+    }
+    count = c
+}
+"#,
+    )
+    .unwrap();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdk");
+    let (library, lef) = (fixtures.join("demo_sc.lib"), fixtures.join("demo_sc.lef"));
+    let out = temp_dir.path().join("out");
+    let run = |args: &[&std::ffi::OsStr]| {
+        Command::new(skalp_binary())
+            .args(args)
+            .output()
+            .expect("Failed to execute command")
+    };
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+
+    let output = run(&[
+        "build".as_ref(),
+        source.as_ref(),
+        "-t".as_ref(),
+        "gates".as_ref(),
+        "--library-frequency".as_ref(),
+        "50".as_ref(),
+        "-o".as_ref(),
+        out.as_ref(),
+        "--library".as_ref(),
+        library.as_ref(),
+        "--lef".as_ref(),
+        lef.as_ref(),
+        "--utilization".as_ref(),
+        "40".as_ref(),
+        "--tap-cell".as_ref(),
+        "demo_sc__tap_1".as_ref(),
+        "--tap-distance".as_ref(),
+        "13".as_ref(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("Placement:"), "{stdout}");
+    assert!(stdout.contains("Wirelength (half perimeter):"), "{stdout}");
+
+    // Every instance of the netlist is placed, and nothing else but taps
+    let verilog = fs::read_to_string(out.join("design_gates.v")).unwrap();
+    let placed = out.join("design_placed.def");
+    let def = fs::read_to_string(&placed).unwrap();
+    assert!(def.contains("DESIGN Counter ;"), "{def}");
+    let instances: Vec<&str> = verilog
+        .lines()
+        .filter_map(|line| line.trim().strip_suffix(" ("))
+        .filter(|line| line.starts_with("demo_sc__"))
+        .collect();
+    assert!(instances.len() >= 4, "{verilog}");
+    for instance in &instances {
+        let (cell, name) = instance.split_once(' ').unwrap();
+        assert!(
+            def.contains(&format!("- {name} {cell} + PLACED (")),
+            "{instance} in\n{def}"
+        );
+    }
+    let components = def
+        .lines()
+        .filter(|l| l.starts_with("    - ") && l.contains("demo_sc__"));
+    let taps = def
+        .matches("demo_sc__tap_1 + SOURCE DIST + FIXED (")
+        .count();
+    assert!(taps > 0, "{def}");
+    assert_eq!(components.count(), instances.len() + taps);
+    for port in ["clk", "rst", "count[0]", "count[3]"] {
+        assert!(
+            def.contains(&format!("- {port} + NET {port} + DIRECTION")),
+            "{def}"
+        );
+    }
+
+    let check = run(&[
+        "check-placement".as_ref(),
+        placed.as_ref(),
+        "--lef".as_ref(),
+        lef.as_ref(),
+    ]);
+    assert!(check.status.success(), "{}", text(&check.stderr));
+    assert!(text(&check.stdout).contains("The placement is legal"));
+
+    // A placement with two cells on one spot is refused, and says which
+    let mut lines: Vec<String> = def.lines().map(str::to_string).collect();
+    let cells: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].contains(" + PLACED ( ") && lines[i].starts_with("    - U"))
+        .collect();
+    let spot = lines[cells[0]]
+        .split_once(" + PLACED")
+        .unwrap()
+        .1
+        .to_string();
+    let other = lines[cells[1]]
+        .split_once(" + PLACED")
+        .unwrap()
+        .0
+        .to_string();
+    lines[cells[1]] = format!("{other} + PLACED{spot}");
+    let broken = temp_dir.path().join("broken.def");
+    fs::write(&broken, lines.join("\n")).unwrap();
+    let check = run(&[
+        "check-placement".as_ref(),
+        broken.as_ref(),
+        "--lef".as_ref(),
+        lef.as_ref(),
+    ]);
+    assert!(!check.status.success());
+    assert!(
+        text(&check.stdout).contains("overlap in ROW_"),
+        "{}",
+        text(&check.stdout)
+    );
+
+    // ... and `place-def` makes it legal again, pins where they were
+    let again = temp_dir.path().join("again.def");
+    let place = run(&[
+        "place-def".as_ref(),
+        broken.as_ref(),
+        "--lef".as_ref(),
+        lef.as_ref(),
+        "-o".as_ref(),
+        again.as_ref(),
+    ]);
+    assert!(place.status.success(), "{}", text(&place.stderr));
+    let check = run(&[
+        "check-placement".as_ref(),
+        again.as_ref(),
+        "--lef".as_ref(),
+        lef.as_ref(),
+    ]);
+    assert!(check.status.success(), "{}", text(&check.stdout));
+    let pins = |def: &str| -> Vec<String> {
+        let from = def.find("\nPINS ").unwrap();
+        let to = def.find("END PINS").unwrap();
+        def[from..to].lines().map(str::to_string).collect()
+    };
+    assert_eq!(pins(&fs::read_to_string(&again).unwrap()), pins(&def));
+
+    // `--lef` needs the cells of a Liberty library
+    let output = run(&[
+        "build".as_ref(),
+        source.as_ref(),
+        "-t".as_ref(),
+        "gates".as_ref(),
+        "-o".as_ref(),
+        out.as_ref(),
+        "--lef".as_ref(),
+        lef.as_ref(),
+    ]);
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("it needs a Liberty (.lib) --library"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
 /// Timing declared in the source is what `design.sdc` holds, with no
 /// frequency on the command line
 #[test]

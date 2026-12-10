@@ -29,6 +29,9 @@
 //! result.bitstream.write_to_file(Path::new("output.bin"))?;
 //! ```
 //!
+//! Designs mapped onto a PDK's standard cells are placed by [`asic`]:
+//! LEF and DEF, floorplan, global placement, legalization, refinement.
+//!
 //! # Supported Devices
 //!
 //! - iCE40 HX1K, HX4K, HX8K
@@ -52,6 +55,7 @@
 //! - Setup/hold checking
 //! - Critical path reporting
 
+pub mod asic;
 pub mod bitstream;
 pub mod boards;
 pub mod clock_routing;

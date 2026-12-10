@@ -280,6 +280,59 @@ A standard cell powers up holding an unknown value, so a register's start
 value (`signal r: bit[4] = 0`) holds on the chip only once the register has
 been reset; registers that start at 1 are counted in a warning.
 
+### Placing on an Open PDK's Cells
+
+Add the PDK's LEF files (its technology LEF and its cell LEF) and the
+netlist is also placed into standard cell rows:
+
+```bash
+skalp build design.sk -t gates -o build/gates \
+    --library $PDK/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib \
+    --library-exclude $PDK/libs.tech/openlane/sky130_fd_sc_hd/no_synth.cells \
+    --library-exclude $PDK/libs.tech/openlane/sky130_fd_sc_hd/drc_exclude.cells \
+    --lef $PDK/libs.ref/sky130_fd_sc_hd/techlef/sky130_fd_sc_hd__nom.tlef \
+    --lef $PDK/libs.ref/sky130_fd_sc_hd/lef/sky130_fd_sc_hd.lef \
+    --tap-cell sky130_fd_sc_hd__tapvpwrvgnd_1 --tap-distance 13
+```
+
+| Option | Meaning |
+|--------|---------|
+| `--lef <file>` | A LEF file of the PDK. Repeatable; the technology LEF (units, sites, layers) must be among them |
+| `--utilization <percent>` | How full the rows are to be (default 50): the area of the design's cells over the row area the well taps leave |
+| `--tap-cell <cell>` and `--tap-distance <microns>` | The well tap cell to put in the rows, and the largest distance the process allows from any point of a row to a tap. Without them no taps are placed |
+
+It writes `design_placed.def`: the die, the rows, the routing tracks, every
+cell of `design_gates.v` under the same instance name on a site of a row,
+the well taps (fixed), and a pin for every port bit on a routing track at
+the die's edge. OpenROAD reads it with `read_def` after the LEF files.
+
+The steps are a floorplan (a core sized from the cells' area, rows turned
+alternately, taps at both ends of every row and in a checkerboard between,
+pins on the two lowest routing layers above the cells' own), global
+placement for the least wire (SimPL: a wirelength-only placement pulled
+together with one spread evenly over the rows), legalization onto the rows
+with the least movement (Abacus), and local moves, swaps and mirrorings
+that shorten the wires further. The placement is checked before it is
+written: every cell on sites of a row, turned as the row is, overlapping
+nothing.
+
+Placement minimizes wirelength alone. It does not yet look at timing or at
+routing congestion, and clock trees, routing and power grids are still the
+work of the PDK's own flow.
+
+Two commands work on DEF files directly, with the same `--lef` options:
+
+```bash
+# Is a placement legal, and how long are its wires? (Any tool's DEF.)
+skalp check-placement build/gates/design_placed.def --lef tech.tlef --lef cells.lef
+
+# Place the cells of another tool's floorplan (its die, rows, taps and pins)
+skalp place-def floorplan.def --lef tech.tlef --lef cells.lef -o placed.def
+```
+
+`place-def` keeps the pins where the floorplan has them unless
+`--move-pins` is given.
+
 ### Compiler Phases
 
 When you run `skalp build`, you'll see:

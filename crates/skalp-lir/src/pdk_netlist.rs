@@ -381,6 +381,46 @@ impl Ports {
     }
 }
 
+/// The name of a cell's instance in everything written for the PDK's
+/// tools: the Verilog, the SDC and the placement
+pub fn instance_name(cell: &Cell) -> String {
+    format!("U{}", cell.id.0)
+}
+
+/// A cell's connections by the library cell's pin names: inputs, clock,
+/// reset, then outputs
+fn pin_connections<'a>(cell: &Cell, entry: &'a LibraryCell) -> Vec<(&'a str, GateNetId)> {
+    let mut connections: Vec<(&str, GateNetId)> = Vec::new();
+    connections.extend(
+        entry
+            .inputs
+            .iter()
+            .map(String::as_str)
+            .zip(cell.inputs.iter().copied()),
+    );
+    if let Some(pins) = &entry.pins {
+        if let (Some(pin), Some(net)) = (pins.clock.as_deref(), cell.clock) {
+            connections.push((pin, net));
+        }
+        if let (Some(pin), Some(net)) = (pins.reset.as_deref(), cell.reset) {
+            connections.push((pin, net));
+        }
+    }
+    connections.extend(
+        entry
+            .outputs
+            .iter()
+            .map(String::as_str)
+            .zip(cell.outputs.iter().copied()),
+    );
+    connections
+}
+
+/// How many nets a cell connects
+fn connection_count(cell: &Cell) -> usize {
+    cell.inputs.len() + cell.outputs.len() + cell.clock.iter().count() + cell.reset.iter().count()
+}
+
 /// Write a netlist as structural Verilog on the library's physical cells
 ///
 /// The netlist must have been through [`fit_to_library`]. Ports whose bits
@@ -472,33 +512,8 @@ pub fn write_structural_verilog(
             ));
             continue;
         };
-        let pins = entry.pins.clone().unwrap_or_default();
-        let mut connections: Vec<(&str, GateNetId)> = Vec::new();
-        connections.extend(
-            entry
-                .inputs
-                .iter()
-                .map(String::as_str)
-                .zip(cell.inputs.iter().copied()),
-        );
-        if let (Some(pin), Some(net)) = (pins.clock.as_deref(), cell.clock) {
-            connections.push((pin, net));
-        }
-        if let (Some(pin), Some(net)) = (pins.reset.as_deref(), cell.reset) {
-            connections.push((pin, net));
-        }
-        connections.extend(
-            entry
-                .outputs
-                .iter()
-                .map(String::as_str)
-                .zip(cell.outputs.iter().copied()),
-        );
-        let expected = cell.inputs.len()
-            + cell.outputs.len()
-            + cell.clock.iter().count()
-            + cell.reset.iter().count();
-        if connections.len() != expected {
+        let connections = pin_connections(cell, entry);
+        if connections.len() != connection_count(cell) {
             problems.add(format!(
                 "`{}` has connections its cell has no pin for",
                 cell.cell_type
@@ -506,9 +521,9 @@ pub fn write_structural_verilog(
         }
         let _ = writeln!(
             out,
-            "    {} U{} (",
+            "    {} {} (",
             verilog_name(entry.physical_name()),
-            cell.id.0
+            instance_name(cell)
         );
         for (i, (pin, net)) in connections.iter().enumerate() {
             let comma = if i + 1 < connections.len() { "," } else { "" };
@@ -525,6 +540,151 @@ pub fn write_structural_verilog(
 
     problems.finish()?;
     Ok(out)
+}
+
+/// A netlist as place and route sees it: instances of the library's
+/// physical cells, the nets between their pins, and the module's ports,
+/// all named as [`write_structural_verilog`] names them (a tool that reads
+/// the Verilog and a placement of this view finds the same objects)
+#[derive(Debug, Clone)]
+pub struct PhysicalNetlist {
+    /// The module's name
+    pub name: String,
+    /// Net names; instances and ports refer to a net by its index here
+    pub nets: Vec<String>,
+    /// The module's ports, one per bit
+    pub ports: Vec<PhysicalPort>,
+    /// The cells
+    pub instances: Vec<PhysicalInstance>,
+}
+
+/// One bit of a module port
+#[derive(Debug, Clone)]
+pub struct PhysicalPort {
+    /// `clk`, or `count[3]` for a bit of a bus
+    pub name: String,
+    /// An input of the module (an output otherwise)
+    pub is_input: bool,
+    /// Index of the port's net in [`PhysicalNetlist::nets`]
+    pub net: usize,
+}
+
+/// One cell instance
+#[derive(Debug, Clone)]
+pub struct PhysicalInstance {
+    /// Instance name (`U12`)
+    pub name: String,
+    /// The library cell placed (`sky130_fd_sc_hd__nand2_1`)
+    pub cell: String,
+    /// Signal pins and the net each connects to
+    pub connections: Vec<(String, usize)>,
+}
+
+/// A name as a placement file (DEF) and the tools that read Verilog into
+/// one have it: the characters that mean a bus bit or a level of hierarchy
+/// there are escaped when they are part of the name itself
+fn layout_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '[' | ']' | '/' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_whitespace() => out.push('_'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The netlist as place and route sees it (see [`PhysicalNetlist`])
+///
+/// The netlist must have been through [`fit_to_library`]. Fails on what
+/// [`write_structural_verilog`] fails on.
+pub fn physical_netlist(
+    netlist: &GateNetlist,
+    library: &TechLibrary,
+) -> Result<PhysicalNetlist, Vec<String>> {
+    let mut problems = Problems::default();
+    let ports = Ports::of(netlist);
+
+    let mut view = PhysicalNetlist {
+        name: netlist.name.clone(),
+        nets: Vec::new(),
+        ports: Vec::new(),
+        instances: Vec::with_capacity(netlist.cells.len()),
+    };
+    let mut index_of: HashMap<GateNetId, usize> = HashMap::new();
+    let mut net_index = |id: GateNetId, view: &mut PhysicalNetlist| -> usize {
+        *index_of.entry(id).or_insert_with(|| {
+            let name = match ports.source_name.get(&id) {
+                // A bit of a port declared as a bus keeps its brackets
+                Some(source) => match bus_bit(source) {
+                    Some((base, index)) if ports.reference[&id].ends_with(']') => {
+                        format!("{}[{index}]", layout_name(base))
+                    }
+                    _ => layout_name(source),
+                },
+                None => layout_name(&netlist.nets[id.0 as usize].name),
+            };
+            view.nets.push(name);
+            view.nets.len() - 1
+        })
+    };
+
+    for (is_input, nets) in [(true, &netlist.inputs), (false, &netlist.outputs)] {
+        for id in nets {
+            let net = net_index(*id, &mut view);
+            view.ports.push(PhysicalPort {
+                name: view.nets[net].clone(),
+                is_input,
+                net,
+            });
+        }
+    }
+    let mut port_names = HashSet::new();
+    for port in &view.ports {
+        if !port_names.insert(port.name.as_str()) {
+            problems.add(format!("`{}` is the name of two ports", port.name));
+        }
+    }
+
+    for cell in &netlist.cells {
+        let Some(entry) = library.get_cell(&cell.cell_type) else {
+            problems.add(format!(
+                "no cell `{}` in library `{}`",
+                cell.cell_type, library.name
+            ));
+            continue;
+        };
+        let connections = pin_connections(cell, entry);
+        if connections.len() != connection_count(cell) {
+            problems.add(format!(
+                "`{}` has connections its cell has no pin for",
+                cell.cell_type
+            ));
+        }
+        let connections = connections
+            .into_iter()
+            .map(|(pin, net)| (pin.to_string(), net_index(net, &mut view)))
+            .collect();
+        view.instances.push(PhysicalInstance {
+            name: instance_name(cell),
+            cell: entry.physical_name().to_string(),
+            connections,
+        });
+    }
+
+    let mut names = HashSet::new();
+    for name in &view.nets {
+        if !names.insert(name.as_str()) {
+            problems.add(format!("`{name}` is the name of two nets"));
+        }
+    }
+
+    problems.finish()?;
+    Ok(view)
 }
 
 /// Timing constraints for a netlist written by
