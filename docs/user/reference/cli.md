@@ -363,10 +363,11 @@ placement, the LEF's geometry and the PDK's own extraction tables.
   on (met1 and met2 on sky130).
 - *Neighbours.* In a dense process close to half of a routed wire's
   capacitance is to the wires beside it, so how near those are matters as
-  much as the length. Every net's tree and every cell's own metal (pins,
-  internal wiring, power rails) are laid over a grid; the share of a grid
-  square's track length they take up is the chance that any one track
-  beside a wire there holds metal. The nearest neighbour on a side is then
+  much as the length. Every net's tree, every cell's own metal (pins and
+  internal wiring) and the power rails along every row are laid over a
+  grid, each shape on every track whose centre line it covers; the share
+  of a grid square's track length they take up is the chance that any one
+  track beside a wire there holds metal. The nearest neighbour on a side is then
   one pitch away with that chance, two pitches away with the chance that
   the first track is free and the second is not, and so on.
 - *The process.* The extraction rules (`--extraction-rules`, the file the
@@ -374,7 +375,15 @@ placement, the LEF's geometry and the PDK's own extraction tables.
   capacitance per length of a wire on each layer against the distance to
   its neighbour, for each combination of layers under and over it. The
   estimate is the expectation of those tables over the neighbour distances
-  above, and over how much of the wire the adjacent layers cover.
+  above, and over how much of the wire the adjacent layers cover (the
+  share of the area their metal takes up).
+
+Checked against OpenROAD's routing and OpenRCX's extraction of three
+sky130 designs (2,393 nets): the estimated share of occupied tracks
+matches the routed one (met1 43 to 48%, met2 20 to 32%), and length is
+within 1% in total. Two things are left out and make the capacitance read
+somewhat low: wire a full layer pushes onto higher layers, and the
+extractor's diagonal coupling between parallel wires two layers apart.
 
 Without `--extraction-rules` a wire is weighed as if it were alone over
 the substrate, from the LEF's `CAPACITANCE` and `EDGECAPACITANCE`. That
