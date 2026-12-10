@@ -86,6 +86,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recovery and removal of asynchronous resets. Writes `design_timing.rpt`
   (worst paths), `design_timing.csv` (every end) and `design_placed.spef`
   (the estimated wires, for other timing tools)
+- **One analytical placement core for FPGAs and standard cells** — the
+  FPGA placer and the standard-cell placer were the same method written
+  twice. The nets as springs (clique or star, and bound-to-bound), the
+  solver, the rounds that pull a placement for the least wire and a spread
+  placement together, and the weight a net gains with its timing
+  criticality are now `skalp_place_route::analytic`, and both placers are
+  built on it. What differs stays with each target: what it has room for
+  (BELs per tile, row area), making a placement legal, timing and routing.
+  FPGA placements are unchanged
 - **Timing-driven placement on a PDK** — when the placement for the least
   wire fails a setup check, the design is
   placed again with every net weighed by how close its timing slack is to

@@ -32,6 +32,12 @@
 //! Designs mapped onto a PDK's standard cells are placed by [`asic`]:
 //! LEF and DEF, floorplan, global placement, legalization, refinement.
 //!
+//! Both placers start from the same analytical placement ([`analytic`]):
+//! the nets as springs, the solver, and the rounds that pull a placement
+//! for the least wire and one the target has room for together. What a
+//! target has room for, making a placement legal, timing and routing are
+//! each target's own.
+//!
 //! # Supported Devices
 //!
 //! - iCE40 HX1K, HX4K, HX8K
@@ -55,6 +61,7 @@
 //! - Setup/hold checking
 //! - Critical path reporting
 
+pub mod analytic;
 pub mod asic;
 pub mod bitstream;
 pub mod boards;

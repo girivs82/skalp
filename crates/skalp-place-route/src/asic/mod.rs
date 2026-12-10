@@ -51,6 +51,7 @@ pub use repair::{RepairOptions, RepairReport};
 pub use timing::{TimingOptions, TimingReport};
 pub use wires::{ExtractionRules, WireEstimate, WireModel};
 
+use crate::analytic;
 use crate::collections::HashMap;
 use skalp_lir::pdk_netlist::PhysicalNetlist;
 
@@ -452,7 +453,7 @@ pub fn place_for_timing(
             let critical = slack.map_or(0.0, |slack| {
                 (1.0 - (slack - worst) / now.longest_path_ps).clamp(0.0, 1.0)
             });
-            net.weight *= 1.0 + CRITICAL_NET_GAIN * critical.powi(CRITICALITY_POWER);
+            net.weight *= analytic::weight_of(critical, CRITICAL_NET_GAIN, CRITICALITY_POWER);
         }
         let weights: HashMap<String, f64> = candidate
             .nets
