@@ -6,6 +6,13 @@
 //! assigns. On any other signal there is no path end to give the timing
 //! tools, and the exception would change nothing while looking as if it
 //! did; that is an error.
+//!
+//! A register of an `async` entity has no clock either: it loads when its
+//! block's matched delay says the data has settled, and that delay is
+//! sized to cover every path into every register of the block. An
+//! exception there has nothing to relax or bound, and one that took a
+//! path out of the matched delay's cover would let the register load
+//! data that has not settled. It is refused as well.
 
 use crate::mir::{LValue, Mir, Module, ProcessKind, SignalId, Statement};
 use std::collections::HashSet;
@@ -19,7 +26,17 @@ pub fn check(mir: &Mir) -> Result<(), String> {
             let Some(exception) = &signal.path_exception else {
                 continue;
             };
-            if !registers.contains(&signal.id) {
+            if module.is_async {
+                problems.push(format!(
+                    "{} on signal `{}` of the async entity `{}`: a self-timed block has no \
+                     clock period for the attribute to change. Its registers load when the \
+                     block's matched delay has covered every path into them. Remove the \
+                     attribute.",
+                    exception.attribute(),
+                    signal.name,
+                    module.name
+                ));
+            } else if !registers.contains(&signal.id) {
                 problems.push(format!(
                     "{} on signal `{}` of `{}`: the signal is not a register (no `on(clk.rise)` \
                      block assigns it), so no timed path ends at it. Put the attribute on the \

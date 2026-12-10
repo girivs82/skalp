@@ -1610,6 +1610,9 @@ set_max_delay 3.5 -to [get_pins {U363/D ... U397/D}]
 An exception that would change nothing is refused: on a signal no clocked
 block assigns (it is not a register, so no timed path ends at it), on a
 port or an instance, with `N` below 2, or with a time that has no unit.
+So is one on a register of an `async` entity: it has no clock, and loads
+when its block's matched delay has covered every path into it, so there
+is no period to relax and no path that may be left out.
 Registers with an exception are not moved by retiming.
 
 Technology mapping for a Liberty library fits the logic before each
@@ -1675,9 +1678,9 @@ register together, give registers on a made clock the period of the
 clock it divides.
 
 Not yet covered: a clock made by a PLL or by gating (an FPGA's PLL
-outputs are followed by the FPGA flows, each timed on its own); the FPGA
+outputs are followed by the FPGA flows, each timed on its own); and the FPGA
 flows' clock frequencies, which still come from the board and the
-command line; and exceptions in self-timed (`async`) entities.
+command line.
 
 ## 18. Power Domains
 
