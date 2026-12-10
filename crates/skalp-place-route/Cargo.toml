@@ -2,7 +2,7 @@
 name = "skalp-place-route"
 version = "0.2.0"
 edition = "2021"
-description = "Native FPGA Place and Route for SKALP"
+description = "Native place and route for SKALP: FPGAs, and placement on standard cells"
 
 [features]
 default = []

@@ -1,0 +1,679 @@
+//! Reading LEF: a PDK's description of its routing layers, placement sites
+//! and the outline and pins of every cell
+//!
+//! A PDK ships a technology LEF (units, sites, layers) and one or more cell
+//! LEFs (one `MACRO` per cell). [`Lef::read`] reads any number of them into
+//! one description. Only what placement and routing use is kept; the rest
+//! of each file is skipped, block by block, so a statement this reader does
+//! not know is never mistaken for one it does.
+//!
+//! Lengths are kept as the files give them, in microns; [`Lef::dbu`]
+//! converts to the integer database units placement works in.
+
+use super::{AsicError, Result};
+use indexmap::IndexMap;
+use std::path::Path;
+
+/// A rectangle in microns, relative to its cell's origin
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+}
+
+/// A placement site: the unit a row is made of
+#[derive(Debug, Clone, PartialEq)]
+pub struct Site {
+    pub name: String,
+    pub width: f64,
+    pub height: f64,
+    /// `CLASS CORE` (standard cell rows), as opposed to `PAD`
+    pub is_core: bool,
+    /// The site's symmetries, as LEF names them (`X`, `Y`, `R90`)
+    pub symmetry: Vec<String>,
+}
+
+/// The preferred direction of a routing layer's wires
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Horizontal,
+    Vertical,
+}
+
+/// A routing layer
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layer {
+    pub name: String,
+    pub direction: Direction,
+    /// Track pitch in x and in y
+    pub pitch: (f64, f64),
+    /// Offset of the first track in x and in y
+    pub offset: (f64, f64),
+    /// Default wire width
+    pub width: f64,
+    /// The smallest area a shape on the layer may have, in square microns
+    pub min_area: Option<f64>,
+}
+
+/// What a cell is for, from its `CLASS`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacroClass {
+    /// A logic cell
+    Core,
+    /// A well tap
+    WellTap,
+    /// A filler
+    Spacer,
+    /// An antenna diode
+    Antenna,
+    /// A tie-high or tie-low cell
+    Tie,
+    /// A row end cap
+    EndCap,
+    /// Anything that is not a standard cell (a block, a pad, a cover)
+    Other,
+}
+
+/// What a pin carries, from its `USE`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinUse {
+    Signal,
+    Clock,
+    Power,
+    Ground,
+    Analog,
+}
+
+/// A pin's direction
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinDirection {
+    Input,
+    Output,
+    Inout,
+}
+
+/// One pin of a cell
+#[derive(Debug, Clone, PartialEq)]
+pub struct MacroPin {
+    pub name: String,
+    pub direction: PinDirection,
+    pub pin_use: PinUse,
+    /// The pin's shapes: layer and rectangle. A polygon is kept as the
+    /// rectangle around it.
+    pub shapes: Vec<(String, Rect)>,
+}
+
+impl MacroPin {
+    /// The middle of the pin's shapes, where placement takes its wires to
+    /// end
+    pub fn center(&self) -> Option<(f64, f64)> {
+        let first = self.shapes.first()?.1;
+        let bounds = self.shapes.iter().fold(first, |b, (_, r)| Rect {
+            x0: b.x0.min(r.x0),
+            y0: b.y0.min(r.y0),
+            x1: b.x1.max(r.x1),
+            y1: b.y1.max(r.y1),
+        });
+        Some(((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0))
+    }
+}
+
+/// A cell's physical outline
+#[derive(Debug, Clone, PartialEq)]
+pub struct Macro {
+    pub name: String,
+    pub class: MacroClass,
+    pub width: f64,
+    pub height: f64,
+    /// The site its rows are made of
+    pub site: Option<String>,
+    /// The cell's symmetries, as LEF names them (`X`, `Y`, `R90`)
+    pub symmetry: Vec<String>,
+    pub pins: IndexMap<String, MacroPin>,
+    /// Layers the cell has shapes on, pins and obstructions alike
+    pub layers_used: Vec<String>,
+}
+
+impl Macro {
+    /// A cell that is placed in standard cell rows
+    pub fn is_standard_cell(&self) -> bool {
+        self.class != MacroClass::Other
+    }
+}
+
+/// Everything read from a PDK's LEF files
+#[derive(Debug, Clone, Default)]
+pub struct Lef {
+    /// Database units per micron (`DATABASE MICRONS`)
+    pub dbu_per_micron: i64,
+    /// The grid every shape must lie on, in microns
+    pub manufacturing_grid: Option<f64>,
+    pub sites: IndexMap<String, Site>,
+    /// Routing layers, lowest first
+    pub layers: Vec<Layer>,
+    pub macros: IndexMap<String, Macro>,
+}
+
+impl Lef {
+    /// Read LEF files into one description. A technology LEF must be among
+    /// them, since it alone gives the units and the sites.
+    pub fn read<P: AsRef<Path>>(paths: &[P]) -> Result<Self> {
+        let mut lef = Lef::default();
+        for path in paths {
+            let path = path.as_ref();
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| AsicError::Design(format!("cannot read {}: {e}", path.display())))?;
+            lef.read_text(&text, &path.display().to_string())?;
+        }
+        lef.finish()
+    }
+
+    /// Read LEF text (one file's worth) into this description
+    pub fn read_text(&mut self, text: &str, file: &str) -> Result<()> {
+        Parser::new(text, file).parse(self)
+    }
+
+    /// Check that what was read is enough to place with
+    pub fn finish(self) -> Result<Self> {
+        if self.dbu_per_micron == 0 {
+            return Err(AsicError::Design(
+                "the LEF files give no units (`DATABASE MICRONS`): a technology LEF must be \
+                 among them"
+                    .into(),
+            ));
+        }
+        if !self.sites.values().any(|site| site.is_core) {
+            return Err(AsicError::Design(
+                "the LEF files define no core site: a technology LEF must be among them".into(),
+            ));
+        }
+        Ok(self)
+    }
+
+    /// A length in microns as database units
+    pub fn dbu(&self, microns: f64) -> i64 {
+        (microns * self.dbu_per_micron as f64).round() as i64
+    }
+
+    /// The layers for wires that end at the chip's edge: the lowest
+    /// horizontal and the lowest vertical routing layer above every layer
+    /// the cells named have shapes on (so a pin never blocks a cell)
+    pub fn pin_layers<'a>(
+        &self,
+        cells: impl IntoIterator<Item = &'a str>,
+    ) -> Option<(&Layer, &Layer)> {
+        let mut used: Vec<&str> = Vec::new();
+        let mut seen: Vec<&str> = Vec::new();
+        for cell in cells {
+            if seen.contains(&cell) {
+                continue;
+            }
+            seen.push(cell);
+            if let Some(cell) = self.macros.get(cell) {
+                for layer in &cell.layers_used {
+                    if !used.contains(&layer.as_str()) {
+                        used.push(layer);
+                    }
+                }
+            }
+        }
+        let used_by_cells = |layer: &Layer| used.contains(&layer.name.as_str());
+        let first_free = self
+            .layers
+            .iter()
+            .rposition(used_by_cells)
+            .map_or(0, |index| index + 1);
+        let free = &self.layers[first_free.min(self.layers.len())..];
+        let vertical = free.iter().find(|l| l.direction == Direction::Vertical)?;
+        let horizontal = free.iter().find(|l| l.direction == Direction::Horizontal)?;
+        Some((horizontal, vertical))
+    }
+}
+
+/// One token and the line it is on
+struct Token<'a> {
+    text: &'a str,
+    line: usize,
+}
+
+struct Parser<'a> {
+    tokens: Vec<Token<'a>>,
+    at: usize,
+    file: &'a str,
+}
+
+/// Split LEF or DEF text into tokens: words, with a quoted string as one
+/// token and `#` comments dropped
+pub(super) fn tokenize(text: &str) -> Vec<(&str, usize)> {
+    let mut tokens = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if c.is_ascii_whitespace() {
+                i += 1;
+            } else if c == b'#' {
+                break;
+            } else if c == b'"' {
+                let end = line[i + 1..].find('"').map_or(line.len(), |e| i + 2 + e);
+                tokens.push((&line[i..end], number + 1));
+                i = end;
+            } else {
+                let start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                tokens.push((&line[start..i], number + 1));
+            }
+        }
+    }
+    tokens
+}
+
+impl<'a> Parser<'a> {
+    fn new(text: &'a str, file: &'a str) -> Self {
+        let tokens = tokenize(text)
+            .into_iter()
+            .map(|(text, line)| Token { text, line })
+            .collect();
+        Parser {
+            tokens,
+            at: 0,
+            file,
+        }
+    }
+
+    fn error<T>(&self, message: impl Into<String>) -> Result<T> {
+        let line = self
+            .tokens
+            .get(self.at.min(self.tokens.len().saturating_sub(1)))
+            .map_or(0, |t| t.line);
+        Err(AsicError::Parse {
+            file: self.file.to_string(),
+            line,
+            message: message.into(),
+        })
+    }
+
+    fn peek(&self) -> Option<&'a str> {
+        self.tokens.get(self.at).map(|t| t.text)
+    }
+
+    fn next(&mut self) -> Result<&'a str> {
+        match self.tokens.get(self.at) {
+            Some(token) => {
+                self.at += 1;
+                Ok(token.text)
+            }
+            None => self.error("the file ends in the middle of a statement"),
+        }
+    }
+
+    fn number(&mut self) -> Result<f64> {
+        let text = self.next()?;
+        match text.parse() {
+            Ok(value) => Ok(value),
+            Err(_) => {
+                self.at -= 1;
+                self.error(format!("expected a number, found `{text}`"))
+            }
+        }
+    }
+
+    /// The rest of a statement, up to its `;`
+    fn statement(&mut self) -> Result<Vec<&'a str>> {
+        let mut words = Vec::new();
+        loop {
+            match self.next()? {
+                ";" => return Ok(words),
+                word => words.push(word),
+            }
+        }
+    }
+
+    /// Skip a block that ends with `END <name>`
+    fn skip_block(&mut self, name: &str) -> Result<()> {
+        loop {
+            if self.next()? == "END" && self.peek() == Some(name) {
+                self.at += 1;
+                return Ok(());
+            }
+        }
+    }
+
+    fn parse(&mut self, lef: &mut Lef) -> Result<()> {
+        while let Some(keyword) = self.peek() {
+            self.at += 1;
+            match keyword {
+                "UNITS" => self.units(lef)?,
+                "MANUFACTURINGGRID" => {
+                    lef.manufacturing_grid = Some(self.number()?);
+                    self.statement()?;
+                }
+                "SITE" => {
+                    let site = self.site()?;
+                    lef.sites.insert(site.name.clone(), site);
+                }
+                "LAYER" => {
+                    if let Some(layer) = self.layer()? {
+                        lef.layers.retain(|l| l.name != layer.name);
+                        lef.layers.push(layer);
+                    }
+                }
+                "MACRO" => {
+                    let cell = self.cell()?;
+                    lef.macros.insert(cell.name.clone(), cell);
+                }
+                // Blocks that end with `END <their name>`
+                "VIA" | "VIARULE" | "NONDEFAULTRULE" => {
+                    let name = self.next()?;
+                    self.skip_block(name)?;
+                }
+                // Blocks that end with `END <their keyword>`
+                "PROPERTYDEFINITIONS" | "SPACING" | "IRDROP" | "BEGINEXT" => {
+                    self.skip_block(keyword)?
+                }
+                "END" => {
+                    // `END LIBRARY`
+                    self.next()?;
+                }
+                _ => {
+                    self.statement()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn units(&mut self, lef: &mut Lef) -> Result<()> {
+        loop {
+            match self.next()? {
+                "END" => {
+                    self.next()?;
+                    return Ok(());
+                }
+                "DATABASE" => {
+                    let words = self.statement()?;
+                    let value = match words.as_slice() {
+                        ["MICRONS", value] => value.parse::<f64>().ok(),
+                        _ => None,
+                    };
+                    match value {
+                        Some(value) if value >= 1.0 => lef.dbu_per_micron = value.round() as i64,
+                        _ => return self.error("expected `DATABASE MICRONS <units>`"),
+                    }
+                }
+                _ => {
+                    self.statement()?;
+                }
+            }
+        }
+    }
+
+    fn site(&mut self) -> Result<Site> {
+        let name = self.next()?;
+        let mut site = Site {
+            name: name.to_string(),
+            width: 0.0,
+            height: 0.0,
+            is_core: false,
+            symmetry: Vec::new(),
+        };
+        loop {
+            match self.next()? {
+                "END" => {
+                    self.next()?;
+                    break;
+                }
+                "SIZE" => {
+                    site.width = self.number()?;
+                    if self.next()? != "BY" {
+                        return self.error("expected `SIZE <width> BY <height>`");
+                    }
+                    site.height = self.number()?;
+                    self.statement()?;
+                }
+                "CLASS" => site.is_core = self.statement()?.first() == Some(&"CORE"),
+                "SYMMETRY" => {
+                    site.symmetry = self.statement()?.iter().map(|s| s.to_string()).collect()
+                }
+                _ => {
+                    self.statement()?;
+                }
+            }
+        }
+        if site.width <= 0.0 || site.height <= 0.0 {
+            return self.error(format!("site `{name}` has no size"));
+        }
+        Ok(site)
+    }
+
+    /// A `LAYER` block; `None` for a layer that carries no wires
+    fn layer(&mut self) -> Result<Option<Layer>> {
+        let name = self.next()?;
+        let mut routing = false;
+        let mut direction = None;
+        let mut pitch = None;
+        let mut offset = None;
+        let mut width = 0.0;
+        let mut min_area = None;
+        loop {
+            match self.next()? {
+                "END" if self.peek() == Some(name) => {
+                    self.at += 1;
+                    break;
+                }
+                "AREA" => {
+                    min_area = Some(self.number()?);
+                    self.statement()?;
+                }
+                "TYPE" => routing = self.statement()?.first() == Some(&"ROUTING"),
+                "DIRECTION" => {
+                    direction = match self.statement()?.first() {
+                        Some(&"HORIZONTAL") => Some(Direction::Horizontal),
+                        Some(&"VERTICAL") => Some(Direction::Vertical),
+                        _ => None,
+                    }
+                }
+                keyword @ ("PITCH" | "OFFSET") => {
+                    let x = self.number()?;
+                    let rest = self.statement()?;
+                    let y = match rest.first() {
+                        Some(y) => match y.parse() {
+                            Ok(y) => y,
+                            Err(_) => return self.error(format!("expected a number in {keyword}")),
+                        },
+                        None => x,
+                    };
+                    if keyword == "PITCH" {
+                        pitch = Some((x, y));
+                    } else {
+                        offset = Some((x, y));
+                    }
+                }
+                "WIDTH" => {
+                    width = self.number()?;
+                    self.statement()?;
+                }
+                _ => {
+                    self.statement()?;
+                }
+            }
+        }
+        if !routing {
+            return Ok(None);
+        }
+        let (Some(direction), Some(pitch)) = (direction, pitch) else {
+            return self.error(format!(
+                "routing layer `{name}` lacks a DIRECTION or a PITCH"
+            ));
+        };
+        Ok(Some(Layer {
+            name: name.to_string(),
+            direction,
+            pitch,
+            // LEF's default: the first track is half a pitch in
+            offset: offset.unwrap_or((pitch.0 / 2.0, pitch.1 / 2.0)),
+            width,
+            min_area,
+        }))
+    }
+
+    fn cell(&mut self) -> Result<Macro> {
+        let name = self.next()?;
+        let mut cell = Macro {
+            name: name.to_string(),
+            class: MacroClass::Core,
+            width: 0.0,
+            height: 0.0,
+            site: None,
+            symmetry: Vec::new(),
+            pins: IndexMap::new(),
+            layers_used: Vec::new(),
+        };
+        loop {
+            match self.next()? {
+                "END" if self.peek() == Some(name) => {
+                    self.at += 1;
+                    break;
+                }
+                "CLASS" => {
+                    let words = self.statement()?;
+                    cell.class = match words.as_slice() {
+                        ["CORE"] => MacroClass::Core,
+                        ["CORE", "WELLTAP"] => MacroClass::WellTap,
+                        ["CORE", "SPACER"] => MacroClass::Spacer,
+                        ["CORE", "ANTENNACELL"] => MacroClass::Antenna,
+                        ["CORE", "TIEHIGH" | "TIELOW"] => MacroClass::Tie,
+                        ["CORE", _] => MacroClass::Core,
+                        ["ENDCAP", ..] => MacroClass::EndCap,
+                        _ => MacroClass::Other,
+                    };
+                }
+                "SIZE" => {
+                    cell.width = self.number()?;
+                    if self.next()? != "BY" {
+                        return self.error("expected `SIZE <width> BY <height>`");
+                    }
+                    cell.height = self.number()?;
+                    self.statement()?;
+                }
+                "SITE" => cell.site = self.statement()?.first().map(|s| s.to_string()),
+                "SYMMETRY" => {
+                    cell.symmetry = self.statement()?.iter().map(|s| s.to_string()).collect()
+                }
+                "PIN" => {
+                    let pin = self.pin(&mut cell.layers_used)?;
+                    cell.pins.insert(pin.name.clone(), pin);
+                }
+                "OBS" => {
+                    self.shapes(&mut cell.layers_used)?;
+                }
+                _ => {
+                    self.statement()?;
+                }
+            }
+        }
+        if cell.width <= 0.0 || cell.height <= 0.0 {
+            return self.error(format!("cell `{name}` has no size"));
+        }
+        Ok(cell)
+    }
+
+    fn pin(&mut self, layers_used: &mut Vec<String>) -> Result<MacroPin> {
+        let name = self.next()?;
+        let mut pin = MacroPin {
+            name: name.to_string(),
+            direction: PinDirection::Input,
+            pin_use: PinUse::Signal,
+            shapes: Vec::new(),
+        };
+        loop {
+            match self.next()? {
+                "END" if self.peek() == Some(name) => {
+                    self.at += 1;
+                    break;
+                }
+                "DIRECTION" => {
+                    pin.direction = match self.statement()?.first() {
+                        Some(&"OUTPUT") => PinDirection::Output,
+                        Some(&"INOUT") | Some(&"FEEDTHRU") => PinDirection::Inout,
+                        _ => PinDirection::Input,
+                    }
+                }
+                "USE" => {
+                    pin.pin_use = match self.statement()?.first() {
+                        Some(&"CLOCK") => PinUse::Clock,
+                        Some(&"POWER") => PinUse::Power,
+                        Some(&"GROUND") => PinUse::Ground,
+                        Some(&"ANALOG") => PinUse::Analog,
+                        _ => PinUse::Signal,
+                    }
+                }
+                "PORT" => pin.shapes.extend(self.shapes(layers_used)?),
+                _ => {
+                    self.statement()?;
+                }
+            }
+        }
+        Ok(pin)
+    }
+
+    /// The shapes of a `PORT` or `OBS` block, up to its `END`
+    fn shapes(&mut self, layers_used: &mut Vec<String>) -> Result<Vec<(String, Rect)>> {
+        let mut shapes = Vec::new();
+        let mut layer: Option<&str> = None;
+        loop {
+            match self.next()? {
+                "END" => return Ok(shapes),
+                "LAYER" => {
+                    let words = self.statement()?;
+                    layer = words.first().copied();
+                    if let Some(name) = layer {
+                        if !layers_used.iter().any(|l| l == name) {
+                            layers_used.push(name.to_string());
+                        }
+                    }
+                }
+                keyword @ ("RECT" | "POLYGON") => {
+                    let words = self.statement()?;
+                    // `MASK n` and `ITERATE` clauses are not coordinates
+                    let mut numbers = Vec::new();
+                    let mut words = words.iter().peekable();
+                    while let Some(word) = words.next() {
+                        if *word == "MASK" {
+                            words.next();
+                        } else if let Ok(value) = word.parse::<f64>() {
+                            numbers.push(value);
+                        } else {
+                            break;
+                        }
+                    }
+                    if numbers.len() < 4 || numbers.len() % 2 != 0 {
+                        return self.error(format!("{keyword} needs pairs of coordinates"));
+                    }
+                    let Some(layer) = layer else {
+                        return self.error(format!("{keyword} before any LAYER"));
+                    };
+                    let xs = numbers.iter().step_by(2).copied();
+                    let ys = numbers.iter().skip(1).step_by(2).copied();
+                    shapes.push((
+                        layer.to_string(),
+                        Rect {
+                            x0: xs.clone().fold(f64::INFINITY, f64::min),
+                            y0: ys.clone().fold(f64::INFINITY, f64::min),
+                            x1: xs.fold(f64::NEG_INFINITY, f64::max),
+                            y1: ys.fold(f64::NEG_INFINITY, f64::max),
+                        },
+                    ));
+                }
+                _ => {
+                    self.statement()?;
+                }
+            }
+        }
+    }
+}

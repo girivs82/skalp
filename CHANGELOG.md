@@ -54,6 +54,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `skalp add --git/--path` and `skalp update` manage them, and
   `SKALP_OFFLINE=1` builds from the cache only
 - The standard library is embedded in the compiler
+- **Placement on an open PDK's standard cells** — `skalp build -t gates`
+  with a Liberty `--library` and the PDK's LEF files (`--lef`) places the
+  netlist into rows and writes `design_placed.def` for the PDK's own tools:
+  floorplan with well taps (`--tap-cell`, `--tap-distance`) and edge pins,
+  global placement, legalization and wirelength refinement, checked legal
+  before it is written. `skalp check-placement` checks and measures any
+  DEF placement; `skalp place-def` places the cells of another tool's
+  floorplan
 - **Timing constraints in the source** — a design declares its timing and
   `design.sdc` is generated from it
   - A clock's frequency (`<'clk: 100MHz>`) or the clock it is made from

@@ -181,6 +181,29 @@ enum Commands {
         #[arg(long, value_name = "MHZ")]
         library_frequency: Option<f64>,
 
+        // === Placement on a PDK's cells ===
+        /// A LEF file of the PDK: its technology LEF (sites, layers) and
+        /// its cell LEF (cell outlines and pins); give the option once per
+        /// file. With a Liberty --library the netlist is then also placed
+        /// into standard cell rows, and written as `design_placed.def`
+        #[arg(long, value_name = "PATH")]
+        lef: Vec<PathBuf>,
+
+        /// Percentage of the row area the design's cells are to fill when
+        /// it is placed (with --lef)
+        #[arg(long, value_name = "PERCENT", default_value = "50")]
+        utilization: f64,
+
+        /// Well tap cell to put in the rows when the design is placed
+        /// (with --lef), as the process requires; needs --tap-distance
+        #[arg(long, value_name = "CELL", requires = "tap_distance")]
+        tap_cell: Option<String>,
+
+        /// Largest distance in microns from any point of a row to a well
+        /// tap, a rule of the process; needs --tap-cell
+        #[arg(long, value_name = "MICRONS", requires = "tap_cell")]
+        tap_distance: Option<f64>,
+
         // === Gate-Level Optimization ===
         /// Gate optimization level (0=none, 1=basic, 2=full). Default: 1
         /// -O0 skips gate optimization (useful for debugging)
@@ -648,6 +671,41 @@ enum Commands {
         send_after: u64,
     },
 
+    /// Check a placement on a PDK's standard cells, read from a DEF file
+    /// (one `skalp build --lef` wrote, or another tool's): every cell on a
+    /// site of a row, overlapping nothing. Also reports its wirelength.
+    CheckPlacement {
+        /// The placement (DEF)
+        def: PathBuf,
+
+        /// A LEF file of the PDK (technology LEF, cell LEF); give the
+        /// option once per file
+        #[arg(long, value_name = "PATH", required = true)]
+        lef: Vec<PathBuf>,
+    },
+
+    /// Place the cells of a floorplan read from a DEF file (another tool's,
+    /// with its rows, well taps and pins) into its rows, and write the
+    /// placement as DEF
+    PlaceDef {
+        /// The floorplan (DEF)
+        def: PathBuf,
+
+        /// A LEF file of the PDK (technology LEF, cell LEF); give the
+        /// option once per file
+        #[arg(long, value_name = "PATH", required = true)]
+        lef: Vec<PathBuf>,
+
+        /// Where to write the placement
+        #[arg(short, long, value_name = "PATH")]
+        output: PathBuf,
+
+        /// Place the pins too, instead of keeping them where the floorplan
+        /// has them
+        #[arg(long)]
+        move_pins: bool,
+    },
+
     /// Format SKALP source files
     Fmt {
         /// Files to format
@@ -1083,6 +1141,10 @@ fn main() -> Result<()> {
             library,
             library_exclude,
             library_frequency,
+            lef,
+            utilization,
+            tap_cell,
+            tap_distance,
             gate_opt_level,
             architecture,
             emit,
@@ -1159,6 +1221,11 @@ fn main() -> Result<()> {
                 library.as_ref(),
                 &library_exclude,
                 library_frequency,
+                &PlacementBuildOptions {
+                    lef,
+                    utilization_percent: utilization,
+                    tap: tap_cell.zip(tap_distance),
+                },
                 no_async_sta,
                 architecture.as_deref(),
                 emit.as_deref(),
@@ -1468,6 +1535,15 @@ fn main() -> Result<()> {
                 &source, &output, fault_sim, cycles, gpu, max_faults, detailed,
             )?;
         }
+
+        Commands::CheckPlacement { def, lef } => check_placement(&def, &lef)?,
+
+        Commands::PlaceDef {
+            def,
+            lef,
+            output,
+            move_pins,
+        } => place_def(&def, &lef, &output, move_pins)?,
 
         Commands::Ec {
             source,
@@ -1872,6 +1948,7 @@ fn build_design(
     library_path: Option<&PathBuf>,
     library_exclude: &[PathBuf],
     library_frequency_mhz: Option<f64>,
+    placement: &PlacementBuildOptions,
     skip_async_sta: bool,
     architecture: Option<&str>,
     emit: Option<&str>,
@@ -2109,6 +2186,14 @@ fn build_design(
                 library_path.is_some_and(|path| path.extension().is_some_and(|ext| ext == "lib"));
             if !library_exclude.is_empty() && !is_liberty {
                 anyhow::bail!("--library-exclude applies only to a Liberty (.lib) --library");
+            }
+            if !placement.lef.is_empty() && !is_liberty {
+                anyhow::bail!(
+                    "--lef places the design on a PDK's cells: it needs a Liberty (.lib) --library"
+                );
+            }
+            if placement.tap.is_some() && placement.lef.is_empty() {
+                anyhow::bail!("--tap-cell applies only when the design is placed (--lef)");
             }
             let library = if let (true, Some(path)) = (is_liberty, library_path) {
                 let exclude = read_cell_lists(library_exclude)?;
@@ -2491,6 +2576,11 @@ fn build_design(
 
             check_net_drivers(&optimized_netlist)?;
 
+            // Place the cells into rows
+            if !placement.lef.is_empty() {
+                place_on_pdk(&optimized_netlist, &library, placement, output_dir)?;
+            }
+
             // Save gate netlist as JSON
             let netlist_json = serde_json::to_string_pretty(&optimized_netlist)?;
             fs::write(output_dir.join("design_gates.json"), &netlist_json)?;
@@ -2519,6 +2609,115 @@ fn build_design(
     println!("📄 Output: {:?}", output_file);
 
     Ok(())
+}
+
+/// What `skalp build` was told about placing the design on a PDK's cells
+struct PlacementBuildOptions {
+    /// The PDK's LEF files; the design is placed when any are given
+    lef: Vec<PathBuf>,
+    /// Share of the row area the cells fill, in percent
+    utilization_percent: f64,
+    /// Well tap cell and the largest distance to a tap in microns
+    tap: Option<(String, f64)>,
+}
+
+/// Place a netlist that is on a PDK's cells into standard cell rows and
+/// write it as `design_placed.def`
+fn place_on_pdk(
+    netlist: &skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    placement: &PlacementBuildOptions,
+    output_dir: &Path,
+) -> Result<()> {
+    use skalp_place_route::asic;
+
+    let lef = asic::Lef::read(&placement.lef)?;
+    let view = skalp_lir::pdk_netlist::physical_netlist(netlist, library).map_err(|problems| {
+        anyhow::anyhow!(
+            "the design cannot be placed on library {}:\n  {}",
+            library.name,
+            problems.join("\n  ")
+        )
+    })?;
+    let options = asic::FloorplanOptions {
+        utilization: placement.utilization_percent / 100.0,
+        tap: placement.tap.clone(),
+        ..Default::default()
+    };
+    let (design, report) = asic::place(&view, &lef, &options)?;
+    let path = output_dir.join("design_placed.def");
+    fs::write(&path, asic::def::write_def(&design))?;
+    print_placement(&report, &path);
+    Ok(())
+}
+
+fn print_placement(report: &skalp_place_route::asic::PlacementReport, path: &Path) {
+    println!("📐 Placement:");
+    println!(
+        "   Die: {:.2} x {:.2} um, {} rows, {} cells, {} well taps",
+        report.die_um.0, report.die_um.1, report.rows, report.cells, report.taps
+    );
+    println!("   Utilization: {:.1}%", 100.0 * report.utilization);
+    println!(
+        "   Wirelength (half perimeter): {:.0} um ({:.0} before legalization, {:.0} after it)",
+        report.hpwl_um, report.hpwl_global_um, report.hpwl_legal_um
+    );
+    println!(
+        "   Legalization moved a cell {:.2} um on average",
+        report.mean_legalization_move_um
+    );
+    println!("   Written to {path:?}");
+}
+
+/// Place the cells of a floorplan read from a DEF file
+fn place_def(def: &Path, lef_paths: &[PathBuf], output: &Path, move_pins: bool) -> Result<()> {
+    use skalp_place_route::asic;
+
+    let lef = asic::Lef::read(lef_paths)?;
+    let text = fs::read_to_string(def).with_context(|| format!("Failed to read {def:?}"))?;
+    let mut design = asic::def::read_def(&text, &def.display().to_string(), &lef)?;
+    let report = asic::place_design(&mut design, &lef, move_pins)?;
+    fs::write(output, asic::def::write_def(&design))
+        .with_context(|| format!("Failed to write {output:?}"))?;
+    print_placement(&report, output);
+    Ok(())
+}
+
+/// Check a placement read from a DEF file, and report its wirelength
+fn check_placement(def: &Path, lef_paths: &[PathBuf]) -> Result<()> {
+    use skalp_place_route::asic;
+
+    let lef = asic::Lef::read(lef_paths)?;
+    let text = fs::read_to_string(def).with_context(|| format!("Failed to read {def:?}"))?;
+    let design = asic::def::read_def(&text, &def.display().to_string(), &lef)?;
+    let placed = design
+        .components
+        .iter()
+        .filter(|c| c.status != asic::Status::Unplaced)
+        .count();
+    println!(
+        "📐 {}: {} components ({} placed), {} pins, {} nets, {} rows",
+        design.name,
+        design.components.len(),
+        placed,
+        design.pins.len(),
+        design.nets.len(),
+        design.rows.len()
+    );
+    println!("   Utilization: {:.1}%", 100.0 * design.utilization());
+    println!(
+        "   Wirelength (half perimeter): {:.0} um",
+        design.hpwl(&lef) as f64 / design.dbu as f64
+    );
+    let violations = asic::check::check(&design, &lef);
+    if violations.is_empty() {
+        println!("✅ The placement is legal");
+        return Ok(());
+    }
+    for violation in &violations {
+        println!("   ❌ {violation}");
+    }
+    anyhow::bail!("the placement is not legal")
 }
 
 /// Cell-name patterns from `--library-exclude` files: one per line, blank
