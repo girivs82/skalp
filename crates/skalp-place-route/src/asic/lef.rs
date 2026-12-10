@@ -150,9 +150,20 @@ pub struct Macro {
     pub pins: IndexMap<String, MacroPin>,
     /// Layers the cell has shapes on, pins and obstructions alike
     pub layers_used: Vec<String>,
+    /// The cell's metal that is no pin (`OBS`): layer name and box
+    pub obstructions: Vec<(String, Rect)>,
 }
 
 impl Macro {
+    /// Every shape of the cell on routing layers, pins and obstructions
+    /// alike: metal a wire on the same layer cannot cross
+    pub fn metal(&self) -> impl Iterator<Item = &(String, Rect)> {
+        self.pins
+            .values()
+            .flat_map(|pin| pin.shapes.iter())
+            .chain(&self.obstructions)
+    }
+
     /// A cell that is placed in standard cell rows
     pub fn is_standard_cell(&self) -> bool {
         self.class != MacroClass::Other
@@ -211,6 +222,42 @@ impl Lef {
     /// A length in microns as database units
     pub fn dbu(&self, microns: f64) -> i64 {
         (microns * self.dbu_per_micron as f64).round() as i64
+    }
+
+    /// The layers signal wires between the cells named are taken to run
+    /// on: the lowest horizontal and the lowest vertical routing layer
+    /// above the lowest layer those cells have signal pins on. That layer
+    /// is the cells' own (their pins and internal wiring fill it), and a
+    /// router leaves it for the first layers that have room.
+    pub fn route_layers<'a>(
+        &self,
+        cells: impl IntoIterator<Item = &'a str>,
+    ) -> Option<(usize, usize)> {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut lowest: Option<usize> = None;
+        for cell in cells {
+            if seen.contains(&cell) {
+                continue;
+            }
+            seen.push(cell);
+            let Some(cell) = self.macros.get(cell) else {
+                continue;
+            };
+            let signal = cell
+                .pins
+                .values()
+                .filter(|pin| matches!(pin.pin_use, PinUse::Signal | PinUse::Clock));
+            for (layer, _) in signal.flat_map(|pin| pin.shapes.iter()) {
+                if let Some(index) = self.layers.iter().position(|l| l.name == *layer) {
+                    lowest = Some(lowest.map_or(index, |l| l.min(index)));
+                }
+            }
+        }
+        let first = lowest.map_or(0, |index| index + 1);
+        let above = |direction: Direction| {
+            (first..self.layers.len()).find(|&i| self.layers[i].direction == direction)
+        };
+        Some((above(Direction::Horizontal)?, above(Direction::Vertical)?))
     }
 
     /// The layers for wires that end at the chip's edge: the lowest
@@ -567,6 +614,7 @@ impl<'a> Parser<'a> {
             symmetry: Vec::new(),
             pins: IndexMap::new(),
             layers_used: Vec::new(),
+            obstructions: Vec::new(),
         };
         loop {
             match self.next()? {
@@ -604,7 +652,8 @@ impl<'a> Parser<'a> {
                     cell.pins.insert(pin.name.clone(), pin);
                 }
                 "OBS" => {
-                    self.shapes(&mut cell.layers_used)?;
+                    let shapes = self.shapes(&mut cell.layers_used)?;
+                    cell.obstructions.extend(shapes);
                 }
                 _ => {
                     self.statement()?;

@@ -16,6 +16,8 @@
 //! - [`check`] verifies a placement: every cell on a site of a row, inside
 //!   the core, overlapping nothing.
 //!
+//! - [`wires`] estimates what each net's wire will weigh once routed, from
+//!   the placement and the PDK's extraction rules.
 //! - [`repair`] sizes up drivers and adds buffers where a placed net loads
 //!   its driver beyond a clean transition.
 //!
@@ -30,15 +32,17 @@ pub mod floorplan;
 pub mod global;
 pub mod lef;
 pub mod repair;
+pub mod wires;
 
 pub mod legalize;
 #[cfg(test)]
 mod tests;
 
-pub use design::{Component, Design, Net, NetPin, Orient, Pin, Row, Status};
+pub use design::{Component, Design, Net, NetPin, Orient, Pin, Row, Status, Terminals};
 pub use floorplan::FloorplanOptions;
 pub use lef::Lef;
 pub use repair::{RepairOptions, RepairReport};
+pub use wires::{ExtractionRules, WireEstimate, WireModel};
 
 use skalp_lir::pdk_netlist::PhysicalNetlist;
 
@@ -199,7 +203,15 @@ pub fn place_and_repair(
     };
 
     for round_number in 0..=MAX_REPAIR_ROUNDS {
-        let round = repair::repair_round(netlist, library, &view, &design, lef, slew_ps)?;
+        let round = repair::repair_round(
+            netlist,
+            library,
+            &view,
+            &design,
+            lef,
+            slew_ps,
+            repair_options.rules.as_ref(),
+        )?;
         if round_number == 0 {
             repaired.overloaded = round.overloaded.len();
         }

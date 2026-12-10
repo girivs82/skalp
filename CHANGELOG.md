@@ -70,6 +70,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after the repair. `--max-slew <ns>` sets the target (default: half the
   library's `default_max_transition`); `--no-repair` places the netlist as
   synthesized. Clock nets are left for the clock tree
+- **Wire capacitance before routing, from the PDK's extraction rules** —
+  `--extraction-rules <file>` (OpenRCX format) weighs each net's wire from
+  its tree over the placed pins, the routing layers above the cells' pins,
+  and the expected distance to neighbouring wires given how full the
+  tracks are around it, with nothing fitted to routed designs.
+  `skalp check-placement --wire-report nets.csv` writes the estimate per
+  net
 - **Timing constraints in the source** — a design declares its timing and
   `design.sdc` is generated from it
   - A clock's frequency (`<'clk: 100MHz>`) or the clock it is made from

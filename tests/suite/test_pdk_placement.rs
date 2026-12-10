@@ -299,7 +299,7 @@ fn still_overloaded(
 ) -> Vec<String> {
     let view = physical_netlist(netlist, library).expect("the netlist can be placed");
     let mut scratch = netlist.clone();
-    repair_round(&mut scratch, library, &view, design, lef, slew_ps)
+    repair_round(&mut scratch, library, &view, design, lef, slew_ps, None)
         .expect("the round runs")
         .overloaded
 }
@@ -343,7 +343,15 @@ fn the_library_says_what_each_cell_drives() {
         .is_none());
 
     // The target is half the library's limit unless one is given
-    let target = |max_slew_ps| slew_target_ps(&library, &RepairOptions { max_slew_ps });
+    let target = |max_slew_ps| {
+        slew_target_ps(
+            &library,
+            &RepairOptions {
+                max_slew_ps,
+                ..Default::default()
+            },
+        )
+    };
     assert_eq!(target(None).unwrap(), 750.0);
     assert_eq!(target(Some(300.0)).unwrap(), 300.0);
     let error = target(Some(0.0)).unwrap_err().to_string();
@@ -618,6 +626,7 @@ fn a_tighter_limit_repairs_a_synthesized_design_and_the_files_agree() {
     let mut netlist = synthesized();
     let options = RepairOptions {
         max_slew_ps: Some(250.0),
+        ..Default::default()
     };
     let (design, report, repaired) =
         asic::place_and_repair(&mut netlist, &library, &lef, &tapped(0.6), &options)
@@ -633,4 +642,68 @@ fn a_tighter_limit_repairs_a_synthesized_design_and_the_files_agree() {
     // The clock still reaches every flip-flop directly
     let clock = design.nets.iter().find(|n| n.name == "clk").unwrap();
     assert_eq!(clock.pins.len(), 10);
+}
+
+const RULES: &str = include_str!("../fixtures/pdk/demo_sc.rules");
+
+#[test]
+fn extraction_rules_weigh_the_wires_among_their_neighbours() {
+    use skalp_place_route::asic::{ExtractionRules, Terminals, WireModel};
+    let library = demo_library();
+    let lef = demo_lef();
+    let rules = ExtractionRules::read_text(RULES, "demo_sc.rules").expect("the rules read");
+
+    // The same placement weighed both ways: among neighbours every net's
+    // wire is heavier than alone, and as long
+    let netlist = fan("inv_1", 10, &library);
+    let view = physical_netlist(&netlist, &library).unwrap();
+    let (design, _) = asic::place(&view, &lef, &tapped(0.5)).unwrap();
+    let terminals = Terminals::of(&design, &lef);
+    let alone = WireModel::new(&design, &lef, &terminals, None).unwrap();
+    let among = WireModel::new(&design, &lef, &terminals, Some(&rules)).unwrap();
+    let mut heavy = (0.0, 0.0);
+    for (n, net) in design.nets.iter().enumerate() {
+        let points: Vec<(i64, i64)> = terminals.nets[n]
+            .iter()
+            .map(|t| terminals.position(&design, t))
+            .collect();
+        let own = among.footprint(&points);
+        let (a, b) = (
+            alone.estimate(&points, Some(&own)),
+            among.estimate(&points, Some(&own)),
+        );
+        assert_eq!(a.length_um(), b.length_um(), "{}", net.name);
+        if a.length_um() > 0.0 {
+            assert!(b.capacitance_ff > a.capacitance_ff, "{}", net.name);
+        }
+        if net.name == "heavy" {
+            heavy = (a.capacitance_ff, b.capacitance_ff);
+        }
+    }
+    assert!(heavy.0 > 0.0 && heavy.1 > 1.1 * heavy.0, "{heavy:?}");
+
+    // A limit between what the smallest inverter reaches with the wire
+    // alone and among its neighbours (ten inputs of 2 fF and the wire, at
+    // 40 ps and 30 ps per femtofarad): only the rules call for a repair
+    let slew = |wire: f64| 40.0 + 30.0 * (20.0 + wire);
+    let between = Some((slew(heavy.0) + slew(heavy.1)) / 2.0);
+    let repair = |rules: Option<ExtractionRules>| {
+        let mut netlist = fan("inv_1", 10, &library);
+        let options = RepairOptions {
+            max_slew_ps: between,
+            rules,
+        };
+        let (design, _, repaired) =
+            asic::place_and_repair(&mut netlist, &library, &lef, &tapped(0.5), &options)
+                .expect("the design places");
+        assert_eq!(asic::check::check(&design, &lef), Vec::<String>::new());
+        assert_eq!(repaired.unrepaired, Vec::<String>::new());
+        (
+            repaired.overloaded,
+            repaired.resized,
+            netlist.cells[0].cell_type.clone(),
+        )
+    };
+    assert_eq!(repair(None), (0, 0, "demo_sc__inv_1".to_string()));
+    assert_eq!(repair(Some(rules)), (1, 1, "demo_sc__inv_2".to_string()));
 }

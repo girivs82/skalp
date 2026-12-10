@@ -8,8 +8,8 @@
 //! the netlist:
 //!
 //! - a net's load is the capacitance of the pins it reaches plus that of
-//!   its wire (a spanning tree over its pins, at the capacitance per
-//!   micron of the layers signals are routed on);
+//!   its wire, estimated from the placement and the PDK's extraction
+//!   rules (see [`super::wires`]);
 //! - a driver whose load makes its output slower than the slew target is
 //!   replaced by the smallest cell of the same function that drives the
 //!   load in time;
@@ -27,6 +27,7 @@
 
 use super::design::{Design, Terminals};
 use super::lef::{Lef, PinDirection};
+use super::wires::{ExtractionRules, Footprint, WireModel};
 use super::{AsicError, Result};
 use crate::collections::HashMap;
 use skalp_lir::gate_netlist::{Cell, CellId, GateNet, GateNetId, GateNetlist};
@@ -35,7 +36,7 @@ use skalp_lir::tech_library::{CellFunction, LibraryCell, TechLibrary};
 
 /// The library's slowest allowed transition is divided by this for the
 /// target: wires add resistance the load model leaves out, and later steps
-/// (clock trees, routing detours) need room
+/// (clock trees, routing detours, hold fixes) need room
 const DEFAULT_SLEW_MARGIN: f64 = 2.0;
 
 /// What repair aims for
@@ -44,6 +45,10 @@ pub struct RepairOptions {
     /// The slowest transition a driver may have, in picoseconds. Half the
     /// library's own limit when not given.
     pub max_slew_ps: Option<f64>,
+    /// The PDK's extraction rules, for the capacitance of wires among
+    /// their neighbours. Without them a wire is weighed as if alone, from
+    /// the LEF's figures.
+    pub rules: Option<ExtractionRules>,
 }
 
 /// What repair did, over all its rounds
@@ -99,36 +104,6 @@ pub fn slew_target_ps(library: &TechLibrary, options: &RepairOptions) -> Result<
     }
 }
 
-/// Length of a spanning tree over points: what a net's wire is taken to be
-fn tree_length(points: &[(i64, i64)]) -> i64 {
-    if points.len() < 2 {
-        return 0;
-    }
-    // Prim's algorithm; nets are small enough for the quadratic form
-    let mut distance: Vec<i64> = points
-        .iter()
-        .map(|p| (p.0 - points[0].0).abs() + (p.1 - points[0].1).abs())
-        .collect();
-    let mut joined = vec![false; points.len()];
-    joined[0] = true;
-    let mut total = 0;
-    for _ in 1..points.len() {
-        let next = (0..points.len())
-            .filter(|&i| !joined[i])
-            .min_by_key(|&i| (distance[i], i))
-            .expect("a point not yet joined");
-        joined[next] = true;
-        total += distance[next];
-        for i in 0..points.len() {
-            if !joined[i] {
-                let d = (points[i].0 - points[next].0).abs() + (points[i].1 - points[next].1).abs();
-                distance[i] = distance[i].min(d);
-            }
-        }
-    }
-    total
-}
-
 /// A reader of a net: a cell's input pin
 #[derive(Clone)]
 struct Reader {
@@ -141,8 +116,7 @@ struct Reader {
 struct Repairer<'a> {
     lef: &'a Lef,
     design: &'a Design,
-    /// Femtofarads per database unit of wire
-    wire_ff_per_dbu: f64,
+    wires: WireModel<'a>,
     slew_ps: f64,
     /// Buffers the library offers, smallest first, with their load limits
     buffers: Vec<(&'a LibraryCell, f64)>,
@@ -163,22 +137,35 @@ impl<'a> Repairer<'a> {
             .is_some_and(|m| m.site.as_deref() == site)
     }
 
-    /// Load of a group of readers and the wire that joins them to `from`
-    fn load(&self, from: Option<(i64, i64)>, readers: &[Reader], others: &[(i64, i64)]) -> f64 {
+    /// Load of a group of readers and the wire that joins them to `from`.
+    /// `own` is the wire the net has now, which the new wire replaces.
+    fn load(
+        &self,
+        from: Option<(i64, i64)>,
+        readers: &[Reader],
+        others: &[(i64, i64)],
+        own: &Footprint,
+    ) -> f64 {
         let mut points: Vec<(i64, i64)> = from.into_iter().collect();
         points.extend(readers.iter().map(|r| r.at));
         points.extend(others);
         readers.iter().map(|r| r.capacitance_ff).sum::<f64>()
-            + self.wire_ff_per_dbu * tree_length(&points) as f64
+            + self.wires.estimate(&points, Some(own)).capacitance_ff
     }
 
     /// Split readers into groups by position, each within `limit`: the
     /// longer side of the box around a group is cut at its middle reader
     /// until the group and its wire load a buffer at its centre no more
     /// than that
-    fn groups(&self, mut readers: Vec<Reader>, limit: f64, out: &mut Vec<Vec<Reader>>) {
+    fn groups(
+        &self,
+        mut readers: Vec<Reader>,
+        limit: f64,
+        own: &Footprint,
+        out: &mut Vec<Vec<Reader>>,
+    ) {
         let centre = centre(&readers);
-        if readers.len() <= 1 || self.load(Some(centre), &readers, &[]) <= limit {
+        if readers.len() <= 1 || self.load(Some(centre), &readers, &[], own) <= limit {
             out.push(readers);
             return;
         }
@@ -199,8 +186,8 @@ impl<'a> Repairer<'a> {
             readers.sort_by_key(|r| (r.at.1, r.at.0, r.component));
         }
         let upper = readers.split_off(readers.len() / 2);
-        self.groups(readers, limit, out);
-        self.groups(upper, limit, out);
+        self.groups(readers, limit, own, out);
+        self.groups(upper, limit, own, out);
     }
 }
 
@@ -228,8 +215,9 @@ enum Change {
 }
 
 /// One round of repair on a placed design. `view` is the netlist as the
-/// design was built from it. The netlist is changed; the design is not
-/// (see [`Round::hints`]).
+/// design was built from it; `rules` are the PDK's extraction rules, if
+/// there are any to weigh wires with. The netlist is changed; the design
+/// is not (see [`Round::hints`]).
 pub fn repair_round(
     netlist: &mut GateNetlist,
     library: &TechLibrary,
@@ -237,26 +225,15 @@ pub fn repair_round(
     design: &Design,
     lef: &Lef,
     slew_ps: f64,
+    rules: Option<&ExtractionRules>,
 ) -> Result<Round> {
     let terminals = Terminals::of(design, lef);
-    let used = design
-        .components
-        .iter()
-        .filter(|c| !c.physical_only)
-        .map(|c| c.cell.as_str());
-    let Some((horizontal, vertical)) = lef.pin_layers(used) else {
-        return Err(AsicError::Design(
-            "the LEF files have no routing layers above the cells' own to take wire capacitance \
-             from"
-                .into(),
-        ));
-    };
-    let wire_ff_per_um = (horizontal.wire_ff_per_um() + vertical.wire_ff_per_um()) / 2.0;
+    let wires = WireModel::new(design, lef, &terminals, rules)?;
 
     let mut repairer = Repairer {
         lef,
         design,
-        wire_ff_per_dbu: wire_ff_per_um / design.dbu as f64,
+        wires,
         slew_ps,
         buffers: Vec::new(),
     };
@@ -332,7 +309,13 @@ pub fn repair_round(
         if readers.is_empty() {
             continue;
         }
-        let load = repairer.load(Some(driver_at), &readers, &ports);
+        // The net's wire as placed: no neighbour of whatever replaces it
+        let all: Vec<(i64, i64)> = terminals.nets[n]
+            .iter()
+            .map(|t| terminals.position(design, t))
+            .collect();
+        let own = repairer.wires.footprint(&all);
+        let load = repairer.load(Some(driver_at), &readers, &ports, &own);
         // A port is taken to drive what the library's strongest buffer does
         let driver_entry = driver.and_then(entry_of);
         let limit = match (driver, driver_entry) {
@@ -387,14 +370,16 @@ pub fn repair_round(
             continue;
         }
         let mut groups = Vec::new();
-        repairer.groups(readers.clone(), strongest_buffer, &mut groups);
+        repairer.groups(readers.clone(), strongest_buffer, &own, &mut groups);
         let mut planned: Vec<Change> = Vec::new();
         for group in groups {
             let mut at = centre(&group);
             if group.len() == 1 {
                 // One reader far away: a buffer halfway shares the wire
-                let far = (group[0].at.0 - driver_at.0).abs() + (group[0].at.1 - driver_at.1).abs();
-                let wire = repairer.wire_ff_per_dbu * far as f64;
+                let wire = repairer
+                    .wires
+                    .estimate(&[driver_at, group[0].at], Some(&own))
+                    .capacitance_ff;
                 if readers.len() > 1 || wire < group[0].capacitance_ff {
                     // Among several readers a lone one is driven directly;
                     // a lone heavy pin no buffer helps
@@ -405,7 +390,7 @@ pub fn repair_round(
                     (group[0].at.1 + driver_at.1) / 2,
                 );
             }
-            let group_load = repairer.load(Some(at), &group, &[]);
+            let group_load = repairer.load(Some(at), &group, &[], &own);
             let buffer = repairer
                 .buffers
                 .iter()

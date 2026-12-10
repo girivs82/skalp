@@ -9,14 +9,14 @@ use skalp_lir::pdk_netlist::{PhysicalInstance, PhysicalNetlist, PhysicalPort};
 
 const LEF: &str = include_str!("../../../../tests/fixtures/pdk/demo_sc.lef");
 
-fn demo_lef() -> Lef {
+pub(super) fn demo_lef() -> Lef {
     let mut lef = Lef::default();
     lef.read_text(LEF, "demo_sc.lef")
         .expect("the fixture reads");
     lef.finish().expect("the fixture is complete")
 }
 
-fn with_taps() -> FloorplanOptions {
+pub(super) fn with_taps() -> FloorplanOptions {
     FloorplanOptions {
         tap: Some(("demo_sc__tap_1".to_string(), 13.0)),
         ..Default::default()
@@ -27,7 +27,7 @@ fn with_taps() -> FloorplanOptions {
 /// right and the gate above it; the left column is fed by input ports and
 /// the right column drives output ports. Its best placement is the mesh
 /// itself.
-fn mesh(side: usize) -> PhysicalNetlist {
+pub(super) fn mesh(side: usize) -> PhysicalNetlist {
     let mut netlist = PhysicalNetlist {
         name: "mesh".to_string(),
         nets: Vec::new(),

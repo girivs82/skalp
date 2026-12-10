@@ -287,6 +287,84 @@ impl Counter {
         .unwrap();
     assert!(check.status.success(), "{}", text(&check.stdout));
 
+    // Without the PDK's extraction rules the wires are weighed alone,
+    // and the build says so; with them it does not
+    assert!(
+        text(&output.stderr).contains("No --extraction-rules"),
+        "{}",
+        text(&output.stderr)
+    );
+    let rules = fixtures.join("demo_sc.rules");
+    let ruled = temp_dir.path().join("ruled");
+    let output = Command::new(skalp_binary())
+        .arg("build")
+        .arg(&source)
+        .args(["-t", "gates", "--library-frequency", "50", "-o"])
+        .arg(&ruled)
+        .arg("--library")
+        .arg(&library)
+        .arg("--lef")
+        .arg(&lef)
+        .args(["--utilization", "50", "--tap-cell", "demo_sc__tap_1"])
+        .args(["--tap-distance", "13", "--max-slew", "0.25"])
+        .arg("--extraction-rules")
+        .arg(&rules)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(!text(&output.stderr).contains("No --extraction-rules"));
+    assert!(text(&output.stdout).contains("Load repair (transitions within 0.25 ns):"));
+    assert_eq!(def_cells(&ruled), verilog_cells(&ruled));
+
+    // `check-placement` reports each net's wire as it is estimated to be
+    // once routed: heavier among its neighbours than alone, and as long
+    let report = |extra: &[&std::ffi::OsStr], to: &Path| {
+        let output = Command::new(skalp_binary())
+            .arg("check-placement")
+            .arg(ruled.join("design_placed.def"))
+            .arg("--lef")
+            .arg(&lef)
+            .args(extra)
+            .arg("--wire-report")
+            .arg(to)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let rows: Vec<(String, f64, f64)> = fs::read_to_string(to)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let fields: Vec<&str> = line.rsplitn(5, ',').collect();
+                let number = |i: usize| fields[i].parse::<f64>().unwrap();
+                (fields[4].to_string(), number(2) + number(1), number(0))
+            })
+            .collect();
+        (text(&output.stdout), rows)
+    };
+    let (stdout, alone) = report(&[], &temp_dir.path().join("alone.csv"));
+    assert!(
+        stdout.contains("Wires once routed (estimate, each wire alone, from the LEF):"),
+        "{stdout}"
+    );
+    let (stdout, among) = report(
+        &["--extraction-rules".as_ref(), rules.as_ref()],
+        &temp_dir.path().join("among.csv"),
+    );
+    assert!(
+        stdout.contains("Wires once routed (estimate, from the extraction rules):"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("tracks taken: met1 "), "{stdout}");
+    assert!(alone.len() > 20 && alone.len() == among.len());
+    assert!(alone.iter().any(|(net, _, _)| net == "clk"));
+    for (a, b) in alone.iter().zip(&among) {
+        assert_eq!((&a.0, a.1), (&b.0, b.1));
+        assert!(b.2 >= a.2, "{a:?} {b:?}");
+    }
+    let total = |rows: &[(String, f64, f64)]| rows.iter().map(|r| r.2).sum::<f64>();
+    assert!(total(&among) > 1.1 * total(&alone));
+
     // The two options contradict each other
     let output = build(&tight, &["--max-slew", "0.25", "--no-repair"]);
     assert!(!output.status.success());

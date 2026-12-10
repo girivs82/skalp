@@ -211,6 +211,13 @@ enum Commands {
         #[arg(long, value_name = "NS")]
         max_slew: Option<f64>,
 
+        /// The PDK's parasitic extraction rules in OpenRCX's format (with
+        /// --lef): the capacitance of a wire against the distance to its
+        /// neighbours, from which each net's wire is weighed before it is
+        /// routed. Without them a wire is weighed as if it were alone
+        #[arg(long, value_name = "PATH")]
+        extraction_rules: Option<PathBuf>,
+
         /// Place the netlist as synthesized (with --lef): no drivers sized
         /// up and no buffers added for the loads placement finds
         #[arg(long, conflicts_with = "max_slew")]
@@ -694,6 +701,17 @@ enum Commands {
         /// option once per file
         #[arg(long, value_name = "PATH", required = true)]
         lef: Vec<PathBuf>,
+
+        /// The PDK's parasitic extraction rules in OpenRCX's format, to
+        /// weigh the wires with (see --wire-report)
+        #[arg(long, value_name = "PATH")]
+        extraction_rules: Option<PathBuf>,
+
+        /// Write what each net's wire is estimated to come to once routed,
+        /// as CSV: net, pins, length on the horizontal and the vertical
+        /// routing layer in microns, capacitance in femtofarads
+        #[arg(long, value_name = "PATH")]
+        wire_report: Option<PathBuf>,
     },
 
     /// Place the cells of a floorplan read from a DEF file (another tool's,
@@ -1158,6 +1176,7 @@ fn main() -> Result<()> {
             tap_cell,
             tap_distance,
             max_slew,
+            extraction_rules,
             no_repair,
             gate_opt_level,
             architecture,
@@ -1241,6 +1260,7 @@ fn main() -> Result<()> {
                     tap: tap_cell.zip(tap_distance),
                     repair: !no_repair,
                     max_slew_ns: max_slew,
+                    extraction_rules,
                 },
                 no_async_sta,
                 architecture.as_deref(),
@@ -1552,7 +1572,17 @@ fn main() -> Result<()> {
             )?;
         }
 
-        Commands::CheckPlacement { def, lef } => check_placement(&def, &lef)?,
+        Commands::CheckPlacement {
+            def,
+            lef,
+            extraction_rules,
+            wire_report,
+        } => check_placement(
+            &def,
+            &lef,
+            extraction_rules.as_deref(),
+            wire_report.as_deref(),
+        )?,
 
         Commands::PlaceDef {
             def,
@@ -2639,6 +2669,8 @@ struct PlacementBuildOptions {
     repair: bool,
     /// The slowest transition repair allows, in nanoseconds
     max_slew_ns: Option<f64>,
+    /// The PDK's extraction rules, to weigh wires with
+    extraction_rules: Option<PathBuf>,
 }
 
 /// Place a netlist that is on a PDK's cells into standard cell rows and
@@ -2671,8 +2703,20 @@ fn place_on_pdk(
         );
     }
     if placement.repair && has_limit {
+        let rules = placement
+            .extraction_rules
+            .as_deref()
+            .map(asic::ExtractionRules::read)
+            .transpose()?;
+        if rules.is_none() {
+            eprintln!(
+                "⚠️  No --extraction-rules: wires are weighed as if alone, without the \
+                 capacitance to their neighbours, so loads read low"
+            );
+        }
         let repair = asic::RepairOptions {
             max_slew_ps: placement.max_slew_ns.map(|ns| ns * 1000.0),
+            rules,
         };
         let (design, report, repaired) =
             asic::place_and_repair(netlist, library, &lef, &options, &repair)?;
@@ -2753,7 +2797,12 @@ fn place_def(def: &Path, lef_paths: &[PathBuf], output: &Path, move_pins: bool) 
 }
 
 /// Check a placement read from a DEF file, and report its wirelength
-fn check_placement(def: &Path, lef_paths: &[PathBuf]) -> Result<()> {
+fn check_placement(
+    def: &Path,
+    lef_paths: &[PathBuf],
+    extraction_rules: Option<&Path>,
+    wire_report: Option<&Path>,
+) -> Result<()> {
     use skalp_place_route::asic;
 
     let lef = asic::Lef::read(lef_paths)?;
@@ -2778,6 +2827,50 @@ fn check_placement(def: &Path, lef_paths: &[PathBuf]) -> Result<()> {
         "   Wirelength (half perimeter): {:.0} um",
         design.hpwl(&lef) as f64 / design.dbu as f64
     );
+    if extraction_rules.is_some() || wire_report.is_some() {
+        let rules = extraction_rules
+            .map(asic::ExtractionRules::read)
+            .transpose()?;
+        let terminals = asic::Terminals::of(&design, &lef);
+        let wires = asic::WireModel::new(&design, &lef, &terminals, rules.as_ref())?;
+        let mut csv = String::from("net,pins,horizontal_um,vertical_um,capacitance_ff\n");
+        let (mut length, mut capacitance) = (0.0, 0.0);
+        for (n, net) in design.nets.iter().enumerate() {
+            let points: Vec<(i64, i64)> = terminals.nets[n]
+                .iter()
+                .map(|t| terminals.position(&design, t))
+                .collect();
+            let own = wires.footprint(&points);
+            let wire = wires.estimate(&points, Some(&own));
+            length += wire.length_um();
+            capacitance += wire.capacitance_ff;
+            csv.push_str(&format!(
+                "{},{},{:.3},{:.3},{:.4}\n",
+                net.name,
+                points.len(),
+                wire.horizontal_um,
+                wire.vertical_um,
+                wire.capacitance_ff
+            ));
+        }
+        let (horizontal, vertical) = wires.route_layers();
+        let (h_full, v_full) = wires.mean_occupancy();
+        println!(
+            "   Wires once routed (estimate, {}): {length:.0} um, {capacitance:.0} fF; tracks \
+             taken: {horizontal} {:.0}%, {vertical} {:.0}%",
+            if wires.has_rules() {
+                "from the extraction rules"
+            } else {
+                "each wire alone, from the LEF"
+            },
+            100.0 * h_full,
+            100.0 * v_full
+        );
+        if let Some(path) = wire_report {
+            fs::write(path, csv).with_context(|| format!("Failed to write {path:?}"))?;
+            println!("   Wire report: {}", path.display());
+        }
+    }
     let violations = asic::check::check(&design, &lef);
     if violations.is_empty() {
         println!("✅ The placement is legal");
