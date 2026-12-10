@@ -334,12 +334,6 @@ const CRITICAL_NET_GAIN: f64 = 4.0;
 /// pulled shorter are the few that decide the timing
 const CRITICALITY_POWER: i32 = 4;
 
-/// Timing with this share of the shortest clock period to spare is met
-/// with room for what comes after placement (the clock tree, routing):
-/// from there on the wire is worth more than more slack, and the cells
-/// are not placed again for timing
-const TIMING_MARGIN: f64 = 0.1;
-
 /// A round must gain at least this much worst slack (or, at the same
 /// worst slack, total negative slack) to be kept, in picoseconds
 const SMALLEST_TIMING_GAIN_PS: f64 = 1.0;
@@ -373,8 +367,10 @@ pub struct Placed {
 }
 
 /// [`place_and_repair`] (or [`place`] alone, without `repair_options`),
-/// then, with `timing_driven`, placement again for timing while the worst
-/// setup slack is under a tenth of the shortest clock period. Each round
+/// then, with `timing_driven`, placement again for timing while a setup
+/// check fails (a design that meets its timing keeps the placement for
+/// the least wire: slack it does not need is not worth longer wires).
+/// Each round
 /// the placed netlist is timed (see [`timing`]), every net's weight grows
 /// by how close its slack is to the worst, and the cells are placed again
 /// with those weights (the floorplan and pins as they are), repaired and
@@ -435,15 +431,8 @@ pub fn place_for_timing(
     let mut trial = (netlist.clone(), design.clone(), timed.clone());
     let mut round = 0;
     while round < MAX_TIMING_ROUNDS && timing_driven {
-        // Enough to spare already: the wire is worth more
-        let enough = timed.as_ref().is_none_or(|best| {
-            let shortest = best
-                .clocks
-                .iter()
-                .map(|clock| clock.period_ps)
-                .fold(f64::INFINITY, f64::min);
-            figures(best).0 >= TIMING_MARGIN * shortest
-        });
+        // Timing that is met is not bought more slack with wire
+        let enough = timed.as_ref().is_none_or(|best| figures(best).0 >= 0.0);
         if enough {
             break;
         }

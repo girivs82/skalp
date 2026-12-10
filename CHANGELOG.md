@@ -87,10 +87,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (worst paths), `design_timing.csv` (every end) and `design_placed.spef`
   (the estimated wires, for other timing tools)
 - **Timing-driven placement on a PDK** — when the placement for the least
-  wire has less than a tenth of the clock period to spare, the design is
+  wire fails a setup check, the design is
   placed again with every net weighed by how close its timing slack is to
-  the worst, for up to eight rounds, and the placement with the best
-  measured timing is kept (never worse than the first).
+  the worst, for up to eight rounds or until timing is met, and the
+  placement with the best measured timing is kept (never worse than the
+  first). A design that meets its timing keeps the shortest wires.
   `--no-timing-driven` turns it off
 - **Timing constraints in the source** — a design declares its timing and
   `design.sdc` is generated from it

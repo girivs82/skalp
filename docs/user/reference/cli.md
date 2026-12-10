@@ -463,10 +463,10 @@ report_checks
 ```
 
 **Placing for timing.** The first placement is for the least wire. When
-its worst setup slack is under a tenth of the shortest clock period, the
-design is then placed again for timing, for up to eight rounds or until
-it has that much to spare (with more than that, shorter wires are worth
-more than more slack, and the placement is left as it is):
+a setup check fails on it, the design is then placed again for timing,
+for up to eight rounds or until every setup check is met (a design that
+meets its timing keeps the placement for the least wire: slack it does
+not need is not worth longer wires):
 
 - the placed netlist is timed, which gives every net its slack: how much
   later its driver could switch with every check beyond it still met;
@@ -486,7 +486,7 @@ longer wires on the nets that had time to spare, and the build prints
 both:
 
 ```
-🎯 Placed for timing: worst setup slack 0.798 ns, from 0.333 ns placed for the least wire (7 rounds; wirelength 34303 um, from 19457 um)
+🎯 Placed for timing: worst setup slack 0.125 ns, from -0.288 ns placed for the least wire (1 rounds; wirelength 21022 um, from 19257 um)
 ```
 
 `--no-timing-driven` keeps the placement for the least wire. The weights

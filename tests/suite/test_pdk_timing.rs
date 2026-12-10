@@ -858,28 +858,28 @@ fn placing_for_timing_keeps_the_best_placement_it_measures() {
         .expect("the design places");
         (netlist, placed)
     };
-    // At 100 MHz the design has most of its period to spare, and is left
-    // as placed for the least wire
+    // At 100 MHz the design meets its timing, and is left as placed for
+    // the least wire
     let relaxed = TimingConstraints::uniform(10_000.0);
     let (_, easy) = place(&relaxed, true);
     assert_eq!(easy.for_timing.rounds, 0);
     let easy = easy.timing.unwrap();
-    assert!(easy.setup.worst_ps.unwrap() > 1_000.0);
-    // With a period its longest path only just fits, timing is worth
-    // wire: the first of these periods that leaves under a tenth to spare
-    // (the longest path starts at a port, a fifth of the period late)
+    assert!(easy.setup.worst_ps.unwrap() > 0.0);
+    // With a period its longest path does not fit, timing is worth wire:
+    // the first of these periods that fails a setup check (the longest
+    // path starts at a port, a fifth of the period late)
     let logic = easy.longest_path_ps - 2_000.0;
     assert!(logic > 100.0, "{logic}");
-    let (constraints, plain) = [1.6, 1.5, 1.4, 1.3, 1.2, 1.1, 1.0]
+    let (constraints, plain) = [1.4, 1.3, 1.2, 1.1, 1.0, 0.9, 0.8]
         .iter()
         .find_map(|factor| {
             let period = (factor * logic).round();
             let constraints = TimingConstraints::uniform(period);
             let (_, plain) = place(&constraints, false);
             let worst = plain.timing.as_ref().unwrap().setup.worst_ps.unwrap();
-            (worst < 0.1 * period).then_some((constraints, plain))
+            (worst < 0.0).then_some((constraints, plain))
         })
-        .expect("a period the design only just meets");
+        .expect("a period the design does not meet");
     let (netlist, timed) = place(&constraints, true);
 
     // Without it: the placement for the least wire, timed
