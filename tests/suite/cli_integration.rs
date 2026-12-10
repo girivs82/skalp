@@ -515,13 +515,40 @@ impl Counter {
 
     // The placed design is timed against its 50 MHz clock: every
     // flip-flop input and output port is checked, and all are met
+    // through the clock tree the build put in: one buffer between the
+    // port and the flip-flops, which is in the netlist and the placement
+    // and which the constraints tell other tools to follow
     assert!(
-        stdout.contains("Timing after placement (ideal clocks):"),
+        stdout.contains("Clock trees (transitions within 0.75 ns): 1 buffers added"),
         "{stdout}"
+    );
+    assert!(
+        stdout.contains("clk: 4 pins behind 1 demo_sc__buf_1"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Timing after placement (clocks through their trees):"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("With ideal clocks, before the trees: setup "),
+        "{stdout}"
+    );
+    assert!(verilog.contains("demo_sc__buf_1 U"), "{verilog}");
+    assert_eq!(verilog.matches(".CLK(clk_tree0)").count(), 4, "{verilog}");
+    assert!(def.contains("- clk_tree0 "), "{def}");
+    let sdc = fs::read_to_string(out.join("design.sdc")).unwrap();
+    assert!(
+        sdc.ends_with("set_propagated_clock [all_clocks]\n"),
+        "{sdc}"
     );
     let report = fs::read_to_string(out.join("design_timing.rpt")).unwrap();
     assert!(
-        report.contains("Clock clk: period 20.000 ns, 4 flip-flops"),
+        report.contains("Clocks are followed through their trees"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Clock clk: period 20.000 ns, 4 flip-flops, reaches them 0."),
         "{report}"
     );
     assert!(report.contains("0 of 8 ends fail"), "{report}");
@@ -605,6 +632,64 @@ impl Counter {
         def[from..to].lines().map(str::to_string).collect()
     };
     assert_eq!(pins(&fs::read_to_string(&again).unwrap()), pins(&def));
+
+    // Without the tree the clock stays ideal: no buffer on it, and
+    // nothing in the constraints about following it
+    let plain = temp_dir.path().join("plain");
+    let output = run(&[
+        "build".as_ref(),
+        source.as_ref(),
+        "-t".as_ref(),
+        "gates".as_ref(),
+        "--library-frequency".as_ref(),
+        "50".as_ref(),
+        "-o".as_ref(),
+        plain.as_ref(),
+        "--library".as_ref(),
+        library.as_ref(),
+        "--lef".as_ref(),
+        lef.as_ref(),
+        "--no-clock-tree".as_ref(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(!stdout.contains("Clock trees"), "{stdout}");
+    assert!(
+        stdout.contains("Timing after placement (ideal clocks):"),
+        "{stdout}"
+    );
+    let verilog = fs::read_to_string(plain.join("design_gates.v")).unwrap();
+    assert_eq!(verilog.matches(".CLK(clk)").count(), 4, "{verilog}");
+    let sdc = fs::read_to_string(plain.join("design.sdc")).unwrap();
+    assert!(!sdc.contains("set_propagated_clock"), "{sdc}");
+    let report = fs::read_to_string(plain.join("design_timing.rpt")).unwrap();
+    assert!(
+        report.contains("Clock clk: period 20.000 ns, 4 flip-flops\n"),
+        "{report}"
+    );
+
+    // A clock's own transition limit and `--no-clock-tree` contradict
+    let output = run(&[
+        "build".as_ref(),
+        source.as_ref(),
+        "-t".as_ref(),
+        "gates".as_ref(),
+        "-o".as_ref(),
+        plain.as_ref(),
+        "--library".as_ref(),
+        library.as_ref(),
+        "--lef".as_ref(),
+        lef.as_ref(),
+        "--no-clock-tree".as_ref(),
+        "--max-clock-slew".as_ref(),
+        "0.2".as_ref(),
+    ]);
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("cannot be used with"),
+        "{}",
+        text(&output.stderr)
+    );
 
     // `--lef` needs the cells of a Liberty library
     let output = run(&[

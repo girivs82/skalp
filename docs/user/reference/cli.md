@@ -304,6 +304,9 @@ skalp build design.sk -t gates -o build/gates \
 | `--extraction-rules <file>` | The PDK's parasitic extraction rules in OpenRCX's format (sky130: `libs.tech/openlane/rules.openrcx.sky130A.nom.calibre`), from which each net's wire is weighed. See "What a wire weighs" below |
 | `--no-repair` | Place the netlist as synthesized: no drivers sized up, no buffers added |
 | `--no-timing-driven` | Place for the least wire alone: do not place again with the nets weighed by their timing slack. See "Placing for timing" below |
+| `--clock-buffer <cell>` | Cells of the library to build clock trees from; `*` matches any text (sky130: `'sky130_fd_sc_hd__clkbuf_*'`). Repeatable. They are read for clocks alone, even when a `--library-exclude` list names them. Without it the trees take the library's ordinary buffers. See "Clock trees" below |
+| `--max-clock-slew <ns>` | The slowest transition a clock net may have: the trees are built to it (default: the target of `--max-slew`) |
+| `--no-clock-tree` | Leave each clock as one net, and time the design with ideal clocks |
 
 It writes `design_placed.def`: the die, the rows, the routing tracks, every
 cell of `design_gates.v` under the same instance name on a site of a row,
@@ -340,8 +343,9 @@ transition tables and `max_capacitance` allow:
 The netlist changes, so `design_gates.v`, `design.sdc` and
 `design_placed.def` are all written after the repair and describe the same
 cells; a buffer's net is named after the net it repeats (`n42_buf0`).
-Clock nets are left as they are: a clock tree is built for them later, by
-the PDK's flow. The build prints what it did:
+Clock nets are left as they are: a clock tree is built for them once the
+design is placed for good (see "Clock trees" below). The build prints what
+it did:
 
 ```
 🔧 Load repair (transitions within 0.75 ns): 2 nets over their driver's load, 1 drivers sized up, 1 buffers added
@@ -442,9 +446,11 @@ with). Like the wire estimate, nothing in it is fitted:
   register has `T`, and nothing is checked into a `#[false_path]` or
   `#[cdc]` register or out of a `static` port.
 
-Clocks are ideal: every flip-flop sees its clock's edge at the same
-moment, sharp, which is what can be said before a clock tree is built.
-Pulse widths, clocks gated by logic, and paths
+While the design is placed, clocks are ideal: every flip-flop sees its
+clock's edge at the same moment, sharp, which is what can be said before
+a clock tree is built. The timing the build reports and writes is taken
+after the trees are built, with each clock followed through its tree (see
+"Clock trees" below). Pulse widths, clocks gated by logic, and paths
 that start at a clock used as data are not looked at. A design that
 fails its timing is still written, with a warning.
 
@@ -493,8 +499,61 @@ both:
 and the number of rounds are the placer's own choices, not measurements;
 what they gain is measured by the timing analysis above each round.
 
-Placement does not yet look at routing congestion, and clock trees,
-routing and power grids are still the work of the PDK's own flow.
+**Clock trees.** A clock port cannot drive every flip-flop of a design
+itself, and an edge that reaches them at different moments takes time
+from the paths between them. Once the placement is settled, each clock
+net is replaced by a tree of buffers:
+
+- the clock's pins are halved by position, across the longer side of the
+  box around them, again and again until one buffer drives each group
+  with its transition inside the limit (pin and wire capacitance against
+  the buffer's own curve, as in the load repair). Every group is halved
+  the same number of times, so the groups of a level hold the same number
+  of pins to within one;
+- every group gets the same buffer cell, the smallest that drives the
+  heaviest group, placed at the middle of its pins; the buffers are the
+  pins of the next level, which is built the same way, up to a single
+  buffer at the clock's source. A clock port always drives exactly one
+  buffer, since nothing is known about what drives the port;
+- the buffers are legalized into the rows with as little movement of the
+  other cells as possible.
+
+Every flip-flop is then behind the same number of the same cells, and the
+levels carry nearly equal loads, which is what keeps the edge's arrival
+times close. Nothing is trimmed afterwards: the skew that remains is
+measured and printed, not tuned away. A clock made by a divider register
+is driven by that register: it gets buffers only when its pins load the
+register beyond the limit.
+
+```
+🌳 Clock trees (transitions within 0.75 ns): 2 buffers added
+   rd_clk: 37 pins behind 1 sky130_fd_sc_hd__clkbuf_1
+   wr_clk: 148 pins behind 1 sky130_fd_sc_hd__clkbuf_8
+⏱️  Timing after placement (clocks through their trees):
+   Clock wr_clk: reaches 148 flip-flops 0.570 to 0.656 ns after its source (skew 0.086 ns)
+```
+
+The timing analysis then follows each clock's edge from its source
+through the wires and buffers of its tree to every clock pin, late and
+early. Data leaves a flip-flop when its clock gets there, at the
+transition the clock has there; a setup check reads with the earliest
+arrival of the reading edge and a hold check with the latest. Ports stay
+timed against the clock at its source, so an input gains the tree's delay
+and an output loses it. The figures with ideal clocks from before the
+trees are printed next to the new ones.
+
+The buffers are in `design_gates.v` and `design_placed.def` (nets
+`<clock>_tree<n>`), and `design.sdc` ends with
+`set_propagated_clock [all_clocks]`, so that another timing tool follows
+the clocks through the same trees. A flow that builds its own clock tree
+should be given the output of `--no-clock-tree` instead. A library
+without a transition limit gets no trees unless `--max-clock-slew` is
+given.
+
+Placement does not yet look at routing congestion. The trees are not
+balanced by wire length or by added delay, hold violations are reported
+but not repaired, and routing and power grids are still the work of the
+PDK's own flow.
 
 Two commands work on DEF files directly, with the same `--lef` options:
 

@@ -186,13 +186,20 @@ struct Tag {
     rising: bool,
 }
 
+/// A time per late/early, per pin, per rise/fall
+type Times = [Vec<[f64; 2]>; 2];
+
+/// Per late/early, per pin, per rise/fall: the pin and edge an arrival
+/// comes from
+type Before = [Vec<[(u32, u8); 2]>; 2];
+
 /// Arrivals of the data one clock edge launches
 struct Pass {
     tag: Tag,
     /// Per late/early, per pin, per rise/fall: picoseconds after the edge
-    arrival: [Vec<[f64; 2]>; 2],
+    arrival: Times,
     /// The pin and edge before, on the path that decides the arrival
-    before: [Vec<[(u32, u8); 2]>; 2],
+    before: Before,
     /// Per pin, per rise/fall: when the latest arrival must be there for
     /// every check beyond the pin to be met
     required: Vec<[f64; 2]>,
@@ -233,7 +240,7 @@ struct Analysis<'a> {
     /// Elmore delay), picoseconds
     wire_ps: Vec<[f64; 2]>,
     /// Per late/early, per pin, per rise/fall: transition time
-    slew: [Vec<[f64; 2]>; 2],
+    slew: Times,
     /// The shares of a swing a transition time is measured between
     thresholds: (f64, f64),
     /// Per design port: its entry in the constraints' ports, unless it
@@ -248,7 +255,7 @@ struct Analysis<'a> {
     /// Then, per clock, per late/early, per pin, per rise/fall: how long
     /// after leaving the clock's source the edge that makes the pin rise
     /// or fall is there
-    clock_time: Vec<[Vec<[f64; 2]>; 2]>,
+    clock_time: Vec<Times>,
 }
 
 /// The edge of its clock pin a clocked arc or a check goes by
@@ -423,12 +430,7 @@ impl<'a> Analysis<'a> {
 
     /// Carry arrivals to a pin at the far end of a wire from the net's
     /// driver. False when the pin is no such pin.
-    fn along_wire(
-        &self,
-        pin: usize,
-        arrival: &mut [Vec<[f64; 2]>; 2],
-        mut before: Option<&mut [Vec<[(u32, u8); 2]>; 2]>,
-    ) -> bool {
+    fn along_wire(&self, pin: usize, arrival: &mut Times, mut before: Option<&mut Before>) -> bool {
         let net = self.pins[pin].net;
         if self.driver[net] == Some(pin) {
             return false;
@@ -452,12 +454,7 @@ impl<'a> Analysis<'a> {
     }
 
     /// Carry arrivals to a cell's output pin from the cell's inputs
-    fn through_cell(
-        &self,
-        pin: usize,
-        arrival: &mut [Vec<[f64; 2]>; 2],
-        mut before: Option<&mut [Vec<[(u32, u8); 2]>; 2]>,
-    ) {
+    fn through_cell(&self, pin: usize, arrival: &mut Times, mut before: Option<&mut Before>) {
         let net = self.pins[pin].net;
         for (from, arc) in &self.arcs_into[pin] {
             for which in [LATE, EARLY] {
@@ -496,7 +493,7 @@ impl<'a> Analysis<'a> {
                 vec![[unset(EARLY); 2]; count],
             ]
         };
-        let mut times: Vec<Option<[Vec<[f64; 2]>; 2]>> = vec![None; self.timed.clocks.len()];
+        let mut times: Vec<Option<Times>> = vec![None; self.timed.clocks.len()];
         loop {
             let mut progress = false;
             for clock in 0..self.timed.clocks.len() {
@@ -692,7 +689,7 @@ impl<'a> Analysis<'a> {
                         let out = at_pin + table.at(slew, self.seen(net, arc, edge, slew).0);
                         if takes(which, out, pass.arrival[which][pin][edge]) {
                             pass.arrival[which][pin][edge] = out;
-                            pass.before[which][pin][edge] = (*clock_pin as u32, RISE as u8);
+                            pass.before[which][pin][edge] = (*clock_pin as u32, edge_in as u8);
                         }
                     }
                 }
@@ -1244,8 +1241,13 @@ impl<'a> Analysis<'a> {
                 pin: self.pin_name(pin),
                 cell: self.cell_name(pin),
                 rising: edge == RISE,
-                // A clock pin: the launching edge itself
-                arrival_ps: if arrival.is_finite() { arrival } else { 0.0 },
+                // A clock pin: the launching edge itself, when its clock
+                // brings it there
+                arrival_ps: if arrival.is_finite() {
+                    arrival
+                } else {
+                    self.clock_edge(pass.tag.clock, which, pin, edge).0
+                },
             });
             let (before, before_edge) = pass.before[which][pin][edge];
             if before == START || !arrival.is_finite() {
