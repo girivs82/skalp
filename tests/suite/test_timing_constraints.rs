@@ -675,6 +675,48 @@ fn a_timing_exception_that_cannot_be_honoured_is_refused() {
     );
 }
 
+/// A register of an async entity loads when its block's matched delay has
+/// covered the paths into it: there is no clock period for an exception
+/// to change, and each one is refused, saying so.
+#[test]
+fn an_exception_on_a_register_of_an_async_entity_is_refused() {
+    for (attribute, named) in [
+        ("#[false_path]", "#[false_path]"),
+        ("#[multicycle(2)]", "#[multicycle(2)]"),
+        ("#[max_delay(3ns)]", "#[max_delay(3000ps)]"),
+    ] {
+        let source = format!(
+            "async entity Starter {{\n    in i: stream<bit[8]>\n    out o: stream<bit[8]>\n}}\n\
+             impl Starter {{\n    {attribute}\n    signal primed: bit = 0\n    on() {{\n        \
+             if primed == 0 {{\n            o.send(8'h01)\n            primed = 1\n        \
+             }} else {{\n            let v: bit[8] = i.recv()\n            primed = 0\n        \
+             }}\n    }}\n}}\n"
+        );
+        let hir = parse_and_build_hir(&source).expect("the design parses");
+        let message = MirCompiler::new()
+            .compile(&hir)
+            .expect_err("an exception in an async entity is refused");
+        assert!(
+            message.contains(&format!(
+                "{named} on signal `primed` of the async entity `Starter`: a self-timed \
+                 block has no clock period for the attribute to change."
+            )),
+            "{attribute}: {message}"
+        );
+        assert!(!message.contains("is not a register"), "{message}");
+    }
+    // The same entity without the attribute compiles
+    let plain = "async entity Starter {\n    in i: stream<bit[8]>\n    out o: stream<bit[8]>\n}\n\
+                 impl Starter {\n    signal primed: bit = 0\n    on() {\n        \
+                 if primed == 0 {\n            o.send(8'h01)\n            primed = 1\n        \
+                 } else {\n            let v: bit[8] = i.recv()\n            primed = 0\n        \
+                 }\n    }\n}\n";
+    let hir = parse_and_build_hir(plain).expect("the design parses");
+    MirCompiler::new()
+        .compile(&hir)
+        .expect("the entity compiles without an exception");
+}
+
 /// A register of the `'fast` side makes the clock `half` of the slow
 /// side. `relation` is the slow domain's bound, `slow_clock` the type of
 /// `half`, and `divider` what makes it: a register that toggles, bit 2 of
