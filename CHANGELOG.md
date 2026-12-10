@@ -112,6 +112,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports latency and skew; `design.sdc` gains `set_propagated_clock`.
   `--clock-buffer` names the library's clock buffers, `--max-clock-slew`
   the clocks' own transition limit, `--no-clock-tree` keeps ideal clocks
+- **Output transitions on resistive wires** — timing on a PDK reads a
+  cell's transition time off the waveform of the cell (the ramp behind a
+  resistor its table describes) driving its net, not from the table at
+  one capacitance: on long nets the edge has a slow tail the table does
+  not show
 - **Timing constraints in the source** — a design declares its timing and
   `design.sdc` is generated from it
   - A clock's frequency (`<'clk: 100MHz>`) or the clock it is made from

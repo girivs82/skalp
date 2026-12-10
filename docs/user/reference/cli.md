@@ -429,7 +429,13 @@ with). Like the wire estimate, nothing in it is fitted:
   and the driver's tables are read at the capacitance that takes the
   charge the net really takes in the stretch of the edge that decides
   the figure: up to the edge's middle for the delay, between the slew
-  thresholds for the transition time.
+  thresholds for the transition time. On such a net the output also
+  moves differently than into any one capacitor: fast at first, then in
+  a slow tail as the far part follows. So the cell is taken as the ramp
+  behind a resistor that its table describes around that load, that
+  source drives the reduced net, and the transition time is read off the
+  waveform at the cell's pin. On a short wire this is the table's value;
+  on a clock net of a hundred and fifty pins it is a seventh more.
 - *Checks.* Arrivals are followed from every flip-flop's clocked output
   and every input port to every flip-flop input and output port, the
   latest and the earliest apart, once for each clock edge that launches
@@ -537,8 +543,8 @@ register beyond the limit.
    rd_clk: 37 pins behind 1 sky130_fd_sc_hd__clkbuf_1
    wr_clk: 148 pins behind 1 sky130_fd_sc_hd__clkbuf_16
 ⏱️  Timing after placement (clocks through their trees):
-   Clock wr_clk: reaches 148 flip-flops 0.365 to 0.453 ns after its source (skew 0.088 ns)
-      its transition at the flip-flops: at most 0.459 ns
+   Clock wr_clk: reaches 148 flip-flops 0.365 to 0.454 ns after its source (skew 0.089 ns)
+      its transition at the flip-flops: at most 0.539 ns
 ```
 
 The timing analysis then follows each clock's edge from its source

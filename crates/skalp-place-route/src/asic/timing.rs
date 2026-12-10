@@ -14,7 +14,11 @@
 //!   read at the capacitance that takes the charge the net really takes
 //!   in the stretch of the edge that decides the figure (up to the
 //!   edge's middle for the delay, between the slew thresholds for the
-//!   transition time);
+//!   transition time). The transition is then reshaped: into that net
+//!   the output starts fast and ends in a slow tail through the wire, so
+//!   the cell, taken as the ramp behind a resistor its table describes
+//!   there, drives the reduced net and the transition is read off the
+//!   waveform at its pin ([`super::wires::Source`]);
 //! - the wire to each pin is one time constant, its Elmore sum, and the
 //!   edge a straight ramp: what comes out the far end, how much later
 //!   and how much slower, is that ramp's exact response. (Elmore's sum
@@ -50,7 +54,8 @@
 
 use super::design::{Design, NetPin, Terminals};
 use super::wires::{
-    elmore_ps, net_wires, pi_load, ramp_through, ExtractionRules, NetWire, PiLoad, WireModel,
+    elmore_ps, net_wires, pi_load, ramp_through, ExtractionRules, NetWire, PiLoad, Source,
+    WireModel,
 };
 use super::{AsicError, Lef, Result};
 use crate::collections::HashMap;
@@ -246,6 +251,8 @@ struct Analysis<'a> {
     slew: Times,
     /// The shares of a swing a transition time is measured between
     thresholds: (f64, f64),
+    /// How a cell's output moves on a wire with resistance
+    source: Source,
     /// Per design port: its entry in the constraints' ports, unless it
     /// never changes
     port_timing: HashMap<usize, usize>,
@@ -389,6 +396,25 @@ impl<'a> Analysis<'a> {
             }
         }
         (load.charged_ff(ramp(for_slew), 0.0, 0.5), for_slew)
+    }
+
+    /// The transition time of a cell's output on its net, for an edge
+    /// that comes in with `input_slew`: the table's, read where the net
+    /// loads the cell, and reshaped by the wire's resistance (see
+    /// [`Source`])
+    fn leaves(
+        &self,
+        net: usize,
+        arc: &DelayArc,
+        edge: usize,
+        input_slew: f64,
+        table: &LookupTable,
+    ) -> f64 {
+        self.source.slew_into(
+            &self.load[net][edge],
+            self.seen(net, arc, edge, input_slew).1,
+            |load_ff| table.at(input_slew, load_ff),
+        )
     }
 
     /// The delay a wire adds to an edge on its way to a pin, and the
@@ -596,8 +622,7 @@ impl<'a> Analysis<'a> {
                         self.clock_slew(which, *clock_pin, active(arc.clock_rising == Some(true)));
                     for edge in [RISE, FALL] {
                         if let Some(table) = slew_table(arc, edge) {
-                            let slew =
-                                table.at(clock_slew, self.seen(net, arc, edge, clock_slew).1);
+                            let slew = self.leaves(net, arc, edge, clock_slew, table);
                             if takes(which, slew, found[edge]) {
                                 found[edge] = slew;
                             }
@@ -615,8 +640,7 @@ impl<'a> Analysis<'a> {
                                 continue;
                             }
                             if let Some(table) = slew_table(arc, edge) {
-                                let slew =
-                                    table.at(at_input, self.seen(net, arc, edge, at_input).1);
+                                let slew = self.leaves(net, arc, edge, at_input, table);
                                 if takes(which, slew, found[edge]) {
                                     found[edge] = slew;
                                 }
@@ -1003,6 +1027,7 @@ impl<'a> Analysis<'a> {
                 vec![[unset(EARLY); 2]; count],
             ],
             thresholds: (lower, upper),
+            source: Source::new(lower, upper),
             port_timing,
             excepted,
             clock_start,

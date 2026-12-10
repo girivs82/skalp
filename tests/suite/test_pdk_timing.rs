@@ -149,6 +149,79 @@ fn seen(near: f64, far: f64, ohm: f64, transition: impl Fn(f64) -> f64) -> (f64,
     (near + far * follows(ramp, 0.5) / 0.5, for_slew)
 }
 
+/// The transition time of a driver's output on a wire with resistance,
+/// by hand: `near` at its pin and `far` behind `ohm`, where the net is
+/// `at` to the driver (the second figure of [`seen`]). The driver is the
+/// ramp behind a resistor that, into a plain capacitor, has the table's
+/// transition at `at` and its growth from there to a twentieth more; that
+/// source and the net are then stepped through time, and the pin's
+/// voltage is read at 20% and 80%. Picofarads and nanoseconds.
+fn leaves(near: f64, far: f64, ohm: f64, at: f64, transition: impl Fn(f64) -> f64) -> f64 {
+    // A ramp `x` time constants long into a capacitor: the transition
+    // that comes out, in time constants
+    let shape = |x: f64| {
+        let level = |t: f64| {
+            if x <= 0.0 {
+                1.0 - (-t).exp()
+            } else if t < x {
+                (t - (1.0 - (-t).exp())) / x
+            } else {
+                1.0 - (1.0 - (x - (1.0 - (-x).exp())) / x) * (-(t - x)).exp()
+            }
+        };
+        let crossing = |share: f64| {
+            let (mut low, mut high) = (0.0, x + 60.0);
+            for _ in 0..100 {
+                let middle = (low + high) / 2.0;
+                if level(middle) < share {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            low
+        };
+        crossing(0.8) - crossing(0.2)
+    };
+    let here = transition(at);
+    let growth = transition(at * 1.05) / here;
+    let grows = |x: f64| 1.05 * shape(x / 1.05) / shape(x);
+    assert!(growth > 1.0 && growth < 1.05, "{growth}");
+    let (mut low, mut high) = (0.0, 1e4);
+    for _ in 0..100 {
+        let middle = (low + high) / 2.0;
+        if grows(middle) > growth {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let x = low;
+    let tau = here / shape(x);
+    let (ramp, kilohm, wire) = (x * tau, tau / at, ohm * 1e-3);
+    // A tenth of a femtosecond a step
+    let dt = 1e-7;
+    let (mut t, mut at_pin, mut beyond) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let mut at_20 = None;
+    loop {
+        let drive = if ramp > 0.0 { (t / ramp).min(1.0) } else { 1.0 };
+        let through_wire = (at_pin - beyond) / wire;
+        let next = at_pin + dt * ((drive - at_pin) / kilohm - through_wire) / near;
+        beyond += dt * through_wire / far;
+        for (share, crossed) in [(0.2, at_20.is_none()), (0.8, true)] {
+            if crossed && at_pin < share && next >= share {
+                let when = t + dt * (share - at_pin) / (next - at_pin);
+                match at_20 {
+                    None => at_20 = Some(when),
+                    Some(start) => return when - start,
+                }
+            }
+        }
+        at_pin = next;
+        t += dt;
+    }
+}
+
 /// A ramp with transition time `slew` (20% to 80%) through one time
 /// constant, by hand: the delay between the two edges' middles and the
 /// transition time that comes out
@@ -275,7 +348,16 @@ fn a_path_is_timed_from_the_tables_and_the_wires() {
     assert!(c_a / 2.0 < load_a.0 && load_a.0 <= load_a.1 * (1.0 + 1e-9));
     assert!(load_a.1 <= whole * (1.0 + 1e-9), "{load_a:?} of {whole}");
     let clock_to_q = table(SLEWS, LOADS, Q_RISE, 0.0, load_a.0);
-    let slew_q = table(SLEWS, LOADS, Q_RISE_SLEW, 0.0, load_a.1);
+    // The output's transition: the table's where the net loads it, and
+    // a little slower for the tail through the wire
+    let slew_q = leaves(c_a / 2.0, c_a / 2.0 + 0.002, r_a, load_a.1, |load| {
+        table(SLEWS, LOADS, Q_RISE_SLEW, 0.0, load)
+    });
+    let at_table = table(SLEWS, LOADS, Q_RISE_SLEW, 0.0, load_a.1);
+    assert!(
+        slew_q > at_table && slew_q < 1.01 * at_table,
+        "{slew_q} against {at_table}"
+    );
     // Ohms times picofarads are picoseconds: the wire's time constant,
     // and the output's ramp through it
     let (wire_a, slew_a) = through(r_a * (c_a / 2.0 + 0.002) * 1e-3, slew_q);
@@ -285,7 +367,9 @@ fn a_path_is_timed_from_the_tables_and_the_wires() {
         table(SLEWS, LOADS, Y_FALL_SLEW, slew_a, load)
     });
     let through_inverter = table(SLEWS, LOADS, Y_FALL, slew_a, load_b.0);
-    let slew_y = table(SLEWS, LOADS, Y_FALL_SLEW, slew_a, load_b.1);
+    let slew_y = leaves(c_b / 2.0, c_b / 2.0 + 0.0019, r_b, load_b.1, |load| {
+        table(SLEWS, LOADS, Y_FALL_SLEW, slew_a, load)
+    });
     let (wire_b, slew_d) = through(r_b * (c_b / 2.0 + 0.0019) * 1e-3, slew_y);
     assert!(wire_a > 0.0 && wire_b > 0.0 && slew_d > slew_y);
     let arrival = clock_to_q + wire_a + through_inverter + wire_b;
