@@ -159,6 +159,18 @@ pub fn import_liberty(
     tech.max_transition_ps = library
         .number("default_max_transition")
         .map(|limit| limit * units.to_ps);
+    // A transition is measured between these two points of the swing
+    let threshold = |which: &str| {
+        ["rise", "fall"]
+            .iter()
+            .find_map(|edge| library.number(&format!("slew_{which}_threshold_pct_{edge}")))
+            .map(|percent| percent / 100.0)
+    };
+    if let (Some(lower), Some(upper)) = (threshold("lower"), threshold("upper")) {
+        if 0.0 < lower && lower < upper && upper < 1.0 {
+            tech.slew_thresholds = Some((lower, upper));
+        }
+    }
     tech.reference_voltage = library.number("nom_voltage");
     tech.reference_temperature = library.number("nom_temperature");
     for entry in entries {
@@ -809,10 +821,12 @@ impl View {
             };
             for timing in output_pin.groups_of("timing") {
                 let clock_rising = match timing.simple("timing_type") {
-                    None | Some("combinational") => None,
+                    // An asynchronous set or clear moves the output as an
+                    // input of a gate does
+                    None | Some("combinational" | "clear" | "preset") => None,
                     Some("rising_edge") => Some(true),
                     Some("falling_edge") => Some(false),
-                    // Asynchronous set and clear, three-state enables
+                    // Three-state enables
                     Some(_) => continue,
                 };
                 let Some(from) = timing.simple("related_pin") else {
@@ -842,8 +856,21 @@ impl View {
                 }
             }
         }
+        for name in self.inputs.iter().chain(&self.clock).chain(&self.reset) {
+            let Some(input) = pin(name) else {
+                continue;
+            };
+            let Some(both) = input.number("capacitance") else {
+                continue;
+            };
+            let edge = |attribute: &str| input.number(attribute).unwrap_or(both) * units.to_ff;
+            tables.pin_capacitance_ff.insert(
+                name.clone(),
+                (edge("rise_capacitance"), edge("fall_capacitance")),
+            );
+        }
         if let Some(clock) = &self.clock {
-            for data in &self.inputs {
+            for data in self.inputs.iter().chain(&self.reset) {
                 let Some(data_pin) = pin(data) else {
                     continue;
                 };
@@ -856,6 +883,10 @@ impl View {
                         Some("setup_falling") => (CheckKind::Setup, false),
                         Some("hold_rising") => (CheckKind::Hold, true),
                         Some("hold_falling") => (CheckKind::Hold, false),
+                        Some("recovery_rising") => (CheckKind::Recovery, true),
+                        Some("recovery_falling") => (CheckKind::Recovery, false),
+                        Some("removal_rising") => (CheckKind::Removal, true),
+                        Some("removal_falling") => (CheckKind::Removal, false),
                         _ => continue,
                     };
                     let table = |kind: &str| {

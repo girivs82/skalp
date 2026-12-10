@@ -1,0 +1,775 @@
+//! A placed netlist is timed from the library's tables and its wires
+//!
+//! Each test places a design on the cells of
+//! `tests/fixtures/pdk/demo_sc.lib` and times it. The first works one
+//! path out by hand, from the numbers in the fixture and the wire model's
+//! resistance and capacitance; the others check which paths are checked
+//! against what, for the clocks, port delays and exceptions a source
+//! declares.
+
+use skalp_frontend::parse_and_build_hir;
+use skalp_lir::gate_netlist::{Cell, CellId, GateNet, GateNetId, GateNetlist};
+use skalp_lir::liberty::{import_liberty, parse_liberty};
+use skalp_lir::pdk_netlist::{fit_to_library, physical_netlist, TimedDesign};
+use skalp_lir::timing_constraints::TimingConstraints;
+use skalp_lir::{lower_mir_module_to_lir, synthesize, SynthPreset, TechLibrary};
+use skalp_mir::MirCompiler;
+use skalp_place_route::asic::timing::{analyze, Endpoint, TimingOptions, TimingReport};
+use skalp_place_route::asic::wires::{net_wires, ExtractionRules, WireModel};
+use skalp_place_route::asic::{self, Design, FloorplanOptions, Lef, Terminals};
+
+const LIBERTY: &str = include_str!("../fixtures/pdk/demo_sc.lib");
+const LEF: &str = include_str!("../fixtures/pdk/demo_sc.lef");
+const RULES: &str = include_str!("../fixtures/pdk/demo_sc.rules");
+
+fn library() -> TechLibrary {
+    let liberty = parse_liberty(LIBERTY).expect("the fixture library parses");
+    import_liberty(&liberty, &[])
+        .expect("the fixture library imports")
+        .0
+}
+
+fn lef() -> Lef {
+    let mut lef = Lef::default();
+    lef.read_text(LEF, "demo_sc.lef")
+        .expect("the fixture reads");
+    lef.finish().expect("the fixture is complete")
+}
+
+fn rules() -> ExtractionRules {
+    ExtractionRules::read_text(RULES, "demo_sc.rules").expect("the fixture rules read")
+}
+
+fn floorplan() -> FloorplanOptions {
+    FloorplanOptions {
+        utilization: 0.5,
+        tap: Some(("demo_sc__tap_1".to_string(), 13.0)),
+        ..Default::default()
+    }
+}
+
+/// A design placed and timed
+struct Timed {
+    netlist: GateNetlist,
+    lef: Lef,
+    design: Design,
+    report: TimingReport,
+}
+
+fn time(mut netlist: GateNetlist, library: TechLibrary, constraints: &TimingConstraints) -> Timed {
+    let lef = lef();
+    let view = physical_netlist(&netlist, &library).expect("the netlist can be placed");
+    let (design, _) = asic::place(&view, &lef, &floorplan()).expect("the design places");
+    netlist.rebuild_net_connectivity();
+    let timed = TimedDesign::of(&netlist, constraints)
+        .expect("the constraints settle")
+        .expect("the design has a clock");
+    let rules = rules();
+    let report = analyze(
+        &netlist,
+        &library,
+        &design,
+        &lef,
+        &timed,
+        &TimingOptions {
+            rules: Some(&rules),
+            paths: usize::MAX,
+        },
+    )
+    .expect("the design is timed");
+    Timed {
+        netlist,
+        lef,
+        design,
+        report,
+    }
+}
+
+/// Compile `source` onto the demo library, place it and time it
+fn time_source(source: &str) -> Timed {
+    let library = library();
+    let hir = parse_and_build_hir(source).expect("the design parses");
+    let mir = MirCompiler::new()
+        .compile(&hir)
+        .expect("the design compiles");
+    let module = mir.modules.first().expect("the design has a module");
+    let constraints = TimingConstraints::from_module(module, None);
+    let mut lir = lower_mir_module_to_lir(module).lir;
+    let made = skalp_lir::clock_dividers::settle(&mut lir).expect("the dividers settle");
+    let mut netlist = synthesize(&lir, &library, SynthPreset::Balanced).netlist;
+    fit_to_library(&mut netlist, &library).expect("the netlist fits the library");
+    time(netlist, library, &constraints.with_made_clocks(&made))
+}
+
+/// A table of the fixture, read as Liberty reads it: straight lines
+/// between and beyond its points. Axes and values in the file's units
+/// (ns; pF for a load).
+fn table(first: [f64; 3], second: [f64; 3], values: [[f64; 3]; 3], x: f64, y: f64) -> f64 {
+    let span = |axis: [f64; 3], v: f64| {
+        let i = if v <= axis[1] { 0 } else { 1 };
+        (i, (v - axis[i]) / (axis[i + 1] - axis[i]))
+    };
+    let (i, ti) = span(first, x);
+    let (j, tj) = span(second, y);
+    let along = |row: [f64; 3]| row[j] + tj * (row[j + 1] - row[j]);
+    along(values[i]) + ti * (along(values[i + 1]) - along(values[i]))
+}
+
+const SLEWS: [f64; 3] = [0.01, 0.1, 1.0];
+const LOADS: [f64; 3] = [0.001, 0.011, 0.021];
+
+fn end<'a>(ends: &'a [Endpoint], pin: &str) -> &'a Endpoint {
+    ends.iter()
+        .find(|end| end.pin == pin)
+        .unwrap_or_else(|| panic!("no end `{pin}` among {:?}", names(ends)))
+}
+
+fn names(ends: &[Endpoint]) -> Vec<&str> {
+    ends.iter().map(|end| end.pin.as_str()).collect()
+}
+
+fn close(found: f64, expected: f64, what: &str) {
+    assert!(
+        (found - expected).abs() < 1e-6 * expected.abs().max(1.0),
+        "{what}: found {found}, expected {expected}"
+    );
+}
+
+#[test]
+fn a_path_is_timed_from_the_tables_and_the_wires() {
+    // clk -> r0 -> inverter -> r1 -> q
+    let library = library();
+    let mut netlist = GateNetlist::new("Pair".to_string(), library.name.clone());
+    let clk = netlist.add_input("clk".to_string());
+    netlist.clocks.push(clk);
+    netlist.nets[clk.0 as usize].is_clock = true;
+    let d = netlist.add_input("d".to_string());
+    let q = netlist.add_output("q".to_string());
+    let a = netlist.add_net(GateNet::new(GateNetId(0), "a".to_string()));
+    let b = netlist.add_net(GateNet::new(GateNetId(0), "b".to_string()));
+    let flop = |netlist: &mut GateNetlist, path: &str, from: GateNetId, to: GateNetId| {
+        netlist.add_cell(Cell::new_seq(
+            CellId(0),
+            "demo_sc__dfxtp_1".to_string(),
+            library.name.clone(),
+            0.0,
+            path.to_string(),
+            vec![from],
+            vec![to],
+            clk,
+            None,
+        ))
+    };
+    let r0 = flop(&mut netlist, "pair.r0", d, a);
+    netlist.add_cell(Cell::new_comb(
+        CellId(0),
+        "demo_sc__inv_1".to_string(),
+        library.name.clone(),
+        0.0,
+        "pair.inv".to_string(),
+        vec![a],
+        vec![b],
+    ));
+    let r1 = flop(&mut netlist, "pair.r1", b, q);
+    netlist.rebuild_net_connectivity();
+    fit_to_library(&mut netlist, &library).expect("the netlist fits the library");
+    let run = time(netlist, library, &TimingConstraints::uniform(10_000.0));
+
+    // The wires of nets `a` and `b`: one branch each, driver to reader
+    let terminals = Terminals::of(&run.design, &run.lef);
+    let rules = rules();
+    let model = WireModel::new(&run.design, &run.lef, &terminals, Some(&rules)).unwrap();
+    let wires = net_wires(&run.design, &run.lef, &terminals, &model);
+    let wire = |name: &str| {
+        let net = run.design.nets.iter().position(|n| n.name == name).unwrap();
+        let wire = wires[net].as_ref().expect("the net has a driver");
+        assert_eq!(wire.branches.len(), 1, "{name}");
+        // Ohms, and picofarads as the library counts
+        (
+            wire.branches[0].resistance_ohm,
+            wire.branches[0].capacitance_ff / 1e3,
+        )
+    };
+    let (r_a, c_a) = wire("a");
+    let (r_b, c_b) = wire("b");
+    assert!(r_a > 0.0 && c_a > 0.0 && r_b > 0.0 && c_b > 0.0);
+
+    // By hand, in nanoseconds. r0's output rises a table's delay after
+    // the clock (whose own edge is sharp) into the inverter's pin and the
+    // wire
+    let load_a = 0.002 + c_a;
+    let clock_to_q = table(
+        SLEWS,
+        LOADS,
+        [[0.30, 0.34, 0.38], [0.31, 0.35, 0.39], [0.4, 0.5, 0.6]],
+        0.0,
+        load_a,
+    );
+    let slew_q = table(
+        SLEWS,
+        LOADS,
+        [
+            [0.060, 0.360, 0.660],
+            [0.070, 0.370, 0.670],
+            [0.270, 0.570, 0.870],
+        ],
+        0.0,
+        load_a,
+    );
+    // Ohms times picofarads are picoseconds: the wire's own delay, and
+    // the edge slower by a step's 20% to 80% through it
+    let wire_a = r_a * (c_a / 2.0 + 0.002) * 1e-3;
+    let slew_a = slew_q.hypot(4f64.ln() * wire_a);
+    // The inverter's output falls into r1's data pin, which loads a
+    // falling net with 1.9 fF
+    let load_b = 0.0019 + c_b;
+    let through = table(
+        SLEWS,
+        LOADS,
+        [[0.03, 0.06, 0.09], [0.04, 0.07, 0.10], [0.2, 0.3, 0.4]],
+        slew_a,
+        load_b,
+    );
+    let slew_y = table(
+        SLEWS,
+        LOADS,
+        [
+            [0.050, 0.350, 0.650],
+            [0.060, 0.360, 0.660],
+            [0.260, 0.560, 0.860],
+        ],
+        slew_a,
+        load_b,
+    );
+    let wire_b = r_b * (c_b / 2.0 + 0.0019) * 1e-3;
+    let slew_d = slew_y.hypot(4f64.ln() * wire_b);
+    let arrival = clock_to_q + wire_a + through + wire_b;
+    // Falling data must be steady this long before the clock's sharp edge
+    let setup = table(
+        SLEWS,
+        SLEWS,
+        [[0.08, 0.10, 0.24], [0.07, 0.09, 0.23], [0.04, 0.06, 0.20]],
+        0.0,
+        slew_d,
+    );
+
+    let d1 = format!("U{}/D", r1.0);
+    let found = end(&run.report.setup.ends, &d1);
+    // The falling edge into r1 is the later one
+    assert!(!found.rising, "{found:?}");
+    {
+        close(found.arrival_ps, arrival * 1e3, "arrival");
+        close(found.required_ps, 10_000.0 - setup * 1e3, "required");
+        close(
+            found.slack_ps,
+            10_000.0 - setup * 1e3 - arrival * 1e3,
+            "slack",
+        );
+        // The path names every pin on the way
+        let pins: Vec<&str> = found.path.iter().map(|step| step.pin.as_str()).collect();
+        let (q0, inv) = (format!("U{}", r0.0), "U1");
+        assert_eq!(
+            pins,
+            [
+                format!("{q0}/CLK"),
+                format!("{q0}/Q"),
+                format!("{inv}/A"),
+                format!("{inv}/Y"),
+                d1.clone()
+            ]
+        );
+        close(found.path[1].arrival_ps, clock_to_q * 1e3, "at Q");
+        close(
+            found.path[2].arrival_ps,
+            (clock_to_q + wire_a) * 1e3,
+            "at A",
+        );
+    }
+
+    // The same data must not reach r1 before the edge that launched it
+    // has been read: the earliest arrival against the hold time
+    let hold = end(&run.report.hold.ends, &d1);
+    assert!(hold.required_ps < 0.0, "{hold:?}");
+    assert!(hold.slack_ps > 0.0 && hold.arrival_ps <= found.arrival_ps);
+    assert_eq!(
+        (hold.launch.as_str(), hold.capture.as_str()),
+        ("clk", "clk")
+    );
+
+    // `d` comes a fifth of the period after the clock, `q` is needed a
+    // fifth before the next edge
+    let d0 = end(&run.report.setup.ends, &format!("U{}/D", r0.0));
+    assert_eq!(d0.path[0].pin, "d");
+    close(d0.path[0].arrival_ps, 2_000.0, "input delay");
+    let out = end(&run.report.setup.ends, "q");
+    close(out.required_ps, 8_000.0, "output required");
+    assert_eq!(run.report.setup.ends.len(), 3);
+    assert_eq!(run.report.setup.violations, 0);
+    assert_eq!(run.report.unreached, 0);
+    assert_eq!(run.report.looped, 0);
+    assert_eq!(run.report.clocks[0].registers, 2);
+    assert!(run.report.text().contains("Setup: worst slack"));
+    assert_eq!(
+        run.report.ends_csv().lines().count(),
+        1 + run.report.setup.ends.len() + run.report.hold.ends.len()
+    );
+}
+
+/// Three clocks: `clk_div` is made from `clk`, `aux_clk` is unrelated
+const LINK: &str = r#"
+entity Link<'fast: 200MHz, 'slow: 'fast / 2, 'aux: 12.5MHz> {
+    in clk: clock<'fast>
+    in clk_div: clock<'slow>
+    in aux_clk: clock<'aux>
+    in rst: reset
+    in d: bit[8]<'fast> @ { input_delay: 0.5ns..2ns }
+    in mode: bit[2] @ { static }
+    in a: bit<'aux>
+    out q: bit[8]<'slow> @ { output_delay: 3ns }
+    out flag: bit<'aux>
+
+    constraint timing { io_delay: 25% }
+}
+
+impl Link {
+    signal stage: bit[8]<'fast> = 0
+    signal held: bit[8]<'slow> = 0
+    signal seen: bit<'aux> = 0
+
+    on(clk.rise) {
+        if (rst) {
+            stage = 0
+        } else if (mode == 1) {
+            stage = d + 1
+        } else {
+            stage = d
+        }
+    }
+    on(clk_div.rise) {
+        held = stage
+    }
+    on(aux_clk.rise) {
+        seen = a
+    }
+    q = held
+    flag = seen
+}
+"#;
+
+#[test]
+fn each_path_is_checked_against_the_clocks_at_its_two_ends() {
+    let run = time_source(LINK);
+    let periods: Vec<(&str, f64)> = run
+        .report
+        .clocks
+        .iter()
+        .map(|c| (c.name.as_str(), c.period_ps))
+        .collect();
+    assert_eq!(
+        periods,
+        [
+            ("aux_clk", 80_000.0),
+            ("clk", 5_000.0),
+            ("clk_div", 10_000.0)
+        ]
+    );
+    let registers: Vec<usize> = run.report.clocks.iter().map(|c| c.registers).collect();
+    assert_eq!(registers, [1, 8, 8]);
+
+    let setup = &run.report.setup.ends;
+    let hold = &run.report.hold.ends;
+    let mut crossings = 0;
+    for end in setup {
+        let starts_at = end.path.first().expect("every path is traced");
+        let from_port = !starts_at.pin.contains('/');
+        match (end.launch.as_str(), end.capture.as_str()) {
+            // `d` changes up to 2 ns after `clk`
+            ("clk", "clk") if from_port => {
+                assert!(starts_at.pin.starts_with("d["), "{end:?}");
+                close(starts_at.arrival_ps, 2_000.0, "latest input");
+                assert!(end.required_ps > 4_500.0 && end.required_ps < 5_000.0);
+            }
+            // From the fast clock to the one made from it: the next edge
+            // of the slow clock is one fast period away
+            ("clk", "clk_div") => {
+                crossings += 1;
+                assert!(starts_at.pin.ends_with("/CLK"), "{end:?}");
+                assert!(
+                    end.required_ps > 4_500.0 && end.required_ps < 5_000.0,
+                    "{end:?}"
+                );
+            }
+            // `q` is needed 3 ns before the slow clock's next edge
+            ("clk_div", "clk_div") => {
+                assert!(end.pin.starts_with("q["), "{end:?}");
+                close(end.required_ps, 7_000.0, "output required");
+            }
+            // The entity's default: a quarter of the period on each side
+            ("aux_clk", "aux_clk") if from_port => {
+                assert_eq!(starts_at.pin, "a");
+                close(starts_at.arrival_ps, 20_000.0, "default input delay");
+            }
+            ("aux_clk", "aux_clk") => {
+                assert_eq!(end.pin, "flag");
+                close(end.required_ps, 60_000.0, "default output delay");
+            }
+            // `rst` has no domain: timed against the clock it reaches
+            ("clk", "clk") => panic!("no register of clk reads another: {end:?}"),
+            other => panic!("nothing is timed between unrelated clocks: {other:?} {end:?}"),
+        }
+        // A port that never changes starts no path
+        assert!(
+            end.path.iter().all(|step| !step.pin.starts_with("mode")),
+            "{end:?}"
+        );
+    }
+    assert_eq!(crossings, 8);
+    // The earliest `d` is 0.5 ns after the clock
+    let early = hold
+        .iter()
+        .find(|end| end.path.first().is_some_and(|s| s.pin.starts_with("d[")))
+        .expect("a hold check of a path from d");
+    close(early.path[0].arrival_ps, 500.0, "earliest input");
+    // Data from the fast clock must not reach the slow clock's register
+    // before the edge that launched it
+    let crossing = hold
+        .iter()
+        .find(|end| end.launch == "clk" && end.capture == "clk_div")
+        .expect("a hold check from clk to clk_div");
+    assert!(crossing.required_ps.abs() < 200.0, "{crossing:?}");
+    assert_eq!(run.report.unreached, 0);
+}
+
+const EXCEPTIONS: &str = r#"
+entity Acc<'clk: 100MHz> {
+    in clk: clock<'clk>
+    in rst: reset
+    in a: bit[4]
+    in b: bit[4]
+    in cfg: bit[2]
+    out q: bit[8]
+    out c: bit[2]
+    out m: bit[4]
+}
+
+impl Acc {
+    signal a_r: bit[4] = 0
+    MULTICYCLE
+    signal prod: bit[8] = 0
+    FALSE_PATH
+    signal cfg_r: bit[2] = 0
+    MAX_DELAY
+    signal sum: bit[4] = 0
+
+    on(clk.rise) {
+        if (rst) {
+            a_r = 0
+            prod = 0
+            cfg_r = 0
+            sum = 0
+        } else {
+            a_r = a
+            prod = a_r * b
+            cfg_r = cfg
+            sum = a_r ^ b
+        }
+    }
+    q = prod
+    c = cfg_r
+    m = sum
+}
+"#;
+
+/// Required times of the setup checks at flip-flop data pins, by the
+/// register each flip-flop is of
+fn required_by_register(run: &Timed) -> Vec<(String, f64)> {
+    let mut found = Vec::new();
+    for end in &run.report.setup.ends {
+        let Some((instance, _)) = end.pin.split_once('/') else {
+            continue;
+        };
+        let index: usize = instance[1..].parse().expect("an instance is U<number>");
+        let cell = &run.netlist.cells[index];
+        let net = &run.netlist.nets[cell.outputs[0].0 as usize].name;
+        found.push((net.clone(), end.required_ps));
+    }
+    found
+}
+
+#[test]
+fn a_registers_exception_changes_what_its_paths_are_checked_against() {
+    let plain = EXCEPTIONS
+        .replace("MULTICYCLE", "")
+        .replace("FALSE_PATH", "")
+        .replace("MAX_DELAY", "");
+    let excepted = EXCEPTIONS
+        .replace("MULTICYCLE", "#[multicycle(2)]")
+        .replace("FALSE_PATH", "#[false_path]")
+        .replace("MAX_DELAY", "#[max_delay(3.5ns)]");
+    let (plain, excepted) = (time_source(&plain), time_source(&excepted));
+    let of = |run: &Timed, register: &str| -> Vec<f64> {
+        required_by_register(run)
+            .into_iter()
+            // A register a port reads is named after the port
+            .filter(|(net, _)| net.starts_with(register))
+            .map(|(_, required)| required)
+            .collect()
+    };
+    // One period, less the flip-flop's setup time: `prod` is read by
+    // `q`, `cfg_r` by `c` and `sum` by `m`
+    for register in ["q[", "c[", "m[", "a_r["] {
+        let required = of(&plain, register);
+        assert!(
+            !required.is_empty(),
+            "{register}: {:?}",
+            required_by_register(&plain)
+        );
+        for ps in required {
+            assert!(ps > 9_500.0 && ps < 10_000.0, "{register}: {ps}");
+        }
+    }
+    // Two periods
+    let prod = of(&excepted, "q[");
+    assert_eq!(prod.len(), 8);
+    assert!(
+        prod.iter().all(|ps| *ps > 19_500.0 && *ps < 20_000.0),
+        "{prod:?}"
+    );
+    // Not checked at all, for setup or for hold
+    assert_eq!(of(&excepted, "c["), Vec::<f64>::new());
+    assert_eq!(
+        excepted.report.hold.ends.len() + 2,
+        plain.report.hold.ends.len()
+    );
+    // 3.5 ns from the clock edge, whatever the period
+    let sum = of(&excepted, "m[");
+    assert_eq!(sum.len(), 4);
+    assert!(
+        sum.iter().all(|ps| *ps > 3_000.0 && *ps < 3_500.0),
+        "{sum:?}"
+    );
+    // And the register beside them as before
+    assert_eq!(of(&excepted, "a_r["), of(&plain, "a_r["));
+    // A register left out on purpose is not one that nothing reaches
+    assert_eq!(excepted.report.unreached, 0);
+}
+
+const DIVIDED: &str = r#"
+entity Div<'fast: 200MHz, 'slow: 'fast / 2> {
+    in clk: clock<'fast>
+    in rst: reset
+    in d: bit[4]<'fast>
+    out q: bit[4]
+}
+impl Div {
+    signal half: clock<'slow>
+    signal toggle: bit = 0
+    signal stage: bit[4]<'fast> = 0
+    signal held: bit[4] = 0
+    signal back: bit[4]<'fast> = 0
+    on(clk.rise) {
+        if (rst) {
+            toggle = 0
+        } else {
+            toggle = !toggle
+        }
+        stage = d
+        back = held
+    }
+    half = toggle as clock
+    on(half.rise) {
+        held = stage
+    }
+    q = back
+}
+"#;
+
+#[test]
+fn a_clock_a_register_makes_times_the_registers_it_clocks() {
+    let run = time_source(DIVIDED);
+    let clocks: Vec<(&str, f64, usize)> = run
+        .report
+        .clocks
+        .iter()
+        .map(|c| (c.name.as_str(), c.period_ps, c.registers))
+        .collect();
+    // The divider and the eight registers of `clk`; four of `half`
+    assert_eq!(clocks, [("clk", 5_000.0, 9), ("half", 10_000.0, 4)]);
+    let between = |launch: &str, capture: &str| -> Vec<&Endpoint> {
+        run.report
+            .setup
+            .ends
+            .iter()
+            .filter(|end| end.launch == launch && end.capture == capture)
+            .collect()
+    };
+    // Both ways the nearest pair of edges is one fast period apart
+    for (launch, capture) in [("clk", "half"), ("half", "clk")] {
+        let ends = between(launch, capture);
+        assert_eq!(ends.len(), 4, "{launch} to {capture}");
+        for end in ends {
+            assert!(
+                end.required_ps > 4_500.0 && end.required_ps < 5_000.0,
+                "{end:?}"
+            );
+        }
+    }
+    assert_eq!(run.report.unreached, 0);
+}
+
+#[test]
+fn the_estimated_wires_are_written_for_other_tools() {
+    let run = time_source(LINK);
+    let terminals = Terminals::of(&run.design, &run.lef);
+    let rules = rules();
+    let model = WireModel::new(&run.design, &run.lef, &terminals, Some(&rules)).unwrap();
+    let spef = asic::spef::write_spef(&run.design, &run.lef, &model);
+    let wires = net_wires(&run.design, &run.lef, &terminals, &model);
+
+    // One net per wire, with the wire's capacitance
+    let mut nets = 0;
+    let mut sections = spef.split("\n*D_NET ");
+    let header = sections.next().unwrap();
+    for unit in ["*T_UNIT 1 PS", "*C_UNIT 1 FF", "*R_UNIT 1 OHM"] {
+        assert!(header.contains(unit), "{header}");
+    }
+    for section in sections {
+        nets += 1;
+        let mut lines = section.lines();
+        let mut first = lines.next().unwrap().split_whitespace();
+        let (name, total): (&str, f64) = (
+            first.next().unwrap(),
+            first.next().unwrap().parse().unwrap(),
+        );
+        let index = run
+            .design
+            .nets
+            .iter()
+            .position(|net| net.name == name)
+            .unwrap_or_else(|| panic!("net `{name}`"));
+        let wire = wires[index].as_ref().expect("a net written has a wire");
+        assert!((total - wire.capacitance_ff()).abs() < 1e-5, "{name}");
+        let part = |from: &str, to: &str| -> Vec<&str> {
+            let body = section.split_once(from).unwrap().1;
+            body.split_once(to).unwrap().0.lines().skip(1).collect()
+        };
+        // Every pin of the net, exactly one driving it
+        let pins = part("*CONN", "*CAP");
+        assert_eq!(pins.len(), run.design.nets[index].pins.len(), "{name}");
+        let drivers = pins
+            .iter()
+            .filter(|line| {
+                line.starts_with("*P ") && line.ends_with(" I")
+                    || line.ends_with(" O") && line.starts_with("*I ")
+            })
+            .count();
+        assert_eq!(drivers, 1, "{name}: {pins:?}");
+        // Capacitance at the pins adds up to the net's; a resistor per
+        // connection
+        let at_pins: f64 = part("*CAP", "*RES")
+            .iter()
+            .map(|line| line.rsplit(' ').next().unwrap().parse::<f64>().unwrap())
+            .sum();
+        assert!((at_pins - total).abs() < 1e-4, "{name}");
+        assert_eq!(part("*RES", "*END").len(), wire.branches.len(), "{name}");
+    }
+    assert_eq!(nets, wires.iter().flatten().count());
+    assert!(nets > 20);
+}
+
+#[test]
+fn the_library_gives_what_timing_reads() {
+    use skalp_lir::tech_library::{ArcSense, CheckKind};
+    let library = library();
+    // Transitions are measured between 20% and 80% of the swing
+    assert_eq!(library.slew_thresholds, Some((0.2, 0.8)));
+
+    // A pin's load on a rising and on a falling net, in femtofarads
+    let plain = library.get_cell("demo_sc__dfxtp_1").unwrap();
+    let tables = plain.tables.as_ref().unwrap();
+    assert_eq!(tables.pin_capacitance_ff["D"], (2.1, 1.9));
+    assert_eq!(tables.pin_capacitance_ff["CLK"], (2.0, 2.0));
+    let kinds: Vec<CheckKind> = tables.checks.iter().map(|c| c.kind).collect();
+    assert_eq!(kinds, [CheckKind::Setup, CheckKind::Hold]);
+    // Against the clock's transition, then the data's: 0.06 ns at the
+    // first point of both, 0.08 at the data's second
+    let setup = tables.checks[0].rise_constraint.as_ref().unwrap();
+    assert_eq!(setup.at(10.0, 10.0), 60.0);
+    assert_eq!(setup.at(10.0, 100.0), 80.0);
+    assert_eq!(setup.at(100.0, 10.0), 50.0);
+
+    // An asynchronous reset pulls the output low like a gate's input, and
+    // its release is checked against the clock
+    let reset = library.get_cell("demo_sc__dfrtp_1").unwrap();
+    let tables = reset.tables.as_ref().unwrap();
+    let clear = tables
+        .delays
+        .iter()
+        .find(|arc| arc.from == "RESET_B")
+        .expect("the reset's arc");
+    assert_eq!((clear.sense, clear.clock_rising), (ArcSense::Same, None));
+    assert!(clear.cell_fall.is_some() && clear.cell_rise.is_none());
+    let on_reset: Vec<CheckKind> = tables
+        .checks
+        .iter()
+        .filter(|c| c.pin == "RESET_B")
+        .map(|c| c.kind)
+        .collect();
+    assert_eq!(on_reset, [CheckKind::Recovery, CheckKind::Removal]);
+    assert!(tables
+        .checks
+        .iter()
+        .all(|c| c.clock == "CLK" && c.clock_rising));
+}
+
+#[test]
+fn the_release_of_an_asynchronous_reset_is_checked() {
+    let library = library();
+    let mut netlist = GateNetlist::new("Held".to_string(), library.name.clone());
+    let clk = netlist.add_input("clk".to_string());
+    netlist.clocks.push(clk);
+    netlist.nets[clk.0 as usize].is_clock = true;
+    let rst = netlist.add_input("rst".to_string());
+    let d = netlist.add_input("d".to_string());
+    let q = netlist.add_output("q".to_string());
+    netlist.add_cell(Cell::new_seq(
+        CellId(0),
+        "demo_sc__dfrtp_1".to_string(),
+        library.name.clone(),
+        0.0,
+        "held.r".to_string(),
+        vec![d],
+        vec![q],
+        clk,
+        Some(rst),
+    ));
+    netlist.rebuild_net_connectivity();
+    fit_to_library(&mut netlist, &library).expect("the netlist fits the library");
+    let run = time(netlist, library, &TimingConstraints::uniform(10_000.0));
+
+    // The reset reaches the flip-flop's active-low pin through an
+    // inverter; its release there is checked as data is: recovery before
+    // the next clock edge, removal after this one
+    let recovery = run
+        .report
+        .setup
+        .ends
+        .iter()
+        .find(|end| end.pin.ends_with("/RESET_B"))
+        .unwrap_or_else(|| panic!("{:?}", names(&run.report.setup.ends)));
+    assert_eq!(recovery.path[0].pin, "rst");
+    close(recovery.path[0].arrival_ps, 2_000.0, "reset's input delay");
+    assert!(recovery.required_ps > 9_500.0 && recovery.required_ps < 10_000.0);
+    assert!(run
+        .report
+        .hold
+        .ends
+        .iter()
+        .any(|end| end.pin.ends_with("/RESET_B")));
+    // The reset also pulls `q` low without the clock: its fall from there
+    // is timed to the port, and arrives later than the clocked one
+    let out = end(&run.report.setup.ends, "q");
+    assert!(!out.rising, "{out:?}");
+    assert_eq!(out.path[0].pin, "rst");
+    assert_eq!(run.report.unreached, 0);
+}

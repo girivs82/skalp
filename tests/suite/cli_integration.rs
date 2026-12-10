@@ -483,6 +483,34 @@ impl Counter {
         );
     }
 
+    // The placed design is timed against its 50 MHz clock: every
+    // flip-flop input and output port is checked, and all are met
+    assert!(
+        stdout.contains("Timing after placement (ideal clocks):"),
+        "{stdout}"
+    );
+    let report = fs::read_to_string(out.join("design_timing.rpt")).unwrap();
+    assert!(
+        report.contains("Clock clk: period 20.000 ns, 4 flip-flops"),
+        "{report}"
+    );
+    assert!(report.contains("0 of 8 ends fail"), "{report}");
+    assert!(report.contains("Worst setup: "), "{report}");
+    let ends = fs::read_to_string(out.join("design_timing.csv")).unwrap();
+    assert_eq!(
+        ends.lines().next(),
+        Some("pin,check,edge,launch,capture,arrival_ns,required_ns,slack_ns")
+    );
+    assert_eq!(ends.lines().count(), 1 + 8 + 8, "{ends}");
+    for port in ["count[0]", "count[3]"] {
+        assert!(ends.contains(&format!("{port},setup,")), "{ends}");
+    }
+    // and the wires it was timed with are written for other tools
+    let spef = fs::read_to_string(out.join("design_placed.spef")).unwrap();
+    assert!(spef.starts_with("*SPEF "), "{spef}");
+    assert!(spef.contains("*DESIGN \"Counter\""), "{spef}");
+    assert!(spef.contains("\n*D_NET count[0] "), "{spef}");
+
     let check = run(&[
         "check-placement".as_ref(),
         placed.as_ref(),

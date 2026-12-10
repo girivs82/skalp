@@ -151,6 +151,7 @@ mod test_paren_index_operand;
 mod test_partitionable_adder;
 mod test_pdk_liberty_flow;
 mod test_pdk_placement;
+mod test_pdk_timing;
 mod test_phase10_backends;
 mod test_phase8_area_target;
 mod test_phase8_final_success;

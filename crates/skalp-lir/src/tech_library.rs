@@ -292,6 +292,18 @@ pub struct DelayArc {
 pub enum CheckKind {
     Setup,
     Hold,
+    /// An asynchronous reset or set must be released this long before the
+    /// clock edge (checked as setup is)
+    Recovery,
+    /// Or stay this long after it (checked as hold is)
+    Removal,
+}
+
+impl CheckKind {
+    /// Checked against the latest arrival (the earliest otherwise)
+    pub fn is_late(self) -> bool {
+        matches!(self, CheckKind::Setup | CheckKind::Recovery)
+    }
 }
 
 /// A setup or hold requirement of a sequential cell
@@ -316,6 +328,10 @@ pub struct CheckArc {
 pub struct CellTables {
     pub delays: Vec<DelayArc>,
     pub checks: Vec<CheckArc>,
+    /// What each input pin (clock and reset pins too) adds to the load of
+    /// a net that rises and of one that falls, in femtofarads
+    #[serde(default)]
+    pub pin_capacitance_ff: IndexMap<String, (f64, f64)>,
 }
 
 /// The pins of a physical library cell, for an entry read from a PDK
@@ -2004,6 +2020,11 @@ pub struct TechLibrary {
     /// picoseconds (a Liberty file's `default_max_transition`)
     #[serde(default)]
     pub max_transition_ps: Option<f64>,
+    /// The two points of a swing between which the library measures a
+    /// transition time, as shares of the swing (`slew_lower_threshold_pct`
+    /// and upper; 0.2 and 0.8 when the library does not say)
+    #[serde(default)]
+    pub slew_thresholds: Option<(f64, f64)>,
     /// All library cells indexed by name
     cells: IndexMap<String, LibraryCell>,
     /// Cells indexed by function
@@ -2024,6 +2045,7 @@ impl TechLibrary {
             lut_size: None,
             mapping_clock_period_ps: None,
             max_transition_ps: None,
+            slew_thresholds: None,
             cells: IndexMap::new(),
             cells_by_function: IndexMap::new(),
             decomposition_rules: Vec::new(),

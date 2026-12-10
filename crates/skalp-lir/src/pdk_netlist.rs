@@ -691,6 +691,229 @@ pub fn physical_netlist(
     Ok(view)
 }
 
+/// Where a clock of a netlist comes from
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockSource {
+    /// A clock port (its net)
+    Port(GateNetId),
+    /// The output of a register (a cell index) that divides the clock
+    /// `master` (an index into [`TimedDesign::clocks`]) by `ratio`
+    Register {
+        cell: usize,
+        master: usize,
+        ratio: u32,
+    },
+}
+
+/// A clock of a netlist
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedClock {
+    /// As the SDC file names it: the port, or the signal a divider drives
+    pub name: String,
+    pub period_ps: f64,
+    /// Index into [`TimedDesign::groups`]
+    pub group: usize,
+    pub source: ClockSource,
+}
+
+/// A data port of a netlist and its timing outside the design
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedPort {
+    pub net: GateNetId,
+    /// As the Verilog names the port
+    pub name: String,
+    pub is_input: bool,
+    /// The port does not change while the design runs: on no timed path
+    pub is_static: bool,
+    /// Its delay outside the design against each clock it is timed with
+    pub delays: Vec<ClockDelay>,
+}
+
+/// The timing constraints of a netlist, settled on its clocks and ports:
+/// what [`write_sdc`] writes for other tools, and what Skalp's own timing
+/// analysis checks, so that both time the same thing
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TimedDesign {
+    /// Clock ports in the netlist's order, then the clocks divider
+    /// registers make, each after the clock it divides
+    pub clocks: Vec<TimedClock>,
+    /// Clocks of one group keep a fixed phase to one another; clocks of
+    /// different groups are asynchronous
+    pub groups: Vec<Vec<usize>>,
+    /// Input ports, then output ports; clock ports are not among them
+    pub ports: Vec<TimedPort>,
+}
+
+impl TimedDesign {
+    /// The constraints of a netlist. `Ok(None)` for a design with no
+    /// clock port, and an error for a clock whose period is not known.
+    pub fn of(
+        netlist: &GateNetlist,
+        constraints: &TimingConstraints,
+    ) -> Result<Option<Self>, String> {
+        if netlist.clocks.is_empty() {
+            return Ok(None);
+        }
+        let ports = Ports::of(netlist);
+        let port_of = |net: &GateNetId| {
+            ports.reference[net]
+                .trim_start_matches('\\')
+                .trim_end()
+                .to_string()
+        };
+        let mut timed = TimedDesign::default();
+        // Groups as the source declares them; a clock it does not declare
+        // stands alone
+        let mut declared: Vec<Option<usize>> = Vec::new();
+        for clock in &netlist.clocks {
+            let source_name = ports.source_name[clock].as_str();
+            let period_ps = constraints.period_ps(source_name).ok_or_else(|| {
+                format!(
+                    "clock `{source_name}` has no frequency: give its domain one (`'clk: \
+                     100MHz`) or pass --library-frequency"
+                )
+            })?;
+            let group = constraints.group(source_name);
+            let index = timed.clocks.len();
+            let position = declared
+                .iter()
+                .position(|of| group.is_some() && *of == group);
+            let group = match position {
+                Some(position) => {
+                    timed.groups[position].push(index);
+                    position
+                }
+                None => {
+                    declared.push(group);
+                    timed.groups.push(vec![index]);
+                    timed.groups.len() - 1
+                }
+            };
+            timed.clocks.push(TimedClock {
+                name: port_of(clock),
+                period_ps,
+                group,
+                source: ClockSource::Port(*clock),
+            });
+        }
+        let reach = PortClocks::of(netlist);
+        for &divider in &reach.dividers {
+            let cell = &netlist.cells[divider];
+            let output = cell.outputs[0];
+            // The clock it divides: the one its own clock pin is on
+            let master = cell
+                .clock
+                .and_then(|net| reach.clock_ports(net).into_iter().next())
+                .filter(|&master| master < timed.clocks.len())
+                .ok_or_else(|| {
+                    format!(
+                        "register `{}` drives a clock, but its own clock comes from no clock \
+                         port",
+                        netlist.nets[output.0 as usize].name
+                    )
+                })?;
+            // As settled on the design's logic and named in its source
+            // (`half`). A divider nothing was settled for is named after
+            // its net and divides by what its flip-flop says, or by two,
+            // the most a register can do: its output rises at most every
+            // second period
+            let net_name = &netlist.nets[output.0 as usize].name;
+            let (name, ratio) = match constraints.made_clocks.get(net_name) {
+                Some(made) => (made.name.clone(), made.ratio),
+                None => (
+                    ports
+                        .reference
+                        .get(&output)
+                        .cloned()
+                        .unwrap_or_else(|| verilog_name(net_name))
+                        .trim_start_matches('\\')
+                        .trim_end()
+                        .to_string(),
+                    match ff_timing_exception(cell) {
+                        Some(TimingException::DividesClock(ratio)) if ratio >= 2 => ratio,
+                        _ => 2,
+                    },
+                ),
+            };
+            // It keeps a fixed phase to the clock it is made from
+            let group = timed.clocks[master].group;
+            timed.groups[group].push(timed.clocks.len());
+            timed.clocks.push(TimedClock {
+                name,
+                period_ps: timed.clocks[master].period_ps * ratio as f64,
+                group,
+                source: ClockSource::Register {
+                    cell: divider,
+                    master,
+                    ratio,
+                },
+            });
+        }
+
+        let default_delay = default_io_delay();
+        for (nets, is_input) in [(&netlist.inputs, true), (&netlist.outputs, false)] {
+            for net in nets.iter().filter(|net| !netlist.clocks.contains(net)) {
+                let declared = constraints.port(&ports.source_name[net]);
+                // A static port is on no timed path, but a port with no
+                // delay at all is reported as unconstrained by the tools
+                // that check the constraints: it gets a delay of zero as
+                // well
+                let is_static = declared.is_some_and(|d| d.is_static);
+                let own_clock = declared.and_then(|d| d.clock.as_ref()).and_then(|clock| {
+                    netlist
+                        .clocks
+                        .iter()
+                        .position(|net| ports.source_name[net] == *clock)
+                });
+                let clocks = match own_clock {
+                    Some(clock) => vec![clock],
+                    None => {
+                        let reached = reach.reached_from(*net, is_input);
+                        if reached.is_empty() {
+                            (0..timed.clocks.len()).collect()
+                        } else {
+                            reached
+                        }
+                    }
+                };
+                let delay = declared
+                    .and_then(|d| {
+                        if is_input {
+                            d.input_delay
+                        } else {
+                            d.output_delay
+                        }
+                    })
+                    .unwrap_or(default_delay);
+                let delay = if is_static {
+                    IoDelay::exactly(DelayAmount::Picoseconds(0.0))
+                } else {
+                    delay
+                };
+                let delays: Vec<ClockDelay> = clocks
+                    .into_iter()
+                    .map(|clock| {
+                        let period = timed.clocks[clock].period_ps;
+                        (
+                            clock,
+                            delay.min.picoseconds(period).round() as i64,
+                            delay.max.picoseconds(period).round() as i64,
+                        )
+                    })
+                    .collect();
+                timed.ports.push(TimedPort {
+                    net: *net,
+                    name: port_of(net),
+                    is_input,
+                    is_static,
+                    delays,
+                });
+            }
+        }
+        Ok(Some(timed))
+    }
+}
+
 /// Timing constraints for a netlist written by
 /// [`write_structural_verilog`], as an SDC file. Static timing and place
 /// and route tools read it beside the Verilog.
@@ -722,209 +945,98 @@ pub fn write_sdc(
     library: &TechLibrary,
     constraints: &TimingConstraints,
 ) -> Result<Option<String>, String> {
-    if netlist.clocks.is_empty() {
+    let Some(timed) = TimedDesign::of(netlist, constraints)? else {
         return Ok(None);
-    }
-    let ports = Ports::of(netlist);
-    let mut out = String::from("# Generated by SKALP: timing constraints\n");
-    // SDC is Tcl: braces keep a bus bit's brackets literal
-    let port_of = |net: &GateNetId| {
-        ports.reference[net]
-            .trim_start_matches('\\')
-            .trim_end()
-            .to_string()
     };
+    let mut out = String::from("# Generated by SKALP: timing constraints\n");
     // Whole picoseconds, written in nanoseconds
     let ns = |ps: f64| ps.round() / 1e3;
 
-    let mut names: Vec<String> = Vec::new();
-    let mut periods: Vec<f64> = Vec::new();
-    // Clock names by group; a clock the source does not declare stands alone
-    let mut groups: Vec<(Option<usize>, Vec<String>)> = Vec::new();
-    for clock in &netlist.clocks {
-        let source_name = ports.source_name[clock].as_str();
-        let period_ps = constraints.period_ps(source_name).ok_or_else(|| {
-            format!(
-                "clock `{source_name}` has no frequency: give its domain one (`'clk: 100MHz`) \
-                 or pass --library-frequency"
-            )
-        })?;
-        let port = port_of(clock);
-        let _ = writeln!(
-            out,
-            "create_clock -name {{{port}}} -period {} [get_ports {{{port}}}]",
-            ns(period_ps)
-        );
-        let group = constraints.group(source_name);
-        match groups
-            .iter_mut()
-            .find(|(of, _)| group.is_some() && *of == group)
-        {
-            Some((_, members)) => members.push(port.clone()),
-            None => groups.push((group, vec![port.clone()])),
+    for clock in &timed.clocks {
+        let name = &clock.name;
+        match clock.source {
+            ClockSource::Port(_) => {
+                // SDC is Tcl: braces keep a bus bit's brackets literal
+                let _ = writeln!(
+                    out,
+                    "create_clock -name {{{name}}} -period {} [get_ports {{{name}}}]",
+                    ns(clock.period_ps)
+                );
+            }
+            // A register whose output clocks other registers makes a
+            // clock of its own there, a whole number of its own clock's
+            // periods long. The tools time nothing on it unless it is
+            // declared.
+            ClockSource::Register { cell, ratio, .. } => {
+                let cell = &netlist.cells[cell];
+                let entry = library.get_cell(&cell.cell_type).ok_or_else(|| {
+                    format!("no cell `{}` in library `{}`", cell.cell_type, library.name)
+                })?;
+                let pin = |name: &str| {
+                    let name = verilog_name(name);
+                    format!(
+                        "U{}/{}",
+                        cell.id.0,
+                        name.trim_start_matches('\\').trim_end()
+                    )
+                };
+                let clock_pin = entry
+                    .pins
+                    .as_ref()
+                    .and_then(|pins| pins.clock.as_deref())
+                    .ok_or_else(|| format!("cell `{}` has no clock pin", cell.cell_type))?;
+                let output_pin = entry
+                    .outputs
+                    .first()
+                    .ok_or_else(|| format!("cell `{}` has no output pin", cell.cell_type))?;
+                let _ = writeln!(
+                    out,
+                    "create_generated_clock -name {{{name}}} -source [get_pins {{{}}}] \
+                     -divide_by {ratio} [get_pins {{{}}}]",
+                    pin(clock_pin),
+                    pin(output_pin)
+                );
+            }
         }
-        names.push(port);
-        periods.push(period_ps);
-    }
-    // A register whose output clocks other registers makes a clock of its
-    // own there, a whole number of its own clock's periods long. The
-    // tools time nothing on it unless it is declared.
-    let reach = PortClocks::of(netlist);
-    for &divider in &reach.dividers {
-        let cell = &netlist.cells[divider];
-        let entry = library
-            .get_cell(&cell.cell_type)
-            .ok_or_else(|| format!("no cell `{}` in library `{}`", cell.cell_type, library.name))?;
-        let pin = |name: &str| {
-            let name = verilog_name(name);
-            format!(
-                "U{}/{}",
-                cell.id.0,
-                name.trim_start_matches('\\').trim_end()
-            )
-        };
-        let clock_pin = entry
-            .pins
-            .as_ref()
-            .and_then(|pins| pins.clock.as_deref())
-            .ok_or_else(|| format!("cell `{}` has no clock pin", cell.cell_type))?;
-        let output = cell.outputs[0];
-        let output_pin = entry
-            .outputs
-            .first()
-            .ok_or_else(|| format!("cell `{}` has no output pin", cell.cell_type))?;
-        // The clock it divides: the one its own clock pin is on
-        let master = cell
-            .clock
-            .and_then(|net| reach.clock_ports(net).into_iter().next())
-            .filter(|&master| master < names.len())
-            .ok_or_else(|| {
-                format!(
-                    "register `{}` drives a clock, but its own clock comes from no clock port",
-                    netlist.nets[output.0 as usize].name
-                )
-            })?;
-        // As settled on the design's logic and named in its source
-        // (`half`). A divider nothing was settled for is named after its
-        // net and divides by what its flip-flop says, or by two, the most
-        // a register can do: its output rises at most every second period
-        let net_name = &netlist.nets[output.0 as usize].name;
-        let (name, ratio) = match constraints.made_clocks.get(net_name) {
-            Some(made) => (made.name.clone(), made.ratio),
-            None => (
-                ports
-                    .reference
-                    .get(&output)
-                    .cloned()
-                    .unwrap_or_else(|| verilog_name(net_name))
-                    .trim_start_matches('\\')
-                    .trim_end()
-                    .to_string(),
-                match ff_timing_exception(cell) {
-                    Some(TimingException::DividesClock(ratio)) if ratio >= 2 => ratio,
-                    _ => 2,
-                },
-            ),
-        };
-        let _ = writeln!(
-            out,
-            "create_generated_clock -name {{{name}}} -source [get_pins {{{}}}] -divide_by {ratio} \
-             [get_pins {{{}}}]",
-            pin(clock_pin),
-            pin(output_pin)
-        );
-        // It keeps a fixed phase to the clock it is made from
-        if let Some((_, members)) = groups
-            .iter_mut()
-            .find(|(_, members)| members.contains(&names[master]))
-        {
-            members.push(name.clone());
-        }
-        periods.push(periods[master] * ratio as f64);
-        names.push(name);
     }
 
     // No path from one group to another is to be timed as if their edges
     // were aligned (a crossing between two is a synchronizer, checked by
     // the CDC analysis)
-    if groups.len() > 1 {
+    if timed.groups.len() > 1 {
         out.push_str("set_clock_groups -asynchronous");
-        for (_, members) in &groups {
-            let _ = write!(out, " -group {{{}}}", members.join(" "));
+        for members in &timed.groups {
+            let names: Vec<&str> = members
+                .iter()
+                .map(|&clock| timed.clocks[clock].name.as_str())
+                .collect();
+            let _ = write!(out, " -group {{{}}}", names.join(" "));
         }
         out.push('\n');
     }
 
-    let default_delay = default_io_delay();
-    for (command, path_end, nets, is_input) in [
-        ("set_input_delay", "-from", &netlist.inputs, true),
-        ("set_output_delay", "-to", &netlist.outputs, false),
+    for (command, path_end, is_input) in [
+        ("set_input_delay", "-from", true),
+        ("set_output_delay", "-to", false),
     ] {
         // Ports with the same delays against the same clocks share their
-        // commands: (clock, earliest ps, latest ps) for each clock
-        let mut timed: Vec<(Vec<ClockDelay>, Vec<String>)> = Vec::new();
-        let mut unchanging: Vec<String> = Vec::new();
-        for net in nets.iter().filter(|net| !netlist.clocks.contains(net)) {
-            let declared = constraints.port(&ports.source_name[net]);
-            // A static port is on no timed path, but a port with no delay
-            // at all is reported as unconstrained by the tools that check
-            // the constraints: it gets a delay of zero as well
-            let is_static = declared.is_some_and(|d| d.is_static);
-            if is_static {
-                unchanging.push(port_of(net));
+        // commands
+        let mut together: Vec<(&[ClockDelay], Vec<&str>)> = Vec::new();
+        let mut unchanging: Vec<&str> = Vec::new();
+        for port in timed.ports.iter().filter(|p| p.is_input == is_input) {
+            if port.is_static {
+                unchanging.push(&port.name);
             }
-            let own_clock = declared.and_then(|d| d.clock.as_ref()).and_then(|clock| {
-                netlist
-                    .clocks
-                    .iter()
-                    .position(|net| ports.source_name[net] == *clock)
-            });
-            let clocks = match own_clock {
-                Some(clock) => vec![clock],
-                None => {
-                    let reached = reach.reached_from(*net, is_input);
-                    if reached.is_empty() {
-                        (0..names.len()).collect()
-                    } else {
-                        reached
-                    }
-                }
-            };
-            let delay = declared
-                .and_then(|d| {
-                    if is_input {
-                        d.input_delay
-                    } else {
-                        d.output_delay
-                    }
-                })
-                .unwrap_or(default_delay);
-            let delay = if is_static {
-                IoDelay::exactly(DelayAmount::Picoseconds(0.0))
-            } else {
-                delay
-            };
-            let delays: Vec<ClockDelay> = clocks
-                .into_iter()
-                .map(|clock| {
-                    let period = periods[clock];
-                    (
-                        clock,
-                        delay.min.picoseconds(period).round() as i64,
-                        delay.max.picoseconds(period).round() as i64,
-                    )
-                })
-                .collect();
-            match timed.iter_mut().find(|(of, _)| *of == delays) {
-                Some((_, members)) => members.push(port_of(net)),
-                None => timed.push((delays, vec![port_of(net)])),
+            match together.iter_mut().find(|(of, _)| *of == port.delays) {
+                Some((_, members)) => members.push(&port.name),
+                None => together.push((&port.delays, vec![&port.name])),
             }
         }
-        for (delays, members) in timed {
+        for (delays, members) in together {
             let members = members.join(" ");
-            for (position, (clock, earliest, latest)) in delays.into_iter().enumerate() {
+            for (position, (clock, earliest, latest)) in delays.iter().copied().enumerate() {
                 let add = if position > 0 { " -add_delay" } else { "" };
-                let clock = &names[clock];
+                let clock = &timed.clocks[clock].name;
                 let bounds = if earliest == latest {
                     vec![("", latest)]
                 } else {
@@ -1039,7 +1151,7 @@ fn write_register_exceptions(
 
 /// A port's delay against one clock: the clock (an index into the
 /// netlist's clocks), then its earliest and latest value in picoseconds
-type ClockDelay = (usize, i64, i64);
+pub type ClockDelay = (usize, i64, i64);
 
 /// Which clocks time the registers a port's logic reaches. A clock is a
 /// clock port (by its index in the netlist's clocks) or the output of a

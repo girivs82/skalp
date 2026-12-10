@@ -2595,7 +2595,13 @@ fn build_design(
                 // Place the cells into rows. Repair of the loads changes
                 // the netlist, so this comes before anything is written.
                 if !placement.lef.is_empty() {
-                    place_on_pdk(&mut optimized_netlist, &library, placement, output_dir)?;
+                    place_on_pdk(
+                        &mut optimized_netlist,
+                        &library,
+                        placement,
+                        &timing_constraints.clone().with_made_clocks(&made_clocks),
+                        output_dir,
+                    )?;
                 }
                 skalp_lir::pdk_netlist::write_structural_verilog(&optimized_netlist, &library)
                     .map_err(describe)?
@@ -2681,11 +2687,23 @@ fn place_on_pdk(
     netlist: &mut skalp_lir::GateNetlist,
     library: &skalp_lir::TechLibrary,
     placement: &PlacementBuildOptions,
+    constraints: &skalp_lir::timing_constraints::TimingConstraints,
     output_dir: &Path,
 ) -> Result<()> {
     use skalp_place_route::asic;
 
     let lef = asic::Lef::read(&placement.lef)?;
+    let rules = placement
+        .extraction_rules
+        .as_deref()
+        .map(asic::ExtractionRules::read)
+        .transpose()?;
+    if rules.is_none() {
+        eprintln!(
+            "⚠️  No --extraction-rules: wires are weighed as if alone, without the capacitance \
+             to their neighbours, so loads and delays read low"
+        );
+    }
     let options = asic::FloorplanOptions {
         utilization: placement.utilization_percent / 100.0,
         tap: placement.tap.clone(),
@@ -2702,21 +2720,10 @@ fn place_on_pdk(
             library.name
         );
     }
-    if placement.repair && has_limit {
-        let rules = placement
-            .extraction_rules
-            .as_deref()
-            .map(asic::ExtractionRules::read)
-            .transpose()?;
-        if rules.is_none() {
-            eprintln!(
-                "⚠️  No --extraction-rules: wires are weighed as if alone, without the \
-                 capacitance to their neighbours, so loads read low"
-            );
-        }
+    let design = if placement.repair && has_limit {
         let repair = asic::RepairOptions {
             max_slew_ps: placement.max_slew_ns.map(|ns| ns * 1000.0),
-            rules,
+            rules: rules.clone(),
         };
         let (design, report, repaired) =
             asic::place_and_repair(netlist, library, &lef, &options, &repair)?;
@@ -2748,6 +2755,7 @@ fn place_on_pdk(
                 }
             );
         }
+        design
     } else {
         let view =
             skalp_lir::pdk_netlist::physical_netlist(netlist, library).map_err(|problems| {
@@ -2760,6 +2768,56 @@ fn place_on_pdk(
         let (design, report) = asic::place(&view, &lef, &options)?;
         fs::write(&path, asic::def::write_def(&design))?;
         print_placement(&report, &path);
+        design
+    };
+
+    // The wires the placement implies, for other tools to time it with
+    {
+        let terminals = asic::Terminals::of(&design, &lef);
+        let model = asic::WireModel::new(&design, &lef, &terminals, rules.as_ref())?;
+        fs::write(
+            output_dir.join("design_placed.spef"),
+            asic::spef::write_spef(&design, &lef, &model),
+        )?;
+    }
+
+    // Timing of what was placed, against the clocks the source declares.
+    // A clock with no frequency is reported where the SDC file is written.
+    let Ok(Some(timed)) = skalp_lir::pdk_netlist::TimedDesign::of(netlist, constraints) else {
+        return Ok(());
+    };
+    let timing = asic::timing::analyze(
+        netlist,
+        library,
+        &design,
+        &lef,
+        &timed,
+        &asic::TimingOptions {
+            rules: rules.as_ref(),
+            paths: 5,
+        },
+    )?;
+    let report_path = output_dir.join("design_timing.rpt");
+    fs::write(&report_path, timing.text())?;
+    fs::write(output_dir.join("design_timing.csv"), timing.ends_csv())?;
+    println!("⏱️  Timing after placement (ideal clocks):");
+    for (name, slacks) in [("Setup", &timing.setup), ("Hold", &timing.hold)] {
+        match slacks.worst_ps {
+            Some(worst) => println!(
+                "   {name}: worst slack {:.3} ns, {} of {} ends fail",
+                worst / 1e3,
+                slacks.violations,
+                slacks.ends.len()
+            ),
+            None => println!("   {name}: nothing to check"),
+        }
+    }
+    println!("   Written to {report_path:?}");
+    if timing.setup.violations + timing.hold.violations > 0 {
+        eprintln!(
+            "⚠️  The placed design does not meet its timing: see {report_path:?} for the \
+             worst paths"
+        );
     }
     Ok(())
 }

@@ -37,8 +37,8 @@
 //! capacitance falls back to the LEF's figures for a wire alone over the
 //! substrate, which leaves the neighbours out and reads low.
 
-use super::design::{Design, Terminals};
-use super::lef::{Direction, Lef, Macro, MacroPin, PinUse, Rect};
+use super::design::{Design, NetPin, Terminals};
+use super::lef::{Direction, Lef, Macro, MacroPin, PinDirection, PinUse, Rect};
 use super::{AsicError, Result};
 use crate::collections::HashMap;
 
@@ -267,6 +267,9 @@ struct WireLayer {
     /// A wire alone over the substrate, from the LEF, in femtofarads per
     /// micron
     alone_ff_per_um: f64,
+    /// Of a wire of the layer's width, from the LEF's sheet resistance,
+    /// in ohms per micron
+    ohm_per_um: f64,
 }
 
 /// Metal laid over the grid: per layer, per grid square, the track length
@@ -281,6 +284,95 @@ type Rail<'l> = (&'l str, Box);
 
 /// One connection of a tree and the two Ls it may be routed as
 type Edge = ((i64, i64), (i64, i64));
+
+/// One connection of a net's tree, as a resistor with its capacitance
+/// along it
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Branch {
+    /// Indices of the points it joins, `from` nearer the first point
+    pub from: usize,
+    pub to: usize,
+    pub resistance_ohm: f64,
+    pub capacitance_ff: f64,
+}
+
+/// The delay of a tree of branches from its first point to every point,
+/// in picoseconds, by Elmore's sum: each branch's resistance times the
+/// capacitance beyond it (half its own, spread along it, and all of what
+/// hangs below), added up along the way. `load_ff` is what each point
+/// adds (a pin's capacitance).
+pub fn elmore_ps(branches: &[Branch], load_ff: &[f64]) -> Vec<f64> {
+    // Branches come parent before child: capacitance below each point,
+    // gathered from the leaves up
+    let mut below: Vec<f64> = load_ff.to_vec();
+    for branch in branches.iter().rev() {
+        below[branch.from] += below[branch.to] + branch.capacitance_ff;
+    }
+    let mut delay = vec![0.0; load_ff.len()];
+    for branch in branches {
+        // Ohms times femtofarads are femtoseconds
+        delay[branch.to] = delay[branch.from]
+            + branch.resistance_ohm * (branch.capacitance_ff / 2.0 + below[branch.to]) * 1e-3;
+    }
+    delay
+}
+
+/// A net's wire as a tree of branches from its driver
+#[derive(Debug, Clone, PartialEq)]
+pub struct NetWire {
+    /// The net's ends in the tree's order, as indices into the net's
+    /// pins: the driver first
+    pub ends: Vec<usize>,
+    /// Branches between ends, by their place in `ends`
+    pub branches: Vec<Branch>,
+}
+
+impl NetWire {
+    /// Capacitance of the whole wire, in femtofarads
+    pub fn capacitance_ff(&self) -> f64 {
+        self.branches.iter().map(|b| b.capacitance_ff).sum()
+    }
+}
+
+/// The wire of every net of a placed design that has a driver (a cell's
+/// output or an input port) and something for it to drive; `None` for the
+/// others
+pub fn net_wires(
+    design: &Design,
+    lef: &Lef,
+    terminals: &Terminals,
+    model: &WireModel,
+) -> Vec<Option<NetWire>> {
+    design
+        .nets
+        .iter()
+        .enumerate()
+        .map(|(n, net)| {
+            let driver = net.pins.iter().position(|pin| match pin {
+                NetPin::Port(index) => design.pins[*index].is_input,
+                NetPin::Cell { component, pin } => lef
+                    .macros
+                    .get(&design.components[*component].cell)
+                    .and_then(|m| m.pins.get(pin))
+                    .is_some_and(|p| p.direction == PinDirection::Output),
+            })?;
+            if net.pins.len() < 2 {
+                return None;
+            }
+            let mut ends: Vec<usize> = vec![driver];
+            ends.extend((0..net.pins.len()).filter(|&i| i != driver));
+            let points: Vec<(i64, i64)> = ends
+                .iter()
+                .map(|&i| terminals.position(design, &terminals.nets[n][i]))
+                .collect();
+            let own = model.footprint(&points);
+            Some(NetWire {
+                branches: model.branches(&points, Some(&own)),
+                ends,
+            })
+        })
+        .collect()
+}
 
 /// What a net's wire comes to
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -376,6 +468,11 @@ impl<'a> WireModel<'a> {
                     track_start: 0,
                     track_step: 0,
                     alone_ff_per_um: layer.wire_ff_per_um(),
+                    ohm_per_um: if layer.width > 0.0 {
+                        layer.sheet_resistance / layer.width
+                    } else {
+                        0.0
+                    },
                 }
             })
             .collect();
@@ -672,8 +769,9 @@ impl<'a> WireModel<'a> {
     }
 
     /// The connections of a spanning tree over points (Prim's algorithm,
-    /// rectilinear distance)
-    fn tree(points: &[(i64, i64)]) -> Vec<Edge> {
+    /// rectilinear distance), as indices of points: each connection joins
+    /// a point to one joined before it, starting from the first point
+    fn tree(points: &[(i64, i64)]) -> Vec<(usize, usize)> {
         let mut edges = Vec::with_capacity(points.len().saturating_sub(1));
         if points.len() < 2 {
             return edges;
@@ -689,7 +787,7 @@ impl<'a> WireModel<'a> {
                 .min_by_key(|&i| (nearest[i].0, i))
                 .expect("a point not yet joined");
             joined[next] = true;
-            edges.push((points[nearest[next].1], points[next]));
+            edges.push((nearest[next].1, next));
             for i in 0..points.len() {
                 if !joined[i] {
                     let d = far(points[i], points[next]);
@@ -702,22 +800,56 @@ impl<'a> WireModel<'a> {
         edges
     }
 
-    /// Call `f` for each straight run of a tree: its layer, whether it is
-    /// horizontal, the coordinate it runs at, its two ends, and its weight
-    /// (each connection is half one L and half the other)
+    /// Call `f` for each straight run of one connection: its layer,
+    /// whether it is horizontal, the coordinate it runs at, its two ends,
+    /// and its weight (a connection is half one L and half the other)
+    fn runs_of(&self, (a, b): Edge, f: &mut impl FnMut(usize, bool, i64, i64, i64, f64)) {
+        if a.1 == b.1 {
+            f(self.horizontal, true, a.1, a.0, b.0, 1.0);
+        } else if a.0 == b.0 {
+            f(self.vertical, false, a.0, a.1, b.1, 1.0);
+        } else {
+            f(self.horizontal, true, a.1, a.0, b.0, 0.5);
+            f(self.vertical, false, b.0, a.1, b.1, 0.5);
+            f(self.vertical, false, a.0, a.1, b.1, 0.5);
+            f(self.horizontal, true, b.1, a.0, b.0, 0.5);
+        }
+    }
+
+    /// Call `f` for each straight run of the tree over `points`
     fn runs(&self, points: &[(i64, i64)], mut f: impl FnMut(usize, bool, i64, i64, i64, f64)) {
         for (a, b) in Self::tree(points) {
-            if a.1 == b.1 {
-                f(self.horizontal, true, a.1, a.0, b.0, 1.0);
-            } else if a.0 == b.0 {
-                f(self.vertical, false, a.0, a.1, b.1, 1.0);
-            } else {
-                f(self.horizontal, true, a.1, a.0, b.0, 0.5);
-                f(self.vertical, false, b.0, a.1, b.1, 0.5);
-                f(self.vertical, false, a.0, a.1, b.1, 0.5);
-                f(self.horizontal, true, b.1, a.0, b.0, 0.5);
-            }
+            self.runs_of((points[a], points[b]), &mut f);
         }
+    }
+
+    /// The tree over `points` as resistors and capacitors: one branch per
+    /// connection, from a point joined earlier to the point it joins,
+    /// starting at the first point (a net's driver). `own` as for
+    /// [`WireModel::estimate`].
+    pub fn branches(&self, points: &[(i64, i64)], own: Option<&Footprint>) -> Vec<Branch> {
+        Self::tree(points)
+            .into_iter()
+            .map(|(from, to)| {
+                let mut branch = Branch {
+                    from,
+                    to,
+                    resistance_ohm: 0.0,
+                    capacitance_ff: 0.0,
+                };
+                self.runs_of(
+                    (points[from], points[to]),
+                    &mut |layer, horizontal, at, start, end, weight| {
+                        self.along(horizontal, at, start, end, |square, length| {
+                            let um = weight * length / self.dbu;
+                            branch.resistance_ohm += um * self.layers[layer].ohm_per_um;
+                            branch.capacitance_ff += um * self.ff_per_um(layer, square, own);
+                        });
+                    },
+                );
+                branch
+            })
+            .collect()
     }
 
     fn lay_tree(&self, laid: &mut Laid, points: &[(i64, i64)]) {
@@ -1197,5 +1329,31 @@ mod tests {
         // least are taken in the rows: two tracks of every eight
         let (met1, _) = model.mean_occupancy();
         assert!(met1 > 0.25 && met1 < 0.9, "{met1}");
+    }
+    #[test]
+    fn a_trees_delay_is_each_resistance_times_what_lies_beyond_it() {
+        // Driver 0 to pin 1 (100 ohm, 10 fF of wire), from there to pin 2
+        // (200 ohm, 20 fF) and to pin 3 (50 ohm, 4 fF); the pins load
+        // 2, 3 and 5 fF
+        let branch = |from, to, resistance_ohm, capacitance_ff| Branch {
+            from,
+            to,
+            resistance_ohm,
+            capacitance_ff,
+        };
+        let branches = [
+            branch(0, 1, 100.0, 10.0),
+            branch(1, 2, 200.0, 20.0),
+            branch(1, 3, 50.0, 4.0),
+        ];
+        let delay = elmore_ps(&branches, &[0.0, 2.0, 3.0, 5.0]);
+        // Beyond the first branch: half its own wire, pin 1, and all of
+        // both branches below with their pins
+        let to_1 = 100.0 * (5.0 + 2.0 + (20.0 + 3.0) + (4.0 + 5.0)) * 1e-3;
+        let to_2 = to_1 + 200.0 * (10.0 + 3.0) * 1e-3;
+        let to_3 = to_1 + 50.0 * (2.0 + 5.0) * 1e-3;
+        for (found, expected) in delay.iter().zip([0.0, to_1, to_2, to_3]) {
+            assert!((found - expected).abs() < 1e-9, "{delay:?}");
+        }
     }
 }

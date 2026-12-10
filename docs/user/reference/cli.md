@@ -395,9 +395,66 @@ writes it per net with `--wire-report nets.csv` (net, pins, microns on
 the horizontal and the vertical layer, femtofarads), to compare with a
 parasitic extraction of the routed design.
 
-Placement minimizes wirelength alone. It does not yet look at timing or at
-routing congestion, and clock trees, routing and power grids are still the
-work of the PDK's own flow.
+**Timing after placement.** When the design has a clock with a known
+period, the placed netlist is timed, and the build writes
+`design_timing.rpt` (the clocks, the worst slack of each kind, and the
+worst paths pin by pin), `design_timing.csv` (every end checked: pin,
+check, edge, launching and reading clock, arrival, required time and
+slack in nanoseconds) and `design_placed.spef` (the wires it was timed
+with). Like the wire estimate, nothing in it is fitted:
+
+- *Cells.* A cell's delay and its output's transition time are read from
+  the library's tables at the transition on its input and the load on its
+  output, for a rising and a falling output apart. A table is followed on
+  straight lines between and beyond its points, as the PDK's own timing
+  tools read it.
+- *Loads and wires.* A net's load is the capacitance of the pins it
+  reaches (the library's figure for a rising and for a falling net) plus
+  that of its wire, estimated as above. The wire's resistance comes from
+  the LEF (sheet resistance over the wire's width), and its delay to each
+  pin is the Elmore sum over the tree: each connection's resistance times
+  the capacitance beyond it. A transition slows along a wire as a step
+  through that delay would, between the library's own slew thresholds.
+- *Checks.* Arrivals are followed from every flip-flop's clocked output
+  and every input port to every flip-flop input and output port, the
+  latest and the earliest apart, once for each clock edge that launches
+  data. The latest must leave the flip-flop's setup time (from the
+  library, at the data's transition) before the next edge that reads it;
+  the earliest must stay its hold time after the edge that launched it. An
+  asynchronous reset's release is checked the same way against its
+  recovery and removal times.
+- *Constraints.* The clocks, the ports' delays and the exceptions are
+  those `design.sdc` states, taken from the same place: a path between a
+  clock and one divided from it is checked over the nearest pair of their
+  edges, paths between unrelated clocks are not checked, a
+  `#[multicycle(N)]` register has `N` periods, a `#[max_delay(T)]`
+  register has `T`, and nothing is checked into a `#[false_path]` or
+  `#[cdc]` register or out of a `static` port.
+
+Clocks are ideal: every flip-flop sees its clock's edge at the same
+moment, sharp, which is what can be said before a clock tree is built.
+A driver sees its whole net as one load (the wire's resistance hiding
+part of it is left out). Pulse widths, clocks gated by logic, and paths
+that start at a clock used as data are not looked at. A design that
+fails its timing is still written, with a warning.
+
+`design_placed.spef` holds each net's estimated wire as the tree of
+resistors and capacitors the analysis used, in the format extraction
+tools write routed wires in, so another timing tool can time the
+placement with the same wires:
+
+```tcl
+read_liberty cells.lib
+read_verilog build/gates/design_gates.v
+link_design Counter
+read_sdc build/gates/design.sdc
+read_spef build/gates/design_placed.spef
+report_checks
+```
+
+Placement itself minimizes wirelength alone. It does not yet use this
+timing or look at routing congestion, and clock trees, routing and power
+grids are still the work of the PDK's own flow.
 
 Two commands work on DEF files directly, with the same `--lef` options:
 

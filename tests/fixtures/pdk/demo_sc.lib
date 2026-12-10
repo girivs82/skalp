@@ -11,6 +11,16 @@ library ("demo_sc_tt") {
     nom_voltage : 1.8;
     nom_temperature : 25.0;
     default_max_transition : 1.5;
+    slew_lower_threshold_pct_rise : 20.0;
+    slew_upper_threshold_pct_rise : 80.0;
+    slew_lower_threshold_pct_fall : 20.0;
+    slew_upper_threshold_pct_fall : 80.0;
+    lu_table_template ("con_3_3") {
+        variable_1 : "related_pin_transition";
+        variable_2 : "constrained_pin_transition";
+        index_1("1, 2, 3");
+        index_2("1, 2, 3");
+    }
     lu_table_template ("del_1_3_3") {
         variable_1 : "input_net_transition";
         variable_2 : "total_output_net_capacitance";
@@ -2893,7 +2903,40 @@ library ("demo_sc_tt") {
         area : 20.02;
         ff ("IQ","IQ_N") { clocked_on : "CLK"; next_state : "D"; }
         pin ("CLK") { direction : "input"; capacitance : 0.002; clock : "true"; }
-        pin ("D") { direction : "input"; capacitance : 0.002; }
+        pin ("D") {
+            direction : "input";
+            capacitance : 0.002;
+            rise_capacitance : 0.0021;
+            fall_capacitance : 0.0019;
+            timing () {
+                related_pin : "CLK";
+                timing_type : "setup_rising";
+                rise_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("0.06, 0.08, 0.20", "0.05, 0.07, 0.19", "0.02, 0.04, 0.16");
+                }
+                fall_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("0.08, 0.10, 0.24", "0.07, 0.09, 0.23", "0.04, 0.06, 0.20");
+                }
+            }
+            timing () {
+                related_pin : "CLK";
+                timing_type : "hold_rising";
+                rise_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("-0.03, -0.04, -0.10", "-0.02, -0.03, -0.09", "0.01, 0.00, -0.06");
+                }
+                fall_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("-0.04, -0.05, -0.12", "-0.03, -0.04, -0.11", "0.00, -0.01, -0.08");
+                }
+            }
+        }
         pin ("Q") {
             direction : "output";
             function : "IQ";
@@ -2928,7 +2971,38 @@ library ("demo_sc_tt") {
         area : 22.52;
         ff ("IQ","IQ_N") { clocked_on : "CLK"; next_state : "D"; }
         pin ("CLK") { direction : "input"; capacitance : 0.002; clock : "true"; }
-        pin ("D") { direction : "input"; capacitance : 0.002; }
+        pin ("D") {
+            direction : "input";
+            capacitance : 0.002;
+            timing () {
+                related_pin : "CLK";
+                timing_type : "setup_rising";
+                rise_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("0.06, 0.08, 0.20", "0.05, 0.07, 0.19", "0.02, 0.04, 0.16");
+                }
+                fall_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("0.08, 0.10, 0.24", "0.07, 0.09, 0.23", "0.04, 0.06, 0.20");
+                }
+            }
+            timing () {
+                related_pin : "CLK";
+                timing_type : "hold_rising";
+                rise_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("-0.03, -0.04, -0.10", "-0.02, -0.03, -0.09", "0.01, 0.00, -0.06");
+                }
+                fall_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("-0.04, -0.05, -0.12", "-0.03, -0.04, -0.11", "0.00, -0.01, -0.08");
+                }
+            }
+        }
         pin ("Q") {
             direction : "output";
             function : "IQ";
@@ -2963,12 +3037,89 @@ library ("demo_sc_tt") {
         area : 25.02;
         ff ("IQ","IQ_N") { clear : "!RESET_B"; clocked_on : "CLK"; next_state : "D"; }
         pin ("CLK") { direction : "input"; capacitance : 0.002; clock : "true"; }
-        pin ("D") { direction : "input"; capacitance : 0.002; }
-        pin ("RESET_B") { direction : "input"; capacitance : 0.002; }
+        pin ("D") {
+            direction : "input";
+            capacitance : 0.002;
+            timing () {
+                related_pin : "CLK";
+                timing_type : "setup_rising";
+                rise_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("0.06, 0.08, 0.20", "0.05, 0.07, 0.19", "0.02, 0.04, 0.16");
+                }
+                fall_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("0.08, 0.10, 0.24", "0.07, 0.09, 0.23", "0.04, 0.06, 0.20");
+                }
+            }
+            timing () {
+                related_pin : "CLK";
+                timing_type : "hold_rising";
+                rise_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("-0.03, -0.04, -0.10", "-0.02, -0.03, -0.09", "0.01, 0.00, -0.06");
+                }
+                fall_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("-0.04, -0.05, -0.12", "-0.03, -0.04, -0.11", "0.00, -0.01, -0.08");
+                }
+            }
+        }
+        pin ("RESET_B") {
+            direction : "input";
+            capacitance : 0.002;
+            timing () {
+                related_pin : "CLK";
+                timing_type : "recovery_rising";
+                rise_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("0.10, 0.12, 0.25", "0.09, 0.11, 0.24", "0.06, 0.08, 0.21");
+                }
+                fall_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("0.10, 0.12, 0.25", "0.09, 0.11, 0.24", "0.06, 0.08, 0.21");
+                }
+            }
+            timing () {
+                related_pin : "CLK";
+                timing_type : "removal_rising";
+                rise_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("-0.05, -0.06, -0.12", "-0.04, -0.05, -0.11", "-0.01, -0.02, -0.08");
+                }
+                fall_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("-0.05, -0.06, -0.12", "-0.04, -0.05, -0.11", "-0.01, -0.02, -0.08");
+                }
+            }
+        }
         pin ("Q") {
             direction : "output";
             function : "IQ";
             max_capacitance : 0.050;
+            timing () {
+                related_pin : "RESET_B";
+                timing_type : "clear";
+                timing_sense : "positive_unate";
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.20, 0.23, 0.26", "0.21, 0.24, 0.27", "0.3, 0.4, 0.5");
+                }
+                fall_transition ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.050, 0.350, 0.650", "0.060, 0.360, 0.660", "0.260, 0.560, 0.860");
+                }
+            }
             timing () {
                 related_pin : "CLK";
                 timing_type : "rising_edge";
@@ -2999,8 +3150,70 @@ library ("demo_sc_tt") {
         area : 30.03;
         ff ("IQ","IQ_N") { clocked_on : "CLK"; next_state : "(D&DE) | (IQ&!DE)"; }
         pin ("CLK") { direction : "input"; capacitance : 0.002; clock : "true"; }
-        pin ("D") { direction : "input"; capacitance : 0.002; }
-        pin ("DE") { direction : "input"; capacitance : 0.002; }
+        pin ("D") {
+            direction : "input";
+            capacitance : 0.002;
+            timing () {
+                related_pin : "CLK";
+                timing_type : "setup_rising";
+                rise_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("0.06, 0.08, 0.20", "0.05, 0.07, 0.19", "0.02, 0.04, 0.16");
+                }
+                fall_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("0.08, 0.10, 0.24", "0.07, 0.09, 0.23", "0.04, 0.06, 0.20");
+                }
+            }
+            timing () {
+                related_pin : "CLK";
+                timing_type : "hold_rising";
+                rise_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("-0.03, -0.04, -0.10", "-0.02, -0.03, -0.09", "0.01, 0.00, -0.06");
+                }
+                fall_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("-0.04, -0.05, -0.12", "-0.03, -0.04, -0.11", "0.00, -0.01, -0.08");
+                }
+            }
+        }
+        pin ("DE") {
+            direction : "input";
+            capacitance : 0.002;
+            timing () {
+                related_pin : "CLK";
+                timing_type : "setup_rising";
+                rise_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("0.06, 0.08, 0.20", "0.05, 0.07, 0.19", "0.02, 0.04, 0.16");
+                }
+                fall_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("0.08, 0.10, 0.24", "0.07, 0.09, 0.23", "0.04, 0.06, 0.20");
+                }
+            }
+            timing () {
+                related_pin : "CLK";
+                timing_type : "hold_rising";
+                rise_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("-0.03, -0.04, -0.10", "-0.02, -0.03, -0.09", "0.01, 0.00, -0.06");
+                }
+                fall_constraint ("con_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.01, 0.1, 1.0");
+                    values("-0.04, -0.05, -0.12", "-0.03, -0.04, -0.11", "0.00, -0.01, -0.08");
+                }
+            }
+        }
         pin ("Q") {
             direction : "output";
             function : "IQ";

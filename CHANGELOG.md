@@ -77,6 +77,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tracks are around it, with nothing fitted to routed designs.
   `skalp check-placement --wire-report nets.csv` writes the estimate per
   net
+- **Timing analysis of the placed netlist** — with `--lef`, every path is
+  timed from the library's delay, transition and setup/hold tables, pin
+  loads, and wire resistance and capacitance estimated from the placement
+  (Elmore delay over each net's tree), against the clocks, port delays and
+  exceptions the source declares (the same ones `design.sdc` states):
+  related and divided clocks, multicycle, max-delay and false paths,
+  recovery and removal of asynchronous resets. Writes `design_timing.rpt`
+  (worst paths), `design_timing.csv` (every end) and `design_placed.spef`
+  (the estimated wires, for other timing tools)
 - **Timing constraints in the source** — a design declares its timing and
   `design.sdc` is generated from it
   - A clock's frequency (`<'clk: 100MHz>`) or the clock it is made from
