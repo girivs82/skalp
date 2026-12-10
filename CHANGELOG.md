@@ -114,6 +114,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the clocks' own transition limit, `--no-clock-tree` keeps ideal clocks.
   Trees are as light as the limit allows, and are built again tighter
   only when a setup or hold check fails with them
+- **Global routing on a PDK** — every placed net gets a way over a grid
+  of routing tracks, layer by layer: crossings hold the tracks the power
+  rails and the cells' metal leave free, nets through crossings that are
+  over are routed again against rising prices until all fit (negotiated
+  congestion), and what does not fit is reported. Writes
+  `design_route.rpt` and `design.guide`, the route guides OpenROAD's
+  detailed router follows; `--no-global-route` turns it off
 - **Output transitions on resistive wires** — timing on a PDK reads a
   cell's transition time off the waveform of the cell (the ramp behind a
   resistor its table describes) driving its net, not from the table at

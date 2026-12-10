@@ -307,6 +307,7 @@ skalp build design.sk -t gates -o build/gates \
 | `--clock-buffer <cell>` | Cells of the library to build clock trees from; `*` matches any text (sky130: `'sky130_fd_sc_hd__clkbuf_*'`). Repeatable. They are read for clocks alone, even when a `--library-exclude` list names them. Without it the trees take the library's ordinary buffers. See "Clock trees" below |
 | `--max-clock-slew <ns>` | The slowest transition a clock net may have: the trees are built to it (default: the target of `--max-slew`) |
 | `--no-clock-tree` | Leave each clock as one net, and time the design with ideal clocks |
+| `--no-global-route` | Do not route the nets over the routing grid: no congestion report and no `design.guide`. See "Global routing" below |
 
 It writes `design_placed.def`: the die, the rows, the routing tracks, every
 cell of `design_gates.v` under the same instance name on a site of a row,
@@ -570,10 +571,52 @@ should be given the output of `--no-clock-tree` instead. A library
 without a transition limit gets no trees unless `--max-clock-slew` is
 given.
 
-Placement does not yet look at routing congestion. The trees are not
-balanced by wire length or by added delay, hold violations are reported
-but not repaired, and routing and power grids are still the work of the
-PDK's own flow.
+**Global routing.** Whether the placed nets can be wired is a question
+of room: a layer has so many tracks, and where many nets cross the same
+stretch there may be fewer tracks than wires. After the clock trees,
+every net is given a way over a grid:
+
+- the chip is divided into grid cells fifteen pitches of the lowest
+  routing layer on a side. On a layer a net moves from one grid cell to
+  the next along the layer's direction; between layers it moves through
+  a via. The layers of the cells' own pins and below are not routed on;
+- a crossing from one grid cell to the next holds as many nets as it has
+  tracks free: those that the power rails and the cells' own metal on
+  that layer stay clear of by a wire's spacing;
+- each net's pins are joined one after another by the cheapest way from
+  what is joined already. A step costs its length and a via one step
+  more; a crossing that is full costs more, by how far over it would be
+  and by how often it has been over. Nets through crossings that are
+  over are taken up and routed again against those prices, for up to
+  forty rounds, until nothing is over.
+
+```
+🛣️  Global routing (31 x 30 grid cells of 5.10 um):
+   met1: 12883 um of wire, 24.4% of its tracks, fullest crossing 100%
+   met2: 11801 um of wire, 23.5% of its tracks, fullest crossing 92%
+   24684 um of wire and 5211 vias in all, after 1 rounds of routing again
+   Every crossing has room for its nets
+```
+
+`design_route.rpt` holds the same per layer. `design.guide` holds every
+net's way as the boxes its wire is to stay in, layer by layer, in the
+format OpenROAD's detailed router reads:
+
+```tcl
+read_def build/gates/design_placed.def
+read_guides build/gates/design.guide
+detailed_route
+```
+
+Nets that are still over after the last round are counted and warned of:
+the placement does not fit its wires there, and a lower `--utilization`
+is the remedy today (placement does not yet move cells for room). The
+routes do not yet feed the timing analysis, which still estimates each
+net's wire from a tree over its pins; no power grid above the rails is
+taken into account; and the wires themselves (detailed routing) are
+still the work of the PDK's own flow. The clock trees are not balanced
+by wire length or by added delay, and hold violations are reported but
+not repaired.
 
 Two commands work on DEF files directly, with the same `--lef` options:
 

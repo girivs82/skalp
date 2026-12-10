@@ -515,6 +515,32 @@ impl Counter {
 
     // The placed design is timed against its 50 MHz clock: every
     // flip-flop input and output port is checked, and all are met
+    // Every net has a way over the routing grid with room on every
+    // crossing, written as guides for a detailed router
+    assert!(stdout.contains("Global routing ("), "{stdout}");
+    assert!(stdout.contains("met1: "), "{stdout}");
+    assert!(
+        stdout.contains("Every crossing has room for its nets"),
+        "{stdout}"
+    );
+    let guides = fs::read_to_string(out.join("design.guide")).unwrap();
+    for net in ["clk", "clk_tree0", "count[0]", "rst"] {
+        assert!(
+            guides.contains(&format!("\n{net}\n(\n")) || guides.starts_with(&format!("{net}\n(\n")),
+            "{net}"
+        );
+    }
+    assert!(
+        guides.contains(" met1\n") && guides.contains(" li1\n"),
+        "{guides}"
+    );
+    let routing = fs::read_to_string(out.join("design_route.rpt")).unwrap();
+    assert!(routing.starts_with("Global routing: "), "{routing}");
+    assert!(
+        routing.contains(" 0 nets over the tracks of a crossing"),
+        "{routing}"
+    );
+
     // through the clock tree the build put in: one buffer between the
     // port and the flip-flops, which is in the netlist and the placement
     // and which the constraints tell other tools to follow
@@ -639,7 +665,8 @@ impl Counter {
     assert_eq!(pins(&fs::read_to_string(&again).unwrap()), pins(&def));
 
     // Without the tree the clock stays ideal: no buffer on it, and
-    // nothing in the constraints about following it
+    // nothing in the constraints about following it. Without routing, no
+    // guides
     let plain = temp_dir.path().join("plain");
     let output = run(&[
         "build".as_ref(),
@@ -655,10 +682,13 @@ impl Counter {
         "--lef".as_ref(),
         lef.as_ref(),
         "--no-clock-tree".as_ref(),
+        "--no-global-route".as_ref(),
     ]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     let stdout = text(&output.stdout);
     assert!(!stdout.contains("Clock trees"), "{stdout}");
+    assert!(!stdout.contains("Global routing"), "{stdout}");
+    assert!(!plain.join("design.guide").exists());
     assert!(
         stdout.contains("Timing after placement (ideal clocks):"),
         "{stdout}"
