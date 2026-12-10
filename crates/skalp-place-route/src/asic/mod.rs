@@ -21,6 +21,10 @@
 //! - [`repair`] sizes up drivers and adds buffers where a placed net loads
 //!   its driver beyond a clean transition.
 //!
+//! - [`spef`] writes those wires in the format timing tools read.
+//! - [`timing`] works out when every signal of the placed netlist arrives
+//!   and checks it against the design's clocks.
+//!
 //! [`place`] runs the placement steps in order; [`place_and_repair`] also
 //! repairs the netlist and places what repair adds.
 
@@ -32,6 +36,8 @@ pub mod floorplan;
 pub mod global;
 pub mod lef;
 pub mod repair;
+pub mod spef;
+pub mod timing;
 pub mod wires;
 
 pub mod legalize;
@@ -42,6 +48,7 @@ pub use design::{Component, Design, Net, NetPin, Orient, Pin, Row, Status, Termi
 pub use floorplan::FloorplanOptions;
 pub use lef::Lef;
 pub use repair::{RepairOptions, RepairReport};
+pub use timing::{TimingOptions, TimingReport};
 pub use wires::{ExtractionRules, WireEstimate, WireModel};
 
 use skalp_lir::pdk_netlist::PhysicalNetlist;
