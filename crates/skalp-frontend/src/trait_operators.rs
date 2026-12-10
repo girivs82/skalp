@@ -366,6 +366,15 @@ impl Site<'_> {
             HirExpression::Cast(c) => Some(c.target_type.clone()),
             // As MIR lowering types it: `4.0fp32 * a` is fp32's `Mul`
             HirExpression::Literal(HirLiteral::Float(_)) => Some(HirType::Float32),
+            // An element of a vector or array (`a[i].sub(b[i])` in `VecSub`)
+            HirExpression::Index(base, _) => match self.type_of(base)? {
+                HirType::Array(element, _)
+                | HirType::ArrayExpr(element, _)
+                | HirType::Vec2(element)
+                | HirType::Vec3(element)
+                | HirType::Vec4(element) => Some(*element),
+                _ => None,
+            },
             _ => None,
         }
     }

@@ -106,7 +106,6 @@ mod graphics_pipeline_tests {
         // This is done automatically during MIR compilation
 
         println!("4️⃣ Testing SystemVerilog generation...");
-        use skalp_codegen::systemverilog::generate_systemverilog_from_mir;
         use skalp_lir::lower_to_lir;
 
         // Need to lower to LIR first

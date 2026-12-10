@@ -21,8 +21,10 @@ fn systemverilog(path: &str) -> String {
     let hir = skalp_frontend::parse_and_build_hir(&source).expect("HIR");
     let mut engine = skalp_frontend::monomorphization::MonomorphizationEngine::new();
     let hir = engine.monomorphize(&hir);
-    let mir = skalp_mir::lower_to_mir(&hir).expect("MIR");
-    skalp_codegen::generate_systemverilog_from_mir(&mir).expect("SystemVerilog")
+    let compiler =
+        skalp_mir::MirCompiler::new().with_optimization_level(skalp_mir::OptimizationLevel::None);
+    let mir = compiler.compile_to_mir(&hir).expect("MIR");
+    crate::sv_output::systemverilog(&compiler, &mir).expect("SystemVerilog")
 }
 
 fn fixture() -> String {

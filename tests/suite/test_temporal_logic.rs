@@ -3,7 +3,6 @@
 
 #[cfg(test)]
 mod temporal_logic_tests {
-    use skalp_codegen::generate_systemverilog_from_mir;
     use skalp_frontend::hir::{
         Hir, HirClockEdge, HirExpression, HirFormalProperty, HirProperty, HirRepetitionKind,
         HirSequence, HirStatement,
@@ -27,10 +26,11 @@ mod temporal_logic_tests {
     /// The SystemVerilog generated for `source`
     fn sv(source: &str) -> String {
         let hir = build(source);
-        let mir = MirCompiler::new()
+        let compiler = MirCompiler::new();
+        let mir = compiler
             .compile_to_mir(&hir)
             .unwrap_or_else(|e| panic!("should lower to MIR: {e}"));
-        generate_systemverilog_from_mir(&mir).expect("should generate SystemVerilog")
+        crate::sv_output::systemverilog(&compiler, &mir).expect("should generate SystemVerilog")
     }
 
     /// The concurrent assertions of the only implementation, in order

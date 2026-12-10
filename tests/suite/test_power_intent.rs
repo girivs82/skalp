@@ -3,7 +3,6 @@
 //! Tests the power intent attribute system: #[retention], #[isolation], #[pdc], #[level_shift]
 //! and their propagation through HIR -> MIR -> SystemVerilog codegen.
 
-use skalp_codegen::generate_systemverilog_from_mir;
 use skalp_frontend::parse_and_build_hir;
 use skalp_mir::{MirCompiler, OptimizationLevel};
 
@@ -571,7 +570,7 @@ impl RetentionCodegen {
     let mir = compiler
         .compile_to_mir(&hir)
         .expect("MIR compilation should succeed");
-    let sv = generate_systemverilog_from_mir(&mir).expect("SV codegen should succeed");
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("SV codegen should succeed");
 
     println!("Generated SystemVerilog:\n{}", sv);
 
@@ -614,7 +613,7 @@ impl IsolationCodegen {
     let mir = compiler
         .compile_to_mir(&hir)
         .expect("MIR compilation should succeed");
-    let sv = generate_systemverilog_from_mir(&mir).expect("SV codegen should succeed");
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("SV codegen should succeed");
 
     println!("Generated SystemVerilog:\n{}", sv);
 
@@ -652,7 +651,7 @@ impl LevelShiftCodegen {
     let mir = compiler
         .compile_to_mir(&hir)
         .expect("MIR compilation should succeed");
-    let sv = generate_systemverilog_from_mir(&mir).expect("SV codegen should succeed");
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("SV codegen should succeed");
 
     println!("Generated SystemVerilog:\n{}", sv);
 

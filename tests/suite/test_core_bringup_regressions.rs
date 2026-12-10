@@ -15,7 +15,6 @@
 use skalp_frontend::hir_builder::build_hir;
 use skalp_frontend::monomorphization::MonomorphizationEngine;
 use skalp_frontend::parse::parse;
-use skalp_mir::lower_to_mir;
 use skalp_testing::Testbench;
 
 fn fixture_path(name: &str) -> String {
@@ -27,8 +26,10 @@ fn compile_to_sv(source: &str) -> String {
     let hir = build_hir(&tree).expect("HIR building failed");
     let mut engine = MonomorphizationEngine::new();
     let hir = engine.monomorphize(&hir);
-    let mir = lower_to_mir(&hir).expect("MIR lowering failed");
-    skalp_codegen::generate_systemverilog_from_mir(&mir).expect("SystemVerilog generation failed")
+    let compiler =
+        skalp_mir::MirCompiler::new().with_optimization_level(skalp_mir::OptimizationLevel::None);
+    let mir = compiler.compile_to_mir(&hir).expect("MIR lowering failed");
+    crate::sv_output::systemverilog(&compiler, &mir).expect("SystemVerilog generation failed")
 }
 
 fn squash(sv: &str) -> String {
@@ -96,12 +97,10 @@ impl B6 {
 }
 "#;
     let sv = squash(&compile_to_sv(source));
-    assert!(!sv.contains("a64[31:0][31]"), "index of a slice:\n{}", sv);
-    assert!(
-        sv.contains("a64[31]"),
-        "bit 31 of the slice is a64[31]:\n{}",
-        sv
-    );
+    // `sra32` stays a SystemVerilog function, called with the part-select
+    assert!(!sv.contains("a64[31:0]["), "index of a slice:\n{}", sv);
+    assert!(sv.contains("sra32(a64[31:0],sh)"), "the call:\n{}", sv);
+    assert!(!sv.contains("[39:32]["), "slice of a slice:\n{}", sv);
     assert!(sv.contains("a64[37:34]"), "slice of a slice folds:\n{}", sv);
 }
 
@@ -125,13 +124,14 @@ impl B7 {
 }
 "#;
     let sv = squash(&compile_to_sv(source));
-    // Each lowered select is size-cast, so the replicated operand is 1 bit wide.
+    // The replicated operand is the 1-bit `s8`, declared as one bit, so the
+    // result is 56 + 8 bits
+    assert!(sv.contains("logics8;"), "s8 must be one bit:\n{}", sv);
     assert!(
-        sv.contains("{56{1'("),
-        "replicated select must be sized:\n{}",
+        sv.contains("{{56{s8}},w[7:0]}"),
+        "replicated select:\n{}",
         sv
     );
-    assert!(sv.contains("8'("), "part-select must be sized:\n{}", sv);
 }
 
 // 8 ---------------------------------------------------------------------------

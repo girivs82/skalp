@@ -1,6 +1,5 @@
 #[cfg(test)]
 mod async_reset_tests {
-    use skalp_codegen::generate_systemverilog_from_mir;
     use skalp_frontend::parse_and_build_hir;
     use skalp_mir::{MirCompiler, OptimizationLevel};
 
@@ -35,7 +34,7 @@ mod async_reset_tests {
             .compile_to_mir(&hir)
             .expect("Failed to compile to MIR");
 
-        let sv = generate_systemverilog_from_mir(&mir).expect("Failed to generate SV");
+        let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("Failed to generate SV");
         println!("Generated SV:\n{}", sv);
 
         // active_high reset + .active → posedge rst
@@ -77,7 +76,7 @@ mod async_reset_tests {
             .compile_to_mir(&hir)
             .expect("Failed to compile to MIR");
 
-        let sv = generate_systemverilog_from_mir(&mir).expect("Failed to generate SV");
+        let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("Failed to generate SV");
         println!("Generated SV:\n{}", sv);
 
         // active_low reset + .active → negedge rst_n
@@ -120,7 +119,7 @@ mod async_reset_tests {
             .compile_to_mir(&hir)
             .expect("Failed to compile to MIR");
 
-        let sv = generate_systemverilog_from_mir(&mir).expect("Failed to generate SV");
+        let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("Failed to generate SV");
         println!("Generated SV:\n{}", sv);
 
         // Sync reset: only posedge clk, no rst in sensitivity list
@@ -167,7 +166,7 @@ mod async_reset_tests {
             .compile_to_mir(&hir)
             .expect("Failed to compile to MIR");
 
-        let sv = generate_systemverilog_from_mir(&mir).expect("Failed to generate SV");
+        let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("Failed to generate SV");
         println!("Generated SV:\n{}", sv);
 
         // active_high reset + .inactive → negedge rst

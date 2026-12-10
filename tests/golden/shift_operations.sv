@@ -2,13 +2,12 @@
 // Design: main
 
 module ShiftOps (
-    input [15:0] data,
-    input [3:0] amount,
-    output [15:0] shl_result,
-    output [15:0] shr_result
+    input logic [15:0] data,
+    input logic [3:0] amount,
+    output logic [15:0] shl_result,
+    output logic [15:0] shr_result
 );
 
     assign shl_result = (data << amount);
     assign shr_result = (data >> amount);
-
 endmodule

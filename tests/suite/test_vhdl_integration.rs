@@ -996,7 +996,8 @@ async fn test_vhdl_bus_system_data_transfer() {
 // VHDL → SystemVerilog transpilation tests
 // ========================================================================
 
-/// Helper: transpile a VHDL file to SystemVerilog via the MIR pipeline
+/// Helper: transpile a VHDL file to SystemVerilog as `skalp build -t sv`
+/// does (compiled through MIR, emitted from the prepared HIR)
 fn vhdl_to_systemverilog(vhdl_path: &str) -> String {
     use skalp_mir::MirCompiler;
 
@@ -1009,7 +1010,7 @@ fn vhdl_to_systemverilog(vhdl_path: &str) -> String {
         .compile_to_mir_with_modules(&context.main_hir, &context.module_hirs)
         .unwrap_or_else(|e| panic!("Failed to compile {} to MIR: {}", vhdl_path, e));
 
-    skalp_codegen::generate_systemverilog_from_mir(&mir)
+    crate::sv_output::systemverilog(&compiler, &mir)
         .unwrap_or_else(|e| panic!("Failed to generate SV from {}: {}", vhdl_path, e))
 }
 
@@ -1062,22 +1063,48 @@ fn test_vhdl_to_sv_uart() {
     assert!(sv.contains("module"), "Expected a module declaration");
     assert!(sv.contains("tx"), "Expected tx-related port");
     std::fs::write("build/uart_from_vhdl.sv", &sv).ok();
+    // `integer(log2(real(N)))` rounds to the nearest integer, as `int'` does
+    assert!(
+        sv.contains("localparam logic [31:0] c_tx_div_width = (int'(($ln(real'(c_tx_div)) / $ln(2.0))) + 1);"),
+        "{sv}"
+    );
+    // `(others => '1')` is all ones of the destination's width
+    assert!(sv.contains("logic [1:0] uart_rx_data_sr = 2'd3;"), "{sv}");
+    // An enumeration literal stored in an enum signal is the member
+    assert!(sv.contains("uart_rx_state <= rx_get_data;"), "{sv}");
     println!("--- uart.vhd → SystemVerilog ---\n{}", sv);
 }
 
 #[test]
 fn test_vhdl_to_sv_spi_master() {
-    // SPI master has VHDL generics with computed constant widths (ceil(log2(...)))
-    // that create unresolved types in the MIR. The SV codegen skips modules with
-    // unresolved generic-dependent types. This test verifies the pipeline doesn't
-    // panic — the empty output is a known limitation for complex generics.
+    // Generic-dependent widths stay parameter expressions, so the module
+    // keeps its generics: `natural(ceil(log2(real(N))))` is `$clog2(N)`,
+    // which is exact where real arithmetic is not, and the constants VHDL
+    // elaboration copies the generics into are the parameters themselves
     let sv = vhdl_to_systemverilog("examples/vhdl/spi_master.vhd");
     std::fs::write("build/spi_master_from_vhdl.sv", &sv).ok();
-    // The SV codegen currently produces only a header for this design
-    // because generic-dependent port widths can't be resolved to concrete values.
-    // When generic evaluation is improved, this test should be updated to check
-    // for module output.
-    assert!(!sv.is_empty(), "Expected at least a header comment");
+    assert!(sv.contains("module SpiMaster"), "{sv}");
+    assert!(sv.contains("parameter int slave_count = 1"), "{sv}");
+    assert!(sv.contains("$clog2(slave_count)"), "{sv}");
+    assert!(
+        sv.contains("localparam logic [31:0] width_addr = $clog2(slave_count);"),
+        "{sv}"
+    );
+    let without_clog2 = sv.replace("$clog2(", "");
+    for vhdl_only in ["natural(", "ceil(", "log2(", "real("] {
+        assert!(
+            !without_clog2.contains(vhdl_only),
+            "`{vhdl_only}` is not SystemVerilog:\n{sv}"
+        );
+    }
+    assert!(
+        !sv.contains("localparam logic [31:0] slave_count"),
+        "a generic must not be redeclared as a localparam:\n{sv}"
+    );
+    // Declared before the signals whose widths use them
+    let constant = sv.find("localparam logic [31:0] width_addr").unwrap();
+    let signal = sv.find(" addr_reg;").unwrap();
+    assert!(constant < signal, "{sv}");
 }
 
 // ========================================================================
@@ -1466,6 +1493,9 @@ fn test_vhdl_to_sv_gpio_ctrl() {
     assert!(sv.contains("module"), "Expected module declaration");
     assert!(sv.contains("gpio_out"), "Expected gpio_out port");
     std::fs::write("build/gpio_ctrl_from_vhdl.sv", &sv).ok();
+    // The generic is the module parameter, not also a localparam
+    assert!(sv.contains("parameter int num_pins"), "{sv}");
+    assert!(!sv.contains("localparam logic [31:0] num_pins"), "{sv}");
 }
 
 #[test]
@@ -1474,6 +1504,10 @@ fn test_vhdl_to_sv_timer() {
     assert!(sv.contains("module"), "Expected module declaration");
     assert!(sv.contains("counter"), "Expected counter port");
     std::fs::write("build/timer_from_vhdl.sv", &sv).ok();
+    // `unsigned(threshold)` changes the signedness only; a size cast to
+    // width 0 is not SystemVerilog
+    assert!(sv.contains("$unsigned(threshold)"), "{sv}");
+    assert!(!sv.contains("0'("), "{sv}");
 }
 
 #[test]
@@ -1482,4 +1516,7 @@ fn test_vhdl_to_sv_i2c_fsm() {
     assert!(sv.contains("module"), "Expected module declaration");
     assert!(sv.contains("scl_out"), "Expected scl_out port");
     std::fs::write("build/i2c_fsm_from_vhdl.sv", &sv).ok();
+    // SystemVerilog does not convert an integer to an enum implicitly
+    assert!(sv.contains("state <= st_idle;"), "{sv}");
+    assert!(!sv.contains("state <= 0;"), "{sv}");
 }

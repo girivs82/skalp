@@ -3264,13 +3264,8 @@ dependencies = [
 name = "skalp-codegen"
 version = "0.2.0"
 dependencies = [
- "anyhow",
- "indoc",
- "serde",
  "skalp-frontend",
- "skalp-lir",
  "skalp-mir",
- "thiserror 1.0.69",
 ]
 
 [[package]]

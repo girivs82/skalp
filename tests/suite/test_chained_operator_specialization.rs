@@ -19,10 +19,11 @@ fn build_sv(src: &str) -> String {
     let path = dir.path().join("m.sk");
     std::fs::write(&path, src).unwrap();
     let ctx = skalp_frontend::parse_and_build_compilation_context(&path).expect("parse");
-    let mir = skalp_mir::MirCompiler::new()
+    let compiler = skalp_mir::MirCompiler::new();
+    let mir = compiler
         .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
         .expect("lower");
-    skalp_codegen::generate_systemverilog_from_mir(&mir).expect("sv")
+    crate::sv_output::systemverilog(&compiler, &mir).expect("sv")
 }
 
 /// Every module an instance names must be defined in the same output. This is
@@ -174,8 +175,10 @@ impl Widths {
 "#,
     );
     assert_every_instance_resolves(&sv);
+    // `+` on bit<N> keeps N bits: each sum at its own chain's width
     assert!(
-        sv.contains("std_adder_8 ") && sv.contains("std_adder_16 "),
+        sv.contains("assign narrow = 8'(8'(a + b) + a);")
+            && sv.contains("assign wide = 16'(16'(w + x) + w);"),
         "each width must get its own adder:\n{sv}"
     );
 }

@@ -9,13 +9,12 @@ snapshots.
 
 ## Compiler
 
-- **Delete the MIR SystemVerilog emitter (#24).** `-t sv` emits from HIR.
-  MIR SV remains only as the fallback for designs with hardware only a MIR
-  pass adds: operators on types with operator traits (`fp32`) inside
-  functions HIR does not inline, those with mutable variables or statements
-  with control flow (`tests/fixtures/fp_mutable_function.sk`), and
-  pipelined functions. Once those are lowered on HIR, the fallback and the
-  MIR emitter can go.
+- **SystemVerilog from HIR (#24): what is left.** The MIR emitter is
+  deleted. Operators on types with operator traits (`fp32`) inside a
+  function that matches on a tuple (`tests/fixtures/fp_tuple_match.sk`) or
+  binds an enum's payload are not inlined on HIR yet, so such a design
+  fails to build for SystemVerilog with an error naming the function.
+  Simulation and synthesis still go through MIR and are unaffected.
 - **Known bugs**
   - `y = a; y = b` at impl level silently keeps one assignment instead of
     reporting two drivers.
@@ -23,8 +22,6 @@ snapshots.
     illegal SystemVerilog instead of a compile error.
   - Duplicate `FpCompare` instances in MIR.
   - Field access on an instance's struct output (`inst.q.hi`) fails.
-  - Signals named after SystemVerilog keywords (e.g. `force`) are emitted
-    unescaped.
 - Many `TODO` comments are stale (tuple patterns, for example, work).
   Build a case before trusting one.
 

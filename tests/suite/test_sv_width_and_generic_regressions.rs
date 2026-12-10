@@ -30,8 +30,10 @@ fn compile_to_sv(source: &str) -> String {
     let hir = build_hir(&tree).expect("HIR building failed");
     let mut engine = MonomorphizationEngine::new();
     let hir = engine.monomorphize(&hir);
-    let mir = lower_to_mir(&hir).expect("MIR lowering failed");
-    skalp_codegen::generate_systemverilog_from_mir(&mir).expect("SystemVerilog generation failed")
+    let compiler =
+        skalp_mir::MirCompiler::new().with_optimization_level(skalp_mir::OptimizationLevel::None);
+    let mir = compiler.compile_to_mir(&hir).expect("MIR lowering failed");
+    crate::sv_output::systemverilog(&compiler, &mir).expect("SystemVerilog generation failed")
 }
 
 /// A behavioral simulator for `top`. Specializations of generic entities

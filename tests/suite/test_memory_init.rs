@@ -175,10 +175,11 @@ fn contents_that_do_not_fit_are_errors() {
 fn systemverilog_declares_the_contents() {
     let path = std::path::PathBuf::from(fixture_path(FIXTURE));
     let ctx = skalp_frontend::parse_and_build_compilation_context(&path).unwrap();
-    let mir = skalp_mir::MirCompiler::new()
+    let compiler = skalp_mir::MirCompiler::new();
+    let mir = compiler
         .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
         .unwrap();
-    let sv = skalp_codegen::generate_systemverilog_from_mir(&mir).unwrap();
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).unwrap();
     // The ROM gives 200 words, so the other 56 start at zero
     assert!(
         sv.contains("for (int i = 200; i < 256; i++) rom[i] = '0;"),

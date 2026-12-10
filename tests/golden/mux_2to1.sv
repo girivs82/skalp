@@ -2,12 +2,11 @@
 // Design: main
 
 module Mux2to1 (
-    input [7:0] a,
-    input [7:0] b,
-    input sel,
-    output [7:0] out
+    input logic [7:0] a,
+    input logic [7:0] b,
+    input logic sel,
+    output logic [7:0] out
 );
 
     assign out = (sel ? a : b);
-
 endmodule
