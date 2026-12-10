@@ -2925,7 +2925,11 @@ fn place_on_pdk(
             "🛣️  Global routing ({} x {} grid cells of {:.2} um):",
             routed.columns, routed.rows, um
         );
-        for layer in routed.layer_use().iter().filter(|layer| layer.usage > 0) {
+        for layer in routed
+            .layer_use()
+            .iter()
+            .filter(|layer| layer.wire_um > 0.0)
+        {
             println!(
                 "   {}: {:.0} um of wire, {:.1}% of its tracks, fullest crossing {:.0}%",
                 layer.name,

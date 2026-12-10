@@ -120,7 +120,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   over are routed again against rising prices until all fit (negotiated
   congestion), and what does not fit is reported. Writes
   `design_route.rpt` and `design.guide`, the route guides OpenROAD's
-  detailed router follows; `--no-global-route` turns it off
+  detailed router follows; `--no-global-route` turns it off. Pin access
+  counts against the room: the pad over each pin takes its track from
+  the other nets, and a via takes half a track of each crossing beside it
 - **Output transitions on resistive wires** — timing on a PDK reads a
   cell's transition time off the waveform of the cell (the ramp behind a
   resistor its table describes) driving its net, not from the table at

@@ -583,6 +583,13 @@ every net is given a way over a grid:
 - a crossing from one grid cell to the next holds as many nets as it has
   tracks free: those that the power rails and the cells' own metal on
   that layer stay clear of by a wire's spacing;
+- a net reaches a cell's pin by a via from the lowest routed layer, whose
+  pad takes the track over the pin: that track is taken out of the
+  crossing it lies on for all other nets, and the net itself runs on
+  along it without being counted again. A port's metal counts the same
+  way. A via anywhere else leaves a pad somewhere in its grid cell on
+  both its layers, and takes half a track of each crossing beside it
+  that the net's own wire does not go over;
 - each net's pins are joined one after another by the cheapest way from
   what is joined already. A step costs its length and a via one step
   more; a crossing that is full costs more, by how far over it would be
@@ -592,9 +599,10 @@ every net is given a way over a grid:
 
 ```
 🛣️  Global routing (31 x 30 grid cells of 5.10 um):
-   met1: 12883 um of wire, 24.4% of its tracks, fullest crossing 100%
-   met2: 11801 um of wire, 23.5% of its tracks, fullest crossing 92%
-   24684 um of wire and 5211 vias in all, after 1 rounds of routing again
+   met1: 12740 um of wire, 17.2% of its tracks, fullest crossing 100%
+   met2: 11858 um of wire, 31.5% of its tracks, fullest crossing 100%
+   met3: 82 um of wire, 0.4% of its tracks, fullest crossing 29%
+   24679 um of wire and 5225 vias in all, after 2 rounds of routing again
    Every crossing has room for its nets
 ```
 
