@@ -194,6 +194,7 @@ clock        // Clock; enables .rise/.fall event triggers
 clock<'d>    // Clock in named domain 'd
 reset        // Reset signal
 reset(active_high) | reset(active_low)   // Explicit polarity
+reset<'d>    // Reset of named domain 'd; after the polarity when both are given
 ```
 
 Notes:

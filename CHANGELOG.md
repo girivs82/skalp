@@ -106,6 +106,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `reset<'clk>` parses, alone or after a polarity
+  (`reset(active_low)<'clk>`), and gives the port its domain, so a reset's
+  `input_delay` can name its clock in an entity with several
+- `skalp fmt` no longer takes the timing and physical constraint syntax
+  apart: a number keeps its unit (`200MHz`, `0.5ns..2ns`, `20%`), a type its
+  domain or width (`clock<'clk>`, `bit[8]<'clk>`, `bit<8>`), `key: value`
+  its space; `@ { }`, `constraint` and `board` blocks stay on one line when
+  written on one, with their commas, and the empty lines that group ports
+  are kept. A generic parameter list written over several lines keeps one
+  parameter per line (joined, its comments commented parameters out), and
+  blank lines no longer carry indentation
+- `skalp fmt` moves white space and nothing else. It used to drop the body
+  of a `for` loop and the arms of a `match` that began with a comment, let
+  a `//` comment swallow the code joined after it, move a comment that
+  followed a block into the block, part `pub` from its declaration and a
+  doc comment from its item, and drop or add commas and semicolons. Every
+  source of the repository that parses now formats to the same code, and
+  formatting the result changes nothing (a test holds it to that). Should a
+  fault ever make the result differ in more than layout, the file is left
+  as it is and the command fails. Empty lines between statements are kept
+- `skalp fmt` keeps the lines their author chose: a line break inside an
+  expression, a list of arguments or connections, or a `where` clause
+  stays, with what follows indented one step; a block, an `if`/`else`
+  chain or an instance written on one line stays on one. Comments that
+  trail code on neighbouring lines are brought to one column.
+  Concatenations, replications and `use` lists keep their braces tight
+  (`{a, b}`, `{4{x}}`), an attribute stays on its declaration, and
+  `impl Trait for Type` is no longer split after `impl`
 - HIR SystemVerilog, found moving the MIR emitter's tests over: vendor IP
   wrappers carry everything the MIR wrapper did (`xpm_` names, `LOC` as a
   placement comment, a primitive declared under its own name wrapped as

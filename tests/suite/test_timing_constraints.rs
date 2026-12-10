@@ -5,7 +5,7 @@
 //! its `@ { ... }` block or the entity's `constraint timing` default. What
 //! cannot be honoured is refused when the design is compiled.
 
-use skalp_frontend::hir::{ClockRelation, DelayAmount, IoDelay};
+use skalp_frontend::hir::{ClockRelation, DelayAmount, HirType, IoDelay};
 use skalp_frontend::parse_and_build_hir;
 use skalp_lir::liberty::{import_liberty, parse_liberty};
 use skalp_lir::pdk_netlist::{fit_to_library, write_sdc};
@@ -207,6 +207,77 @@ fn the_constraints_file_follows_the_declarations() {
          set_false_path -from [get_ports {mode[0] mode[1]}]\n\
          set_output_delay 3 -clock {clk_div} [get_ports {q[0] q[1] q[2] q[3] q[4] q[5] q[6] q[7]}]\n\
          set_output_delay 20 -clock {aux_clk} [get_ports {flag}]\n"
+    );
+}
+
+/// `reset<'clk>` names the clock a reset is released against, as
+/// `bit<'clk>` does for data: with two clocks, its delay needs one
+#[test]
+fn a_reset_carries_its_domain() {
+    let two_clocks = |reset: &str| {
+        r#"
+entity Two<'a: 100MHz, 'b: 40MHz> {
+    in clk_a: clock<'a>
+    in clk_b: clock<'b>
+    in rst: RESET @ { input_delay: 1ns }
+    in d: bit<'b>
+    out q: bit<'b>
+    out alive: bit<'a>
+}
+
+impl Two {
+    signal r: bit<'b> = 0
+    signal s: bit<'a> = 0
+
+    on(clk_b.rise) {
+        if (rst) {
+            r = 0
+        } else {
+            r = d
+        }
+    }
+    on(clk_a.rise) {
+        s = ~s
+    }
+    q = r
+    alive = s
+}
+"#
+        .replace("RESET", reset)
+    };
+
+    for reset in ["reset<'b>", "reset(active_high)<'b>"] {
+        let hir = parse_and_build_hir(&two_clocks(reset)).expect("the design parses");
+        let rst = hir.entities[0]
+            .ports
+            .iter()
+            .find(|p| p.name == "rst")
+            .expect("rst");
+        assert_eq!(rst.clock_domain_name.as_deref(), Some("b"), "{reset}");
+        assert!(
+            matches!(
+                rst.port_type,
+                HirType::Reset {
+                    clock_domain: Some(_),
+                    ..
+                }
+            ),
+            "{reset}: {:?}",
+            rst.port_type
+        );
+
+        let sdc = sdc_of(&two_clocks(reset), None).unwrap().unwrap();
+        assert!(
+            sdc.contains("set_input_delay 1 -clock {clk_b} [get_ports {rst}]"),
+            "{reset}:\n{sdc}"
+        );
+    }
+
+    // Without a domain there is no telling which of the two clocks is meant
+    let problem = refusal(&two_clocks("reset"));
+    assert!(
+        problem.contains("`rst` has a delay, but no clock to measure it against"),
+        "{problem}"
     );
 }
 

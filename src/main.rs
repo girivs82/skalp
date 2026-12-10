@@ -7727,7 +7727,8 @@ fn format_files(files: &[PathBuf], check: bool) -> Result<()> {
         let formatted = if is_vhdl {
             skalp_vhdl::formatter::format_vhdl(&source)?
         } else {
-            skalp_frontend::formatter::format_skalp(&source)?
+            skalp_frontend::formatter::format_skalp(&source)
+                .with_context(|| file.display().to_string())?
         };
 
         if source != formatted {
