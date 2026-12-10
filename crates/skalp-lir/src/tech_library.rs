@@ -162,6 +162,11 @@ pub struct LibraryCell {
     /// libraries.
     #[serde(default)]
     pub drive: Option<CellDrive>,
+
+    /// The cell's delay, transition, setup and hold tables, as a PDK's
+    /// Liberty file gives them. `None` for the built-in libraries.
+    #[serde(default)]
+    pub tables: Option<CellTables>,
 }
 
 /// The electrical side of a physical library cell: how fast its output
@@ -197,6 +202,120 @@ impl CellDrive {
         };
         by_slew.min(self.max_capacitance_ff.unwrap_or(f64::INFINITY))
     }
+}
+
+/// A table of a Liberty timing model: a time against two variables, with
+/// values between and beyond the tabulated points on straight lines
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LookupTable {
+    /// The first variable's points, rising, in picoseconds: the
+    /// transition time at the input of a delay arc, or at the clock pin
+    /// of a check
+    pub slew_ps: Vec<f64>,
+    /// The second variable's points, rising: the load on the output of a
+    /// delay arc in femtofarads, or the transition time at the data pin
+    /// of a check in picoseconds
+    pub other: Vec<f64>,
+    /// `values_ps[i][j]` is the time at `slew_ps[i]`, `other[j]`; an axis
+    /// with no points has one row or column
+    pub values_ps: Vec<Vec<f64>>,
+}
+
+impl LookupTable {
+    /// The time at a transition and a load (or second transition), in
+    /// picoseconds: on the straight lines through the two nearest points
+    /// along each axis, also beyond the table's ends
+    pub fn at(&self, slew_ps: f64, other: f64) -> f64 {
+        // The two points to draw the line through, and how far along
+        let span = |axis: &[f64], x: f64| -> (usize, usize, f64) {
+            if axis.len() < 2 {
+                return (0, 0, 0.0);
+            }
+            let upper = axis[1..axis.len() - 1]
+                .iter()
+                .position(|point| x <= *point)
+                .map_or(axis.len() - 1, |i| i + 1);
+            let (a, b) = (axis[upper - 1], axis[upper]);
+            let t = if b > a { (x - a) / (b - a) } else { 0.0 };
+            (upper - 1, upper, t)
+        };
+        let (i0, i1, ti) = span(&self.slew_ps, slew_ps);
+        let (j0, j1, tj) = span(&self.other, other);
+        let value = |i: usize, j: usize| {
+            self.values_ps
+                .get(i)
+                .and_then(|row| row.get(j))
+                .copied()
+                .unwrap_or(0.0)
+        };
+        let low = value(i0, j0) + tj * (value(i0, j1) - value(i0, j0));
+        let high = value(i1, j0) + tj * (value(i1, j1) - value(i1, j0));
+        low + ti * (high - low)
+    }
+}
+
+/// Which way an output moves when the input of a delay arc does
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArcSense {
+    /// The same way (`positive_unate`)
+    Same,
+    /// The other way (`negative_unate`)
+    Inverted,
+    /// Either way, by the state of the other inputs (`non_unate`)
+    Either,
+}
+
+/// A delay through a cell, as its Liberty `timing` group tabulates it
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DelayArc {
+    /// The input (or clock) pin the delay is measured from
+    pub from: String,
+    /// The output pin
+    pub to: String,
+    pub sense: ArcSense,
+    /// For an output that changes on a clock edge: whether the rising
+    /// edge. `None` for a combinational arc.
+    pub clock_rising: Option<bool>,
+    /// The condition on the other inputs the tables hold for (`when`),
+    /// as Liberty writes it
+    pub when: Option<String>,
+    /// Delay to a rising and to a falling output
+    pub cell_rise: Option<LookupTable>,
+    pub cell_fall: Option<LookupTable>,
+    /// Transition time of a rising and of a falling output
+    pub rise_transition: Option<LookupTable>,
+    pub fall_transition: Option<LookupTable>,
+}
+
+/// Whether data must be steady before a clock edge or after it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckKind {
+    Setup,
+    Hold,
+}
+
+/// A setup or hold requirement of a sequential cell
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckArc {
+    /// The data pin
+    pub pin: String,
+    /// The clock pin
+    pub clock: String,
+    pub kind: CheckKind,
+    /// Whether the requirement is against the clock's rising edge
+    pub clock_rising: bool,
+    /// The time required for rising and for falling data, against the
+    /// clock's transition (first variable) and the data's (second)
+    pub rise_constraint: Option<LookupTable>,
+    pub fall_constraint: Option<LookupTable>,
+}
+
+/// A cell's timing as its Liberty file tabulates it, for timing analysis
+/// (the mapper works from the straight-line fits in [`CellTiming`])
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CellTables {
+    pub delays: Vec<DelayArc>,
+    pub checks: Vec<CheckArc>,
 }
 
 /// The pins of a physical library cell, for an entry read from a PDK
@@ -717,6 +836,7 @@ impl LibraryCell {
             hold_ps: None,
             clk_to_q_ps: None,
             drive: None,
+            tables: None,
             ram_info: None,
             dsp_info: None,
             pll_info: None,
@@ -3195,6 +3315,7 @@ impl TomlCell {
             hold_ps: self.hold_ps,
             clk_to_q_ps: self.clk_to_q_ps,
             drive: None,
+            tables: None,
             ram_info: self.ram_info.map(|ri| RamCellInfo {
                 block_bits: ri.block_bits,
                 aspect_ratios: ri.aspect_ratios,

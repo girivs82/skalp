@@ -33,7 +33,8 @@ use super::expr::{BoolExpr, ExprError};
 use crate::glob::glob_matches;
 use crate::primitive_eval::{cell_function_to_primitive, evaluate_primitive};
 use crate::tech_library::{
-    CellDrive, CellFunction, CellPins, CellTiming, LibraryCell, TechLibrary, TimingArc,
+    ArcSense, CellDrive, CellFunction, CellPins, CellTables, CellTiming, CheckArc, CheckKind,
+    DelayArc, LibraryCell, LookupTable, TechLibrary, TimingArc,
 };
 use indexmap::IndexMap;
 use std::fmt;
@@ -800,6 +801,85 @@ impl View {
             entry.drive = Some(drive);
         }
 
+        // The tables themselves, for timing analysis
+        let mut tables = CellTables::default();
+        for output in &self.outputs {
+            let Some(output_pin) = pin(output) else {
+                continue;
+            };
+            for timing in output_pin.groups_of("timing") {
+                let clock_rising = match timing.simple("timing_type") {
+                    None | Some("combinational") => None,
+                    Some("rising_edge") => Some(true),
+                    Some("falling_edge") => Some(false),
+                    // Asynchronous set and clear, three-state enables
+                    Some(_) => continue,
+                };
+                let Some(from) = timing.simple("related_pin") else {
+                    continue;
+                };
+                let table = |kind: &str| {
+                    let table = timing.group(kind)?;
+                    lookup_table(table, templates.get(table.name()).copied(), units)
+                };
+                let arc = DelayArc {
+                    from: from.to_string(),
+                    to: output.clone(),
+                    sense: match timing.simple("timing_sense") {
+                        Some("positive_unate") => ArcSense::Same,
+                        Some("negative_unate") => ArcSense::Inverted,
+                        _ => ArcSense::Either,
+                    },
+                    clock_rising,
+                    when: timing.simple("when").map(str::to_string),
+                    cell_rise: table("cell_rise"),
+                    cell_fall: table("cell_fall"),
+                    rise_transition: table("rise_transition"),
+                    fall_transition: table("fall_transition"),
+                };
+                if arc.cell_rise.is_some() || arc.cell_fall.is_some() {
+                    tables.delays.push(arc);
+                }
+            }
+        }
+        if let Some(clock) = &self.clock {
+            for data in &self.inputs {
+                let Some(data_pin) = pin(data) else {
+                    continue;
+                };
+                for timing in data_pin.groups_of("timing") {
+                    if timing.simple("related_pin") != Some(clock.as_str()) {
+                        continue;
+                    }
+                    let (kind, clock_rising) = match timing.simple("timing_type") {
+                        Some("setup_rising") => (CheckKind::Setup, true),
+                        Some("setup_falling") => (CheckKind::Setup, false),
+                        Some("hold_rising") => (CheckKind::Hold, true),
+                        Some("hold_falling") => (CheckKind::Hold, false),
+                        _ => continue,
+                    };
+                    let table = |kind: &str| {
+                        let table = timing.group(kind)?;
+                        lookup_table(table, templates.get(table.name()).copied(), units)
+                    };
+                    let check = CheckArc {
+                        pin: data.clone(),
+                        clock: clock.clone(),
+                        kind,
+                        clock_rising,
+                        rise_constraint: table("rise_constraint"),
+                        fall_constraint: table("fall_constraint"),
+                    };
+                    if check.rise_constraint.is_some() || check.fall_constraint.is_some() {
+                        tables.checks.push(check);
+                    }
+                }
+            }
+        }
+        if !tables.delays.is_empty() || !tables.checks.is_empty() {
+            entry.tables = Some(tables);
+        }
+
         if !arcs.is_empty() {
             entry.timing = Some(CellTiming {
                 arcs,
@@ -870,6 +950,57 @@ impl Table {
             rows: flat.chunks(width).map(<[f64]>::to_vec).collect(),
         })
     }
+}
+
+/// A Liberty table in picoseconds, its first variable the transition at
+/// the arc's input (or the clock's transition for a check) in
+/// picoseconds, its second the output's load in femtofarads (or the data
+/// pin's transition in picoseconds). The template says which index is
+/// which; without one the usual order is assumed, and a table of one
+/// variable is taken to be over the first.
+fn lookup_table(table: &Group, template: Option<&Group>, units: &Units) -> Option<LookupTable> {
+    let read = Table::read(table, template)?;
+    let variable = |n: &str| template.and_then(|t| t.simple(n));
+    let unit = |name: Option<&str>| match name {
+        Some("total_output_net_capacitance") => units.to_ff,
+        _ => units.to_ps,
+    };
+    let is_second = |name: Option<&str>| {
+        matches!(
+            name,
+            Some("total_output_net_capacitance" | "constrained_pin_transition")
+        )
+    };
+    let (first, second) = (variable("variable_1"), variable("variable_2"));
+    let scale = |axis: &[f64], name: Option<&str>| -> Vec<f64> {
+        axis.iter().map(|v| v * unit(name)).collect()
+    };
+    let values = |rows: &[Vec<f64>]| -> Vec<Vec<f64>> {
+        rows.iter()
+            .map(|row| row.iter().map(|v| v * units.to_ps).collect())
+            .collect()
+    };
+    // Turned so the transition is the first variable
+    let swapped = is_second(first) && !is_second(second);
+    let rising = |axis: &[f64]| axis.windows(2).all(|pair| pair[0] < pair[1]);
+    let table = if swapped {
+        let columns = read.rows.first().map_or(0, Vec::len);
+        let turned: Vec<Vec<f64>> = (0..columns)
+            .map(|j| read.rows.iter().map(|row| row[j]).collect())
+            .collect();
+        LookupTable {
+            slew_ps: scale(&read.index_2, second),
+            other: scale(&read.index_1, first),
+            values_ps: values(&turned),
+        }
+    } else {
+        LookupTable {
+            slew_ps: scale(&read.index_1, first),
+            other: scale(&read.index_2, second),
+            values_ps: values(&read.rows),
+        }
+    };
+    (rising(&table.slew_ps) && rising(&table.other)).then_some(table)
 }
 
 /// The value at the middle of a constraint table: a mid-range slew on both
@@ -1301,6 +1432,152 @@ mod tests {
         assert_eq!(dff.setup_ps, Some(120));
         // A negative hold time is no constraint
         assert_eq!(dff.hold_ps, Some(0));
+    }
+
+    #[test]
+    fn keeps_the_tables_timing_analysis_reads() {
+        let (lib, _) = import(&[]);
+        let inv = lib.get_cell("demo__inv_1").unwrap();
+        let tables = inv.tables.as_ref().expect("the inverter has tables");
+        assert!(tables.checks.is_empty());
+        assert_eq!(tables.delays.len(), 1);
+        let arc = &tables.delays[0];
+        assert_eq!((arc.from.as_str(), arc.to.as_str()), ("A", "Y"));
+        assert_eq!(arc.sense, ArcSense::Inverted);
+        assert_eq!(arc.clock_rising, None);
+        assert_eq!(arc.when, None);
+        assert!(arc.rise_transition.is_none() && arc.fall_transition.is_none());
+
+        // Nanoseconds and picofarads become picoseconds and femtofarads
+        let rise = arc.cell_rise.as_ref().unwrap();
+        assert_eq!(rise.slew_ps, [10.0, 100.0, 1000.0]);
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9 * b.abs().max(1.0);
+        assert!(rise
+            .other
+            .iter()
+            .zip([1.0, 11.0, 21.0])
+            .all(|(a, b)| close(*a, b)));
+        assert!(close(rise.values_ps[1][2], 150.0));
+        // At a point, between points along each axis, and between four
+        assert!(close(rise.at(100.0, 11.0), 100.0));
+        assert!(close(rise.at(100.0, 16.0), 125.0));
+        assert!(close(rise.at(55.0, 11.0), 80.0));
+        assert!(close(
+            rise.at(55.0, 6.0),
+            (20.0 + 60.0 + 50.0 + 100.0) / 4.0
+        ));
+        // Beyond the table, on the line through its last two points
+        assert!(close(rise.at(100.0, 31.0), 200.0));
+        assert!(close(rise.at(100.0, 0.0), 45.0));
+        assert!(close(rise.at(1.0, 1.0), 20.0 - 30.0 * 9.0 / 90.0));
+        assert!(close(rise.at(1900.0, 21.0), 650.0));
+
+        // A flip-flop: its output follows the clock's rising edge, and
+        // its data must be steady around it
+        let dff = lib.get_cell("demo__dfxtp_1").unwrap();
+        let tables = dff.tables.as_ref().unwrap();
+        assert_eq!(tables.delays.len(), 1);
+        let arc = &tables.delays[0];
+        assert_eq!((arc.from.as_str(), arc.to.as_str()), ("CLK", "Q"));
+        assert_eq!(arc.clock_rising, Some(true));
+        assert_eq!(arc.sense, ArcSense::Either);
+        let kinds: Vec<_> = tables
+            .checks
+            .iter()
+            .map(|c| (c.pin.as_str(), c.clock.as_str(), c.kind, c.clock_rising))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("D", "CLK", CheckKind::Setup, true),
+                ("D", "CLK", CheckKind::Hold, true)
+            ]
+        );
+        let setup = tables.checks[0].rise_constraint.as_ref().unwrap();
+        assert!(tables.checks[0].fall_constraint.is_none());
+        // Clock transition 500 ps, data transition 500 ps and 1 ns
+        assert!(close(setup.at(500.0, 500.0), 120.0));
+        assert!(close(setup.at(500.0, 1000.0), 160.0));
+        let hold = tables.checks[1].rise_constraint.as_ref().unwrap();
+        assert!(close(hold.at(10.0, 10.0), -30.0));
+
+        // A cell with no timing groups has none
+        assert!(lib.get_cell("demo__a21oi_1").unwrap().tables.is_none());
+    }
+
+    #[test]
+    fn a_table_indexed_by_load_first_is_turned() {
+        let text = r#"
+        library ("turned") {
+            lu_table_template ("load_first") {
+                variable_1 : "total_output_net_capacitance";
+                variable_2 : "input_net_transition";
+                index_1("1, 2");
+                index_2("1, 2, 3");
+            }
+            lu_table_template ("load_only") {
+                variable_1 : "total_output_net_capacitance";
+                index_1("1, 2");
+            }
+            cell ("t__inv_1") {
+                area : 1.0;
+                pin ("A") { direction : "input"; capacitance : 0.001; }
+                pin ("Y") {
+                    direction : "output";
+                    function : "!A";
+                    timing () {
+                        related_pin : "A";
+                        cell_rise ("load_first") {
+                            index_1("0.001, 0.011");
+                            index_2("0.1, 0.2, 0.4");
+                            values("0.01, 0.02, 0.04", "0.11, 0.12, 0.14");
+                        }
+                        cell_fall ("load_only") {
+                            index_1("0.001, 0.011");
+                            values("0.03, 0.05");
+                        }
+                        rise_transition ("load_first") {
+                            index_1("0.011, 0.001");
+                            index_2("0.1, 0.2, 0.4");
+                            values("0.01, 0.02, 0.04", "0.11, 0.12, 0.14");
+                        }
+                    }
+                }
+            }
+            cell ("t__dfxtp_1") {
+                area : 1.0;
+                ff ("IQ","IQ_N") { clocked_on : "CLK"; next_state : "D"; }
+                pin ("CLK") { direction : "input"; clock : "true"; }
+                pin ("D") { direction : "input"; }
+                pin ("Q") { direction : "output"; function : "IQ"; }
+            }
+        }"#;
+        let library = parse_liberty(text).unwrap();
+        let (lib, _) = import_liberty(&library, &[]).unwrap();
+        let arc = &lib
+            .get_cell("t__inv_1")
+            .unwrap()
+            .tables
+            .as_ref()
+            .unwrap()
+            .delays[0];
+        let rise = arc.cell_rise.as_ref().unwrap();
+        assert_eq!(rise.slew_ps, [100.0, 200.0, 400.0]);
+        assert_eq!(rise.values_ps.len(), 3);
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9 * b.abs().max(1.0);
+        // 0.2 ns transition into 11 fF
+        assert!(close(rise.at(200.0, 11.0), 120.0));
+        assert!(close(
+            rise.at(300.0, 6.0),
+            (20.0 + 40.0 + 120.0 + 140.0) / 4.0
+        ));
+        // Over the load alone: the same at any transition
+        let fall = arc.cell_fall.as_ref().unwrap();
+        assert!(fall.slew_ps.is_empty());
+        assert!(close(fall.at(10.0, 6.0), 40.0));
+        assert!(close(fall.at(900.0, 6.0), 40.0));
+        // An axis that does not rise is no table
+        assert!(arc.rise_transition.is_none());
     }
 
     #[test]
