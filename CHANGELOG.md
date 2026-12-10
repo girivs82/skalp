@@ -85,6 +85,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `skalp fmt` wraps lines longer than 100 columns (it wrapped nothing
+  before, and its unused default was 80). A long line is broken where an
+  author would break it: after a comma or an operator of the outermost
+  bracket that leaves the first line within the width, before the `else`
+  of an `if` expression; the content of an instance's, struct literal's,
+  block's or constraint block's braces gets lines of its own. Wrapped code
+  is laid out exactly like code written that way, so formatting it again
+  changes nothing. A line with nowhere to break (a long name, a comment)
+  stays as it is
 - **SystemVerilog is emitted from HIR** (`-t sv`, the default, #24). One
   `design.sv` as before, with the types package ahead of the modules. The
   hardware MIR passes used to add is now added on HIR first, so every flow
@@ -126,6 +135,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   formatting the result changes nothing (a test holds it to that). Should a
   fault ever make the result differ in more than layout, the file is left
   as it is and the command fails. Empty lines between statements are kept
+- `skalp fmt` keeps an `else { if ... } }` chain written flat level instead
+  of indenting each link one step further, and a comment that follows a
+  statement broken over lines returns to the statement's indentation
 - `skalp fmt` keeps the lines their author chose: a line break inside an
   expression, a list of arguments or connections, or a `where` clause
   stays, with what follows indented one step; a block, an `if`/`else`

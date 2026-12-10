@@ -6,6 +6,8 @@
 //! builds an intermediate pretty-printing document (Doc), and then uses the
 //! Wadler-Lindig algorithm to lay out the document within a configurable line width.
 
+mod wrap;
+
 use crate::parse;
 use crate::syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use anyhow::Result;
@@ -16,7 +18,8 @@ use anyhow::Result;
 
 /// Formatting options
 pub struct FormatOptions {
-    /// Maximum line width (default: 80)
+    /// The width lines are wrapped to (default: 100). A line with nowhere
+    /// to break stays longer.
     pub line_width: usize,
     /// Indentation width in spaces (default: 4)
     pub indent_width: i32,
@@ -25,7 +28,7 @@ pub struct FormatOptions {
 impl Default for FormatOptions {
     fn default() -> Self {
         Self {
-            line_width: 80,
+            line_width: 100,
             indent_width: 4,
         }
     }
@@ -45,6 +48,13 @@ enum Doc {
     /// comments on neighbouring lines are brought to one column.
     LineComment(String, bool),
     HardLine,
+    /// A line break inside a statement, where its author or the wrapping put
+    /// one: unlike `HardLine` it does not start a statement
+    ContinuationLine,
+    /// The line break before a comment that follows a statement: back at
+    /// the indentation of the last line that started one, however deep in
+    /// continuations the comment was found
+    StatementLine,
     Line,
     LineOrEmpty,
     Concat(Vec<Doc>),
@@ -67,6 +77,14 @@ fn text(s: impl Into<String>) -> Doc {
 
 fn hardline() -> Doc {
     Doc::HardLine
+}
+
+fn continuation_line() -> Doc {
+    Doc::ContinuationLine
+}
+
+fn statement_line() -> Doc {
+    Doc::StatementLine
 }
 
 fn line() -> Doc {
@@ -135,6 +153,8 @@ fn layout(width: usize, doc: &Doc) -> String {
     let mut stack: Vec<(i32, Mode, &Doc)> = vec![(0, Mode::Break, doc)];
     // Set after a `//` comment until the line ends
     let mut line_must_end = false;
+    // The indentation of the last line that started a statement
+    let mut statement_indent = 0usize;
 
     while let Some((indent, mode, doc)) = stack.pop() {
         match doc {
@@ -159,11 +179,17 @@ fn layout(width: usize, doc: &Doc) -> String {
                 column += s.len();
                 line_must_end = matches!(doc, Doc::LineComment(..));
             }
-            Doc::HardLine => {
+            Doc::HardLine | Doc::ContinuationLine | Doc::StatementLine => {
                 line_must_end = false;
                 trim_line_end(&mut output);
                 output.push('\n');
-                let spaces = indent.max(0) as usize;
+                let spaces = match doc {
+                    Doc::StatementLine => statement_indent,
+                    _ => indent.max(0) as usize,
+                };
+                if matches!(doc, Doc::HardLine) {
+                    statement_indent = spaces;
+                }
                 for _ in 0..spaces {
                     output.push(' ');
                 }
@@ -294,7 +320,7 @@ fn fits(mut remaining: i32, stack: &[(i32, Mode, &Doc)]) -> bool {
             // A group with a line comment inside cannot be laid out flat
             Doc::LineComment(..) if mode == Mode::Flat => return false,
             Doc::LineComment(s, _) => remaining -= s.len() as i32,
-            Doc::HardLine => return true,
+            Doc::HardLine | Doc::ContinuationLine | Doc::StatementLine => return true,
             Doc::Line => {
                 if mode == Mode::Flat {
                     remaining -= 1;
@@ -729,6 +755,30 @@ impl Formatter {
         false
     }
 
+    /// Kinds that sit inside a statement: an operand chain, a call, a list
+    fn is_expression_or_list(kind: SyntaxKind) -> bool {
+        use SyntaxKind::*;
+        matches!(
+            kind,
+            BinaryExpr
+                | UnaryExpr
+                | TernaryExpr
+                | CallExpr
+                | FieldExpr
+                | IndexExpr
+                | PathExpr
+                | CastExpr
+                | IfExpr
+                | MatchExpr
+                | RangeExpr
+                | ArgList
+                | ParameterList
+                | ConnectionList
+                | Connection
+                | StructFieldInit
+        )
+    }
+
     fn is_closing(kind: SyntaxKind) -> bool {
         matches!(
             kind,
@@ -784,9 +834,9 @@ impl Formatter {
                     if t.kind() == SyntaxKind::Comment && self.comment_on_own_line(t) =>
                 {
                     if Self::blank_line_before(child) {
-                        docs.push(hardline());
+                        docs.push(statement_line());
                     }
-                    docs.push(hardline());
+                    docs.push(statement_line());
                     docs.push(self.fmt_token(t));
                 }
                 SyntaxElement::Token(t)
@@ -867,25 +917,76 @@ impl Formatter {
         ])
     }
 
-    /// Whether the braces opening at `children[open]` close on a later line
-    fn body_spans_lines(children: &[SyntaxElement], open: usize) -> bool {
-        let Some(close) = children[open + 1..]
+    /// The `if` expression this one is the `else` branch of, as `else if ...`
+    /// or `else { if ... }`
+    fn else_chain_parent(node: &SyntaxNode) -> Option<SyntaxNode> {
+        use SyntaxKind::*;
+        if node.kind() != IfExpr {
+            return None;
+        }
+        // Before the `if`: `else`, or `else {`
+        let mut before = node.first_token()?.prev_token();
+        let mut seen_brace = false;
+        loop {
+            let token = before?;
+            match token.kind() {
+                Whitespace | Comment => {}
+                LBrace if !seen_brace => seen_brace = true,
+                ElseKw => break,
+                _ => return None,
+            }
+            before = token.prev_token();
+        }
+        let parent = node.parent()?;
+        let parent = if parent.kind() == BlockExpr {
+            parent.parent()?
+        } else {
+            parent
+        };
+        (parent.kind() == IfExpr).then_some(parent)
+    }
+
+    /// Whether this `if` expression is a later link of an `else` chain that
+    /// has already been broken over lines: the chain's first `if` then holds
+    /// the continuation every link is indented by, and the links stay level.
+    fn continues_else_chain(node: &SyntaxNode) -> bool {
+        let Some(mut root) = Self::else_chain_parent(node) else {
+            return false;
+        };
+        while let Some(above) = Self::else_chain_parent(&root) {
+            root = above;
+        }
+        let from = root.text_range().start();
+        let to = node.text_range().start();
+        let offset = root.text_range().start();
+        root.text()
+            .slice(from - offset..to - offset)
+            .contains_char('\n')
+    }
+
+    /// Whether the braces opening at `children[open]` hold a body laid out
+    /// in lines: what they hold begins on the line after the brace, and the
+    /// closing brace has a line of its own. (Braces that begin their content
+    /// on their own line or close at the end of one, as the `else { if ...`
+    /// and `} } }` of a chain written flat, are part of an expression the
+    /// author broke by hand.)
+    fn body_spans_lines(&self, children: &[SyntaxElement], open: usize) -> bool {
+        let closes_own_line = children[open + 1..]
             .iter()
             .find(|c| c.kind() == SyntaxKind::RBrace)
-        else {
-            return true;
-        };
-        let mut token = Self::first_token(&children[open]).and_then(|t| t.next_token());
-        while let Some(t) = token {
-            if t.text_range().start() >= close.text_range().start() {
-                break;
-            }
-            if t.kind() == SyntaxKind::Whitespace && t.text().contains('\n') {
-                return true;
-            }
-            token = t.next_token();
+            .is_none_or(Self::starts_source_line);
+        if !closes_own_line {
+            return false;
         }
-        false
+        for child in &children[open + 1..] {
+            match child {
+                // A comment beside the brace says nothing about the body
+                SyntaxElement::Token(t)
+                    if t.kind() == SyntaxKind::Comment && !self.comment_on_own_line(t) => {}
+                _ => return Self::starts_source_line(child),
+            }
+        }
+        true
     }
 
     /// A statement, declaration or expression made of a header and braced
@@ -897,6 +998,25 @@ impl Formatter {
         use SyntaxKind::*;
         let children = self.children(node);
         let mut docs = Vec::new();
+        // What follows a line break the author put in the header, indented
+        // one step (as in `fmt_inline`)
+        let mut continued: Option<Vec<Doc>> = None;
+        // The `if` of `else { if ...` in a chain written flat: its own
+        // `else` lines stay level with the chain's
+        let step = if Self::continues_else_chain(node) {
+            0
+        } else {
+            self.options.indent_width
+        };
+        let flush = |docs: &mut Vec<Doc>, continued: &mut Option<Vec<Doc>>| {
+            if let Some(inner) = continued.take() {
+                docs.push(if step == 0 {
+                    concat(inner)
+                } else {
+                    nest(step, concat(inner))
+                });
+            }
+        };
         let mut i = 0;
         let mut prev: Option<&SyntaxElement> = None;
 
@@ -904,14 +1024,14 @@ impl Formatter {
             let child = &children[i];
             match child {
                 SyntaxElement::Token(t)
-                    if t.kind() == LBrace && Self::body_spans_lines(&children, i) =>
+                    if t.kind() == LBrace && self.body_spans_lines(&children, i) =>
                 {
                     let close = children[i + 1..]
                         .iter()
                         .position(|c| c.kind() == RBrace)
                         .map_or(children.len(), |offset| i + 1 + offset);
                     if prev.is_some() {
-                        docs.push(space());
+                        continued.as_mut().unwrap_or(&mut docs).push(space());
                     }
                     // The arms of a match, and the statements of an `if`
                     // expression's branch, are the lines of the body
@@ -928,27 +1048,50 @@ impl Formatter {
                             _ => items.push(item.clone()),
                         }
                     }
-                    docs.push(self.fmt_braced_lines(&items));
+                    continued
+                        .as_mut()
+                        .unwrap_or(&mut docs)
+                        .push(self.fmt_braced_lines(&items));
                     prev = children.get(close).or(Some(child));
                     i = close + 1;
                     continue;
                 }
                 SyntaxElement::Node(block) if block.kind() == BlockStmt => {
+                    // A statement's body is not part of its header
+                    flush(&mut docs, &mut continued);
                     if prev.is_some() {
-                        docs.push(space());
+                        continued.as_mut().unwrap_or(&mut docs).push(space());
                     }
-                    docs.push(self.fmt_block_stmt(block));
+                    continued
+                        .as_mut()
+                        .unwrap_or(&mut docs)
+                        .push(self.fmt_block_stmt(block));
                 }
                 SyntaxElement::Token(t) if t.kind() == Comment => {
                     if self.comment_on_own_line(t) {
-                        if prev.is_some() && Self::blank_line_before(child) {
-                            docs.push(hardline());
+                        // After the node's last token it belongs to what
+                        // follows the node
+                        let inside = children[i + 1..].iter().any(|c| c.kind() != Comment);
+                        if !inside {
+                            flush(&mut docs, &mut continued);
                         }
-                        docs.push(hardline());
+                        let line_break = if inside {
+                            continuation_line
+                        } else {
+                            statement_line
+                        };
+                        let sink = continued.as_mut().unwrap_or(&mut docs);
+                        if prev.is_some() && Self::blank_line_before(child) {
+                            sink.push(line_break());
+                        }
+                        sink.push(line_break());
                     } else if prev.is_some() {
-                        docs.push(space());
+                        continued.as_mut().unwrap_or(&mut docs).push(space());
                     }
-                    docs.push(self.fmt_token(t));
+                    continued
+                        .as_mut()
+                        .unwrap_or(&mut docs)
+                        .push(self.fmt_token(t));
                 }
                 _ => {
                     // `else` under a branch that closed on its own line is
@@ -963,12 +1106,14 @@ impl Formatter {
                         && !matches!(child.kind(), Comma | Semicolon | RBrace)
                         && !after_broken_body
                         && Self::starts_source_line(child);
+                    if after_broken_body {
+                        flush(&mut docs, &mut continued);
+                    }
                     if continues {
                         // The author's line break in the header
-                        docs.push(nest(
-                            self.options.indent_width,
-                            concat(vec![hardline(), self.fmt_element(child)]),
-                        ));
+                        let inner = continued.get_or_insert_with(Vec::new);
+                        inner.push(continuation_line());
+                        inner.push(self.fmt_element(child));
                         prev = Some(child);
                         i += 1;
                         continue;
@@ -977,16 +1122,20 @@ impl Formatter {
                         let after_keyword =
                             matches!(p.kind(), IfKw | ElseKw | MatchKw | ForKw | InKw | WhileKw);
                         if after_keyword || Self::should_space_between(p, child) {
-                            docs.push(space());
+                            continued.as_mut().unwrap_or(&mut docs).push(space());
                         }
                     }
-                    docs.push(self.fmt_element(child));
+                    continued
+                        .as_mut()
+                        .unwrap_or(&mut docs)
+                        .push(self.fmt_element(child));
                 }
             }
             prev = Some(child);
             i += 1;
         }
 
+        flush(&mut docs, &mut continued);
         concat(docs)
     }
 
@@ -1005,7 +1154,8 @@ impl Formatter {
         let closes = last_code.is_some_and(|i| Self::is_closing(children[i].kind()));
         // An operand chain or a list that begins a line is already indented
         // as a continuation; its own lines stay level with its first
-        let begins_line = Self::starts_source_line(&SyntaxElement::Node(node.clone()));
+        let begins_line = Self::is_expression_or_list(node.kind())
+            && Self::starts_source_line(&SyntaxElement::Node(node.clone()));
         let step = if begins_line && !closes {
             0
         } else {
@@ -1040,10 +1190,15 @@ impl Formatter {
                     } else {
                         &mut outer
                     };
+                    let line_break = if inside {
+                        continuation_line
+                    } else {
+                        statement_line
+                    };
                     if prev.is_some() && Self::blank_line_before(child) {
-                        target.push(hardline());
+                        target.push(line_break());
                     }
-                    target.push(hardline());
+                    target.push(line_break());
                     target.push(self.fmt_token(t));
                     prev = Some(child);
                     continue;
@@ -1059,9 +1214,9 @@ impl Formatter {
                     } else {
                         let target = continued.get_or_insert_with(Vec::new);
                         if Self::blank_line_before(child) {
-                            target.push(hardline());
+                            target.push(continuation_line());
                         }
-                        target.push(hardline());
+                        target.push(continuation_line());
                     }
                 } else if Self::should_space_between(p, child) {
                     continued.as_mut().unwrap_or(&mut outer).push(space());
@@ -1269,7 +1424,7 @@ impl Formatter {
                         // The author's line break in a long list
                         docs.push(nest(
                             self.options.indent_width,
-                            concat(vec![hardline(), self.fmt_element(child)]),
+                            concat(vec![continuation_line(), self.fmt_element(child)]),
                         ));
                     } else {
                         // Space after comma, otherwise tight
@@ -1950,30 +2105,56 @@ pub fn format_skalp_with_options(source: &str, options: &FormatOptions) -> Resul
         );
     }
 
-    let formatter = Formatter::new(
-        FormatOptions {
-            line_width: options.line_width,
-            indent_width: options.indent_width,
-        },
-        &root,
-        source,
-    );
-
-    let doc = formatter.format_node(&root);
-    let result = layout(options.line_width, &doc);
+    let unwrapped = lay_out(&root, source, options);
 
     // Formatting moves white space and nothing else. Should a fault in the
     // formatter ever lose or reorder a token, or lay the code out so that it
     // reads differently, the source is better left as it was.
-    let (formatted, errors) = parse::parse_with_errors(&result);
-    if !errors.is_empty() || code_of(&root) != code_of(&formatted) {
+    let same_code = |text: &str| {
+        let (formatted, errors) = parse::parse_with_errors(text);
+        errors.is_empty() && code_of(&root) == code_of(&formatted)
+    };
+    if !same_code(&unwrapped) {
         anyhow::bail!(
             "formatting would change the code, not just its layout; this is a fault in \
              the formatter, and the source is left as it is"
         );
     }
 
-    Ok(result)
+    // Lines over the width are broken where an author would break them and
+    // laid out again; the same check holds for the result, and a wrapping
+    // that fails it is not used.
+    let wrapped = wrap::wrap_long_lines(
+        unwrapped.clone(),
+        options.line_width,
+        |text| {
+            let (root, errors) = parse::parse_with_errors(text);
+            errors.is_empty().then_some(root)
+        },
+        |text| {
+            let (root, errors) = parse::parse_with_errors(text);
+            errors.is_empty().then(|| lay_out(&root, text, options))
+        },
+    );
+    if wrapped != unwrapped && same_code(&wrapped) {
+        return Ok(wrapped);
+    }
+
+    Ok(unwrapped)
+}
+
+/// The layout of a parsed source, before long lines are wrapped
+fn lay_out(root: &SyntaxNode, source: &str, options: &FormatOptions) -> String {
+    let formatter = Formatter::new(
+        FormatOptions {
+            line_width: options.line_width,
+            indent_width: options.indent_width,
+        },
+        root,
+        source,
+    );
+    let doc = formatter.format_node(root);
+    layout(options.line_width, &doc)
 }
 
 #[cfg(test)]
@@ -2622,5 +2803,104 @@ impl Abs for fp32 {
 "#
         );
         assert_eq!(format_skalp(&result).unwrap(), result);
+    }
+
+    #[test]
+    fn test_format_wraps_long_lines() {
+        let source = r#"impl A {
+    signal agg_fault: bit = cmd_tmr_fault | pwm_err | curr_tmr_err | wd_err | cmd_sm_fault | curr_sm_fault | ss_sm_fault
+    signal ready: bit = if idle == 1 && pending == 1 && request_valid == 0 && quiet == 1 && refresh_due == 0 && update == 0 { 1 } else { 0 }
+    signal pattern: bit[128] = {word ^ 16'hF00F, word ^ 16'h0FF0, word ^ 16'hAAAA, word ^ 16'h5555, word ^ 16'h3333, word ^ 16'hCCCC}
+    signal level: bit[3] = if fault_overcurrent { 4 } else if fault_command { 2 } else if fault_watchdog_expired { 1 } else { 0 }
+    inst iddr = IDDRX4 { D: delayed, ECLK: edge_clock, SCLK: system_clock, RST: reset, Q0: q0, Q1: q1, Q2: q2, Q3: q3 }
+    inst dram = ChannelModel<255, 0, 0, 16, DQSCK_CLKS, DQ_SKEW_CLKS, 10, 12, 23, 6, 22, 70, 10, 2080, 10, 8> {
+        clk: clk
+    }
+}
+"#;
+        let result = format_skalp(source).unwrap();
+        assert_eq!(
+            result,
+            r#"impl A {
+    signal agg_fault: bit = cmd_tmr_fault | pwm_err | curr_tmr_err | wd_err | cmd_sm_fault |
+        curr_sm_fault | ss_sm_fault
+    signal ready: bit = if idle == 1 && pending == 1 && request_valid == 0 && quiet == 1 &&
+        refresh_due == 0 && update == 0 { 1 } else { 0 }
+    signal pattern: bit[128] = {word ^ 16'hF00F, word ^ 16'h0FF0, word ^ 16'hAAAA, word ^ 16'h5555,
+        word ^ 16'h3333, word ^ 16'hCCCC}
+    signal level: bit[3] = if fault_overcurrent { 4 } else if fault_command { 2 }
+        else if fault_watchdog_expired { 1 } else { 0 }
+    inst iddr = IDDRX4 {
+        D: delayed, ECLK: edge_clock, SCLK: system_clock, RST: reset, Q0: q0, Q1: q1, Q2: q2, Q3: q3
+    }
+    inst dram = ChannelModel<255, 0, 0, 16, DQSCK_CLKS, DQ_SKEW_CLKS, 10, 12, 23, 6, 22, 70, 10,
+        2080, 10, 8> {
+        clk: clk
+    }
+}
+"#
+        );
+        // Wrapped code is laid out as if written that way: nothing left to do
+        assert_eq!(format_skalp(&result).unwrap(), result);
+        assert!(result.lines().all(|line| line.chars().count() <= 100));
+    }
+
+    #[test]
+    fn test_format_wraps_to_the_given_width() {
+        let source = "impl A {\n    total = first_operand + second_operand + third_operand\n}\n";
+        assert_unchanged(source);
+        let narrow = FormatOptions {
+            line_width: 38,
+            indent_width: 4,
+        };
+        assert_eq!(
+            format_skalp_with_options(source, &narrow).unwrap(),
+            "impl A {\n    total = first_operand +\n        second_operand + third_operand\n}\n"
+        );
+    }
+
+    #[test]
+    fn test_format_spreads_a_long_constraint_block() {
+        let source = r#"entity Pins {
+    inout gpio: bit[8] @ { pins: ["AD23", "AC24", "AC25", "AC26", "AB26", "AB23", "AB24", "AD26"], io_standard: "LVCMOS18H" }
+    in clk: clock @ { pin: "P24", io_standard: "LVCMOS33" }
+}
+"#;
+        assert_eq!(
+            format_skalp(source).unwrap(),
+            r#"entity Pins {
+    inout gpio: bit[8] @ {
+        pins: ["AD23", "AC24", "AC25", "AC26", "AB26", "AB23", "AB24", "AD26"],
+        io_standard: "LVCMOS18H"
+    }
+    in clk: clock @ { pin: "P24", io_standard: "LVCMOS33" }
+}
+"#
+        );
+    }
+
+    #[test]
+    fn test_format_leaves_a_line_with_nowhere_to_break() {
+        // A long comment is not code, and a long name cannot be cut
+        assert_unchanged(
+            "impl A {\n    x = y // a remark that runs on and on, far past the hundredth column of this line, and that is its author's business\n    a_name_that_is_much_too_long_for_its_own_good_and_runs_past_the_hundredth_column_of_this_line_all_by_itself = 1\n}\n",
+        );
+    }
+
+    #[test]
+    fn test_format_keeps_an_else_chain_level() {
+        // Written flat, with the closing braces gathered at the end
+        assert_unchanged(
+            r#"impl A {
+    let code: bit[8] = if unknown == 1 { 7 }
+        else { if busy == 1 && known == 0 { 25 }
+        else { if command == 1 && second == 0 &&
+            (pending == 1 || pending == 2) { 17 }
+        else { 0 } } }
+    // the next statement's comment
+    let next: bit = 0
+}
+"#,
+        );
     }
 }
