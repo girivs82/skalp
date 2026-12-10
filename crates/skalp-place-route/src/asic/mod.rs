@@ -21,6 +21,9 @@
 //! - [`repair`] sizes up drivers and adds buffers where a placed net loads
 //!   its driver beyond a clean transition.
 //!
+//! - [`clock_tree`] makes each clock net a tree of buffers.
+//! - [`route`] finds every net a way over a grid of routing tracks and
+//!   says where the wires do not fit.
 //! - [`spef`] writes those wires in the format timing tools read.
 //! - [`timing`] works out when every signal of the placed netlist arrives
 //!   and checks it against the design's clocks.
@@ -37,6 +40,7 @@ pub mod floorplan;
 pub mod global;
 pub mod lef;
 pub mod repair;
+pub mod route;
 pub mod spef;
 pub mod timing;
 pub mod wires;

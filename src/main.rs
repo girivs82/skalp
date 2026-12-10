@@ -247,6 +247,11 @@ enum Commands {
         #[arg(long, value_name = "NS", conflicts_with = "no_clock_tree")]
         max_clock_slew: Option<f64>,
 
+        /// Do not route the placed nets over the routing grid (with
+        /// --lef): no congestion report and no route guides
+        #[arg(long)]
+        no_global_route: bool,
+
         // === Gate-Level Optimization ===
         /// Gate optimization level (0=none, 1=basic, 2=full). Default: 1
         /// -O0 skips gate optimization (useful for debugging)
@@ -1206,6 +1211,7 @@ fn main() -> Result<()> {
             clock_buffer,
             no_clock_tree,
             max_clock_slew,
+            no_global_route,
             gate_opt_level,
             architecture,
             emit,
@@ -1293,6 +1299,7 @@ fn main() -> Result<()> {
                     clock_tree: !no_clock_tree,
                     clock_buffers: clock_buffer,
                     max_clock_slew_ns: max_clock_slew,
+                    global_route: !no_global_route,
                 },
                 no_async_sta,
                 architecture.as_deref(),
@@ -2731,6 +2738,8 @@ struct PlacementBuildOptions {
     clock_buffers: Vec<String>,
     /// The slowest transition a clock net may have, in nanoseconds
     max_clock_slew_ns: Option<f64>,
+    /// Route the nets over the routing grid
+    global_route: bool,
 }
 
 /// Place a netlist that is on a PDK's cells into standard cell rows and
@@ -2905,6 +2914,42 @@ fn place_on_pdk(
             }
         }
     }
+    // Whether the wires fit: every net's way over the routing grid
+    if placement.global_route {
+        let routed = asic::route::route(&design, &lef, &asic::route::RouteOptions::default())?;
+        let guides = output_dir.join("design.guide");
+        fs::write(&guides, routed.guides(&design))?;
+        fs::write(output_dir.join("design_route.rpt"), routed.text())?;
+        let um = routed.side as f64 / design.dbu as f64;
+        println!(
+            "🛣️  Global routing ({} x {} grid cells of {:.2} um):",
+            routed.columns, routed.rows, um
+        );
+        for layer in routed.layer_use().iter().filter(|layer| layer.usage > 0) {
+            println!(
+                "   {}: {:.0} um of wire, {:.1}% of its tracks, fullest crossing {:.0}%",
+                layer.name,
+                layer.wire_um,
+                100.0 * layer.usage as f64 / layer.capacity.max(1) as f64,
+                100.0 * layer.fullest
+            );
+        }
+        println!(
+            "   {:.0} um of wire and {} vias in all, after {} rounds of routing again",
+            routed.wire_um(),
+            routed.vias(),
+            routed.rounds
+        );
+        match routed.overflow() {
+            0 => println!("   Every crossing has room for its nets"),
+            over => println!(
+                "⚠️  {over} nets are over the tracks of a crossing: the placement does not fit \
+                 its wires there"
+            ),
+        }
+        println!("   Guides written to {guides:?}");
+    }
+
     let Some(timing) = placed.timing else {
         return Ok(clock_trees.is_some());
     };

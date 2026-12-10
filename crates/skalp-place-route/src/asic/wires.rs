@@ -823,54 +823,9 @@ impl<'a> WireModel<'a> {
             .collect();
         let mut laid = Laid::default();
         let mut area = Laid::default();
-        // The power rails, the length of every row
-        let rails = Self::rails(design, lef);
-        for &(layer, shape) in &rails {
+        for (layer, shape) in fixed_metal(design, lef) {
             if let Some(&layer) = index_of.get(layer) {
                 model.lay_box(&mut laid, &mut area, layer, shape);
-            }
-        }
-        // The cells' own metal
-        for c in &design.components {
-            let Some(cell) = lef.macros.get(&c.cell) else {
-                continue;
-            };
-            let power_rails = cell
-                .pins
-                .values()
-                .filter(|pin| is_rail(pin, cell))
-                .flat_map(|pin| pin.shapes.iter());
-            let rest = cell
-                .pins
-                .values()
-                .filter(|pin| !is_rail(pin, cell))
-                .flat_map(|pin| pin.shapes.iter())
-                .chain(&cell.obstructions);
-            // A cell outside the rows (none today) keeps its own rails
-            let in_a_row = design.rows.iter().any(|row| row.y == c.y);
-            let shapes: Vec<&(String, Rect)> = if in_a_row {
-                rest.collect()
-            } else {
-                rest.chain(power_rails).collect()
-            };
-            for (layer, rect) in shapes {
-                let Some(&layer) = index_of.get(layer.as_str()) else {
-                    continue;
-                };
-                let (mut a, mut b) = (design.to_dbu(rect.x0), design.to_dbu(rect.x1));
-                let (mut lo, mut hi) = (design.to_dbu(rect.y0), design.to_dbu(rect.y1));
-                if c.orient.is_mirrored() {
-                    (a, b) = (c.width - b, c.width - a);
-                }
-                if c.orient.is_upside_down() {
-                    (lo, hi) = (c.height - hi, c.height - lo);
-                }
-                model.lay_box(
-                    &mut laid,
-                    &mut area,
-                    layer,
-                    (c.x + a, c.y + lo, c.x + b, c.y + hi),
-                );
             }
         }
         // Every net's tree: a wire of the layer's width on one track
@@ -1271,6 +1226,48 @@ impl<'a> WireModel<'a> {
 /// What one net's tree takes up on a [`WireModel`]'s grid
 #[derive(Debug, Clone, Default)]
 pub struct Footprint(Laid);
+
+/// The metal a placed design has before any net is routed, as layer
+/// names and boxes: the power rails the length of every row, and every
+/// cell's own pins and obstructions where the cell is placed
+pub(super) fn fixed_metal<'l>(design: &Design, lef: &'l Lef) -> Vec<Rail<'l>> {
+    let mut metal = WireModel::rails(design, lef);
+    for c in &design.components {
+        let Some(cell) = lef.macros.get(&c.cell) else {
+            continue;
+        };
+        let power_rails = cell
+            .pins
+            .values()
+            .filter(|pin| is_rail(pin, cell))
+            .flat_map(|pin| pin.shapes.iter());
+        let rest = cell
+            .pins
+            .values()
+            .filter(|pin| !is_rail(pin, cell))
+            .flat_map(|pin| pin.shapes.iter())
+            .chain(&cell.obstructions);
+        // A cell outside the rows (none today) keeps its own rails
+        let in_a_row = design.rows.iter().any(|row| row.y == c.y);
+        let shapes: Vec<&(String, Rect)> = if in_a_row {
+            rest.collect()
+        } else {
+            rest.chain(power_rails).collect()
+        };
+        for (layer, rect) in shapes {
+            let (mut a, mut b) = (design.to_dbu(rect.x0), design.to_dbu(rect.x1));
+            let (mut lo, mut hi) = (design.to_dbu(rect.y0), design.to_dbu(rect.y1));
+            if c.orient.is_mirrored() {
+                (a, b) = (c.width - b, c.width - a);
+            }
+            if c.orient.is_upside_down() {
+                (lo, hi) = (c.height - hi, c.height - lo);
+            }
+            metal.push((layer.as_str(), (c.x + a, c.y + lo, c.x + b, c.y + hi)));
+        }
+    }
+    metal
+}
 
 /// Whether a cell's pin is a piece of a power rail: a power or ground
 /// pin with a shape from one side of the cell to the other
