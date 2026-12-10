@@ -389,6 +389,10 @@ pub struct ClockTreeReport {
     pub trees: Vec<clock_tree::Tree>,
     /// The design's timing before, with ideal clocks
     pub ideal: Option<TimingReport>,
+    /// When a check failed with the first trees and they were built
+    /// again tighter: what they started from. The trees here are those
+    /// of all rounds that fail the least.
+    pub tightened: Option<Tightened>,
 }
 
 /// Build the clock trees of a placed netlist (see [`clock_tree`]): the
@@ -421,9 +425,12 @@ pub fn build_clock_trees(
     };
     let start = (netlist.clone(), placed);
     let mut aims: HashMap<String, f64> = HashMap::default();
-    let mut round = 0;
+    let (mut for_slew, mut for_timing) = (0, 0);
+    // The best trees so far by what their timing fails, with the netlist
+    // they are in
+    let mut best: Option<(f64, usize, skalp_lir::GateNetlist, Placed)> = None;
+    let mut first: Option<(f64, f64)> = None;
     loop {
-        round += 1;
         *netlist = start.0.clone();
         let (mut placed, trees, ideal) = clock_tree_round(
             netlist,
@@ -436,40 +443,117 @@ pub fn build_clock_trees(
             constraints,
             timing_options,
         )?;
+        let measured = |net: &str| {
+            placed
+                .timing
+                .iter()
+                .flat_map(|timing| &timing.clocks)
+                .find(|clock| clock.name == net)
+                .and_then(|clock| clock.slew_ps)
+        };
         // A tree is built to its limit on the wire its groups are
         // estimated to take, with each buffer at the middle of its group;
         // the tree as placed is what timing analysis measures. A clock
         // that comes out slower than the limit is built again from the
         // same placement, to a limit tighter by as much as it was over.
         let mut over = false;
-        for tree in &trees {
-            let measured = placed
-                .timing
-                .iter()
-                .flat_map(|timing| &timing.clocks)
-                .find(|clock| clock.name == tree.net)
-                .and_then(|clock| clock.slew_ps);
-            if let Some(measured) = measured {
-                if measured > slew_ps && !tree.overloaded && !tree.levels.is_empty() {
-                    *aims.entry(tree.net.clone()).or_insert(slew_ps) *= slew_ps / measured;
-                    over = true;
+        if for_slew + 1 < CLOCK_TREE_ROUNDS {
+            for tree in &trees {
+                if let Some(measured) = measured(&tree.net) {
+                    if measured > slew_ps && !tree.overloaded && !tree.levels.is_empty() {
+                        *aims.entry(tree.net.clone()).or_insert(slew_ps) *= slew_ps / measured;
+                        over = true;
+                    }
                 }
             }
         }
-        if !over || round == CLOCK_TREE_ROUNDS {
-            placed.clock_trees = Some(ClockTreeReport {
-                max_slew_ps: slew_ps,
-                trees,
-                ideal,
+        if over {
+            for_slew += 1;
+            continue;
+        }
+        // Within its limit a tree is as light as it can be. A lighter
+        // tree is a later and less even clock; that is worth buffers only
+        // when a check fails with it. Then the clocks of the failing
+        // checks are built again to half the transition they have, while
+        // that helps: the trees kept are those that fail the least.
+        let (setup, hold): (f64, f64) = placed.timing.as_ref().map_or((0.0, 0.0), |timing| {
+            (
+                timing.setup.worst_ps.unwrap_or(0.0),
+                timing.hold.worst_ps.unwrap_or(0.0),
+            )
+        });
+        let short = setup.min(0.0) + hold.min(0.0);
+        first.get_or_insert((setup, hold));
+        let failing: std::collections::HashSet<&str> = placed
+            .timing
+            .iter()
+            .flat_map(|timing| timing.setup.ends.iter().chain(&timing.hold.ends))
+            .filter(|end| end.slack_ps < 0.0)
+            .flat_map(|end| [end.launch.as_str(), end.capture.as_str()])
+            .collect();
+        let mut tighter = false;
+        if short < 0.0 && for_timing < CLOCK_TREE_TIMING_ROUNDS {
+            for tree in &trees {
+                if !failing.contains(tree.net.as_str()) || tree.overloaded || tree.levels.is_empty()
+                {
+                    continue;
+                }
+                if let Some(measured) = measured(&tree.net) {
+                    let aim = aims.entry(tree.net.clone()).or_insert(slew_ps);
+                    *aim = aim.min(measured) / 2.0;
+                    tighter = true;
+                }
+            }
+        }
+        placed.clock_trees = Some(ClockTreeReport {
+            max_slew_ps: slew_ps,
+            trees,
+            ideal,
+            tightened: None,
+        });
+        if best.as_ref().is_none_or(|(least, ..)| short > *least) {
+            best = Some((short, for_timing, netlist.clone(), placed));
+        }
+        if !tighter {
+            break;
+        }
+        for_timing += 1;
+        for_slew = 0;
+    }
+    let (_, kept_round, kept, mut placed) = best.expect("a round was kept");
+    *netlist = kept;
+    if for_timing > 0 {
+        if let (Some(report), Some((setup_ps, hold_ps))) = (placed.clock_trees.as_mut(), first) {
+            report.tightened = Some(Tightened {
+                rounds: for_timing,
+                kept: kept_round,
+                setup_ps,
+                hold_ps,
             });
-            return Ok(placed);
         }
     }
+    Ok(placed)
 }
 
 /// How often a clock's tree is built again to a tighter limit when the
 /// tree as placed is slower than asked
 const CLOCK_TREE_ROUNDS: usize = 4;
+
+/// How often the trees of failing checks are built again to half their
+/// transition
+const CLOCK_TREE_TIMING_ROUNDS: usize = 4;
+
+/// What building trees again for timing started from
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tightened {
+    /// Times the trees were built again
+    pub rounds: usize,
+    /// Which of them is kept: 0 when none failed less than the first
+    pub kept: usize,
+    /// Worst setup and hold slack with the first trees, in picoseconds
+    pub setup_ps: f64,
+    pub hold_ps: f64,
+}
 
 /// One building of the clock trees of [`build_clock_trees`]: the placement
 /// with the trees, the trees, and the timing with ideal clocks from before

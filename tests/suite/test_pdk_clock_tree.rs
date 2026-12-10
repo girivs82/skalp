@@ -73,10 +73,14 @@ struct Built {
 }
 
 fn build(clock_slew_ps: Option<f64>) -> Built {
+    build_of(PIPELINE, clock_slew_ps)
+}
+
+fn build_of(source: &str, clock_slew_ps: Option<f64>) -> Built {
     let library = library();
     let lef = lef();
     let rules = ExtractionRules::read_text(RULES, "demo_sc.rules").expect("the rules read");
-    let hir = parse_and_build_hir(PIPELINE).expect("the design parses");
+    let hir = parse_and_build_hir(source).expect("the design parses");
     let mir = MirCompiler::new()
         .compile(&hir)
         .expect("the design compiles");
@@ -412,4 +416,74 @@ fn a_looser_limit_takes_a_shallower_tree() {
             .expect("the fixture has a limit")
             / 2.0
     );
+}
+
+const SHIFT: &str = r#"
+entity Shift<'clk: 400MHz> {
+    in clk: clock<'clk>
+    in a: bit[64]
+    out q: bit[64]
+}
+
+impl Shift {
+    signal s0: bit[64] = 0
+    signal s1: bit[64] = 0
+    signal s2: bit[64] = 0
+    signal s3: bit[64] = 0
+
+    on(clk.rise) {
+        s0 = a
+        s1 = s0
+        s2 = s1
+        s3 = s2
+    }
+    q = s3
+}
+"#;
+
+#[test]
+fn trees_are_built_tighter_only_when_a_check_fails_with_them() {
+    // A shift register at 400 MHz under a loose limit. The lightest tree
+    // brings the clock so late that the outputs miss their time and the
+    // inputs change before the edge they are meant for has read them:
+    // the tree is built again to half its transition until that is over
+    let built = build_of(SHIFT, Some(2000.0));
+    let report = built.placed.clock_trees.as_ref().unwrap();
+    let timing = built.placed.timing.as_ref().unwrap();
+    let before = report.tightened.expect("the first tree fails its timing");
+    assert!(before.rounds >= 1 && before.kept >= 1 && before.kept <= before.rounds);
+    assert!(before.setup_ps < 0.0 && before.hold_ps < 0.0, "{before:?}");
+    let (setup, hold) = (
+        timing.setup.worst_ps.unwrap(),
+        timing.hold.worst_ps.unwrap(),
+    );
+    assert!(setup >= 0.0 && hold >= 0.0, "{setup} {hold}");
+    // The tree kept is the deeper one, sharper than the limit asks, and
+    // it is the one in the netlist and the placement
+    let tree = &report.trees[0];
+    assert!(
+        tree.levels.len() >= 2 && !tree.overloaded,
+        "{:?}",
+        tree.levels
+    );
+    assert!(timing.clocks[0].slew_ps.unwrap() < 1000.0);
+    let in_netlist = built
+        .netlist
+        .cells
+        .iter()
+        .filter(|cell| cell.function == Some(CellFunction::ClkBuf))
+        .count();
+    assert_eq!(in_netlist, tree.buffers());
+    assert_eq!(
+        asic::check::check(&built.placed.design, &built.lef),
+        Vec::<String>::new()
+    );
+    assert_eq!(report.max_slew_ps, 2000.0);
+
+    // The pipeline at 100 MHz meets its timing with its first tree, and
+    // keeps it
+    let met = build(Some(2000.0));
+    let report = met.placed.clock_trees.as_ref().unwrap();
+    assert_eq!(report.tightened, None);
+    assert_eq!(report.trees[0].buffers(), 1);
 }

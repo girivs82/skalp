@@ -529,7 +529,13 @@ net is replaced by a tree of buffers:
   slower at a flip-flop than the limit (a tree is built on estimates of
   its groups' wires) gets its tree built again from the same placement,
   to a limit tighter by as much as it was over, up to four times. If it
-  is still over, the build says so.
+  is still over, the build says so;
+- within its limit a tree is as light as it can be, and a light tree
+  brings the clock later and less evenly. That is worth more buffers
+  only when a check fails with it: then the clocks of the failing checks
+  are built again to half the transition they have, up to four times,
+  and the trees kept are those of all rounds that fail the least. A
+  design that meets its timing with the first trees keeps them.
 
 Every flip-flop is then behind the same number of the same cells, and the
 levels carry nearly equal loads, which is what keeps the edge's arrival

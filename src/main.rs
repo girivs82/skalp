@@ -2862,6 +2862,23 @@ fn place_on_pdk(
             trees.max_slew_ps / 1000.0,
             buffers
         );
+        if let Some(before) = &trees.tightened {
+            if before.kept > 0 {
+                println!(
+                    "   Built again tighter for timing ({} rounds): with the lightest trees \
+                     setup slack was {:.3} ns and hold slack {:.3} ns",
+                    before.rounds,
+                    before.setup_ps / 1000.0,
+                    before.hold_ps / 1000.0
+                );
+            } else {
+                println!(
+                    "   Tighter trees were tried for the failing checks ({} rounds) and none \
+                     failed less: the lightest are kept",
+                    before.rounds
+                );
+            }
+        }
         for tree in &trees.trees {
             let levels: Vec<String> = tree
                 .levels

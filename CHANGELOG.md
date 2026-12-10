@@ -111,7 +111,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its tree (late and early arrival and transition at every clock pin) and
   reports latency and skew; `design.sdc` gains `set_propagated_clock`.
   `--clock-buffer` names the library's clock buffers, `--max-clock-slew`
-  the clocks' own transition limit, `--no-clock-tree` keeps ideal clocks
+  the clocks' own transition limit, `--no-clock-tree` keeps ideal clocks.
+  Trees are as light as the limit allows, and are built again tighter
+  only when a setup or hold check fails with them
 - **Output transitions on resistive wires** — timing on a PDK reads a
   cell's transition time off the waveform of the cell (the ramp behind a
   resistor its table describes) driving its net, not from the table at
