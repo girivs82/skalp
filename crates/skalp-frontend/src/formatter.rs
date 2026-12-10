@@ -41,7 +41,9 @@ enum Doc {
     Text(String),
     /// A `//` comment: whatever comes next starts on a new line, or the
     /// comment would swallow it
-    LineComment(String),
+    /// The flag is set for a comment that follows code on its line: such
+    /// comments on neighbouring lines are brought to one column.
+    LineComment(String, bool),
     HardLine,
     Line,
     LineOrEmpty,
@@ -137,9 +139,12 @@ fn layout(width: usize, doc: &Doc) -> String {
     while let Some((indent, mode, doc)) = stack.pop() {
         match doc {
             Doc::Nil => {}
-            Doc::Text(s) | Doc::LineComment(s) => {
+            Doc::Text(s) | Doc::LineComment(s, _) => {
                 if s.is_empty() {
                     continue;
+                }
+                if !line_must_end && matches!(doc, Doc::LineComment(_, true)) {
+                    output.push(COMMENT_COLUMN);
                 }
                 if line_must_end {
                     trim_line_end(&mut output);
@@ -152,7 +157,7 @@ fn layout(width: usize, doc: &Doc) -> String {
                 }
                 output.push_str(s);
                 column += s.len();
-                line_must_end = matches!(doc, Doc::LineComment(_));
+                line_must_end = matches!(doc, Doc::LineComment(..));
             }
             Doc::HardLine => {
                 line_must_end = false;
@@ -210,7 +215,64 @@ fn layout(width: usize, doc: &Doc) -> String {
             }
         }
     }
-    output
+    align_trailing_comments(&output)
+}
+
+/// Marks, in the laid-out text, where a comment that trails code begins
+const COMMENT_COLUMN: char = '\u{E000}';
+
+/// A line much longer than its neighbours keeps its comment next to it
+/// instead of pushing all of theirs out
+const COMMENT_COLUMN_REACH: usize = 30;
+
+/// Bring the comments that trail code on consecutive lines of one
+/// indentation to one column, and take the marks out.
+fn align_trailing_comments(laid_out: &str) -> String {
+    if !laid_out.contains(COMMENT_COLUMN) {
+        return laid_out.to_string();
+    }
+    // (code, comment) of a line with a trailing comment
+    let split = |line: &str| -> Option<(String, String)> {
+        let (code, comment) = line.split_once(COMMENT_COLUMN)?;
+        // A comment that ended up alone on its line has no column to take
+        if code.trim().is_empty() {
+            return None;
+        }
+        Some((code.trim_end().to_string(), comment.to_string()))
+    };
+    let indent_of = |line: &str| line.len() - line.trim_start_matches(' ').len();
+    let width = |code: &str| code.chars().count();
+
+    let lines: Vec<&str> = laid_out.split('\n').collect();
+    let mut result: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let Some(first) = split(lines[i]) else {
+            result.push(lines[i].replace(COMMENT_COLUMN, ""));
+            i += 1;
+            continue;
+        };
+        let mut run = vec![first];
+        while let Some(next) = lines.get(i + run.len()) {
+            match split(next) {
+                Some(parts) if indent_of(next) == indent_of(lines[i]) => run.push(parts),
+                _ => break,
+            }
+        }
+        let shortest = run.iter().map(|(code, _)| width(code)).min().unwrap_or(0);
+        let column = run
+            .iter()
+            .map(|(code, _)| width(code))
+            .filter(|w| *w <= shortest + COMMENT_COLUMN_REACH)
+            .max()
+            .unwrap_or(shortest);
+        for (code, comment) in &run {
+            let padding = column.saturating_sub(width(code)) + 1;
+            result.push(format!("{code}{}{comment}", " ".repeat(padding)));
+        }
+        i += run.len();
+    }
+    result.join("\n")
 }
 
 /// Drop the indentation a line was given when nothing followed it, so that
@@ -230,8 +292,8 @@ fn fits(mut remaining: i32, stack: &[(i32, Mode, &Doc)]) -> bool {
             Doc::Nil => {}
             Doc::Text(s) => remaining -= s.len() as i32,
             // A group with a line comment inside cannot be laid out flat
-            Doc::LineComment(_) if mode == Mode::Flat => return false,
-            Doc::LineComment(s) => remaining -= s.len() as i32,
+            Doc::LineComment(..) if mode == Mode::Flat => return false,
+            Doc::LineComment(s, _) => remaining -= s.len() as i32,
             Doc::HardLine => return true,
             Doc::Line => {
                 if mode == Mode::Flat {
@@ -271,6 +333,9 @@ struct Formatter {
     /// Set of byte offsets (in the stripped CST) of comments that are standalone
     /// (on their own line in the original source, with only whitespace before them).
     standalone_comments: std::collections::HashSet<usize>,
+    /// Off when the source itself holds the character that marks a
+    /// comment's column in the layout
+    aligns_comments: bool,
 }
 
 const MAX_FORMAT_DEPTH: usize = 128;
@@ -282,6 +347,7 @@ impl Formatter {
             options,
             depth: std::cell::Cell::new(0),
             standalone_comments,
+            aligns_comments: !original_source.contains(COMMENT_COLUMN),
         }
     }
 
@@ -393,7 +459,9 @@ impl Formatter {
             // `if c { a } else { b }` on one line stays there; written over
             // several lines it keeps one statement per line
             IfExpr => self.fmt_with_bodies(node),
-            InstanceDecl => self.fmt_instance_decl(node),
+            // Connections stay on the lines their author gave them: one
+            // each, several of a kind together, or all on the instance's
+            InstanceDecl => self.fmt_inline(node),
 
             ConnectionList => self.fmt_inline(node),
             TraitItemList => self.fmt_item_lines(node),
@@ -436,7 +504,8 @@ impl Formatter {
         if token.kind() == SyntaxKind::Comment {
             let comment = token.text().trim_end();
             if comment.starts_with("//") {
-                return Doc::LineComment(comment.to_string());
+                let trails_code = self.aligns_comments && !self.comment_on_own_line(token);
+                return Doc::LineComment(comment.to_string(), trails_code);
             }
             return text(comment);
         }
@@ -517,7 +586,16 @@ impl Formatter {
         let in_type = |token: &SyntaxToken| {
             matches!(
                 parent_kind(token),
-                Some(ClockType | ResetType | BitType | NatType | IntType | LogicType | WidthSpec)
+                Some(
+                    ClockType
+                        | ResetType
+                        | BitType
+                        | NatType
+                        | IntType
+                        | LogicType
+                        | StreamType
+                        | WidthSpec
+                )
             )
         };
 
@@ -571,6 +649,32 @@ impl Formatter {
             return Some(true);
         }
 
+        // Concatenation and replication keep their braces tight: `{a, b}`,
+        // `{4{x}}`
+        // and so does the list of a `use`: `use a::{b, c}`
+        let in_concat = |token: &SyntaxToken| {
+            matches!(
+                parent_kind(token),
+                Some(ConcatExpr | ReplicateExpr | UseTree)
+            )
+        };
+        if (l.kind() == LBrace && in_concat(&l)) || (r.kind() == RBrace && in_concat(&r)) {
+            return Some(false);
+        }
+        if r.kind() == LBrace && parent_kind(&r) == Some(ReplicateExpr) {
+            return Some(false);
+        }
+
+        // An attribute's arguments and a generic call's stay against the
+        // name: `#[implements(Goal)]`, `sqrt<F>(x)`
+        if r.kind() == LParen {
+            let generic_call =
+                l.kind() == Gt && matches!(parent_kind(&l), Some(GenericParamList | ArgList));
+            if generic_call || matches!(parent_kind(&r), Some(IntentValue | Attribute)) {
+                return Some(false);
+            }
+        }
+
         // `c ? a : b`
         if (l.kind() == Colon && parent_kind(&l) == Some(TernaryExpr))
             || (r.kind() == Colon && parent_kind(&r) == Some(TernaryExpr))
@@ -608,6 +712,28 @@ impl Formatter {
                     | ExprStmt
             )
         })
+    }
+
+    /// Whether this element begins a line in the source
+    fn starts_source_line(elem: &SyntaxElement) -> bool {
+        let mut token = Self::first_token(elem).and_then(|t| t.prev_token());
+        while let Some(t) = token {
+            if t.kind() != SyntaxKind::Whitespace {
+                return false;
+            }
+            if t.text().contains('\n') {
+                return true;
+            }
+            token = t.prev_token();
+        }
+        false
+    }
+
+    fn is_closing(kind: SyntaxKind) -> bool {
+        matches!(
+            kind,
+            SyntaxKind::RBrace | SyntaxKind::RParen | SyntaxKind::RBracket | SyntaxKind::Gt
+        )
     }
 
     /// Whether a comment sits on the line directly above this element: it
@@ -720,6 +846,19 @@ impl Formatter {
         if items.is_empty() {
             return text("{}");
         }
+        // A comment on the line of the opening brace stays there
+        if let Some(SyntaxElement::Token(t)) = items.first() {
+            if t.kind() == SyntaxKind::Comment && !self.comment_on_own_line(t) {
+                return concat(vec![
+                    text("{"),
+                    space(),
+                    self.fmt_token(t),
+                    nest(self.options.indent_width, self.fmt_lines(&items[1..])),
+                    hardline(),
+                    text("}"),
+                ]);
+            }
+        }
         concat(vec![
             text("{"),
             nest(self.options.indent_width, self.fmt_lines(items)),
@@ -812,6 +951,28 @@ impl Formatter {
                     docs.push(self.fmt_token(t));
                 }
                 _ => {
+                    // `else` under a branch that closed on its own line is
+                    // the usual `} else {`; under a one-line branch it is a
+                    // chain the author laid out by hand
+                    let after_broken_body = child.kind() == ElseKw
+                        && prev.is_some_and(|p| {
+                            p.kind() == BlockStmt
+                                || (p.kind() == RBrace && Self::starts_source_line(p))
+                        });
+                    let continues = prev.is_some()
+                        && !matches!(child.kind(), Comma | Semicolon | RBrace)
+                        && !after_broken_body
+                        && Self::starts_source_line(child);
+                    if continues {
+                        // The author's line break in the header
+                        docs.push(nest(
+                            self.options.indent_width,
+                            concat(vec![hardline(), self.fmt_element(child)]),
+                        ));
+                        prev = Some(child);
+                        i += 1;
+                        continue;
+                    }
                     if let Some(p) = prev {
                         let after_keyword =
                             matches!(p.kind(), IfKw | ElseKw | MatchKw | ForKw | InKw | WhileKw);
@@ -833,37 +994,88 @@ impl Formatter {
     // Default inline formatter
     // ========================================================================
 
+    /// The children on one line, except where the author broke it: a line
+    /// break inside an expression or a declaration is kept, and what follows
+    /// it is indented one step until the bracket that closes the node.
     fn fmt_inline(&self, node: &SyntaxNode) -> Doc {
         let children = self.children(node);
-        let mut docs = Vec::new();
+        let last_code = children
+            .iter()
+            .rposition(|c| c.kind() != SyntaxKind::Comment);
+        let closes = last_code.is_some_and(|i| Self::is_closing(children[i].kind()));
+        // An operand chain or a list that begins a line is already indented
+        // as a continuation; its own lines stay level with its first
+        let begins_line = Self::starts_source_line(&SyntaxElement::Node(node.clone()));
+        let step = if begins_line && !closes {
+            0
+        } else {
+            self.options.indent_width
+        };
+
+        let mut outer: Vec<Doc> = Vec::new();
+        let mut continued: Option<Vec<Doc>> = None;
+        let flush = |outer: &mut Vec<Doc>, continued: &mut Option<Vec<Doc>>| {
+            if let Some(docs) = continued.take() {
+                outer.push(if step == 0 {
+                    concat(docs)
+                } else {
+                    nest(step, concat(docs))
+                });
+            }
+        };
         let mut prev: Option<&SyntaxElement> = None;
 
-        for child in &children {
-            // Special handling for comments: check if they need a newline
-            if child.kind() == SyntaxKind::Comment {
-                if let SyntaxElement::Token(t) = child {
-                    if self.comment_on_own_line(t) {
-                        if prev.is_some() && Self::blank_line_before(child) {
-                            docs.push(hardline());
-                        }
-                        docs.push(hardline());
-                        docs.push(self.fmt_token(t));
-                        prev = Some(child);
-                        continue;
+        for (index, child) in children.iter().enumerate() {
+            // A comment on a line of its own
+            if let SyntaxElement::Token(t) = child {
+                if t.kind() == SyntaxKind::Comment && self.comment_on_own_line(t) {
+                    // After the node's last token it belongs to what follows
+                    // the node; inside the node it is part of the continuation
+                    let inside = last_code.is_some_and(|last| index < last);
+                    if !inside {
+                        flush(&mut outer, &mut continued);
                     }
+                    let target = if inside {
+                        continued.get_or_insert_with(Vec::new)
+                    } else {
+                        &mut outer
+                    };
+                    if prev.is_some() && Self::blank_line_before(child) {
+                        target.push(hardline());
+                    }
+                    target.push(hardline());
+                    target.push(self.fmt_token(t));
+                    prev = Some(child);
+                    continue;
                 }
             }
 
             if let Some(p) = prev {
-                if Self::should_space_between(p, child) {
-                    docs.push(space());
+                let separator = matches!(child.kind(), SyntaxKind::Comma | SyntaxKind::Semicolon);
+                if !separator && Self::starts_source_line(child) {
+                    if Self::is_closing(child.kind()) {
+                        flush(&mut outer, &mut continued);
+                        outer.push(hardline());
+                    } else {
+                        let target = continued.get_or_insert_with(Vec::new);
+                        if Self::blank_line_before(child) {
+                            target.push(hardline());
+                        }
+                        target.push(hardline());
+                    }
+                } else if Self::should_space_between(p, child) {
+                    continued.as_mut().unwrap_or(&mut outer).push(space());
                 }
             }
-            docs.push(self.fmt_element(child));
+            continued
+                .as_mut()
+                .unwrap_or(&mut outer)
+                .push(self.fmt_element(child));
             prev = Some(child);
         }
 
-        concat(docs)
+        flush(&mut outer, &mut continued);
+        concat(outer)
     }
 
     // ========================================================================
@@ -887,18 +1099,28 @@ impl Formatter {
                     let impl_children = self.children(impl_node);
                     if Self::is_impl_only_keyword(&impl_children)
                         && i + 1 < children.len()
-                        && children[i + 1].kind() == SyntaxKind::ImplBlock
+                        && matches!(
+                            children[i + 1].kind(),
+                            SyntaxKind::ImplBlock | SyntaxKind::TraitImpl
+                        )
                     {
-                        // Merge: emit "impl" + space + second ImplBlock content
+                        // Merge: emit "impl" + space + what it implements
                         if !docs.is_empty() {
                             docs.push(hardline());
-                            docs.push(hardline());
+                            if !Self::follows_its_comment(child) {
+                                docs.push(hardline());
+                            }
                         }
                         docs.push(text("impl"));
                         docs.push(space());
-                        // Format the second ImplBlock (which has Ident, LBrace, body, RBrace)
+                        // The second ImplBlock has Ident, LBrace, body, RBrace;
+                        // a trait implementation is a node of its own kind
                         if let SyntaxElement::Node(body_node) = &children[i + 1] {
-                            docs.push(self.fmt_impl_body(body_node));
+                            if body_node.kind() == SyntaxKind::ImplBlock {
+                                docs.push(self.fmt_impl_body(body_node));
+                            } else {
+                                docs.push(self.format_node(body_node));
+                            }
                         }
                         prev_kind = Some(SyntaxKind::ImplBlock);
                         i += 2;
@@ -936,7 +1158,11 @@ impl Formatter {
             let prev_is_design = prev_kind.is_some_and(is_design_unit_kind);
 
             if !docs.is_empty() && kind != SyntaxKind::Comment {
-                if (is_use && prev_is_use) || follows_its_comment || one_liners {
+                let attributed = matches!(
+                    prev_kind,
+                    Some(SyntaxKind::Attribute | SyntaxKind::AttributeList)
+                );
+                if (is_use && prev_is_use) || follows_its_comment || one_liners || attributed {
                     docs.push(hardline());
                 } else if is_design_unit || prev_is_design || (is_use && !prev_is_use) {
                     docs.push(hardline());
@@ -1031,14 +1257,27 @@ impl Formatter {
             let kind = child.kind();
             match kind {
                 SyntaxKind::Lt => docs.push(text("<")),
-                SyntaxKind::Gt => docs.push(text(">")),
+                SyntaxKind::Gt => {
+                    if prev_kind.is_some() && Self::starts_source_line(child) {
+                        docs.push(hardline());
+                    }
+                    docs.push(text(">"));
+                }
                 SyntaxKind::Comma => docs.push(text(",")),
                 _ => {
-                    // Space after comma, otherwise tight
-                    if prev_kind == Some(SyntaxKind::Comma) {
-                        docs.push(space());
+                    if prev_kind.is_some() && Self::starts_source_line(child) {
+                        // The author's line break in a long list
+                        docs.push(nest(
+                            self.options.indent_width,
+                            concat(vec![hardline(), self.fmt_element(child)]),
+                        ));
+                    } else {
+                        // Space after comma, otherwise tight
+                        if prev_kind == Some(SyntaxKind::Comma) {
+                            docs.push(space());
+                        }
+                        docs.push(self.fmt_element(child));
                     }
-                    docs.push(self.fmt_element(child));
                 }
             }
             prev_kind = Some(kind);
@@ -1059,7 +1298,11 @@ impl Formatter {
 
         // Header (everything before LBrace)
         while i < children.len() && children[i].kind() != SyntaxKind::LBrace {
-            if !docs.is_empty() && Self::should_space_between(&children[i - 1], &children[i]) {
+            if !docs.is_empty() && Self::starts_source_line(&children[i]) {
+                // The author's line break: a `where` clause under the name
+                docs.push(hardline());
+            } else if !docs.is_empty() && Self::should_space_between(&children[i - 1], &children[i])
+            {
                 docs.push(space());
             }
             docs.push(self.fmt_element(&children[i]));
@@ -1381,58 +1624,29 @@ impl Formatter {
             .filter(|close| *close >= open)
             .unwrap_or(children.len());
 
-        let mut docs = vec![self.fmt_braced_lines(&children[open..close])];
-        self.emit_after_close(&children, close + 1, &mut docs);
-        concat(docs)
-    }
-
-    // ========================================================================
-    // Instance declaration: let name = Entity<G> { connections }
-    // ========================================================================
-
-    fn fmt_instance_decl(&self, node: &SyntaxNode) -> Doc {
-        let children = self.children(node);
-        let mut docs = Vec::new();
-        let mut i = 0;
-
-        // Header: let name = Entity<Args>
-        while i < children.len() && children[i].kind() != SyntaxKind::LBrace {
-            if !docs.is_empty() && Self::should_space_between(&children[i - 1], &children[i]) {
-                docs.push(space());
-            }
-            docs.push(self.fmt_element(&children[i]));
-            i += 1;
-        }
-
-        // { ConnectionList }: one connection per line
-        if i < children.len() {
-            let close = children[i + 1..]
-                .iter()
-                .position(|c| c.kind() == SyntaxKind::RBrace)
-                .map_or(children.len(), |offset| i + 1 + offset);
-            let mut items = Vec::new();
-            for item in &children[i + 1..close] {
-                match item {
-                    SyntaxElement::Node(list) if list.kind() == SyntaxKind::ConnectionList => {
-                        items.extend(self.children(list));
-                    }
-                    _ => items.push(item.clone()),
+        let items = &children[open..close];
+        let on_one_line = !items.is_empty()
+            && children
+                .get(close)
+                .is_some_and(|brace| !Self::starts_source_line(brace))
+            && items.iter().all(|item| !Self::starts_source_line(item));
+        let body = if on_one_line {
+            // Written on one line, it stays on one
+            let mut inner = vec![text("{")];
+            for item in items {
+                if !matches!(item.kind(), SyntaxKind::Comma | SyntaxKind::Semicolon) {
+                    inner.push(space());
                 }
+                inner.push(self.fmt_element(item));
             }
-            docs.push(space());
-            if items.is_empty() {
-                docs.push(text("{"));
-                docs.push(hardline());
-                docs.push(text("}"));
-            } else {
-                docs.push(self.fmt_braced_lines(&items));
-            }
-            i = close + 1;
-        }
-
-        // What the parser attached after the closing brace
-        self.emit_after_close(&children, i, &mut docs);
-
+            inner.push(space());
+            inner.push(text("}"));
+            concat(inner)
+        } else {
+            self.fmt_braced_lines(items)
+        };
+        let mut docs = vec![body];
+        self.emit_after_close(&children, close + 1, &mut docs);
         concat(docs)
     }
 
@@ -1539,6 +1753,11 @@ fn needs_space_between(left: SyntaxKind, right: SyntaxKind) -> bool {
 
     // No space before ';', ','
     if matches!(right, Semicolon | Comma) {
+        return false;
+    }
+
+    // Nothing inside empty braces
+    if left == LBrace && right == RBrace {
         return false;
     }
 
@@ -2278,7 +2497,7 @@ pub fn zero() -> bit[4] {
     fn test_format_keeps_separators_as_written() {
         assert_unchanged(
             r#"enum Opcode {
-    Nop = 0, // no operation
+    Nop = 0,  // no operation
     Draw = 1, // one triangle
     Flush = 2
 }
@@ -2325,5 +2544,83 @@ pub type u8 = Int<8, false>;
             result.contains("fn f(m: [[bit[8]; 4]; 4])"),
             "result:\n{result}"
         );
+    }
+
+    #[test]
+    fn test_format_keeps_the_authors_lines() {
+        assert_unchanged(
+            r#"#[safety_mechanism(type = tmr)]
+pub entity Narrow<const W_IN: nat, const W_OUT: nat>
+where W_OUT <= W_IN {
+    in x: bit[W_IN]
+    out y: stream<bit[W_OUT]>
+}
+
+impl Narrow {
+    signal wide: bit[48] = ({30'b0, p01, 6'b0}) +
+        ({24'b0, p10, 12'b0}) +
+        {{W_IN{x[W_IN - 1]}}, x}
+    signal level: bit[3] = if over { 4 }
+        else if under { 2 }
+        else { 0 }
+    signal origin: Vec4 = Vec4 {
+        x: 0, y: 0,
+        z: 0, w: 0x3F800000
+    }
+    signal root: fp<F> = sqrt<F>(x)
+
+    inst mux = RefclkMux {}
+    inst h = Halver { eclk: eclk }
+    inst iddr = IDDRX4 {
+        D: dl.Z, ECLK: eclk, SCLK: sclk,
+        Q0: q0, Q1: q1,
+    }
+    inst ctrl = Controller<20, 9, 49,
+        0, 114> {
+        clk: clk
+    }
+
+    on(clk.rise) {
+        if (over) { hits = hits + 1 } else { misses = misses + 1 }
+        if (under) { // too low
+            lows = lows + 1
+        }
+    }
+}
+
+impl Abs for fp32 {
+    fn abs(self) -> fp32 {
+        return self
+    }
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn test_format_aligns_trailing_comments() {
+        let source = r#"entity A {
+    in a: bit // one
+    in wider: bit[8]   // two
+    in c: bit
+
+    out a_very_long_name_that_would_push_every_comment_out: bit[32] // far
+    out q: bit // near
+}
+"#;
+        let result = format_skalp(source).unwrap();
+        assert_eq!(
+            result,
+            r#"entity A {
+    in a: bit        // one
+    in wider: bit[8] // two
+    in c: bit
+
+    out a_very_long_name_that_would_push_every_comment_out: bit[32] // far
+    out q: bit // near
+}
+"#
+        );
+        assert_eq!(format_skalp(&result).unwrap(), result);
     }
 }

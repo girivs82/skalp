@@ -126,6 +126,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   formatting the result changes nothing (a test holds it to that). Should a
   fault ever make the result differ in more than layout, the file is left
   as it is and the command fails. Empty lines between statements are kept
+- `skalp fmt` keeps the lines their author chose: a line break inside an
+  expression, a list of arguments or connections, or a `where` clause
+  stays, with what follows indented one step; a block, an `if`/`else`
+  chain or an instance written on one line stays on one. Comments that
+  trail code on neighbouring lines are brought to one column.
+  Concatenations, replications and `use` lists keep their braces tight
+  (`{a, b}`, `{4{x}}`), an attribute stays on its declaration, and
+  `impl Trait for Type` is no longer split after `impl`
 - HIR SystemVerilog, found moving the MIR emitter's tests over: vendor IP
   wrappers carry everything the MIR wrapper did (`xpm_` names, `LOC` as a
   placement comment, a primitive declared under its own name wrapped as
