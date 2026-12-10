@@ -1,0 +1,39 @@
+// An index or slice on a parenthesized expression, used as an operand.
+// The parser splits `(m >> i)[0]` into sibling nodes [ParenExpr, IndexExpr];
+// as an operand of `==`, `^` and the like the index lost its base and the
+// whole assignment was dropped.
+entity ParenIndexOperand {
+    in clk: clock
+    in m: bit[32]
+    in i: bit[5]
+    in z: bit
+    out eq_l: bit
+    out eq_r: bit
+    out xor_l: bit
+    out xor_r: bit
+    out chain: bit
+    out slice: bit[4]
+    out logic_and: bit
+    out plain: bit
+    out via_signal: bit
+    out registered: bit
+}
+
+impl ParenIndexOperand {
+    signal x: bit
+    signal r: bit = 0
+    x = if (m >> i)[0] == 1 { 1'b1 } else { 1'b0 }
+    eq_l = if (m >> i)[0] == 1 { 1'b1 } else { 1'b0 }
+    eq_r = if 1 == (m >> i)[0] { 1'b1 } else { 1'b0 }
+    xor_l = (m >> i)[0] ^ z
+    xor_r = z ^ (m >> i)[0]
+    chain = (m >> i)[0] & (m >> i)[1] | z
+    slice = (m >> i)[3:0] ^ 4'b0001
+    logic_and = ((m >> i)[0] == 1) && (z == 1)
+    plain = (m >> i)[0]
+    via_signal = x
+    on(clk.rise) {
+        r = (m >> i)[1] ^ z
+    }
+    registered = r
+}

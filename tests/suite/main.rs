@@ -147,6 +147,7 @@ mod test_nexus_saved_netlist;
 mod test_nexus_selfcheck;
 mod test_package_dependencies;
 mod test_parametric_types_parsing;
+mod test_paren_index_operand;
 mod test_partitionable_adder;
 mod test_pdk_liberty_flow;
 mod test_pdk_placement;
