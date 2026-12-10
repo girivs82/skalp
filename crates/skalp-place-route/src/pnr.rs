@@ -1670,7 +1670,11 @@ pub fn place_and_route_nexus_real_from(
                 .filter(|&mhz| mhz > 0.0)
                 .map(|mhz| (1e6 / mhz).round() as i64);
             let target = crate::placer::placed_retime_target(netlist, |clock| {
-                let clock_ps = (clock_targets.required_ns(clock) * 1000.0).round() as i64;
+                // Retiming balances all paths into a register as one: a
+                // register on a divided clock gets the time of a path
+                // from the clock it is divided from
+                let period_ns = 1000.0 / clock_targets.fastest_launch_mhz(clock);
+                let clock_ps = ((period_ns - clock_targets.uncertainty_ns) * 1000.0).round() as i64;
                 asked_ps.map_or(clock_ps, |asked| asked.min(clock_ps))
             });
             match placer.retime_placed(netlist, &placement, delays, target)? {

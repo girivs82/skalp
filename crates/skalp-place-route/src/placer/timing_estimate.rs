@@ -322,7 +322,12 @@ pub fn estimate_slacks(
     clocks: &ClockTargets,
 ) -> SlackEstimate {
     let wire = by_position(model, position);
-    let mhz = |cell: &Cell| cell.clock.map_or(clocks.default_mhz, |c| clocks.mhz(c));
+    // All registers launch at once here, so a register on a divided clock
+    // is given the time of a path from the clock it is divided from
+    let mhz = |cell: &Cell| {
+        cell.clock
+            .map_or(clocks.default_mhz, |c| clocks.fastest_launch_mhz(c))
+    };
     let launch_edges = if netlist
         .cells
         .iter()

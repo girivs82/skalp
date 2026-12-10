@@ -7,9 +7,19 @@
 //! Each clock is checked against its own frequency ([`ClockTargets`]), with
 //! the clock's arrival at every register taken from its routed clock net, so
 //! skew counts. [`analyze`] checks setup with a slow-corner model;
-//! [`analyze_hold`] checks hold with a fast-corner one. Paths between clocks
-//! are not timed. Setup times paths from input pads as launched at the clock
+//! [`analyze_hold`] checks hold with a fast-corner one. A path between two
+//! clocks is given the capturing clock's period, as if launched on that
+//! clock. Setup times paths from input pads as launched at the clock
 //! source; hold does not time them.
+//!
+//! Clocks the design makes from one another with divider registers
+//! ([`ClockTargets::related`]) are the exception: their edges keep a
+//! fixed place to one another. Setup is analyzed once per launching clock
+//! among them, a path having the time from a launching edge to the next
+//! capturing one ([`ClockTargets::path_period_ns`]): the divided clock's
+//! period inside it, one period of the faster clock across. A divided
+//! clock is taken to leave its divider a clock-to-output delay after the
+//! divider's own clock arrives there, in setup and in hold.
 //!
 //! A flip-flop the design excepts from timing (see
 //! [`skalp_lir::gate_netlist::TimingException`]) launches no path when it is
@@ -26,7 +36,7 @@
 //! once per launching edge, and a path between opposite edges gets half a
 //! period for setup and half a period more for hold.
 
-use super::clock_targets::ClockTargets;
+use super::clock_targets::{divider_of, is_clock_buffer, ClockTargets, Relation};
 use super::{ClockSummary, CriticalPath, FailingInstance, HoldReport, PathStep, TimingReport};
 use crate::bitstream::config::PlacedDesign;
 use crate::collections::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -167,6 +177,53 @@ struct Engine<'a, D: Device + ?Sized> {
     /// the falling edge); `None`: every register, in a design that has no
     /// falling-edge flip-flops. Untimed inputs count as rising-edge launches.
     launch_edge: Option<bool>,
+    /// Only registers on these clocks launch paths, in the setup analysis
+    /// of a design with clocks made from one another; `None`: every
+    /// register
+    launch_from: Option<LaunchFrom>,
+    /// The design's clocks, for those a divider register makes: such a
+    /// clock leaves its divider a clock-to-output delay after the
+    /// divider's own clock arrives there. `None`: every clock is taken
+    /// from its own net's source.
+    targets: Option<&'a ClockTargets>,
+}
+
+/// The registers that launch paths in one setup pass over a design with
+/// clocks made from one another by dividers
+/// ([`ClockTargets::related`]): a path's time depends on both its clocks
+/// there, so each launching clock is analyzed on its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LaunchFrom {
+    /// Registers on clocks no divider relates, and input pads
+    Unrelated,
+    /// Registers on one clock of a family of related clocks
+    Clock(Relation),
+}
+
+/// The launching clocks to analyze setup for: all at once in a design
+/// with no divided clocks, else the unrelated ones together and each
+/// related clock that has registers on its own
+fn launch_groups(
+    netlist: &skalp_lir::gate_netlist::GateNetlist,
+    targets: &ClockTargets,
+) -> Vec<Option<LaunchFrom>> {
+    if targets.related.is_empty() {
+        return vec![None];
+    }
+    let mut clocks: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for cell in &netlist.cells {
+        if let Some(relation) = cell.clock.and_then(|clock| targets.related.get(&clock)) {
+            clocks.insert((relation.root.0, relation.ratio));
+        }
+    }
+    std::iter::once(Some(LaunchFrom::Unrelated))
+        .chain(clocks.into_iter().map(|(root, ratio)| {
+            Some(LaunchFrom::Clock(Relation {
+                root: GateNetId(root),
+                ratio,
+            }))
+        }))
+        .collect()
 }
 
 /// Whether no path into `cell` is timed: the first register of a
@@ -299,7 +356,10 @@ impl<D: Device + ?Sized> Engine<'_, D> {
     /// Arrival time where nothing timed launches a path: time zero for
     /// setup, which times such inputs from the clock source; none for hold.
     fn untimed(&self) -> i64 {
-        if self.early || self.launch_edge == Some(true) {
+        if self.early
+            || self.launch_edge == Some(true)
+            || matches!(self.launch_from, Some(LaunchFrom::Clock(_)))
+        {
             NO_PATH
         } else {
             0
@@ -329,7 +389,46 @@ impl<D: Device + ?Sized> Engine<'_, D> {
                 .unwrap_or(input),
             None => FF_PIN_CLK,
         };
-        self.route_delay(clock, cell.id, pin)
+        self.clock_source_arrival(clock, 0) + self.route_delay(clock, cell.id, pin)
+    }
+
+    /// When a clock made by a divider register leaves the source of its
+    /// net, counted from the source of the clock its family is made from:
+    /// a divider's output changes a clock-to-output delay after the
+    /// divider's own clock reaches it, and a buffer's a buffer delay after
+    /// its input. Zero for every other clock, which is timed from its own
+    /// net's source.
+    fn clock_source_arrival(&mut self, clock: GateNetId, depth: usize) -> i64 {
+        let related = self
+            .targets
+            .is_some_and(|targets| targets.related.contains_key(&clock));
+        if !related || depth > 64 {
+            return 0;
+        }
+        let netlist = self.design.netlist;
+        let info = &netlist.nets[clock.0 as usize];
+        let Some(driver) = info.driver.and_then(|id| netlist.get_cell(id)) else {
+            return 0;
+        };
+        let output = info.driver_pin.unwrap_or(0);
+        if let Some((own_clock, _)) = divider_of(driver) {
+            return self.clock_source_arrival(own_clock, depth + 1)
+                + self.route_delay(own_clock, driver.id, FF_PIN_CLK)
+                + self.model.launch_ps(driver, output).unwrap_or(0);
+        }
+        if is_clock_buffer(driver) {
+            let input = driver.inputs[0];
+            let pin = self
+                .model
+                .input_pins(driver, 0)
+                .first()
+                .copied()
+                .unwrap_or(0);
+            return self.clock_source_arrival(input, depth + 1)
+                + self.route_delay(input, driver.id, pin)
+                + self.model.arc_ps(driver, 0, output).unwrap_or(0);
+        }
+        0
     }
 
     fn net_arrival(&mut self, net: GateNetId) -> i64 {
@@ -409,7 +508,22 @@ impl<D: Device + ?Sized> Engine<'_, D> {
             // A register the design says changes only while the clocks that
             // read it are stopped launches no path either
             let untimed_from = ff_timing_exception(cell) == Some(TimingException::UntimedFrom);
-            if untimed_from || other_edge || (self.early && (clock_net.is_none() || other_clock)) {
+            // In a pass for one launching clock, or for the clocks no
+            // divider relates, the other registers launch nothing
+            let relation = self
+                .targets
+                .and_then(|targets| clock_net.and_then(|net| targets.related.get(&net)))
+                .copied();
+            let other_family = match self.launch_from {
+                None => false,
+                Some(LaunchFrom::Unrelated) => relation.is_some(),
+                Some(LaunchFrom::Clock(launching)) => relation != Some(launching),
+            };
+            if untimed_from
+                || other_edge
+                || other_family
+                || (self.early && (clock_net.is_none() || other_clock))
+            {
                 return Arrival {
                     time: NO_PATH,
                     from: None,
@@ -529,7 +643,15 @@ pub fn analyze<D: Device + ?Sized>(
     let mut paths = Vec::new();
     let mut engines = Vec::new();
 
-    for (pass, launch_edge) in launch_edges(netlist).into_iter().enumerate() {
+    let passes: Vec<(Option<LaunchFrom>, Option<bool>)> = launch_groups(netlist, targets)
+        .into_iter()
+        .flat_map(|from| {
+            launch_edges(netlist)
+                .into_iter()
+                .map(move |edge| (from, edge))
+        })
+        .collect();
+    for (pass, (launch_from, launch_edge)) in passes.into_iter().enumerate() {
         let mut engine = Engine {
             device,
             model,
@@ -541,6 +663,8 @@ pub fn analyze<D: Device + ?Sized>(
             async_cells: async_cells.clone(),
             launch_clock: None,
             launch_edge,
+            launch_from,
+            targets: Some(targets),
         };
         for cell in &netlist.cells {
             if engine.async_cells.contains(&cell.id) {
@@ -573,13 +697,21 @@ pub fn analyze<D: Device + ?Sized>(
                 let Some(clock) = Engine::<D>::clock_net(cell, endpoint.clock) else {
                     continue;
                 };
-                let half = half_period_between(
-                    targets,
-                    clock,
-                    launch_edge,
-                    on_falling_edge(cell, endpoint.clock),
-                );
-                let target_ns = targets.capture_budget_ns(cell, targets.mhz(clock), half);
+                // The time from the launching edge to the capturing one:
+                // the capturing clock's period, or less between two
+                // clocks made from one source. Opposite edges halve it.
+                let launching = match launch_from {
+                    Some(LaunchFrom::Clock(relation)) => Some(relation),
+                    _ => None,
+                };
+                let (period_ns, periods_in_capture) = targets.path_period_ns(launching, clock);
+                let half = if launch_edge.unwrap_or(false) != on_falling_edge(cell, endpoint.clock)
+                {
+                    period_ns / 2.0
+                } else {
+                    0.0
+                };
+                let target_ns = targets.capture_budget_ns(cell, 1000.0 / period_ns, half);
                 let capture = engine.clock_arrival_on(cell, endpoint.clock);
                 let Some(routed) = engine.input_time_at(cell, endpoint) else {
                     continue;
@@ -592,7 +724,7 @@ pub fn analyze<D: Device + ?Sized>(
                 // own (`#[max_delay]`) bounds no clock
                 let whole = targets
                     .period_allowed_ns(cell, delay_ns, half > 0.0)
-                    .unwrap_or(0.0);
+                    .map_or(0.0, |allowed| allowed * periods_in_capture);
                 worst.1 = worst.1.max(whole);
                 worst.2 = worst.2.min(target_ns - delay_ns);
                 let nets = engine.nets_through(net);
@@ -721,6 +853,8 @@ pub fn analyze_hold<D: Device + ?Sized>(
         async_cells,
         launch_clock,
         launch_edge,
+        launch_from: None,
+        targets: Some(targets),
     };
     let margin_ps = targets.hold_margin_ns * PS_PER_NS;
     // Synchronous registers, timed through everything but async blocks;
@@ -981,6 +1115,8 @@ pub fn check_bundles<D: Device + ?Sized>(
         async_cells: HashSet::new(),
         launch_clock: None,
         launch_edge: None,
+        launch_from: None,
+        targets: None,
     };
     let delays = RoutedBundleDelays {
         engine: std::cell::RefCell::new(&mut engine),
@@ -1207,6 +1343,8 @@ pub fn annotate_delays<D: Device + ?Sized>(
         async_cells: HashSet::new(),
         launch_clock: None,
         launch_edge: None,
+        launch_from: None,
+        targets: None,
     };
     let delays = RoutedBundleDelays {
         engine: std::cell::RefCell::new(&mut engine),
@@ -1815,6 +1953,154 @@ mod tests {
                 "{falling}: {hold:?}"
             );
         }
+    }
+
+    /// A register divides `clk` (200 MHz) by two, and its output clocks
+    /// `rs` and `rs2`. A path that stays on the divided clock has its
+    /// period, 10 ns; a path between it and `clk`, either way, has one
+    /// period of `clk`. The divided clock leaves its divider 100 ps after
+    /// `clk` arrives there, which a path into it gains for setup and
+    /// loses for hold.
+    #[test]
+    fn paths_on_and_across_a_divided_clock_get_the_time_between_their_edges() {
+        use skalp_lir::gate_netlist::{TimingException, FF_TIMING_PARAM};
+        let mut netlist = GateNetlist::new("top".into(), "test".into());
+        let mut net = |name: &str| netlist.add_net(GateNet::new(GateNetId(0), name.to_string()));
+        let (clk, half, constant) = (net("clk"), net("half"), net("constant"));
+        let (toggled, qf, df, ds, qs, ds2, qs2, df2, qf2) = (
+            net("toggled"),
+            net("qf"),
+            net("df"),
+            net("ds"),
+            net("qs"),
+            net("ds2"),
+            net("qs2"),
+            net("df2"),
+            net("qf2"),
+        );
+        netlist.add_cell(Cell::new_comb(
+            CellId(0),
+            "LUT4".into(),
+            "test".into(),
+            0.0,
+            "constant_driver".into(),
+            Vec::new(),
+            vec![constant],
+        ));
+        // A LUT's first input is 9 ns slow, its second 100 ps
+        let fast = |from| vec![constant, from];
+        let slow = |from| vec![from];
+        for (name, inputs, output) in [
+            ("l_toggle", fast(half), toggled),
+            ("l_f", fast(qf), df),
+            ("l_fs", fast(qf), ds),
+            ("l_ss", slow(qs), ds2),
+            ("l_sf", fast(qs), df2),
+        ] {
+            netlist.add_cell(Cell::new_comb(
+                CellId(0),
+                "LUT4".into(),
+                "test".into(),
+                0.0,
+                name.into(),
+                inputs,
+                vec![output],
+            ));
+        }
+        for (name, d, q, clock) in [
+            ("divider", toggled, half, clk),
+            ("rf", df, qf, clk),
+            ("rs", ds, qs, half),
+            ("rs2", ds2, qs2, half),
+            ("rf2", df2, qf2, clk),
+        ] {
+            let id = netlist.add_cell(Cell::new_seq(
+                CellId(0),
+                "DFF".into(),
+                "test".into(),
+                0.0,
+                name.into(),
+                vec![d],
+                vec![q],
+                clock,
+                None,
+            ));
+            if name == "divider" {
+                netlist.cells[id.0 as usize].parameters.insert(
+                    FF_TIMING_PARAM.to_string(),
+                    TimingException::DividesClock(2).param(),
+                );
+            }
+        }
+        let (placement, routing, tied) = (
+            PlacementResult::default(),
+            RoutingResult::default(),
+            TiedInputs::default(),
+        );
+        let design = PlacedDesign {
+            netlist: &netlist,
+            placement: &placement,
+            routing: &routing,
+            tied: &tied,
+        };
+        let device = Ice40Device::new(Ice40Variant::Hx1k);
+        let targets = ClockTargets::derive(&netlist, 200.0, |_, _| Vec::new());
+        assert_eq!(targets.mhz(clk), 200.0);
+        assert_eq!(targets.mhz(half), 100.0);
+
+        let report = analyze(&device, &Stub, &design, &targets);
+        // (register, delay from the capturing edge, time the path has)
+        let expected = [
+            ("divider", 0.2, 5.0),
+            ("rf", 0.2, 5.0),
+            // From `clk`: launched at 0, captured 100 ps late
+            ("rs", 0.1, 5.0),
+            // Within the divided clock: its own period
+            ("rs2", 9.1, 10.0),
+            // Into `clk`: launched 100 ps late
+            ("rf2", 0.3, 5.0),
+        ];
+        assert_eq!(
+            report.critical_paths.len(),
+            expected.len(),
+            "{:#?}",
+            report.critical_paths
+        );
+        for (register, delay, required) in expected {
+            let path = report
+                .critical_paths
+                .iter()
+                .find(|p| p.destination == register)
+                .unwrap_or_else(|| panic!("a path into {register}"));
+            assert!((path.delay - delay).abs() < 1e-9, "{path:?}");
+            assert!((path.required - required).abs() < 1e-9, "{path:?}");
+        }
+        assert!(report.meets_timing, "{report:#?}");
+        // Each clock's frequency is what its paths allow: `clk` its
+        // longest path of 0.3 ns; the divided clock 9.1 ns for the path
+        // inside it (the 0.1 ns path from `clk` allows it 0.2 ns)
+        let frequency = |name: &str| {
+            report
+                .clock_summaries
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("clock {name}"))
+                .frequency
+        };
+        assert!((frequency("clk") - 1000.0 / 0.3).abs() < 1e-6);
+        assert!((frequency("half") - 1000.0 / 9.1).abs() < 1e-6);
+
+        // Hold: `rs` sees its data 200 ps after `clk` and its clock 100 ps
+        // after it
+        let hold = analyze_hold(&device, &Stub, &design, &targets);
+        assert!((hold.worst_slack - 0.1).abs() < 1e-9, "{hold:?}");
+
+        // Without the relation every register is on a clock of its own
+        // frequency, and the path inside the divided clock fails at the
+        // default
+        let unrelated = ClockTargets::uniform(200.0);
+        let report = analyze(&device, &Stub, &design, &unrelated);
+        assert_eq!(report.failing_paths, 1, "{:#?}", report.critical_paths);
     }
 
     /// Two registers on one clock, each feeding the other through one

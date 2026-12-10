@@ -1665,17 +1665,19 @@ until the clock tree is built and its delays are counted
 (`set_propagated_clock`); place and route tools repair such paths.
 
 The FPGA flows count a declared ratio the same way and refuse one the
-divider does not have. Their timing analysis gives the registers on a
-made clock the period of the clock it divides: a path from that clock
-into the made one has one of its periods, and the analysis does not yet
-tell paths by the clock that launched them, so paths that stay on the
-made clock are held to the same, tighter, time.
+divider does not have. Their timing analysis after routing relates the
+made clock to the clock it divides: a path that stays on the made clock
+has its period (`N` periods of the dividing clock), a path between the
+two, either way, has one period of the faster clock, and the made clock
+is taken to arrive a clock-to-output delay of its divider late, for
+setup and for hold. Placement and retiming, which weigh all paths into a
+register together, give registers on a made clock the period of the
+clock it divides.
 
 Not yet covered: a clock made by a PLL or by gating (an FPGA's PLL
-outputs are followed by the FPGA flows); the longer time
-of paths that stay on a divided clock in the FPGA flows; the FPGA flows'
-clock frequencies, which still come from the board and the command line;
-and exceptions in self-timed (`async`) entities.
+outputs are followed by the FPGA flows, each timed on its own); the FPGA
+flows' clock frequencies, which still come from the board and the
+command line; and exceptions in self-timed (`async`) entities.
 
 ## 18. Power Domains
 
