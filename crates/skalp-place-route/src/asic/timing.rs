@@ -8,10 +8,18 @@
 //!   output;
 //! - a net's load is the capacitance of the pins it reaches (the
 //!   library's figure for a rising and for a falling net) and of its
-//!   wire, and the wire's own delay to each pin is the Elmore sum over
-//!   its resistance and capacitance (see [`super::wires`]);
-//! - a transition slows along a wire as a step through that delay would:
-//!   the two add as squares.
+//!   wire (see [`super::wires`]). The wire's resistance hides the far
+//!   part of a net from a fast edge: with the net reduced to a capacitor
+//!   at the driver and one behind a resistor, the driver's tables are
+//!   read at the capacitance that takes the charge the net really takes
+//!   in the stretch of the edge that decides the figure (up to the
+//!   edge's middle for the delay, between the slew thresholds for the
+//!   transition time);
+//! - the wire to each pin is one time constant, its Elmore sum, and the
+//!   edge a straight ramp: what comes out the far end, how much later
+//!   and how much slower, is that ramp's exact response. (Elmore's sum
+//!   itself is only the bound a very slow edge reaches; a sharp one is
+//!   through in 0.69 of it.)
 //!
 //! Arrival times are followed from every clocked output and input port to
 //! every flip-flop input and output port, the latest and the earliest of
@@ -29,12 +37,12 @@
 //! is built, and what sign-off tools assume of a placement too.
 //!
 //! Not looked at: the pulse a clock must have, clocks gated by logic that
-//! data reaches, and paths that start at a clock used as data. A driver
-//! sees its whole net as one load (the wire's resistance hiding some of
-//! it from the driver is left out, which reads slightly slow).
+//! data reaches, and paths that start at a clock used as data.
 
 use super::design::{Design, NetPin, Terminals};
-use super::wires::{elmore_ps, net_wires, ExtractionRules, NetWire, WireModel};
+use super::wires::{
+    elmore_ps, net_wires, pi_load, ramp_through, ExtractionRules, NetWire, PiLoad, WireModel,
+};
 use super::{AsicError, Lef, Result};
 use crate::collections::HashMap;
 use skalp_lir::gate_netlist::{ff_timing_exception, GateNetlist, TimingException};
@@ -190,14 +198,15 @@ struct Analysis<'a> {
     clocks_at: HashMap<usize, Vec<(usize, bool)>>,
     /// Pins in an order that has every pin after those it depends on
     order: Vec<usize>,
-    /// Per net: the load a rising and a falling driver sees, femtofarads
-    load: Vec<[f64; 2]>,
-    /// Per pin: the wire's delay from the net's driver, picoseconds
+    /// Per net: what a rising and a falling driver sees of it
+    load: Vec<[PiLoad; 2]>,
+    /// Per pin: the wire's time constant from the net's driver (its
+    /// Elmore delay), picoseconds
     wire_ps: Vec<[f64; 2]>,
     /// Per late/early, per pin, per rise/fall: transition time
     slew: [Vec<[f64; 2]>; 2],
-    /// Transition time of a wire's step response over its Elmore delay
-    step_slew: f64,
+    /// The shares of a swing a transition time is measured between
+    thresholds: (f64, f64),
     /// Per design port: its entry in the constraints' ports, unless it
     /// never changes
     port_timing: HashMap<usize, usize>,
@@ -297,6 +306,42 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    /// The load a cell's output works against on a net, in femtofarads:
+    /// for its delay, and for its transition time. The wire's resistance
+    /// hides the far part of the net from a fast edge, so each is the
+    /// capacitance that takes the charge the net really takes in the
+    /// stretch of the edge that decides it: up to its middle for the
+    /// delay, between the slew thresholds for the transition time (which
+    /// is itself read from the arc's table at that load).
+    fn seen(&self, net: usize, arc: &DelayArc, edge: usize, input_slew: f64) -> (f64, f64) {
+        let load = &self.load[net][edge];
+        let Some(table) = slew_table(arc, edge) else {
+            return (load.total_ff, load.total_ff);
+        };
+        if load.far_ff <= 0.0 || load.ohm <= 0.0 {
+            return (load.total_ff, load.total_ff);
+        }
+        let (lower, upper) = self.thresholds;
+        let ramp = |for_slew: f64| table.at(input_slew, for_slew) / (upper - lower);
+        let mut for_slew = load.total_ff;
+        for _ in 0..32 {
+            let next = load.charged_ff(ramp(for_slew), lower, upper);
+            let settled = (next - for_slew).abs() <= 1e-6 * load.total_ff;
+            for_slew = next;
+            if settled {
+                break;
+            }
+        }
+        (load.charged_ff(ramp(for_slew), 0.0, 0.5), for_slew)
+    }
+
+    /// The delay a wire adds to an edge on its way to a pin, and the
+    /// edge's transition time there
+    fn through_wire(&self, pin: usize, edge: usize, slew: f64) -> (f64, f64) {
+        let (lower, upper) = self.thresholds;
+        ramp_through(self.wire_ps[pin][edge], slew, lower, upper)
+    }
+
     /// When a clock's edge comes, after its rising edge
     fn edge_at(&self, clock: usize, rising: bool) -> (f64, f64) {
         let period = self.timed.clocks[clock].period_ps;
@@ -318,8 +363,7 @@ impl<'a> Analysis<'a> {
                     for edge in [RISE, FALL] {
                         let at_driver = self.slew[which][driver][edge];
                         if at_driver.is_finite() {
-                            let wire = self.step_slew * self.wire_ps[pin][edge];
-                            self.slew[which][pin][edge] = at_driver.hypot(wire);
+                            self.slew[which][pin][edge] = self.through_wire(pin, edge, at_driver).1;
                         }
                     }
                 }
@@ -337,7 +381,7 @@ impl<'a> Analysis<'a> {
                 for (_, arc) in &self.launches[pin] {
                     for edge in [RISE, FALL] {
                         if let Some(table) = slew_table(arc, edge) {
-                            let slew = table.at(0.0, self.load[net][edge]);
+                            let slew = table.at(0.0, self.seen(net, arc, edge, 0.0).1);
                             if takes(which, slew, found[edge]) {
                                 found[edge] = slew;
                             }
@@ -355,7 +399,8 @@ impl<'a> Analysis<'a> {
                                 continue;
                             }
                             if let Some(table) = slew_table(arc, edge) {
-                                let slew = table.at(at_input, self.load[net][edge]);
+                                let slew =
+                                    table.at(at_input, self.seen(net, arc, edge, at_input).1);
                                 if takes(which, slew, found[edge]) {
                                     found[edge] = slew;
                                 }
@@ -388,8 +433,10 @@ impl<'a> Analysis<'a> {
                 for which in [LATE, EARLY] {
                     for edge in [RISE, FALL] {
                         let at_driver = pass.arrival[which][driver][edge];
-                        if at_driver.is_finite() {
-                            pass.arrival[which][pin][edge] = at_driver + self.wire_ps[pin][edge];
+                        let slew = self.slew[which][driver][edge];
+                        if at_driver.is_finite() && slew.is_finite() {
+                            pass.arrival[which][pin][edge] =
+                                at_driver + self.through_wire(pin, edge, slew).0;
                             pass.before[which][pin][edge] = (driver as u32, edge as u8);
                         }
                     }
@@ -435,7 +482,7 @@ impl<'a> Analysis<'a> {
                     let Some(table) = delay_table(arc, edge) else {
                         continue;
                     };
-                    let delay = table.at(0.0, self.load[net][edge]);
+                    let delay = table.at(0.0, self.seen(net, arc, edge, 0.0).0);
                     for which in [LATE, EARLY] {
                         if takes(which, delay, pass.arrival[which][pin][edge]) {
                             pass.arrival[which][pin][edge] = delay;
@@ -456,7 +503,8 @@ impl<'a> Analysis<'a> {
                             let Some(table) = delay_table(arc, edge) else {
                                 continue;
                             };
-                            let arrival = at_input + table.at(slew, self.load[net][edge]);
+                            let arrival =
+                                at_input + table.at(slew, self.seen(net, arc, edge, slew).0);
                             if takes(which, arrival, pass.arrival[which][pin][edge]) {
                                 pass.arrival[which][pin][edge] = arrival;
                                 pass.before[which][pin][edge] = (*from as u32, input as u8);
@@ -559,7 +607,7 @@ impl<'a> Analysis<'a> {
             })
         };
         let mut driver = vec![None; design.nets.len()];
-        let mut load = vec![[0.0; 2]; design.nets.len()];
+        let mut load = vec![[PiLoad::default(); 2]; design.nets.len()];
         let mut wire_ps = vec![[0.0; 2]; count];
         for (n, wire) in wires.iter().enumerate() {
             let Some(wire) = wire else {
@@ -580,7 +628,7 @@ impl<'a> Analysis<'a> {
                         }
                     })
                     .collect();
-                load[n][edge] = at_ends.iter().sum::<f64>() + wire.capacitance_ff();
+                load[n][edge] = pi_load(&wire.branches, &at_ends);
                 for (id, delay) in ids.iter().zip(elmore_ps(&wire.branches, &at_ends)) {
                     wire_ps[*id][edge] = delay;
                 }
@@ -764,9 +812,7 @@ impl<'a> Analysis<'a> {
                 vec![[unset(LATE); 2]; count],
                 vec![[unset(EARLY); 2]; count],
             ],
-            // A step through a resistor into a capacitor crosses from the
-            // lower threshold to the upper in this many time constants
-            step_slew: ((1.0 - lower) / (1.0 - upper)).ln(),
+            thresholds: (lower, upper),
             port_timing,
             excepted,
         };

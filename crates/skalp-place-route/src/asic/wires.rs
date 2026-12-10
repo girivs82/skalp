@@ -374,6 +374,125 @@ pub fn net_wires(
         .collect()
 }
 
+/// What a driver sees of its net: a capacitor at its pin, and a second
+/// behind a resistor, with the same first three moments of admittance as
+/// the whole tree (O'Brien and Savarino's reduction). The far capacitor
+/// is the part of the net the wire's resistance hides from a fast edge.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PiLoad {
+    /// Everything on the net, in femtofarads
+    pub total_ff: f64,
+    pub near_ff: f64,
+    pub far_ff: f64,
+    pub ohm: f64,
+}
+
+impl PiLoad {
+    /// The capacitance that takes the charge the net really takes while
+    /// a ramp `ramp_ps` long at the driver goes from the share `from` of
+    /// its swing to the share `to`: all of the near part, and of the far
+    /// part as much as follows through the resistor in that time
+    pub fn charged_ff(&self, ramp_ps: f64, from: f64, to: f64) -> f64 {
+        let tau = self.ohm * self.far_ff * 1e-3;
+        if tau <= 0.0 || to <= from {
+            return self.total_ff;
+        }
+        if ramp_ps <= 0.0 {
+            return self.near_ff;
+        }
+        // The far capacitor's voltage when the ramp is at a share of its
+        // swing
+        let far = |share: f64| {
+            let t = share * ramp_ps;
+            (t + tau * (-t / tau).exp_m1()) / ramp_ps
+        };
+        self.near_ff + self.far_ff * (far(to) - far(from)) / (to - from)
+    }
+}
+
+/// The driver's view of a tree of branches (see [`PiLoad`]); `load_ff`
+/// as for [`elmore_ps`]. Each branch's capacitance is half at either end.
+pub fn pi_load(branches: &[Branch], load_ff: &[f64]) -> PiLoad {
+    let mut at: Vec<f64> = load_ff.to_vec();
+    for branch in branches {
+        at[branch.from] += branch.capacitance_ff / 2.0;
+        at[branch.to] += branch.capacitance_ff / 2.0;
+    }
+    // Each point's next moment of voltage from the last: the resistance
+    // shared with every capacitor times that capacitor's charge
+    let next = |weight: &[f64]| -> Vec<f64> {
+        let mut below: Vec<f64> = at.iter().zip(weight).map(|(c, w)| c * w).collect();
+        for branch in branches.iter().rev() {
+            below[branch.from] += below[branch.to];
+        }
+        let mut moment = vec![0.0; at.len()];
+        for branch in branches {
+            moment[branch.to] = moment[branch.from] + branch.resistance_ohm * below[branch.to];
+        }
+        moment
+    };
+    let first = next(&vec![1.0; at.len()]);
+    let second = next(&first);
+    let total_ff: f64 = at.iter().sum();
+    let y2: f64 = at.iter().zip(&first).map(|(c, m)| c * m).sum();
+    let y3: f64 = at.iter().zip(&second).map(|(c, m)| c * m).sum();
+    if y2 <= 0.0 || y3 <= 0.0 {
+        return PiLoad {
+            total_ff,
+            near_ff: total_ff,
+            far_ff: 0.0,
+            ohm: 0.0,
+        };
+    }
+    let far_ff = (y2 * y2 / y3).min(total_ff);
+    PiLoad {
+        total_ff,
+        near_ff: total_ff - far_ff,
+        far_ff,
+        ohm: y3 * y3 / (y2 * y2 * y2),
+    }
+}
+
+/// A ramp through a wire: the delay it adds between the middles of the
+/// two edges, and the transition time at the far end, in picoseconds.
+/// The wire is one time constant (its Elmore delay, `tau_ps`); the edge
+/// going in takes `slew_ps` between the thresholds `lower` and `upper`
+/// of its swing and is a straight line from rail to rail. A sharp step
+/// comes out after 0.69 of the time constant, a slow ramp after all of
+/// it: Elmore's sum is the bound, not the delay.
+pub fn ramp_through(tau_ps: f64, slew_ps: f64, lower: f64, upper: f64) -> (f64, f64) {
+    if tau_ps <= 0.0 {
+        return (0.0, slew_ps);
+    }
+    let ramp = slew_ps / (upper - lower);
+    // The far end's voltage, as a share of the swing
+    let at = |t: f64| -> f64 {
+        if ramp <= 0.0 {
+            1.0 - (-t / tau_ps).exp()
+        } else if t <= ramp {
+            (t + tau_ps * (-t / tau_ps).exp_m1()) / ramp
+        } else {
+            1.0 + tau_ps / ramp * (-ramp / tau_ps).exp_m1() * (-(t - ramp) / tau_ps).exp()
+        }
+    };
+    let crossing = |level: f64| -> f64 {
+        let (mut low, mut high) = (0.0, ramp + 50.0 * tau_ps);
+        for _ in 0..80 {
+            let middle = (low + high) / 2.0;
+            if at(middle) < level {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        (low + high) / 2.0
+    };
+    (
+        crossing(0.5) - ramp / 2.0,
+        crossing(upper) - crossing(lower),
+    )
+}
+
 /// What a net's wire comes to
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct WireEstimate {
@@ -1355,5 +1474,73 @@ mod tests {
         for (found, expected) in delay.iter().zip([0.0, to_1, to_2, to_3]) {
             assert!((found - expected).abs() < 1e-9, "{delay:?}");
         }
+    }
+    #[test]
+    fn a_driver_sees_the_near_end_and_what_follows_through_the_wire() {
+        // One connection: 200 ohm, 20 fF of wire, a 5 fF pin at its end.
+        // Half the wire is at the driver; the rest is behind the resistor
+        let branches = [Branch {
+            from: 0,
+            to: 1,
+            resistance_ohm: 200.0,
+            capacitance_ff: 20.0,
+        }];
+        let load = pi_load(&branches, &[0.0, 5.0]);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(
+            near(load.total_ff, 25.0) && near(load.near_ff, 10.0),
+            "{load:?}"
+        );
+        assert!(near(load.far_ff, 15.0) && near(load.ohm, 200.0), "{load:?}");
+        // The far end's time constant is 3 ps. Over a whole edge, a slow
+        // one charges all of it, an instant one none, one as long as the
+        // time constant 1/e of it
+        assert!(near(load.charged_ff(0.0, 0.0, 1.0), 10.0));
+        assert!((load.charged_ff(3_000.0, 0.0, 1.0) - 25.0).abs() < 0.02);
+        assert!(near(
+            load.charged_ff(3.0, 0.0, 1.0),
+            10.0 + 15.0 * (-1f64).exp()
+        ));
+        // Up to the middle of the edge the far end has followed less
+        // than over the whole of it, and late in the edge more
+        let (first_half, whole) = (
+            load.charged_ff(30.0, 0.0, 0.5),
+            load.charged_ff(30.0, 0.0, 1.0),
+        );
+        assert!(first_half < whole && whole < load.charged_ff(30.0, 0.5, 1.0));
+        assert!(near(
+            first_half,
+            10.0 + 15.0 * (1.0 - (1.0 - (-5f64).exp()) / 5.0)
+        ));
+        // No resistance: one capacitor
+        let ideal = pi_load(
+            &[Branch {
+                resistance_ohm: 0.0,
+                ..branches[0]
+            }],
+            &[0.0, 5.0],
+        );
+        assert!(near(ideal.near_ff, 25.0) && near(ideal.charged_ff(0.0, 0.0, 1.0), 25.0));
+    }
+
+    #[test]
+    fn a_step_leaves_a_wire_sooner_than_a_slow_ramp() {
+        let tau = 40.0;
+        // A step: half way after ln 2 time constants, from 20% to 80% in
+        // ln 4
+        let (delay, slew) = ramp_through(tau, 0.0, 0.2, 0.8);
+        assert!((delay - tau * 2f64.ln()).abs() < 1e-6, "{delay}");
+        assert!((slew - tau * 4f64.ln()).abs() < 1e-6, "{slew}");
+        // A ramp much slower than the wire comes out a time constant
+        // later, as it went in
+        let (delay, slew) = ramp_through(tau, 3_000.0, 0.2, 0.8);
+        assert!((delay - tau).abs() < 1e-3, "{delay}");
+        assert!((slew - 3_000.0).abs() < 1.0, "{slew}");
+        // In between, in between
+        let (delay, slew) = ramp_through(tau, 60.0, 0.2, 0.8);
+        assert!(delay > tau * 2f64.ln() && delay < tau, "{delay}");
+        assert!(slew > 60.0 && slew < 60.0 + tau * 4f64.ln(), "{slew}");
+        // No wire, no change
+        assert_eq!(ramp_through(0.0, 60.0, 0.2, 0.8), (0.0, 60.0));
     }
 }

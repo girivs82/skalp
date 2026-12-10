@@ -115,6 +115,49 @@ fn table(first: [f64; 3], second: [f64; 3], values: [[f64; 3]; 3], x: f64, y: f6
     along(values[i]) + ti * (along(values[i + 1]) - along(values[i]))
 }
 
+/// The capacitances a driver's delay and transition tables are read at,
+/// by hand: `near` at its pin and `far` behind `ohm`. The far part counts
+/// by how far it follows a ramp as long as the driver's own transition
+/// (20% to 80%, read at the second figure): up to the ramp's middle for
+/// the delay, from 20% to 80% of it for the transition. Picofarads and
+/// nanoseconds.
+fn seen(near: f64, far: f64, ohm: f64, transition: impl Fn(f64) -> f64) -> (f64, f64) {
+    let tau = ohm * far * 1e-3;
+    // The far capacitor's voltage when a ramp `ramp` long is at `share`
+    let follows = |ramp: f64, share: f64| {
+        let t = share * ramp;
+        (t - tau * (1.0 - (-t / tau).exp())) / ramp
+    };
+    let mut for_slew = near + far;
+    for _ in 0..200 {
+        let ramp = transition(for_slew) / 0.6;
+        for_slew = near + far * (follows(ramp, 0.8) - follows(ramp, 0.2)) / 0.6;
+    }
+    let ramp = transition(for_slew) / 0.6;
+    (near + far * follows(ramp, 0.5) / 0.5, for_slew)
+}
+
+/// A ramp with transition time `slew` (20% to 80%) through one time
+/// constant, by hand: the delay between the two edges' middles and the
+/// transition time that comes out
+fn through(tau: f64, slew: f64) -> (f64, f64) {
+    let ramp = slew / 0.6;
+    // The far end while the ramp rises, and after it has ended
+    let rising = |t: f64| (t - tau * (1.0 - (-t / tau).exp())) / ramp;
+    let settling = |t: f64| 1.0 - (1.0 - rising(ramp)) * (-(t - ramp) / tau).exp();
+    let level = |t: f64| if t < ramp { rising(t) } else { settling(t) };
+    // Stepping in femtoseconds is fine enough for a part in a million
+    let crossing = |share: f64| {
+        let mut t = 0.0;
+        while level(t + 1e-6) < share {
+            t += 1e-6;
+        }
+        // and a straight line across the last step
+        t + 1e-6 * (share - level(t)) / (level(t + 1e-6) - level(t))
+    };
+    (crossing(0.5) - ramp / 2.0, crossing(0.8) - crossing(0.2))
+}
+
 const SLEWS: [f64; 3] = [0.01, 0.1, 1.0];
 const LOADS: [f64; 3] = [0.001, 0.011, 0.021];
 
@@ -195,55 +238,45 @@ fn a_path_is_timed_from_the_tables_and_the_wires() {
     assert!(r_a > 0.0 && c_a > 0.0 && r_b > 0.0 && c_b > 0.0);
 
     // By hand, in nanoseconds. r0's output rises a table's delay after
-    // the clock (whose own edge is sharp) into the inverter's pin and the
-    // wire
-    let load_a = 0.002 + c_a;
-    let clock_to_q = table(
-        SLEWS,
-        LOADS,
-        [[0.30, 0.34, 0.38], [0.31, 0.35, 0.39], [0.4, 0.5, 0.6]],
-        0.0,
-        load_a,
-    );
-    let slew_q = table(
-        SLEWS,
-        LOADS,
-        [
-            [0.060, 0.360, 0.660],
-            [0.070, 0.370, 0.670],
-            [0.270, 0.570, 0.870],
-        ],
-        0.0,
-        load_a,
-    );
-    // Ohms times picofarads are picoseconds: the wire's own delay, and
-    // the edge slower by a step's 20% to 80% through it
-    let wire_a = r_a * (c_a / 2.0 + 0.002) * 1e-3;
-    let slew_a = slew_q.hypot(4f64.ln() * wire_a);
+    // the clock (whose own edge is sharp), against the half of the wire
+    // at its pin and as much of the rest (the other half and the
+    // inverter's pin, behind the wire's resistance) as charges while the
+    // output moves
+    const Q_RISE: [[f64; 3]; 3] = [[0.30, 0.34, 0.38], [0.31, 0.35, 0.39], [0.4, 0.5, 0.6]];
+    const Q_RISE_SLEW: [[f64; 3]; 3] = [
+        [0.060, 0.360, 0.660],
+        [0.070, 0.370, 0.670],
+        [0.270, 0.570, 0.870],
+    ];
+    const Y_FALL: [[f64; 3]; 3] = [[0.03, 0.06, 0.09], [0.04, 0.07, 0.10], [0.2, 0.3, 0.4]];
+    const Y_FALL_SLEW: [[f64; 3]; 3] = [
+        [0.050, 0.350, 0.650],
+        [0.060, 0.360, 0.660],
+        [0.260, 0.560, 0.860],
+    ];
+    let load_a = seen(c_a / 2.0, c_a / 2.0 + 0.002, r_a, |load| {
+        table(SLEWS, LOADS, Q_RISE_SLEW, 0.0, load)
+    });
+    // Less of the far part has followed by the middle of the edge (on a
+    // wire this short nearly all of it has either way)
+    let whole = c_a + 0.002;
+    assert!(c_a / 2.0 < load_a.0 && load_a.0 <= load_a.1 * (1.0 + 1e-9));
+    assert!(load_a.1 <= whole * (1.0 + 1e-9), "{load_a:?} of {whole}");
+    let clock_to_q = table(SLEWS, LOADS, Q_RISE, 0.0, load_a.0);
+    let slew_q = table(SLEWS, LOADS, Q_RISE_SLEW, 0.0, load_a.1);
+    // Ohms times picofarads are picoseconds: the wire's time constant,
+    // and the output's ramp through it
+    let (wire_a, slew_a) = through(r_a * (c_a / 2.0 + 0.002) * 1e-3, slew_q);
     // The inverter's output falls into r1's data pin, which loads a
     // falling net with 1.9 fF
-    let load_b = 0.0019 + c_b;
-    let through = table(
-        SLEWS,
-        LOADS,
-        [[0.03, 0.06, 0.09], [0.04, 0.07, 0.10], [0.2, 0.3, 0.4]],
-        slew_a,
-        load_b,
-    );
-    let slew_y = table(
-        SLEWS,
-        LOADS,
-        [
-            [0.050, 0.350, 0.650],
-            [0.060, 0.360, 0.660],
-            [0.260, 0.560, 0.860],
-        ],
-        slew_a,
-        load_b,
-    );
-    let wire_b = r_b * (c_b / 2.0 + 0.0019) * 1e-3;
-    let slew_d = slew_y.hypot(4f64.ln() * wire_b);
-    let arrival = clock_to_q + wire_a + through + wire_b;
+    let load_b = seen(c_b / 2.0, c_b / 2.0 + 0.0019, r_b, |load| {
+        table(SLEWS, LOADS, Y_FALL_SLEW, slew_a, load)
+    });
+    let through_inverter = table(SLEWS, LOADS, Y_FALL, slew_a, load_b.0);
+    let slew_y = table(SLEWS, LOADS, Y_FALL_SLEW, slew_a, load_b.1);
+    let (wire_b, slew_d) = through(r_b * (c_b / 2.0 + 0.0019) * 1e-3, slew_y);
+    assert!(wire_a > 0.0 && wire_b > 0.0 && slew_d > slew_y);
+    let arrival = clock_to_q + wire_a + through_inverter + wire_b;
     // Falling data must be steady this long before the clock's sharp edge
     let setup = table(
         SLEWS,

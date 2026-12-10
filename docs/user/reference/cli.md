@@ -411,10 +411,20 @@ with). Like the wire estimate, nothing in it is fitted:
 - *Loads and wires.* A net's load is the capacitance of the pins it
   reaches (the library's figure for a rising and for a falling net) plus
   that of its wire, estimated as above. The wire's resistance comes from
-  the LEF (sheet resistance over the wire's width), and its delay to each
-  pin is the Elmore sum over the tree: each connection's resistance times
-  the capacitance beyond it. A transition slows along a wire as a step
-  through that delay would, between the library's own slew thresholds.
+  the LEF (sheet resistance over the wire's width). Each pin is one time
+  constant from the driver (the Elmore sum over the tree: each
+  connection's resistance times the capacitance beyond it), and an edge
+  is a straight ramp: its delay and its transition time at the pin are
+  that ramp's exact response, between the library's own thresholds. A
+  sharp edge is through in 0.69 of the time constant, a slow one in all
+  of it.
+- *What a driver sees.* A wire's resistance hides the far part of a net
+  from a fast edge. The net is reduced to a capacitor at the driver and
+  one behind a resistor (matching the first three moments of the tree),
+  and the driver's tables are read at the capacitance that takes the
+  charge the net really takes in the stretch of the edge that decides
+  the figure: up to the edge's middle for the delay, between the slew
+  thresholds for the transition time.
 - *Checks.* Arrivals are followed from every flip-flop's clocked output
   and every input port to every flip-flop input and output port, the
   latest and the earliest apart, once for each clock edge that launches
@@ -433,8 +443,7 @@ with). Like the wire estimate, nothing in it is fitted:
 
 Clocks are ideal: every flip-flop sees its clock's edge at the same
 moment, sharp, which is what can be said before a clock tree is built.
-A driver sees its whole net as one load (the wire's resistance hiding
-part of it is left out). Pulse widths, clocks gated by logic, and paths
+Pulse widths, clocks gated by logic, and paths
 that start at a clock used as data are not looked at. A design that
 fails its timing is still written, with a warning.
 
