@@ -4530,6 +4530,8 @@ impl<'a> ParseState<'a> {
                     self.expect(SyntaxKind::Ident); // active_high or active_low
                     self.expect(SyntaxKind::RParen);
                 }
+                // Optional clock domain: reset<'clk>, reset(active_low)<'clk>
+                self.parse_optional_domain_spec();
                 self.finish_node();
             }
             Some(SyntaxKind::StreamKw) => {

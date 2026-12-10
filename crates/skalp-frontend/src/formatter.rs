@@ -137,6 +137,7 @@ fn layout(width: usize, doc: &Doc) -> String {
                 column += s.len();
             }
             Doc::HardLine => {
+                trim_line_end(&mut output);
                 output.push('\n');
                 let spaces = indent.max(0) as usize;
                 for _ in 0..spaces {
@@ -149,6 +150,7 @@ fn layout(width: usize, doc: &Doc) -> String {
                     output.push(' ');
                     column += 1;
                 } else {
+                    trim_line_end(&mut output);
                     output.push('\n');
                     let spaces = indent.max(0) as usize;
                     for _ in 0..spaces {
@@ -159,6 +161,7 @@ fn layout(width: usize, doc: &Doc) -> String {
             }
             Doc::LineOrEmpty => {
                 if mode != Mode::Flat {
+                    trim_line_end(&mut output);
                     output.push('\n');
                     let spaces = indent.max(0) as usize;
                     for _ in 0..spaces {
@@ -185,6 +188,13 @@ fn layout(width: usize, doc: &Doc) -> String {
         }
     }
     output
+}
+
+/// Drop the indentation a line was given when nothing followed it, so that
+/// blank lines carry no spaces.
+fn trim_line_end(output: &mut String) {
+    let kept = output.trim_end_matches(' ').len();
+    output.truncate(kept);
 }
 
 fn fits(mut remaining: i32, stack: &[(i32, Mode, &Doc)]) -> bool {
@@ -363,17 +373,20 @@ impl Formatter {
             ConnectionList => self.fmt_connection_list_items(node),
             TraitItemList => self.fmt_item_list_newline(node),
 
-            SafetyGoalDecl
-            | SafetyEntityDecl
-            | SafetyTraitDecl
-            | FmeaTraitDecl
-            | HsiTraitDecl
-            | FmedaLibraryDecl
-            | FormalBlock
-            | CovergroupDecl
-            | GlobalConstraintBlock
+            SafetyGoalDecl | SafetyEntityDecl | SafetyTraitDecl | FmeaTraitDecl | HsiTraitDecl
+            | FmedaLibraryDecl | FormalBlock | CovergroupDecl => {
+                self.fmt_braced_block_with_body(node)
+            }
+
+            GlobalConstraintBlock
             | PhysicalConstraintBlock
-            | TimingConstraintBlock => self.fmt_braced_block_with_body(node),
+            | TimingConstraintBlock
+            | BankBlock
+            | FloorplanBlock
+            | RegionBlock
+            | IoDefaultsBlock
+            | GroupBlock
+            | BoardDecl => self.fmt_constraint_block(node),
 
             AssertStmt | PropertyStmt | CoverStmt | SequenceStmt | AssumeStmt | ExpectStmt
             | ProveStmt | AssumeMacroStmt | CoverMacroStmt => self.fmt_inline(node),
@@ -436,11 +449,98 @@ impl Formatter {
             return false;
         }
 
+        if let Some(decided) = Self::spacing_from_context(left, right) {
+            return decided;
+        }
+
         if let (Some(l), Some(r)) = (Self::last_token_kind(left), Self::first_token_kind(right)) {
             needs_space_between(l, r)
         } else {
             true
         }
+    }
+
+    fn last_token(elem: &SyntaxElement) -> Option<SyntaxToken> {
+        match elem {
+            SyntaxElement::Token(t) => Some(t.clone()),
+            SyntaxElement::Node(n) => n.last_token(),
+        }
+    }
+
+    fn first_token(elem: &SyntaxElement) -> Option<SyntaxToken> {
+        match elem {
+            SyntaxElement::Token(t) => Some(t.clone()),
+            SyntaxElement::Node(n) => n.first_token(),
+        }
+    }
+
+    /// Spacing that the two token kinds alone cannot decide, because the same
+    /// tokens mean something else elsewhere: a number and its unit (`200MHz`,
+    /// `0.5ns`, `20%`), the clock domain of a type (`clock<'clk>`,
+    /// `bit[8]<'clk>`), and the colon of a `key: value` pair.
+    fn spacing_from_context(left: &SyntaxElement, right: &SyntaxElement) -> Option<bool> {
+        use SyntaxKind::*;
+        let l = Self::last_token(left)?;
+        let r = Self::first_token(right)?;
+        let parent_kind = |token: &SyntaxToken| token.parent().map(|p| p.kind());
+        let in_type = |token: &SyntaxToken| {
+            matches!(
+                parent_kind(token),
+                Some(ClockType | ResetType | BitType | NatType | IntType | LogicType | WidthSpec)
+            )
+        };
+
+        // A unit written against its number stays against it. `%` is also the
+        // remainder operator, so it is a unit only where a constraint value
+        // is expected.
+        let touching = l.text_range().end() == r.text_range().start();
+        if touching && matches!(l.kind(), IntLiteral | FloatLiteral) {
+            if r.kind() == Ident || r.kind().is_keyword() {
+                return Some(false);
+            }
+            if r.kind() == Percent
+                && matches!(
+                    parent_kind(&r),
+                    Some(ConstraintPair | ConstraintTuple | IntentValue | GenericParam)
+                )
+            {
+                return Some(false);
+            }
+        }
+
+        // Angle brackets directly in a type node hold its clock domain or its
+        // width (`bit<'clk>`, `bit<8>`); they are not comparisons.
+        if (matches!(r.kind(), Lt | Gt) && in_type(&r)) || (l.kind() == Lt && in_type(&l)) {
+            return Some(false);
+        }
+
+        // `key: value`, whatever the value starts with (a string, a number,
+        // a lifetime, a bracket).
+        if l.kind() == Colon
+            && matches!(
+                parent_kind(&l),
+                Some(ConstraintPair | DeviceSpec | BoardDevice | GenericParam)
+            )
+        {
+            return Some(true);
+        }
+
+        None
+    }
+
+    /// Whether the source has an empty line between this element and the one
+    /// before it. The first element after an opening brace never has one.
+    fn blank_line_before(elem: &SyntaxElement) -> bool {
+        let mut newlines = 0;
+        let mut token = Self::first_token(elem).and_then(|t| t.prev_token());
+        while let Some(t) = token {
+            if t.kind() != SyntaxKind::Whitespace {
+                return newlines >= 2 && t.kind() != SyntaxKind::LBrace;
+            }
+            newlines += t.text().matches('\n').count();
+            token = t.prev_token();
+        }
+        false
     }
 
     /// Check if a comment token should be on its own line.
@@ -486,6 +586,9 @@ impl Formatter {
             if child.kind() == SyntaxKind::Comment {
                 if let SyntaxElement::Token(t) = child {
                     if self.comment_on_own_line(t) {
+                        if prev.is_some() && Self::blank_line_before(child) {
+                            docs.push(hardline());
+                        }
                         docs.push(hardline());
                         docs.push(self.fmt_token(t));
                         prev = Some(child);
@@ -547,13 +650,18 @@ impl Formatter {
                 }
             }
 
+            // A comment directly above a declaration belongs to it
+            let follows_its_comment = i > 0
+                && children[i - 1].kind() == SyntaxKind::Comment
+                && !Self::blank_line_before(child);
+
             let is_use = kind == SyntaxKind::UseDecl;
             let prev_is_use = prev_kind == Some(SyntaxKind::UseDecl);
             let is_design_unit = is_design_unit_kind(kind);
             let prev_is_design = prev_kind.is_some_and(is_design_unit_kind);
 
             if !docs.is_empty() && kind != SyntaxKind::Comment {
-                if is_use && prev_is_use {
+                if (is_use && prev_is_use) || follows_its_comment {
                     docs.push(hardline());
                 } else if is_design_unit || prev_is_design || (is_use && !prev_is_use) {
                     docs.push(hardline());
@@ -562,6 +670,10 @@ impl Formatter {
                     docs.push(hardline());
                 }
             } else if !docs.is_empty() {
+                // A comment: keep the empty line that sets it apart
+                if Self::blank_line_before(child) {
+                    docs.push(hardline());
+                }
                 docs.push(hardline());
             }
 
@@ -587,6 +699,58 @@ impl Formatter {
         let children = self.children(node);
         let mut docs = Vec::new();
         let mut prev_kind: Option<SyntaxKind> = None;
+
+        // A list written over several lines keeps one item per line; its
+        // comments end their lines, so joining it would comment items out.
+        let close = children
+            .iter()
+            .rposition(|c| c.kind() == SyntaxKind::Gt)
+            .unwrap_or(children.len());
+        let opens = children.first().is_some_and(|c| c.kind() == SyntaxKind::Lt);
+        let spans_lines = children.get(close).is_some_and(|gt| {
+            let end = gt.text_range().start() - node.text_range().start();
+            node.text().slice(..end).contains_char('\n')
+        });
+        // Generic arguments (`Fifo<8, 16>`) wrapped over lines are joined as
+        // before, unless a comment sits among them.
+        let has_comment = node
+            .descendants_with_tokens()
+            .any(|e| e.kind() == SyntaxKind::Comment);
+        let one_per_line = node.kind() == SyntaxKind::GenericParamList || has_comment;
+        if opens && spans_lines && one_per_line {
+            let mut body = Vec::new();
+            for (index, item) in children[1..close].iter().enumerate() {
+                match item {
+                    SyntaxElement::Token(t) if t.kind() == SyntaxKind::Comma => {
+                        body.push(text(","));
+                    }
+                    SyntaxElement::Token(t)
+                        if t.kind() == SyntaxKind::Comment
+                            && index > 0
+                            && !self.comment_on_own_line(t) =>
+                    {
+                        body.push(space());
+                        body.push(self.fmt_token(t));
+                    }
+                    _ => {
+                        if index > 0 && Self::blank_line_before(item) {
+                            body.push(hardline());
+                        }
+                        body.push(hardline());
+                        body.push(self.fmt_element(item));
+                    }
+                }
+            }
+            docs.push(text("<"));
+            docs.push(nest(self.options.indent_width, concat(body)));
+            docs.push(hardline());
+            docs.push(text(">"));
+            for child in children.iter().skip(close + 1) {
+                docs.push(space());
+                docs.push(self.fmt_element(child));
+            }
+            return concat(docs);
+        }
 
         for child in &children {
             let kind = child.kind();
@@ -650,6 +814,114 @@ impl Formatter {
 
         // Trailing children after } (comments absorbed by parser)
         self.emit_trailing_comments(&children, i, &mut docs);
+
+        concat(docs)
+    }
+
+    // ========================================================================
+    // Constraint blocks: `@ { pin: "A1" }`, `constraint timing { ... }`,
+    // `constraint physical { ... }` and the blocks inside it, `board X { ... }`
+    // ========================================================================
+
+    /// A block of `key: value` pairs and nested blocks. It stays on one line
+    /// when it was written on one line (`in d: bit @ { input_delay: 2ns }`),
+    /// and otherwise gets one item per line. The commas between items are
+    /// optional in the language, so they are kept exactly where they were.
+    fn fmt_constraint_block(&self, node: &SyntaxNode) -> Doc {
+        let children = self.children(node);
+        let indent = self.options.indent_width;
+        let mut docs = Vec::new();
+
+        let Some(open) = children.iter().position(|c| c.kind() == SyntaxKind::LBrace) else {
+            return self.fmt_inline(node);
+        };
+        let close = children
+            .iter()
+            .rposition(|c| c.kind() == SyntaxKind::RBrace)
+            .filter(|close| *close > open)
+            .unwrap_or(children.len());
+
+        // Header: `@`, `constraint timing`, `bank 0`, `region "west"`
+        for i in 0..open {
+            if i > 0 && Self::should_space_between(&children[i - 1], &children[i]) {
+                docs.push(space());
+            }
+            docs.push(self.fmt_element(&children[i]));
+        }
+        if open > 0 {
+            docs.push(space());
+        }
+
+        let items = &children[open + 1..close];
+        let body_start = children[open].text_range().end();
+        let body_end = children
+            .get(close)
+            .map_or(node.text_range().end(), |c| c.text_range().start());
+        let on_one_line = !node
+            .text()
+            .slice(body_start - node.text_range().start()..body_end - node.text_range().start())
+            .contains_char('\n');
+
+        if items.is_empty() {
+            docs.push(text("{}"));
+        } else if on_one_line {
+            docs.push(text("{"));
+            for item in items {
+                if item.kind() != SyntaxKind::Comma {
+                    docs.push(space());
+                }
+                docs.push(self.fmt_element(item));
+            }
+            docs.push(space());
+            docs.push(text("}"));
+        } else {
+            docs.push(text("{"));
+            let mut body = Vec::new();
+            for (index, item) in items.iter().enumerate() {
+                match item {
+                    SyntaxElement::Token(t) if t.kind() == SyntaxKind::Comma => {
+                        body.push(text(","));
+                    }
+                    SyntaxElement::Token(t)
+                        if t.kind() == SyntaxKind::Comment
+                            && index > 0
+                            && !self.comment_on_own_line(t) =>
+                    {
+                        body.push(space());
+                        body.push(self.fmt_token(t));
+                    }
+                    _ => {
+                        if index > 0 && Self::blank_line_before(item) {
+                            body.push(hardline());
+                        }
+                        body.push(hardline());
+                        body.push(self.fmt_element(item));
+                    }
+                }
+            }
+            docs.push(nest(indent, concat(body)));
+            docs.push(hardline());
+            docs.push(text("}"));
+        }
+
+        // Comments the parser attached after the closing brace
+        for child in children.iter().skip(close + 1) {
+            match child {
+                SyntaxElement::Token(t)
+                    if t.kind() == SyntaxKind::Comment && self.comment_on_own_line(t) =>
+                {
+                    if Self::blank_line_before(child) {
+                        docs.push(hardline());
+                    }
+                    docs.push(hardline());
+                    docs.push(self.fmt_token(t));
+                }
+                _ => {
+                    docs.push(space());
+                    docs.push(self.fmt_element(child));
+                }
+            }
+        }
 
         concat(docs)
     }
@@ -772,11 +1044,20 @@ impl Formatter {
         for child in &children {
             match child.kind() {
                 SyntaxKind::Semicolon => {} // skip separators
-                _ => item_docs.push(self.fmt_element(child)),
+                _ => {
+                    if !item_docs.is_empty() {
+                        // Keep the empty lines that group the items
+                        if Self::blank_line_before(child) {
+                            item_docs.push(hardline());
+                        }
+                        item_docs.push(hardline());
+                    }
+                    item_docs.push(self.fmt_element(child));
+                }
             }
         }
 
-        intersperse(hardline(), item_docs)
+        concat(item_docs)
     }
 
     /// Format items comma-separated, one per line (for EnumVariantList)
@@ -1287,6 +1568,7 @@ fn is_design_unit_kind(kind: SyntaxKind) -> bool {
             | GlobalConstraintBlock
             | PhysicalConstraintBlock
             | TimingConstraintBlock
+            | BoardDecl
     )
 }
 
@@ -1331,7 +1613,7 @@ fn needs_space_between(left: SyntaxKind, right: SyntaxKind) -> bool {
     }
 
     // No space before '(' after identifier/keyword (fn calls, on(...))
-    if right == LParen && (is_name_like(left) || left == OnKw) {
+    if right == LParen && (is_name_like(left) || matches!(left, OnKw | ResetKw | ClockKw)) {
         return false;
     }
 
@@ -1781,6 +2063,145 @@ impl Counter {
             result, result2,
             "formatter is not idempotent on hierarchical_alu.sk.\nFirst:\n{}\nSecond:\n{}",
             result, result2
+        );
+    }
+
+    /// Formatting source that is already in the formatter's style changes
+    /// nothing
+    fn assert_unchanged(source: &str) {
+        let result = format_skalp(source).unwrap();
+        assert_eq!(result, source, "formatted:\n{result}");
+    }
+
+    const TIMED: &str = r#"entity Link<'fast: 200MHz, 'slow: 'fast / 2, 'aux: 12.5MHz> {
+    in clk: clock<'fast>
+    in clk_div: clock<'slow>
+    in rst: reset<'fast>
+    in rst_n: reset(active_low)<'slow>
+    in d: bit[8]<'fast> @ { input_delay: 0.5ns..2ns }
+    in mode: bit[2] @ { static }
+    in flag: bit<'slow>
+    in wide: int<16>
+    out q: bit[8]<'fast> @ { output_delay: 20% }
+
+    constraint timing { io_delay: 25% }
+}
+
+impl Link {
+    #[multicycle(2)]
+    signal r: bit[8]<'fast> = 0
+    #[max_delay(3.5ns)]
+    signal s: bit[8]<'fast> = 0
+
+    on(clk.rise) {
+        s = r
+    }
+
+    q = s
+}
+"#;
+
+    #[test]
+    fn test_format_keeps_timing_constraints() {
+        assert_unchanged(TIMED);
+    }
+
+    #[test]
+    fn test_format_repairs_spread_out_timing_syntax() {
+        // What the formatter itself used to write
+        let spread = r#"entity Link<'fast:200 MHz, 'slow:'fast / 2> {
+    in clk: clock < 'fast >
+    in rst: reset (active_low)
+    in d: bit[8] < 'fast > @ {
+        input_delay:0.5ns..2ns
+    }
+    constraint timing {
+        io_delay:25%
+    }
+}
+"#;
+        let result = format_skalp(spread).unwrap();
+        assert_eq!(
+            result,
+            r#"entity Link<'fast: 200 MHz, 'slow: 'fast / 2> {
+    in clk: clock<'fast>
+    in rst: reset(active_low)
+    in d: bit[8]<'fast> @ {
+        input_delay: 0.5ns..2ns
+    }
+    constraint timing {
+        io_delay: 25%
+    }
+}
+"#
+        );
+    }
+
+    #[test]
+    fn test_format_percent_is_a_unit_only_in_constraints() {
+        let source = "impl A {\n    y = a%3\n}\n";
+        let result = format_skalp(source).unwrap();
+        assert!(result.contains("y = a % 3"), "result:\n{result}");
+    }
+
+    #[test]
+    fn test_format_keeps_physical_constraints_and_boards() {
+        assert_unchanged(
+            r#"// The board this runs on
+board Demo {
+    device: "LIFCL-40"
+
+    // 125 MHz oscillator
+    in osc: clock @ { pin: "P24", io_standard: "LVCMOS33" }
+    out led: bit[4] @ { pins: ["R5", "R4", "R8", "R9"], io_standard: "LVCMOS33" }
+}
+
+constraint physical {
+    device: "LIFCL-40"
+    bank 0 { voltage: 1.8, io_standard: "LVCMOS18" }
+    floorplan {
+        region "west" {
+            area: (0%, 10%, 15%, 40%)
+            instances: [ring, core, core.acc]
+        }
+    }
+}
+
+entity Blink {
+    in clk: clock @ Demo.osc
+    in rst: reset(active_high) @ {
+        pin: "B1", // the push button
+
+        pull: up
+    }
+    out led: bit[4] @ Demo.led[3:0]
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn test_format_keeps_generic_parameters_with_comments_apart() {
+        // Joined on one line, the comment would swallow the next parameter
+        assert_unchanged(
+            r#"entity Sim<
+    // rounds of training
+    const ROUNDS: nat = 1, // per level
+    const DEPTH: nat = 16,
+    'clk: 100MHz
+> {
+    in clk: clock<'clk>
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn test_format_leaves_no_spaces_on_blank_lines() {
+        let result = format_skalp(TIMED).unwrap();
+        assert!(
+            result.lines().all(|line| !line.ends_with(' ')),
+            "result:\n{result:?}"
         );
     }
 }

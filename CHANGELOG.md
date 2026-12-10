@@ -106,6 +106,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `reset<'clk>` parses, alone or after a polarity
+  (`reset(active_low)<'clk>`), and gives the port its domain, so a reset's
+  `input_delay` can name its clock in an entity with several
+- `skalp fmt` no longer takes the timing and physical constraint syntax
+  apart: a number keeps its unit (`200MHz`, `0.5ns..2ns`, `20%`), a type its
+  domain or width (`clock<'clk>`, `bit[8]<'clk>`, `bit<8>`), `key: value`
+  its space; `@ { }`, `constraint` and `board` blocks stay on one line when
+  written on one, with their commas, and the empty lines that group ports
+  are kept. A generic parameter list written over several lines keeps one
+  parameter per line (joined, its comments commented parameters out), and
+  blank lines no longer carry indentation
 - HIR SystemVerilog, found moving the MIR emitter's tests over: vendor IP
   wrappers carry everything the MIR wrapper did (`xpm_` names, `LOC` as a
   placement comment, a primitive declared under its own name wrapped as
