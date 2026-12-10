@@ -114,6 +114,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the clocks' own transition limit, `--no-clock-tree` keeps ideal clocks.
   Trees are as light as the limit allows, and are built again tighter
   only when a setup or hold check fails with them
+- **A power grid on a PDK** — the floorplan lays supply and ground over
+  the rows: the cells' rails, straps across them on the upper layers
+  (sky130: met4 and met5), and vias wherever a strap crosses a rail or a
+  strap of its net, sized from the technology LEF's cut rules. Written
+  to the DEF as special nets with their vias and a pin each, read back
+  from a DEF that has one, and counted as metal in the way of routing.
+  `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
 - **Global routing on a PDK** — every placed net gets a way over a grid
   of routing tracks, layer by layer: crossings hold the tracks the power
   rails and the cells' metal leave free, nets through crossings that are

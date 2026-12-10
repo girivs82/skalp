@@ -513,6 +513,31 @@ impl Counter {
         );
     }
 
+    // The power grid: the rows' rails, straps up the core on met2 and
+    // along it on met3 (the demo stack ends there), and vias between,
+    // as special nets with a pin each
+    assert!(stdout.contains("Power grid: VPWR, VGND"), "{stdout}");
+    assert!(
+        stdout.contains("met1: ") && stdout.contains(" rails 0.48 um wide"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("met2: 2 straps 0.28 um wide"), "{stdout}");
+    assert!(def.contains("SPECIALNETS 2 ;"), "{def}");
+    assert!(def.contains("- VPWR ( * VPWR ) + USE POWER"), "{def}");
+    assert!(def.contains("- VGND ( * VGND ) + USE GROUND"), "{def}");
+    assert!(
+        def.contains("+ SHAPE FOLLOWPIN") && def.contains("met2 280 + SHAPE STRIPE"),
+        "{def}"
+    );
+    assert!(
+        def.contains("- VPWR + NET VPWR + SPECIAL + DIRECTION INOUT + USE POWER"),
+        "{def}"
+    );
+    assert!(
+        def.contains("\nVIAS ") && def.contains("+ RECT via2 ("),
+        "{def}"
+    );
+
     // The placed design is timed against its 50 MHz clock: every
     // flip-flop input and output port is checked, and all are met
     // Every net has a way over the routing grid with room on every
@@ -683,9 +708,16 @@ impl Counter {
         lef.as_ref(),
         "--no-clock-tree".as_ref(),
         "--no-global-route".as_ref(),
+        "--no-power-grid".as_ref(),
     ]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     let stdout = text(&output.stdout);
+    assert!(!stdout.contains("Power grid"), "{stdout}");
+    let plain_def = fs::read_to_string(plain.join("design_placed.def")).unwrap();
+    assert!(
+        !plain_def.contains("SPECIALNETS") && !plain_def.contains("VIAS"),
+        "{plain_def}"
+    );
     assert!(!stdout.contains("Clock trees"), "{stdout}");
     assert!(!stdout.contains("Global routing"), "{stdout}");
     assert!(!plain.join("design.guide").exists());

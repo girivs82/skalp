@@ -3,6 +3,7 @@
 
 use super::design::{Component, Design, Orient, Row, Status, Terminals, Tracks};
 use super::lef::{Layer, Lef, MacroClass};
+use super::power::PowerOptions;
 use super::{AsicError, Result};
 use skalp_lir::pdk_netlist::PhysicalNetlist;
 
@@ -20,6 +21,9 @@ pub struct FloorplanOptions {
     /// any point of a row to a tap (a rule of the process). No taps are
     /// put in when not given.
     pub tap: Option<(String, f64)>,
+    /// The power grid to lay over the rows (see [`super::power`]). None
+    /// is laid when not given.
+    pub power: Option<PowerOptions>,
 }
 
 impl Default for FloorplanOptions {
@@ -29,6 +33,7 @@ impl Default for FloorplanOptions {
             aspect_ratio: 1.0,
             core_margin_um: None,
             tap: None,
+            power: None,
         }
     }
 }
@@ -277,6 +282,9 @@ pub fn floorplan(
         }
     }
 
+    if let Some(power) = &options.power {
+        design.power = Some(super::power::build(&design, lef, power)?);
+    }
     Ok(design)
 }
 

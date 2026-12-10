@@ -308,6 +308,9 @@ skalp build design.sk -t gates -o build/gates \
 | `--max-clock-slew <ns>` | The slowest transition a clock net may have: the trees are built to it (default: the target of `--max-slew`) |
 | `--no-clock-tree` | Leave each clock as one net, and time the design with ideal clocks |
 | `--no-global-route` | Do not route the nets over the routing grid: no congestion report and no `design.guide`. See "Global routing" below |
+| `--power-strap-pitch <microns>` | From one power strap to the next of the same net (default: ten row heights). See "The power grid" below |
+| `--power-strap-width <microns>` | The least width of a power strap (default: what the layer and the vias need) |
+| `--no-power-grid` | Lay no power grid: the DEF has no power nets, straps or vias |
 
 It writes `design_placed.def`: the die, the rows, the routing tracks, every
 cell of `design_gates.v` under the same instance name on a site of a row,
@@ -571,6 +574,50 @@ should be given the output of `--no-clock-tree` instead. A library
 without a transition limit gets no trees unless `--max-clock-slew` is
 given.
 
+**The power grid.** A cell takes its supply from two rails it draws
+along its top and bottom edge; in a row the cells' rails join, and
+neighbouring rows share one. Rails alone are long and thin, so the
+floorplan lays a grid over them:
+
+- the rails are read from the cells in use: a power or ground pin that
+  reaches from one side of its cell to the other. Its name is the net's
+  (sky130: `VPWR`, `VGND`), and the cells' other power and ground pins
+  (`VPB`, `VNB`) are put on the same nets;
+- on the highest routing layer that crosses the rails, a strap of each
+  net every `--power-strap-pitch`, evenly over the core; on the layer
+  above, if there is one, the same again along the rails, joining those
+  straps (sky130: met4 and met5);
+- where a strap crosses a rail or a strap of its own net, vias join them
+  through every layer between: on each cut layer as many cuts as the
+  crossing holds by the technology LEF's rules for that layer (`WIDTH`,
+  `SPACING`, `ENCLOSURE`), with a pad on each layer between, grown to
+  that layer's least area. A pad on a rail stays inside the rail;
+- a strap is as wide as its layer's least width and as one cut of its
+  vias needs with the metal around it (sky130: 1.18 um on met4 for the
+  via up to met5, 1.6 um on met5), or `--power-strap-width` if that is
+  more.
+
+```
+⚡ Power grid: VPWR, VGND
+   met1: 49 rails 0.48 um wide, 6582 um in all
+   met4: 8 straps 1.18 um wide, 1048 um in all
+   met5: 8 straps 1.60 um wide, 1075 um in all
+   620 vias, 1992 cuts
+```
+
+`design_placed.def` carries it: the vias (`VIAS`, each as its
+rectangles), the two nets with the cells' pins on them and their wires
+(`SPECIALNETS`, rails as `FOLLOWPIN`, straps as `STRIPE`), and a pin for
+each net on its topmost strap. A DEF that has a power grid is read with
+it (`place-def`, `check-placement`). The grid is metal that is there
+before any net: global routing takes its straps and pads out of the
+tracks, and wire estimates count it among a wire's neighbours.
+
+The straps are not sized by the current they carry: nothing estimates
+the design's power yet, so the pitch and the width are yours to choose
+where the defaults do not suit. There are no rings around the core, and
+one supply only.
+
 **Global routing.** Whether the placed nets can be wired is a question
 of room: a layer has so many tracks, and where many nets cross the same
 stretch there may be fewer tracks than wires. After the clock trees,
@@ -581,8 +628,8 @@ every net is given a way over a grid:
   the next along the layer's direction; between layers it moves through
   a via. The layers of the cells' own pins and below are not routed on;
 - a crossing from one grid cell to the next holds as many nets as it has
-  tracks free: those that the power rails and the cells' own metal on
-  that layer stay clear of by a wire's spacing;
+  tracks free: those that the power rails, the power grid and the
+  cells' own metal on that layer stay clear of by a wire's spacing;
 - a net reaches a cell's pin by a via from the lowest routed layer, whose
   pad takes the track over the pin: that track is taken out of the
   crossing it lies on for all other nets, and the net itself runs on

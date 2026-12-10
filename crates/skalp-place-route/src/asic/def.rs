@@ -2,16 +2,22 @@
 //! floorplans and placements in
 //!
 //! [`write_def`] writes a [`Design`]: die, rows, tracks, components, pins
-//! and nets. [`read_def`] reads the same back, and reads what other tools
-//! write (a floorplan to place into, a placement to check or to compare),
-//! skipping the sections placement has no use for: routing, power nets,
-//! vias, blockages.
+//! and nets, and its power grid where it has one (the grid's vias, a pin
+//! for each of its nets, and the nets as special nets). [`read_def`]
+//! reads the same back, and reads what other tools write (a floorplan to
+//! place into, a placement to check or to compare), skipping the
+//! sections placement has no use for: signal routing, blockages.
 
 use super::design::{Component, Design, Net, NetPin, Orient, Pin, Row, Status, Tracks};
 use super::lef::{tokenize, Lef, PinUse};
+use super::power::{Join, PowerGrid, PowerNet, PowerWire, Via};
 use super::{AsicError, Result};
 use crate::collections::{HashMap, HashMapExt};
 use std::fmt::Write as _;
+
+/// A power pin as read: its net's name, its layer and its shape on the
+/// chip
+type PowerPin = (String, String, (i64, i64, i64, i64));
 
 /// The design as DEF text
 pub fn write_def(design: &Design) -> String {
@@ -48,6 +54,18 @@ pub fn write_def(design: &Design) -> String {
         );
     }
 
+    if let Some(grid) = design.power.as_ref().filter(|grid| !grid.vias.is_empty()) {
+        let _ = writeln!(out, "VIAS {} ;", grid.vias.len());
+        for via in &grid.vias {
+            let _ = write!(out, "    - {}", via.name);
+            for (layer, (a, b, c, d)) in &via.shapes {
+                let _ = write!(out, "\n      + RECT {layer} ( {a} {b} ) ( {c} {d} )");
+            }
+            let _ = writeln!(out, " ;");
+        }
+        let _ = writeln!(out, "END VIAS");
+    }
+
     let _ = writeln!(out, "COMPONENTS {} ;", design.components.len());
     for c in &design.components {
         let source = if c.physical_only {
@@ -64,7 +82,25 @@ pub fn write_def(design: &Design) -> String {
     }
     let _ = writeln!(out, "END COMPONENTS");
 
-    let _ = writeln!(out, "PINS {} ;", design.pins.len());
+    let power_pins = design.power.as_ref().map_or(0, |grid| grid.pins.len());
+    let _ = writeln!(out, "PINS {} ;", design.pins.len() + power_pins);
+    if let Some(grid) = &design.power {
+        for (net, layer, (a, b, c, d)) in &grid.pins {
+            let net = &grid.nets[*net];
+            let (x, y) = ((a + c) / 2, (b + d) / 2);
+            let _ = writeln!(
+                out,
+                "    - {name} + NET {name} + SPECIAL + DIRECTION INOUT + USE {}\n      + PORT\n        \
+                 + LAYER {layer} ( {} {} ) ( {} {} )\n        + FIXED ( {x} {y} ) N ;",
+                if net.ground { "GROUND" } else { "POWER" },
+                a - x,
+                b - y,
+                c - x,
+                d - y,
+                name = net.name
+            );
+        }
+    }
     for pin in &design.pins {
         let _ = write!(
             out,
@@ -84,6 +120,10 @@ pub fn write_def(design: &Design) -> String {
         let _ = writeln!(out, " ;");
     }
     let _ = writeln!(out, "END PINS");
+
+    if let Some(grid) = &design.power {
+        write_power(&mut out, grid);
+    }
 
     let _ = writeln!(out, "NETS {} ;", design.nets.len());
     for net in &design.nets {
@@ -107,6 +147,72 @@ pub fn write_def(design: &Design) -> String {
     let _ = writeln!(out, "END NETS");
     let _ = writeln!(out, "END DESIGN");
     out
+}
+
+/// The power grid's nets as special nets: the cells' pins on each, its
+/// rails and straps as paths along their middle, and its vias
+fn write_power(out: &mut String, grid: &PowerGrid) {
+    let _ = writeln!(out, "SPECIALNETS {} ;", grid.nets.len());
+    for (index, net) in grid.nets.iter().enumerate() {
+        let _ = write!(out, "    - {}", net.name);
+        for pin in &net.pins {
+            let _ = write!(out, " ( * {pin} )");
+        }
+        let _ = write!(
+            out,
+            " + USE {}",
+            if net.ground { "GROUND" } else { "POWER" }
+        );
+        // Wires a path can say (a middle line on whole units), then the
+        // vias, then the rest as rectangles
+        let mut first = true;
+        let mut start = |out: &mut String| {
+            let _ = write!(out, "\n      {} ", if first { "+ ROUTED" } else { "NEW" });
+            first = false;
+        };
+        let mut rectangles: Vec<&PowerWire> = Vec::new();
+        for wire in grid.wires.iter().filter(|wire| wire.net == index) {
+            let (x0, y0, x1, y1) = wire.shape;
+            let shape = if wire.rail { "FOLLOWPIN" } else { "STRIPE" };
+            let (width, from, to) = if x1 - x0 >= y1 - y0 {
+                (y1 - y0, (x0, (y0 + y1) / 2), (x1, (y0 + y1) / 2))
+            } else {
+                (x1 - x0, ((x0 + x1) / 2, y0), ((x0 + x1) / 2, y1))
+            };
+            if width % 2 != 0 {
+                rectangles.push(wire);
+                continue;
+            }
+            start(out);
+            let _ = write!(
+                out,
+                "{} {width} + SHAPE {shape} ( {} {} ) ( {} {} )",
+                wire.layer, from.0, from.1, to.0, to.1
+            );
+        }
+        for join in grid.joins.iter().filter(|join| join.net == index) {
+            let via = &grid.vias[join.via];
+            let Some((bottom, _)) = via.shapes.first() else {
+                continue;
+            };
+            start(out);
+            let _ = write!(
+                out,
+                "{bottom} 0 + SHAPE STRIPE ( {} {} ) {}",
+                join.at.0, join.at.1, via.name
+            );
+        }
+        for wire in rectangles {
+            let (x0, y0, x1, y1) = wire.shape;
+            let _ = write!(
+                out,
+                "\n      + RECT {} ( {x0} {y0} ) ( {x1} {y1} )",
+                wire.layer
+            );
+        }
+        let _ = writeln!(out, " ;");
+    }
+    let _ = writeln!(out, "END SPECIALNETS");
 }
 
 struct Reader<'a> {
@@ -234,9 +340,13 @@ pub fn read_def(text: &str, file: &str, lef: &Lef) -> Result<Design> {
         components: Vec::new(),
         pins: Vec::new(),
         nets: Vec::new(),
+        power: None,
     };
     // Pins name their nets before the nets are read
     let mut pin_nets: Vec<String> = Vec::new();
+    // The power grid, as far as the file has one
+    let mut grid = PowerGrid::default();
+    let mut power_pins: Vec<PowerPin> = Vec::new();
 
     while let Some(keyword) = r.peek() {
         r.at += 1;
@@ -345,7 +455,7 @@ pub fn read_def(text: &str, file: &str, lef: &Lef) -> Result<Design> {
             }
             "PINS" => {
                 r.skip_statement()?;
-                pins(&mut r, &mut design, &mut pin_nets)?;
+                pins(&mut r, &mut design, &mut pin_nets, &mut power_pins)?;
             }
             "NETS" => {
                 r.skip_statement()?;
@@ -355,11 +465,17 @@ pub fn read_def(text: &str, file: &str, lef: &Lef) -> Result<Design> {
                 // END DESIGN
                 r.next()?;
             }
+            "VIAS" => {
+                r.skip_statement()?;
+                vias(&mut r, &mut grid)?;
+            }
+            "SPECIALNETS" => {
+                r.skip_statement()?;
+                special_nets(&mut r, &mut grid)?;
+            }
             // Sections placement does not use
-            "VIAS"
-            | "NONDEFAULTRULES"
+            "NONDEFAULTRULES"
             | "REGIONS"
-            | "SPECIALNETS"
             | "BLOCKAGES"
             | "GROUPS"
             | "FILLS"
@@ -395,6 +511,15 @@ pub fn read_def(text: &str, file: &str, lef: &Lef) -> Result<Design> {
         if !design.nets[net].pins.contains(&NetPin::Port(i)) {
             design.nets[net].pins.push(NetPin::Port(i));
         }
+    }
+    if !grid.nets.is_empty() {
+        for (name, layer, shape) in power_pins {
+            if let Some(net) = grid.nets.iter().position(|net| net.name == name) {
+                grid.pins.push((net, layer, shape));
+            }
+        }
+        grid.pins.sort_by_key(|(net, ..)| *net);
+        design.power = Some(grid);
     }
     Ok(design)
 }
@@ -455,7 +580,268 @@ fn components(r: &mut Reader, design: &mut Design, lef: &Lef) -> Result<()> {
     }
 }
 
-fn pins(r: &mut Reader, design: &mut Design, pin_nets: &mut Vec<String>) -> Result<()> {
+/// The `VIAS` section: each via's shapes around its point, as drawn
+/// (`+ RECT`) or as made from a rule (`+ VIARULE` with the cuts' size,
+/// spacing, rows and columns and the metal's reach beyond them)
+fn vias(r: &mut Reader, grid: &mut PowerGrid) -> Result<()> {
+    loop {
+        match r.next()? {
+            "END" => {
+                r.expect("VIAS")?;
+                return Ok(());
+            }
+            "-" => {}
+            other => {
+                r.at -= 1;
+                return r.error(format!("expected a via, found `{other}`"));
+            }
+        }
+        let name = r.next()?.to_string();
+        let mut shapes: Vec<(String, (i64, i64, i64, i64))> = Vec::new();
+        let mut made = false;
+        let (mut cut, mut spacing) = ((0, 0), (0, 0));
+        let mut layers: Option<[String; 3]> = None;
+        let mut reach = [0i64; 4];
+        let mut offset = [0i64; 4];
+        let (mut rows, mut columns) = (1, 1);
+        let mut origin = (0, 0);
+        loop {
+            match r.next()? {
+                ";" => break,
+                "+" => match r.next()? {
+                    "RECT" => {
+                        let layer = r.next()?.to_string();
+                        while r.peek() != Some("(") {
+                            // `+ MASK n`
+                            r.next()?;
+                        }
+                        let (a, b) = (r.point()?, r.point()?);
+                        shapes.push((
+                            layer,
+                            (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)),
+                        ));
+                    }
+                    "VIARULE" => {
+                        r.next()?;
+                        made = true;
+                    }
+                    "CUTSIZE" => cut = (r.integer()?, r.integer()?),
+                    "CUTSPACING" => spacing = (r.integer()?, r.integer()?),
+                    "LAYERS" => {
+                        layers = Some([
+                            r.next()?.to_string(),
+                            r.next()?.to_string(),
+                            r.next()?.to_string(),
+                        ]);
+                    }
+                    "ENCLOSURE" => {
+                        for value in &mut reach {
+                            *value = r.integer()?;
+                        }
+                    }
+                    "OFFSET" => {
+                        for value in &mut offset {
+                            *value = r.integer()?;
+                        }
+                    }
+                    "ROWCOL" => (rows, columns) = (r.integer()?, r.integer()?),
+                    "ORIGIN" => origin = (r.integer()?, r.integer()?),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if made {
+            let Some([bottom, cut_layer, top]) = layers else {
+                return r.error(format!(
+                    "via `{name}` is made from a rule but names no LAYERS"
+                ));
+            };
+            let width = columns * cut.0 + (columns - 1) * spacing.0;
+            let height = rows * cut.1 + (rows - 1) * spacing.1;
+            let (x0, y0) = (origin.0 - width / 2, origin.1 - height / 2);
+            shapes.push((
+                bottom,
+                (
+                    x0 - reach[0] + offset[0],
+                    y0 - reach[1] + offset[1],
+                    x0 + width + reach[0] + offset[0],
+                    y0 + height + reach[1] + offset[1],
+                ),
+            ));
+            for row in 0..rows {
+                for column in 0..columns {
+                    let x = x0 + column * (cut.0 + spacing.0);
+                    let y = y0 + row * (cut.1 + spacing.1);
+                    shapes.push((cut_layer.clone(), (x, y, x + cut.0, y + cut.1)));
+                }
+            }
+            shapes.push((
+                top,
+                (
+                    x0 - reach[2] + offset[2],
+                    y0 - reach[3] + offset[3],
+                    x0 + width + reach[2] + offset[2],
+                    y0 + height + reach[3] + offset[3],
+                ),
+            ));
+        }
+        grid.vias.push(Via { name, shapes });
+    }
+}
+
+/// The `SPECIALNETS` section: the power and ground nets with the cells'
+/// pins on them, their wires (paths along the middle of each, or
+/// rectangles) and their vias. Other special nets are passed over.
+fn special_nets(r: &mut Reader, grid: &mut PowerGrid) -> Result<()> {
+    loop {
+        match r.next()? {
+            "END" => {
+                r.expect("SPECIALNETS")?;
+                return Ok(());
+            }
+            "-" => {}
+            other => {
+                r.at -= 1;
+                return r.error(format!("expected a special net, found `{other}`"));
+            }
+        }
+        let name = r.next()?.to_string();
+        let index = grid.nets.len();
+        let mut net = PowerNet {
+            name,
+            ground: false,
+            pins: Vec::new(),
+        };
+        let mut powers = false;
+        let mut wires: Vec<PowerWire> = Vec::new();
+        let mut joins: Vec<Join> = Vec::new();
+        // The path being read: its layer, width, whether it is a rail,
+        // and the point it has come to
+        let mut path: Option<(String, i64, bool)> = None;
+        let mut last: Option<(i64, i64)> = None;
+        loop {
+            let word = r.next()?;
+            match word {
+                ";" => break,
+                "(" if path.is_none() => {
+                    // A connection: `( * pin )`, `( component pin )`
+                    let component = r.next()?;
+                    let pin = r.next()?.to_string();
+                    if component == "*" && !net.pins.contains(&pin) {
+                        net.pins.push(pin);
+                    }
+                    while r.next()? != ")" {}
+                }
+                "(" => {
+                    // A point of the path; `*` keeps the last value
+                    let (had_x, had_y) = last.unwrap_or((0, 0));
+                    let x = match r.next()? {
+                        "*" => had_x,
+                        _ => {
+                            r.at -= 1;
+                            r.integer()?
+                        }
+                    };
+                    let y = match r.next()? {
+                        "*" => had_y,
+                        _ => {
+                            r.at -= 1;
+                            r.integer()?
+                        }
+                    };
+                    // An extension value may follow
+                    while r.next()? != ")" {}
+                    let (layer, width, rail) = path.clone().expect("a path is open");
+                    if let Some((from_x, from_y)) = last {
+                        if (from_x, from_y) != (x, y) && width > 0 {
+                            let half = width / 2;
+                            let shape = if from_y == y {
+                                (from_x.min(x), y - half, from_x.max(x), y + half)
+                            } else {
+                                (x - half, from_y.min(y), x + half, from_y.max(y))
+                            };
+                            wires.push(PowerWire {
+                                net: index,
+                                layer,
+                                rail,
+                                shape,
+                            });
+                        }
+                    }
+                    last = Some((x, y));
+                }
+                "NEW" => {
+                    let layer = r.next()?.to_string();
+                    let width = r.integer()?;
+                    path = Some((layer, width, false));
+                    last = None;
+                }
+                "+" => match r.next()? {
+                    "USE" => match r.next()? {
+                        "POWER" => powers = true,
+                        "GROUND" => {
+                            powers = true;
+                            net.ground = true;
+                        }
+                        _ => {}
+                    },
+                    "ROUTED" | "FIXED" | "COVER" => {
+                        let layer = r.next()?.to_string();
+                        let width = r.integer()?;
+                        path = Some((layer, width, false));
+                        last = None;
+                    }
+                    "SHAPE" => {
+                        let shape = r.next()?;
+                        if let Some(path) = &mut path {
+                            path.2 = shape == "FOLLOWPIN";
+                        }
+                    }
+                    "RECT" => {
+                        let layer = r.next()?.to_string();
+                        while r.peek() != Some("(") {
+                            r.next()?;
+                        }
+                        let (a, b) = (r.point()?, r.point()?);
+                        wires.push(PowerWire {
+                            net: index,
+                            layer,
+                            rail: false,
+                            shape: (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)),
+                        });
+                    }
+                    _ => {}
+                },
+                // A via's name after a point of a path puts it there
+                via if path.is_some() => {
+                    if let (Some(at), Some(via)) =
+                        (last, grid.vias.iter().position(|v| v.name == via))
+                    {
+                        joins.push(Join {
+                            net: index,
+                            via,
+                            at,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if powers {
+            grid.nets.push(net);
+            grid.wires.extend(wires);
+            grid.joins.extend(joins);
+        }
+    }
+}
+
+fn pins(
+    r: &mut Reader,
+    design: &mut Design,
+    pin_nets: &mut Vec<String>,
+    power_pins: &mut Vec<PowerPin>,
+) -> Result<()> {
     loop {
         match r.next()? {
             "END" => {
@@ -513,10 +899,14 @@ fn pins(r: &mut Reader, design: &mut Design, pin_nets: &mut Vec<String>) -> Resu
         let a = turn(orient, (pin.shape.0, pin.shape.1));
         let b = turn(orient, (pin.shape.2, pin.shape.3));
         pin.shape = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
-        // Power pins are not ends of signal nets
+        // Power pins are not ends of signal nets: they belong to the
+        // power grid
         if !special {
             design.pins.push(pin);
             pin_nets.push(net);
+        } else if pin.placed && !pin.layer.is_empty() {
+            let (a, b, c, d) = pin.shape;
+            power_pins.push((net, pin.layer, (pin.x + a, pin.y + b, pin.x + c, pin.y + d)));
         }
     }
 }

@@ -252,6 +252,21 @@ enum Commands {
         #[arg(long)]
         no_global_route: bool,
 
+        /// Lay no power grid over the rows (with --lef): the DEF then
+        /// has no power nets, straps or vias
+        #[arg(long)]
+        no_power_grid: bool,
+
+        /// From one power strap to the next of the same net, in microns
+        /// (with --lef). Ten row heights when not given
+        #[arg(long, value_name = "UM", conflicts_with = "no_power_grid")]
+        power_strap_pitch: Option<f64>,
+
+        /// The least width of a power strap, in microns (with --lef).
+        /// What the layer and the vias need when not given
+        #[arg(long, value_name = "UM", conflicts_with = "no_power_grid")]
+        power_strap_width: Option<f64>,
+
         // === Gate-Level Optimization ===
         /// Gate optimization level (0=none, 1=basic, 2=full). Default: 1
         /// -O0 skips gate optimization (useful for debugging)
@@ -1212,6 +1227,9 @@ fn main() -> Result<()> {
             no_clock_tree,
             max_clock_slew,
             no_global_route,
+            no_power_grid,
+            power_strap_pitch,
+            power_strap_width,
             gate_opt_level,
             architecture,
             emit,
@@ -1300,6 +1318,10 @@ fn main() -> Result<()> {
                     clock_buffers: clock_buffer,
                     max_clock_slew_ns: max_clock_slew,
                     global_route: !no_global_route,
+                    power: (!no_power_grid).then_some(skalp_place_route::asic::PowerOptions {
+                        pitch_um: power_strap_pitch,
+                        width_um: power_strap_width,
+                    }),
                 },
                 no_async_sta,
                 architecture.as_deref(),
@@ -2740,6 +2762,8 @@ struct PlacementBuildOptions {
     max_clock_slew_ns: Option<f64>,
     /// Route the nets over the routing grid
     global_route: bool,
+    /// Lay a power grid over the rows, and how
+    power: Option<skalp_place_route::asic::PowerOptions>,
 }
 
 /// Place a netlist that is on a PDK's cells into standard cell rows and
@@ -2770,6 +2794,7 @@ fn place_on_pdk(
     let options = asic::FloorplanOptions {
         utilization: placement.utilization_percent / 100.0,
         tap: placement.tap.clone(),
+        power: placement.power,
         ..Default::default()
     };
     let path = output_dir.join("design_placed.def");
@@ -2801,7 +2826,16 @@ fn place_on_pdk(
         constraints,
         &timing_options,
         placement.timing_driven,
-    )?;
+    )
+    .map_err(|error| match error {
+        // The grid is laid without being asked for: say how to go on
+        // without it
+        asic::AsicError::Power(message) => anyhow::anyhow!(
+            "{message}\nThe power grid is laid by default with --lef; --no-power-grid leaves \
+             it out."
+        ),
+        other => other.into(),
+    })?;
     // The clock trees, built to the same transition limit as the loads
     // are repaired to
     if placement.clock_tree && (has_limit || placement.max_clock_slew_ns.is_some()) {
@@ -2823,6 +2857,14 @@ fn place_on_pdk(
     let design = placed.design;
     fs::write(&path, asic::def::write_def(&design))?;
     print_placement(&placed.placement, &path);
+    if let Some(grid) = &design.power {
+        let text = grid.text(design.dbu);
+        let mut lines = text.lines();
+        println!("⚡ {}", lines.next().unwrap_or_default());
+        for line in lines {
+            println!(" {line}");
+        }
+    }
     if let Some(repaired) = &placed.repair {
         println!(
             "🔧 Load repair (transitions within {:.2} ns): {} nets over their driver's load, {} \

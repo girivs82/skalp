@@ -63,6 +63,9 @@ pub struct Layer {
     pub edge_capacitance: f64,
     /// Resistance of a square of wire, in ohms (`RESISTANCE RPERSQ`)
     pub sheet_resistance: f64,
+    /// The cut layer between this layer and the next routing layer above
+    /// it, where the LEF files give one with its rules
+    pub cut_above: Option<Cut>,
 }
 
 impl Layer {
@@ -71,6 +74,22 @@ impl Layer {
     pub fn wire_ff_per_um(&self) -> f64 {
         1e3 * (self.area_capacitance * self.width + 2.0 * self.edge_capacitance)
     }
+}
+
+/// A cut layer: the holes that join the routing layer below to the one
+/// above, and the rules a via through it keeps
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cut {
+    pub name: String,
+    /// A cut is a square this wide, in microns
+    pub width: f64,
+    /// From one cut's edge to the next cut's
+    pub spacing: f64,
+    /// How far the metal below reaches beyond a cut: on two opposite
+    /// sides, and on the other two
+    pub below: (f64, f64),
+    /// The same for the metal above
+    pub above: (f64, f64),
 }
 
 /// What a cell is for, from its `CLASS`
@@ -295,6 +314,12 @@ impl Lef {
     }
 }
 
+/// What a `LAYER` block describes
+enum LayerRead {
+    Routing(Layer),
+    Cut(Cut),
+}
+
 /// One token and the line it is on
 struct Token<'a> {
     text: &'a str,
@@ -420,12 +445,20 @@ impl<'a> Parser<'a> {
                     let site = self.site()?;
                     lef.sites.insert(site.name.clone(), site);
                 }
-                "LAYER" => {
-                    if let Some(layer) = self.layer()? {
+                "LAYER" => match self.layer()? {
+                    Some(LayerRead::Routing(layer)) => {
                         lef.layers.retain(|l| l.name != layer.name);
                         lef.layers.push(layer);
                     }
-                }
+                    // Layers are listed from the lowest up: a cut layer
+                    // joins the routing layer before it to the next
+                    Some(LayerRead::Cut(cut)) => {
+                        if let Some(below) = lef.layers.last_mut() {
+                            below.cut_above = Some(cut);
+                        }
+                    }
+                    None => {}
+                },
                 "MACRO" => {
                     let cell = self.cell()?;
                     lef.macros.insert(cell.name.clone(), cell);
@@ -514,10 +547,14 @@ impl<'a> Parser<'a> {
         Ok(site)
     }
 
-    /// A `LAYER` block; `None` for a layer that carries no wires
-    fn layer(&mut self) -> Result<Option<Layer>> {
+    /// A `LAYER` block; `None` for a layer that carries no wires and
+    /// joins none (or a cut layer without its rules)
+    fn layer(&mut self) -> Result<Option<LayerRead>> {
         let name = self.next()?;
         let mut routing = false;
+        let mut cut = false;
+        let mut spacing = None;
+        let (mut below, mut above) = (None, None);
         let mut direction = None;
         let mut pitch = None;
         let mut offset = None;
@@ -548,7 +585,41 @@ impl<'a> Parser<'a> {
                     sheet_resistance = self.number()?;
                     self.statement()?;
                 }
-                "TYPE" => routing = self.statement()?.first() == Some(&"ROUTING"),
+                "TYPE" => {
+                    let kind = self.statement()?;
+                    routing = kind.first() == Some(&"ROUTING");
+                    cut = kind.first() == Some(&"CUT");
+                }
+                // A cut layer's plain spacing, and how far metal reaches
+                // beyond a cut (`ENCLOSURE [BELOW | ABOVE] a b`)
+                "SPACING" if cut => {
+                    let value = self.number()?;
+                    // Only the plain rule: one with conditions after the
+                    // number is for cases a plain array does not meet
+                    if self.statement()?.is_empty() && spacing.is_none() {
+                        spacing = Some(value);
+                    }
+                }
+                "ENCLOSURE" if cut => {
+                    let words = self.statement()?;
+                    let (side, rest) = match words.first() {
+                        Some(&"BELOW") => (Some(false), &words[1..]),
+                        Some(&"ABOVE") => (Some(true), &words[1..]),
+                        _ => (None, &words[..]),
+                    };
+                    // Again only the plain rule (two numbers, no more)
+                    if let [a, b] = rest {
+                        if let (Ok(a), Ok(b)) = (a.parse::<f64>(), b.parse::<f64>()) {
+                            let pair = (a.min(b), a.max(b));
+                            if side != Some(true) && below.is_none() {
+                                below = Some(pair);
+                            }
+                            if side != Some(false) && above.is_none() {
+                                above = Some(pair);
+                            }
+                        }
+                    }
+                }
                 "DIRECTION" => {
                     direction = match self.statement()?.first() {
                         Some(&"HORIZONTAL") => Some(Direction::Horizontal),
@@ -581,6 +652,18 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        if cut {
+            return Ok(match spacing {
+                Some(spacing) if width > 0.0 => Some(LayerRead::Cut(Cut {
+                    name: name.to_string(),
+                    width,
+                    spacing,
+                    below: below.unwrap_or((0.0, 0.0)),
+                    above: above.unwrap_or((0.0, 0.0)),
+                })),
+                _ => None,
+            });
+        }
         if !routing {
             return Ok(None);
         }
@@ -589,7 +672,7 @@ impl<'a> Parser<'a> {
                 "routing layer `{name}` lacks a DIRECTION or a PITCH"
             ));
         };
-        Ok(Some(Layer {
+        Ok(Some(LayerRead::Routing(Layer {
             name: name.to_string(),
             direction,
             pitch,
@@ -600,7 +683,8 @@ impl<'a> Parser<'a> {
             area_capacitance,
             edge_capacitance,
             sheet_resistance,
-        }))
+            cut_above: None,
+        })))
     }
 
     fn cell(&mut self) -> Result<Macro> {

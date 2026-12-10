@@ -191,6 +191,8 @@ pub struct Design {
     pub components: Vec<Component>,
     pub pins: Vec<Pin>,
     pub nets: Vec<Net>,
+    /// The power grid, once it is laid (or read from a DEF that has one)
+    pub power: Option<super::power::PowerGrid>,
 }
 
 /// One end of a net as placement sees it: what it is on, and where on it
@@ -444,6 +446,7 @@ impl Design {
             components,
             pins,
             nets,
+            power: None,
         })
     }
 

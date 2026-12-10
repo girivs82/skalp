@@ -18,7 +18,8 @@
 //!   below, are the cells' own: nets leave them at once and are routed
 //!   above (see [`Lef::route_layers`]).
 //! - **Room.** A track crosses from one grid cell to the next when no
-//!   metal that is there before routing (see [`fixed_metal`]) comes
+//!   metal that is there before routing (the cells' own, the rails and
+//!   the power grid: see [`fixed_metal`]) comes
 //!   nearer to it than a wire may, between the middles of the two cells.
 //!   The crossing's capacity is the number of such tracks.
 //! - **Pins and vias.** A net reaches a pin below the routed layers by a
@@ -47,8 +48,7 @@
 //! the route guides a detailed router follows), how full each layer is,
 //! and where it is over.
 //!
-//! Not done: the wires of a power grid above the rails as blockages (no
-//! grid is built yet), timing as a cost (every net takes its cheapest
+//! Not done: timing as a cost (every net takes its cheapest
 //! way by length and room), and estimating each net's resistance and
 //! capacitance from its route instead of from a tree over its pins.
 
@@ -1323,6 +1323,7 @@ mod tests {
             components: Vec::new(),
             pins: Vec::new(),
             nets: Vec::new(),
+            power: None,
         };
         let y = (rows / 2) * side + 100;
         for net in 0..count {
