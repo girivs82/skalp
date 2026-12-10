@@ -20,42 +20,49 @@
 //! a little harder than the round before, to its place in the spread
 //! placement. The two meet in a placement that is spread out and still
 //! short of wire. The spread placement is the result.
+//!
+//! The springs, the solver and the rounds are those of [`crate::analytic`],
+//! which the FPGA placer uses too. What is the chip's own is here: the
+//! pins' offsets on their cells, the rows' free area as room, and
+//! spreading by area.
 
 use super::design::{Design, Status, Terminals};
 use super::lef::Lef;
 use super::Result;
+use crate::analytic::{
+    self, solve, Analytic, End, Keep, Limits, Nets, Positions, Pull, Rounds, Springs,
+};
 
 /// How much fuller than the design as a whole a region may be: with half
 /// of the rows' area in use, cells are spread until no bin is over 60%
 const DENSITY_ABOVE_UTILIZATION: f64 = 0.10;
 
-/// Rounds of wire placement alone before spreading starts
-const WIRE_ONLY_ROUNDS: usize = 6;
+/// The rounds: six solves for the wire alone first (the springs depend
+/// on where the cells are, and settle over a few solves); each round ties
+/// a cell to its place in the spread placement 0.02 of a two-pin net of
+/// the same length harder; the run ends when the wire placement's
+/// wirelength is within 8% of the spread placement's; and the spread
+/// placement of the least wirelength of all rounds is the result
+const ROUNDS: Rounds = Rounds {
+    wire_only: 6,
+    most: 120,
+    pull_per_round: 0.02,
+    met_at: 0.92,
+    keep: Keep::Least,
+};
 
-/// Rounds at most
-const MAX_ROUNDS: usize = 120;
-
-/// How much harder each round ties a cell to its place in the spread
-/// placement, relative to a two-pin net of the same length
-const ANCHOR_WEIGHT_PER_ROUND: f64 = 0.02;
-
-/// The run ends when the spread placement's wirelength is within this
-/// share of the wire placement's
-const CLOSE_ENOUGH: f64 = 0.08;
-
-/// What a net end is on: a movable cell (its number among them) with the
-/// pin's offset from the cell's middle, or a point that does not move
-#[derive(Clone, Copy)]
-enum End {
-    Cell { cell: usize, ox: f64, oy: f64 },
-    Fixed { x: f64, y: f64 },
-}
+/// When a solve of one axis stops: positions are in database units, so
+/// the residual is judged against the right-hand side alone
+const SOLVE: Limits = Limits {
+    relative_tolerance: 1e-7,
+    least_residual: 1e-37,
+    least_curvature: 0.0,
+    max_steps: 500,
+};
 
 struct Model {
-    /// Net ends, for the nets placement can shorten
-    nets: Vec<Vec<End>>,
-    /// Each of those nets' weight
-    weights: Vec<f64>,
+    /// The nets placement can shorten, among the movable cells
+    nets: Nets,
     /// Movable cells: width and height
     size: Vec<(f64, f64)>,
     /// The rows' box
@@ -64,148 +71,28 @@ struct Model {
     min_distance: f64,
 }
 
-/// One axis of the wire placement as a linear system `A x = b`, with `A`
-/// the diagonal plus a negative weight per spring between two cells
-struct System {
-    diagonal: Vec<f64>,
-    springs: Vec<(u32, u32, f64)>,
-    rhs: Vec<f64>,
-}
-
-impl System {
-    fn new(cells: usize) -> Self {
-        System {
-            diagonal: vec![0.0; cells],
-            springs: Vec::new(),
-            rhs: vec![0.0; cells],
-        }
-    }
-
-    fn multiply(&self, x: &[f64], out: &mut [f64]) {
-        for ((o, d), x) in out.iter_mut().zip(&self.diagonal).zip(x) {
-            *o = d * x;
-        }
-        for &(a, b, w) in &self.springs {
-            out[a as usize] -= w * x[b as usize];
-            out[b as usize] -= w * x[a as usize];
-        }
-    }
-
-    /// Solve by conjugate gradients, preconditioned with the diagonal,
-    /// starting from `x`
-    fn solve(&self, x: &mut [f64]) {
-        let n = x.len();
-        let mut r = vec![0.0; n];
-        self.multiply(x, &mut r);
-        for (r, b) in r.iter_mut().zip(&self.rhs) {
-            *r = b - *r;
-        }
-        let mut z: Vec<f64> = r.iter().zip(&self.diagonal).map(|(r, d)| r / d).collect();
-        let mut p = z.clone();
-        let mut rz: f64 = r.iter().zip(&z).map(|(r, z)| r * z).sum();
-        let norm_b: f64 = self
-            .rhs
-            .iter()
-            .map(|b| b * b)
-            .sum::<f64>()
-            .sqrt()
-            .max(1e-30);
-        let mut ap = vec![0.0; n];
-        for _ in 0..500 {
-            let residual: f64 = r.iter().map(|r| r * r).sum::<f64>().sqrt();
-            if residual <= 1e-7 * norm_b {
-                break;
-            }
-            self.multiply(&p, &mut ap);
-            let pap: f64 = p.iter().zip(&ap).map(|(p, ap)| p * ap).sum();
-            if pap <= 0.0 {
-                break;
-            }
-            let alpha = rz / pap;
-            for i in 0..n {
-                x[i] += alpha * p[i];
-                r[i] -= alpha * ap[i];
-            }
-            for i in 0..n {
-                z[i] = r[i] / self.diagonal[i];
-            }
-            let rz_next: f64 = r.iter().zip(&z).map(|(r, z)| r * z).sum();
-            let beta = rz_next / rz;
-            rz = rz_next;
-            for i in 0..n {
-                p[i] = z[i] + beta * p[i];
-            }
-        }
-    }
-}
-
 impl Model {
-    /// The system of one axis at the positions given. `anchors` ties each
-    /// cell to a point with the weight given.
-    fn system(&self, x_axis: bool, at: &[f64], anchors: Option<(&[f64], f64)>) -> System {
-        let mut system = System::new(at.len());
-        let mut ends: Vec<(f64, Option<usize>, f64)> = Vec::new();
-        for (net, weight) in self.nets.iter().zip(&self.weights) {
-            // Each end: its coordinate, its cell if it moves, its offset
-            ends.clear();
-            ends.extend(net.iter().map(|end| match *end {
-                End::Cell { cell, ox, oy } => {
-                    let o = if x_axis { ox } else { oy };
-                    (at[cell] + o, Some(cell), o)
-                }
-                End::Fixed { x, y } => (if x_axis { x } else { y }, None, 0.0),
-            }));
-            let p = ends.len();
-            let (mut low, mut high) = (0, 0);
-            for (i, end) in ends.iter().enumerate() {
-                if end.0 < ends[low].0 {
-                    low = i;
-                }
-                if end.0 > ends[high].0 {
-                    high = i;
-                }
-            }
-            if low == high {
-                // All ends at one coordinate: any two serve as the outer ones
-                high = (low + 1) % p;
-            }
-            let scale = weight * 2.0 / (p as f64 - 1.0);
-            let spring = |a: usize, b: usize, system: &mut System| {
-                let (pa, ca, oa) = ends[a];
-                let (pb, cb, ob) = ends[b];
-                let w = scale / (pa - pb).abs().max(self.min_distance);
-                match (ca, cb) {
-                    (Some(ca), Some(cb)) if ca != cb => {
-                        system.diagonal[ca] += w;
-                        system.diagonal[cb] += w;
-                        system.springs.push((ca as u32, cb as u32, w));
-                        system.rhs[ca] += w * (ob - oa);
-                        system.rhs[cb] += w * (oa - ob);
-                    }
-                    (Some(ca), None) => {
-                        system.diagonal[ca] += w;
-                        system.rhs[ca] += w * (pb - oa);
-                    }
-                    (None, Some(cb)) => {
-                        system.diagonal[cb] += w;
-                        system.rhs[cb] += w * (pa - ob);
-                    }
-                    _ => {}
-                }
-            };
-            spring(low, high, &mut system);
-            for i in 0..p {
-                if i != low && i != high {
-                    spring(i, low, &mut system);
-                    spring(i, high, &mut system);
-                }
-            }
-        }
-        if let Some((anchors, weight)) = anchors {
-            for (i, anchor) in anchors.iter().enumerate() {
-                let w = weight / (at[i] - anchor).abs().max(self.min_distance);
-                system.diagonal[i] += w;
-                system.rhs[i] += w * anchor;
+    /// Solve one axis at the positions given. `pull` ties each cell to a
+    /// point with the weight given.
+    fn solve_axis(&self, x_axis: bool, at: &mut Vec<f64>, pull: Option<(&[f64], f64)>) {
+        let mut springs = Springs::new(at.len());
+        let mut diagonal = vec![0.0; at.len()];
+        let mut rhs = vec![0.0; at.len()];
+        self.nets.bound_to_bound(
+            x_axis,
+            at,
+            self.min_distance,
+            &mut springs,
+            &mut diagonal,
+            &mut rhs,
+        );
+        // The pull is linearized like a net: its energy at the positions
+        // given is the distance pulled over, not its square
+        if let Some((points, weight)) = pull {
+            for (i, point) in points.iter().enumerate() {
+                let w = weight / (at[i] - point).abs().max(self.min_distance);
+                diagonal[i] += w;
+                rhs[i] += w * point;
             }
         }
         // A cell nothing pulls stays where it is; and a faint pull to the
@@ -216,7 +103,7 @@ impl Model {
             (self.core.1 + self.core.3) / 2.0
         };
         let faint = 1e-6 / self.min_distance;
-        for ((diagonal, rhs), at) in system.diagonal.iter_mut().zip(&mut system.rhs).zip(at) {
+        for ((diagonal, rhs), at) in diagonal.iter_mut().zip(&mut rhs).zip(at.iter()) {
             if *diagonal == 0.0 {
                 *diagonal = 1.0;
                 *rhs = *at;
@@ -225,17 +112,8 @@ impl Model {
                 *rhs += faint * middle;
             }
         }
-        system
-    }
-
-    /// Solve both axes again at the positions given, and keep every cell
-    /// inside the core
-    fn solve(&self, x: &mut [f64], y: &mut [f64], anchors: Option<(&[f64], &[f64], f64)>) {
-        let sx = self.system(true, x, anchors.map(|(ax, _, w)| (ax, w)));
-        let sy = self.system(false, y, anchors.map(|(_, ay, w)| (ay, w)));
-        sx.solve(x);
-        sy.solve(y);
-        self.keep_inside(x, y);
+        springs.settle();
+        *at = solve(&springs, &diagonal, &rhs, std::mem::take(at), &SOLVE);
     }
 
     fn keep_inside(&self, x: &mut [f64], y: &mut [f64]) {
@@ -250,26 +128,36 @@ impl Model {
             );
         }
     }
+}
 
-    fn hpwl(&self, x: &[f64], y: &[f64]) -> f64 {
-        self.nets
-            .iter()
-            .map(|net| {
-                let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
-                let (mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY);
-                for end in net {
-                    let (px, py) = match *end {
-                        End::Cell { cell, ox, oy } => (x[cell] + ox, y[cell] + oy),
-                        End::Fixed { x, y } => (x, y),
-                    };
-                    x0 = x0.min(px);
-                    x1 = x1.max(px);
-                    y0 = y0.min(py);
-                    y1 = y1.max(py);
-                }
-                (x1 - x0) + (y1 - y0)
-            })
-            .sum()
+/// The design as analytical placement sees it: its nets as springs
+/// between pins, and room as the rows' free area
+struct Rows {
+    model: Model,
+    bins: Bins,
+}
+
+impl Analytic for Rows {
+    fn wirelength(&self, x: &[f64], y: &[f64]) -> f64 {
+        self.model.nets.hpwl(x, y)
+    }
+
+    /// Solve both axes again at the positions given, and keep every cell
+    /// inside the core
+    fn solve(&mut self, x: &mut Vec<f64>, y: &mut Vec<f64>, pull: Option<Pull>) {
+        self.model
+            .solve_axis(true, x, pull.map(|(px, _, w)| (px, w)));
+        self.model
+            .solve_axis(false, y, pull.map(|(_, py, w)| (py, w)));
+        self.model.keep_inside(x, y);
+    }
+
+    fn spread(&mut self, x: &[f64], y: &[f64]) -> Positions {
+        let (mut spread_x, mut spread_y) = (x.to_vec(), y.to_vec());
+        self.bins
+            .spread(&self.model.size, &mut spread_x, &mut spread_y);
+        self.model.keep_inside(&mut spread_x, &mut spread_y);
+        (spread_x, spread_y)
     }
 }
 
@@ -501,38 +389,35 @@ pub fn place(design: &mut Design, lef: &Lef) -> Result<()> {
             )
         })
         .collect();
-    let (nets, weights): (Vec<Vec<End>>, Vec<f64>) = terminals
-        .nets
-        .iter()
-        .zip(&design.nets)
-        .filter_map(|(net, of)| {
-            let ends: Vec<End> = net
-                .iter()
-                .map(|t| {
-                    if !t.is_port && number[t.index] != usize::MAX {
-                        let c = &design.components[t.index];
-                        End::Cell {
-                            cell: number[t.index],
-                            ox: (t.dx - c.width / 2) as f64,
-                            oy: (t.dy - c.height / 2) as f64,
-                        }
-                    } else {
-                        let (x, y) = terminals.position(design, t);
-                        End::Fixed {
-                            x: x as f64,
-                            y: y as f64,
-                        }
+    let mut nets = Nets::new(movable.len());
+    for (net, of) in terminals.nets.iter().zip(&design.nets) {
+        let ends: Vec<End> = net
+            .iter()
+            .map(|t| {
+                if !t.is_port && number[t.index] != usize::MAX {
+                    let c = &design.components[t.index];
+                    End::Cell {
+                        cell: number[t.index],
+                        ox: (t.dx - c.width / 2) as f64,
+                        oy: (t.dy - c.height / 2) as f64,
                     }
-                })
-                .collect();
-            let moves = ends.iter().any(|e| matches!(e, End::Cell { .. }));
-            (ends.len() >= 2 && moves).then_some((ends, of.weight))
-        })
-        .unzip();
+                } else {
+                    let (x, y) = terminals.position(design, t);
+                    End::Fixed {
+                        x: x as f64,
+                        y: y as f64,
+                    }
+                }
+            })
+            .collect();
+        let moves = ends.iter().any(|e| matches!(e, End::Cell { .. }));
+        if ends.len() >= 2 && moves {
+            nets.add(ends, of.weight);
+        }
+    }
     let row = &design.rows[0];
     let model = Model {
         nets,
-        weights,
         size,
         core: (core.0 as f64, core.1 as f64, core.2 as f64, core.3 as f64),
         min_distance: 1.5 * row.step as f64,
@@ -597,39 +482,17 @@ pub fn place(design: &mut Design, lef: &Lef) -> Result<()> {
     };
 
     let n = movable.len();
-    let mut x = vec![(model.core.0 + model.core.2) / 2.0; n];
-    let mut y = vec![(model.core.1 + model.core.3) / 2.0; n];
-    for _ in 0..WIRE_ONLY_ROUNDS {
-        model.solve(&mut x, &mut y, None);
-    }
-    let (mut spread_x, mut spread_y) = (x.clone(), y.clone());
-    let mut best: Option<(f64, Vec<f64>, Vec<f64>)> = None;
-    for round in 1..=MAX_ROUNDS {
-        spread_x.copy_from_slice(&x);
-        spread_y.copy_from_slice(&y);
-        bins.spread(&model.size, &mut spread_x, &mut spread_y);
-        model.keep_inside(&mut spread_x, &mut spread_y);
-        let wire = model.hpwl(&x, &y);
-        let spread = model.hpwl(&spread_x, &spread_y);
-        log::debug!(
-            "global placement round {round}: wirelength {wire:.0} wire-only, {spread:.0} spread"
-        );
-        if best.as_ref().is_none_or(|(least, _, _)| spread < *least) {
-            best = Some((spread, spread_x.clone(), spread_y.clone()));
-        }
-        if spread <= 0.0 || (spread - wire) / spread < CLOSE_ENOUGH {
-            break;
-        }
-        let weight = ANCHOR_WEIGHT_PER_ROUND * round as f64;
-        model.solve(&mut x, &mut y, Some((&spread_x, &spread_y, weight)));
-    }
-    if let Some((_, best_x, best_y)) = best {
-        for (i, &component) in movable.iter().enumerate() {
-            let c = &mut design.components[component];
-            c.x = (best_x[i] - c.width as f64 / 2.0).round() as i64;
-            c.y = (best_y[i] - c.height as f64 / 2.0).round() as i64;
-            c.status = Status::Placed;
-        }
+    let start = (
+        vec![(model.core.0 + model.core.2) / 2.0; n],
+        vec![(model.core.1 + model.core.3) / 2.0; n],
+    );
+    let mut rows = Rows { model, bins };
+    let (best_x, best_y) = analytic::place(&mut rows, &ROUNDS, start).spread;
+    for (i, &component) in movable.iter().enumerate() {
+        let c = &mut design.components[component];
+        c.x = (best_x[i] - c.width as f64 / 2.0).round() as i64;
+        c.y = (best_y[i] - c.height as f64 / 2.0).round() as i64;
+        c.status = Status::Placed;
     }
     Ok(())
 }
