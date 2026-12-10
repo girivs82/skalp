@@ -246,6 +246,36 @@ impl Counter {
     let synthesized = verilog_cells(&plain);
     assert_eq!(def_cells(&plain), synthesized);
 
+    // Placed for the least wire alone, and (as by default) again for
+    // timing: the second keeps the best timing it measures, so it is
+    // never the worse of the two
+    let setup_slack = |stdout: &str| -> f64 {
+        let line = stdout
+            .lines()
+            .find(|l| l.contains("Setup: worst slack "))
+            .unwrap_or_else(|| panic!("no timing in {stdout}"));
+        let ns = line.split("worst slack ").nth(1).unwrap();
+        ns.split(' ').next().unwrap().parse().unwrap()
+    };
+    let least_wire = temp_dir.path().join("least_wire");
+    let output = build(&least_wire, &["--no-timing-driven"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let least_wire = text(&output.stdout);
+    assert!(!least_wire.contains("Placed for timing"), "{least_wire}");
+    let for_timing = temp_dir.path().join("for_timing");
+    let output = build(&for_timing, &[]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let for_timing = text(&output.stdout);
+    assert!(
+        setup_slack(&for_timing) >= setup_slack(&least_wire),
+        "{for_timing}\nagainst\n{least_wire}"
+    );
+    assert_eq!(
+        for_timing.contains("Placed for timing"),
+        setup_slack(&for_timing) > setup_slack(&least_wire),
+        "{for_timing}"
+    );
+
     // With a limit tight enough that the counter's nets need work
     let tight = temp_dir.path().join("tight");
     let output = build(&tight, &["--max-slew", "0.25"]);

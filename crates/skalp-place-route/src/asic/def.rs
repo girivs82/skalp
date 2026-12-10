@@ -387,6 +387,7 @@ pub fn read_def(text: &str, file: &str, lef: &Lef) -> Result<Design> {
                 name,
                 pins: Vec::new(),
                 is_clock: false,
+                weight: 1.0,
             });
             design.nets.len() - 1
         });
@@ -551,6 +552,7 @@ fn nets(r: &mut Reader, design: &mut Design, lef: &Lef) -> Result<()> {
             name: r.next()?.to_string(),
             pins: Vec::new(),
             is_clock: false,
+            weight: 1.0,
         };
         // Connections come first; everything from the first `+` on is
         // properties and routing

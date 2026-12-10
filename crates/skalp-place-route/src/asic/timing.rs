@@ -137,6 +137,12 @@ pub struct TimingReport {
     pub looped: usize,
     /// Whether wires were weighed with extraction rules
     pub with_rules: bool,
+    /// Per net of the design: its setup slack in picoseconds (how much
+    /// later its driver could switch with every check still met), or
+    /// `None` on no checked path
+    pub net_slack_ps: Vec<Option<f64>>,
+    /// The longest any checked path takes, in picoseconds
+    pub longest_path_ps: f64,
 }
 
 /// What a pin is on
@@ -167,6 +173,9 @@ struct Pass {
     arrival: [Vec<[f64; 2]>; 2],
     /// The pin and edge before, on the path that decides the arrival
     before: [Vec<[(u32, u8); 2]>; 2],
+    /// Per pin, per rise/fall: when the latest arrival must be there for
+    /// every check beyond the pin to be met
+    required: Vec<[f64; 2]>,
 }
 
 /// An end's worst check so far
@@ -423,6 +432,7 @@ impl<'a> Analysis<'a> {
                 vec![[unset(EARLY); 2]; count],
             ],
             before: [vec![[(START, 0); 2]; count], vec![[(START, 0); 2]; count]],
+            required: vec![[f64::INFINITY; 2]; count],
         };
         for &pin in &self.order {
             let net = self.pins[pin].net;
@@ -854,7 +864,7 @@ impl<'a> Analysis<'a> {
     }
 
     /// Check what a pass brings to every end, keeping each end's worst
-    fn check(&self, index: usize, pass: &Pass, worst: &mut [HashMap<usize, Worst>; 2]) {
+    fn check(&self, index: usize, pass: &mut Pass, worst: &mut [HashMap<usize, Worst>; 2]) {
         let group = |clock: usize| self.timed.clocks[clock].group;
         let launch = self.edge_at(pass.tag.clock, pass.tag.rising);
         let mut keep = |which: usize, pin: usize, found: Worst| {
@@ -899,6 +909,8 @@ impl<'a> Analysis<'a> {
                             hold + needs
                         };
                         let slack = if which == LATE {
+                            let at = &mut pass.required[pin][edge];
+                            *at = at.min(required);
                             required - arrival
                         } else {
                             arrival - required
@@ -939,6 +951,8 @@ impl<'a> Analysis<'a> {
                             continue;
                         }
                         let slack = if which == LATE {
+                            let at = &mut pass.required[pin][edge];
+                            *at = at.min(required);
                             required - arrival
                         } else {
                             arrival - required
@@ -959,6 +973,70 @@ impl<'a> Analysis<'a> {
                 }
             }
         }
+    }
+
+    /// Carry the required times of a pass back from its ends to every
+    /// pin before them: a pin's is the earliest any pin after it needs,
+    /// less the delay between the two
+    fn require(&self, pass: &mut Pass) {
+        for &pin in self.order.iter().rev() {
+            let net = self.pins[pin].net;
+            if self.driver[net] != Some(pin) {
+                let Some(driver) = self.driver[net] else {
+                    continue;
+                };
+                for edge in [RISE, FALL] {
+                    let needed = pass.required[pin][edge];
+                    let slew = self.slew[LATE][driver][edge];
+                    if needed.is_finite() && slew.is_finite() {
+                        let at = &mut pass.required[driver][edge];
+                        *at = at.min(needed - self.through_wire(pin, edge, slew).0);
+                    }
+                }
+                continue;
+            }
+            for (from, arc) in &self.arcs_into[pin] {
+                for input in [RISE, FALL] {
+                    let slew = self.slew[LATE][*from][input];
+                    if !slew.is_finite() {
+                        continue;
+                    }
+                    for &edge in out_edges(arc.sense, input) {
+                        let needed = pass.required[pin][edge];
+                        let (true, Some(table)) = (needed.is_finite(), delay_table(arc, edge))
+                        else {
+                            continue;
+                        };
+                        let delay = table.at(slew, self.seen(net, arc, edge, slew).0);
+                        let at = &mut pass.required[*from][input];
+                        *at = at.min(needed - delay);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Each net's setup slack: the least, over every clock edge that
+    /// launches data through it, of how much later its driver's edge
+    /// could come with every check beyond still met. `None` for a net on
+    /// no checked path.
+    fn net_slacks(&self, passes: &[Pass]) -> Vec<Option<f64>> {
+        self.driver
+            .iter()
+            .map(|driver| {
+                let driver = (*driver)?;
+                let mut least: Option<f64> = None;
+                for pass in passes {
+                    for edge in [RISE, FALL] {
+                        let slack = pass.required[driver][edge] - pass.arrival[LATE][driver][edge];
+                        if slack.is_finite() {
+                            least = Some(least.map_or(slack, |l: f64| l.min(slack)));
+                        }
+                    }
+                }
+                least
+            })
+            .collect()
     }
 
     /// The path that decides an arrival, from its start
@@ -1042,14 +1120,15 @@ pub fn analyze(
         )));
     }
     let (analysis, with_rules) = Analysis::build(netlist, library, design, lef, timed, options)?;
-    let passes: Vec<Pass> = analysis
+    let mut passes: Vec<Pass> = analysis
         .tags()
         .into_iter()
         .map(|t| analysis.pass(t))
         .collect();
     let mut worst: [HashMap<usize, Worst>; 2] = [HashMap::default(), HashMap::default()];
-    for (index, pass) in passes.iter().enumerate() {
+    for (index, pass) in passes.iter_mut().enumerate() {
         analysis.check(index, pass, &mut worst);
+        analysis.require(pass);
     }
 
     // Ends something should reach and nothing timed does
@@ -1067,6 +1146,7 @@ pub fn analyze(
             is_end && !worst[LATE].contains_key(&pin)
         })
         .count();
+    let longest_path_ps = worst[LATE].values().map(|w| w.arrival).fold(0.0, f64::max);
     let mut registers = vec![0usize; timed.clocks.len()];
     // A flip-flop is counted once for each output its clock launches
     for arcs in &analysis.launches {
@@ -1093,6 +1173,8 @@ pub fn analyze(
         unreached,
         looped: analysis.pins.len() - analysis.order.len(),
         with_rules,
+        net_slack_ps: analysis.net_slacks(&passes),
+        longest_path_ps,
     })
 }
 

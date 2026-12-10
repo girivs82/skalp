@@ -223,6 +223,11 @@ enum Commands {
         #[arg(long, conflicts_with = "max_slew")]
         no_repair: bool,
 
+        /// Place for the least wire alone (with --lef): do not place
+        /// again with the nets weighed by their timing slack
+        #[arg(long)]
+        no_timing_driven: bool,
+
         // === Gate-Level Optimization ===
         /// Gate optimization level (0=none, 1=basic, 2=full). Default: 1
         /// -O0 skips gate optimization (useful for debugging)
@@ -1178,6 +1183,7 @@ fn main() -> Result<()> {
             max_slew,
             extraction_rules,
             no_repair,
+            no_timing_driven,
             gate_opt_level,
             architecture,
             emit,
@@ -1261,6 +1267,7 @@ fn main() -> Result<()> {
                     repair: !no_repair,
                     max_slew_ns: max_slew,
                     extraction_rules,
+                    timing_driven: !no_timing_driven,
                 },
                 no_async_sta,
                 architecture.as_deref(),
@@ -2677,6 +2684,8 @@ struct PlacementBuildOptions {
     max_slew_ns: Option<f64>,
     /// The PDK's extraction rules, to weigh wires with
     extraction_rules: Option<PathBuf>,
+    /// Place again with the nets weighed by their timing slack
+    timing_driven: bool,
 }
 
 /// Place a netlist that is on a PDK's cells into standard cell rows and
@@ -2720,15 +2729,27 @@ fn place_on_pdk(
             library.name
         );
     }
-    let design = if placement.repair && has_limit {
-        let repair = asic::RepairOptions {
-            max_slew_ps: placement.max_slew_ns.map(|ns| ns * 1000.0),
-            rules: rules.clone(),
-        };
-        let (design, report, repaired) =
-            asic::place_and_repair(netlist, library, &lef, &options, &repair)?;
-        fs::write(&path, asic::def::write_def(&design))?;
-        print_placement(&report, &path);
+    let repair = (placement.repair && has_limit).then(|| asic::RepairOptions {
+        max_slew_ps: placement.max_slew_ns.map(|ns| ns * 1000.0),
+        rules: rules.clone(),
+    });
+    let placed = asic::place_for_timing(
+        netlist,
+        library,
+        &lef,
+        &options,
+        repair.as_ref(),
+        constraints,
+        &asic::TimingOptions {
+            rules: rules.as_ref(),
+            paths: 5,
+        },
+        placement.timing_driven,
+    )?;
+    let design = placed.design;
+    fs::write(&path, asic::def::write_def(&design))?;
+    print_placement(&placed.placement, &path);
+    if let Some(repaired) = &placed.repair {
         println!(
             "🔧 Load repair (transitions within {:.2} ns): {} nets over their driver's load, {} \
              drivers sized up, {} buffers added",
@@ -2755,21 +2776,7 @@ fn place_on_pdk(
                 }
             );
         }
-        design
-    } else {
-        let view =
-            skalp_lir::pdk_netlist::physical_netlist(netlist, library).map_err(|problems| {
-                anyhow::anyhow!(
-                    "the design cannot be placed on library {}:\n  {}",
-                    library.name,
-                    problems.join("\n  ")
-                )
-            })?;
-        let (design, report) = asic::place(&view, &lef, &options)?;
-        fs::write(&path, asic::def::write_def(&design))?;
-        print_placement(&report, &path);
-        design
-    };
+    }
 
     // The wires the placement implies, for other tools to time it with
     {
@@ -2783,20 +2790,22 @@ fn place_on_pdk(
 
     // Timing of what was placed, against the clocks the source declares.
     // A clock with no frequency is reported where the SDC file is written.
-    let Ok(Some(timed)) = skalp_lir::pdk_netlist::TimedDesign::of(netlist, constraints) else {
+    let Some(timing) = placed.timing else {
         return Ok(());
     };
-    let timing = asic::timing::analyze(
-        netlist,
-        library,
-        &design,
-        &lef,
-        &timed,
-        &asic::TimingOptions {
-            rules: rules.as_ref(),
-            paths: 5,
-        },
-    )?;
+    if let (Some(before), Some(after)) = (placed.for_timing.before_ps, placed.for_timing.after_ps) {
+        if placed.for_timing.rounds > 0 {
+            println!(
+                "🎯 Placed for timing: worst setup slack {:.3} ns, from {:.3} ns placed for \
+                 the least wire ({} rounds; wirelength {:.0} um, from {:.0} um)",
+                after.0 / 1e3,
+                before.0 / 1e3,
+                placed.for_timing.rounds,
+                placed.placement.hpwl_um,
+                placed.for_timing.wirelength_before_um
+            );
+        }
+    }
     let report_path = output_dir.join("design_timing.rpt");
     fs::write(&report_path, timing.text())?;
     fs::write(output_dir.join("design_timing.csv"), timing.ends_csv())?;

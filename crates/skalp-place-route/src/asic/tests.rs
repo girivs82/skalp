@@ -727,3 +727,42 @@ fn pins_end_up_beside_the_cells_they_connect() {
         "pin nets average {mean} on a die of {reach}"
     );
 }
+
+#[test]
+fn a_net_that_weighs_more_is_placed_shorter() {
+    let lef = demo_lef();
+    let (design, _) = place(&mesh(12), &lef, &with_taps()).unwrap();
+    let terminals = Terminals::of(&design, &lef);
+    // The longest nets between gates of the placement for wirelength
+    let mut inner: Vec<usize> = (0..design.nets.len())
+        .filter(|&n| design.nets[n].name.starts_with("n_"))
+        .collect();
+    inner.sort_by_key(|&n| (std::cmp::Reverse(terminals.net_hpwl(&design, n)), n));
+    let heavy = &inner[..12];
+    let length = |design: &Design, nets: &[usize]| -> i64 {
+        let terminals = Terminals::of(design, &lef);
+        nets.iter().map(|&n| terminals.net_hpwl(design, n)).sum()
+    };
+
+    // Placed again as it is, nothing changes; with those nets ten times
+    // as heavy they come out shorter and the placement is still legal
+    let mut again = design.clone();
+    place_design(&mut again, &lef, false).unwrap();
+    assert_eq!(length(&again, heavy), length(&design, heavy));
+    let mut weighed = design.clone();
+    for &n in heavy {
+        weighed.nets[n].weight = 10.0;
+    }
+    place_design(&mut weighed, &lef, false).unwrap();
+    assert_eq!(check::check(&weighed, &lef), Vec::<String>::new());
+    assert!(
+        (length(&weighed, heavy) as f64) < 0.8 * length(&design, heavy) as f64,
+        "{} against {}",
+        length(&weighed, heavy),
+        length(&design, heavy)
+    );
+    // The pins stay where the floorplan has them
+    for (a, b) in weighed.pins.iter().zip(&design.pins) {
+        assert_eq!((a.x, a.y), (b.x, b.y));
+    }
+}

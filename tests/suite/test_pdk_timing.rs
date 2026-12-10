@@ -77,6 +77,17 @@ fn time(mut netlist: GateNetlist, library: TechLibrary, constraints: &TimingCons
         },
     )
     .expect("the design is timed");
+    // The net with the least time to spare is on the path of the end
+    // with the least
+    let least = report
+        .net_slack_ps
+        .iter()
+        .flatten()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let worst = report.setup.worst_ps.expect("something is checked");
+    assert!((least - worst).abs() < 1e-6, "{least} against {worst}");
+    assert_eq!(report.net_slack_ps.len(), design.nets.len());
     Timed {
         netlist,
         lef,
@@ -805,4 +816,99 @@ fn the_release_of_an_asynchronous_reset_is_checked() {
     assert!(!out.rising, "{out:?}");
     assert_eq!(out.path[0].pin, "rst");
     assert_eq!(run.report.unreached, 0);
+}
+
+#[test]
+fn placing_for_timing_keeps_the_best_placement_it_measures() {
+    let library = library();
+    let lef = lef();
+    let rules = rules();
+    let source = EXCEPTIONS
+        .replace("MULTICYCLE", "")
+        .replace("FALSE_PATH", "")
+        .replace("MAX_DELAY", "");
+    let hir = parse_and_build_hir(&source).expect("the design parses");
+    let mir = MirCompiler::new()
+        .compile(&hir)
+        .expect("the design compiles");
+    let module = mir.modules.first().expect("the design has a module");
+    let lir = lower_mir_module_to_lir(module).lir;
+    let mut mapped = synthesize(&lir, &library, SynthPreset::Balanced).netlist;
+    fit_to_library(&mut mapped, &library).expect("the netlist fits the library");
+    let options = TimingOptions {
+        rules: Some(&rules),
+        paths: 0,
+    };
+    let repair = asic::RepairOptions {
+        rules: Some(rules.clone()),
+        ..Default::default()
+    };
+    let place = |constraints: &TimingConstraints, timing_driven: bool| {
+        let mut netlist = mapped.clone();
+        let placed = asic::place_for_timing(
+            &mut netlist,
+            &library,
+            &lef,
+            &floorplan(),
+            Some(&repair),
+            constraints,
+            &options,
+            timing_driven,
+        )
+        .expect("the design places");
+        (netlist, placed)
+    };
+    // At 100 MHz the design has most of its period to spare, and is left
+    // as placed for the least wire
+    let relaxed = TimingConstraints::uniform(10_000.0);
+    let (_, easy) = place(&relaxed, true);
+    assert_eq!(easy.for_timing.rounds, 0);
+    let easy = easy.timing.unwrap();
+    assert!(easy.setup.worst_ps.unwrap() > 1_000.0);
+    // With a period its longest path only just fits, timing is worth
+    // wire: the first of these periods that leaves under a tenth to spare
+    // (the longest path starts at a port, a fifth of the period late)
+    let logic = easy.longest_path_ps - 2_000.0;
+    assert!(logic > 100.0, "{logic}");
+    let (constraints, plain) = [1.6, 1.5, 1.4, 1.3, 1.2, 1.1, 1.0]
+        .iter()
+        .find_map(|factor| {
+            let period = (factor * logic).round();
+            let constraints = TimingConstraints::uniform(period);
+            let (_, plain) = place(&constraints, false);
+            let worst = plain.timing.as_ref().unwrap().setup.worst_ps.unwrap();
+            (worst < 0.1 * period).then_some((constraints, plain))
+        })
+        .expect("a period the design only just meets");
+    let (netlist, timed) = place(&constraints, true);
+
+    // Without it: the placement for the least wire, timed
+    assert_eq!(plain.for_timing.rounds, 0);
+    assert_eq!(plain.for_timing.before_ps, plain.for_timing.after_ps);
+    let before = plain.timing.as_ref().unwrap().setup.worst_ps.unwrap();
+    // With it: the search starts from that placement and returns the
+    // best it measured, which is never worse
+    assert_eq!(timed.for_timing.before_ps.map(|f| f.0), Some(before));
+    let after = timed.timing.as_ref().unwrap().setup.worst_ps.unwrap();
+    assert_eq!(timed.for_timing.after_ps.map(|f| f.0), Some(after));
+    if timed.for_timing.rounds == 0 {
+        assert_eq!(after, before);
+    } else {
+        assert!(after > before, "{after} after {before}");
+    }
+    // What comes back is a legal placement of the netlist that comes
+    // back, timed as reported, with no weights left on its nets
+    assert_eq!(
+        asic::check::check(&timed.design, &lef),
+        Vec::<String>::new()
+    );
+    assert!(timed.design.nets.iter().all(|net| net.weight == 1.0));
+    let settled = TimedDesign::of(&netlist, &constraints).unwrap().unwrap();
+    let again = analyze(&netlist, &library, &timed.design, &lef, &settled, &options).unwrap();
+    assert_eq!(again.setup.worst_ps, Some(after));
+    assert_eq!(
+        timed.placement.hpwl_um,
+        timed.design.hpwl(&lef) as f64 / timed.design.dbu as f64
+    );
+    assert!(timed.for_timing.wirelength_before_um > 0.0);
 }

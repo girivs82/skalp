@@ -54,6 +54,8 @@ enum End {
 struct Model {
     /// Net ends, for the nets placement can shorten
     nets: Vec<Vec<End>>,
+    /// Each of those nets' weight
+    weights: Vec<f64>,
     /// Movable cells: width and height
     size: Vec<(f64, f64)>,
     /// The rows' box
@@ -143,7 +145,7 @@ impl Model {
     fn system(&self, x_axis: bool, at: &[f64], anchors: Option<(&[f64], f64)>) -> System {
         let mut system = System::new(at.len());
         let mut ends: Vec<(f64, Option<usize>, f64)> = Vec::new();
-        for net in &self.nets {
+        for (net, weight) in self.nets.iter().zip(&self.weights) {
             // Each end: its coordinate, its cell if it moves, its offset
             ends.clear();
             ends.extend(net.iter().map(|end| match *end {
@@ -167,7 +169,7 @@ impl Model {
                 // All ends at one coordinate: any two serve as the outer ones
                 high = (low + 1) % p;
             }
-            let scale = 2.0 / (p as f64 - 1.0);
+            let scale = weight * 2.0 / (p as f64 - 1.0);
             let spring = |a: usize, b: usize, system: &mut System| {
                 let (pa, ca, oa) = ends[a];
                 let (pb, cb, ob) = ends[b];
@@ -499,10 +501,11 @@ pub fn place(design: &mut Design, lef: &Lef) -> Result<()> {
             )
         })
         .collect();
-    let nets: Vec<Vec<End>> = terminals
+    let (nets, weights): (Vec<Vec<End>>, Vec<f64>) = terminals
         .nets
         .iter()
-        .filter_map(|net| {
+        .zip(&design.nets)
+        .filter_map(|(net, of)| {
             let ends: Vec<End> = net
                 .iter()
                 .map(|t| {
@@ -523,12 +526,13 @@ pub fn place(design: &mut Design, lef: &Lef) -> Result<()> {
                 })
                 .collect();
             let moves = ends.iter().any(|e| matches!(e, End::Cell { .. }));
-            (ends.len() >= 2 && moves).then_some(ends)
+            (ends.len() >= 2 && moves).then_some((ends, of.weight))
         })
-        .collect();
+        .unzip();
     let row = &design.rows[0];
     let model = Model {
         nets,
+        weights,
         size,
         core: (core.0 as f64, core.1 as f64, core.2 as f64, core.3 as f64),
         min_distance: 1.5 * row.step as f64,
