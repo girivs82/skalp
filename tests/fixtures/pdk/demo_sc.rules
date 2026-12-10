@@ -1,0 +1,320 @@
+Extraction Rules for OpenRCX
+
+DIAGMODEL ON
+
+LayerCount 4
+DensityRate 1  0
+
+DensityModel 0
+
+Metal 1 RESOVER
+WIDTH Table 1 entries:  0.17
+
+Metal 1 RESOVER 0
+DIST count 2 width 0.17
+0 0 0 0.5
+0 0.17 0 0.5
+END DIST
+
+Metal 1 OVER
+WIDTH Table 1 entries:  0.17
+
+Metal 1 OVER 0
+DIST count 7 width 0.17
+0.17 7.04e-05 1.32e-05 0.5
+0.34 3.52e-05 2.64e-05 0.5
+0.51 2.34667e-05 3.08e-05 0.5
+0.68 1.76e-05 3.3e-05 0.5
+1.02 1.17333e-05 3.52e-05 0.5
+1.36 8.8e-06 3.63e-05 0.5
+2.04 0 3.96e-05 0.5
+END DIST
+
+Metal 1 UNDER
+WIDTH Table 1 entries:  0.17
+
+Metal 1 UNDER 2
+DIST count 7 width 0.17
+0.17 8.704e-05 1.92e-05 0.5
+0.34 4.352e-05 3.84e-05 0.5
+0.51 2.90133e-05 4.48e-05 0.5
+0.68 2.176e-05 4.8e-05 0.5
+1.02 1.45067e-05 5.12e-05 0.5
+1.36 1.088e-05 5.28e-05 0.5
+2.04 0 5.76e-05 0.5
+END DIST
+
+Metal 1 UNDER 3
+DIST count 7 width 0.17
+0.17 8.704e-05 1.92e-05 0.5
+0.34 4.352e-05 3.84e-05 0.5
+0.51 2.90133e-05 4.48e-05 0.5
+0.68 2.176e-05 4.8e-05 0.5
+1.02 1.45067e-05 5.12e-05 0.5
+1.36 1.088e-05 5.28e-05 0.5
+2.04 0 5.76e-05 0.5
+END DIST
+
+Metal 1 UNDER 4
+DIST count 7 width 0.17
+0.17 8.704e-05 1.92e-05 0.5
+0.34 4.352e-05 3.84e-05 0.5
+0.51 2.90133e-05 4.48e-05 0.5
+0.68 2.176e-05 4.8e-05 0.5
+1.02 1.45067e-05 5.12e-05 0.5
+1.36 1.088e-05 5.28e-05 0.5
+2.04 0 5.76e-05 0.5
+END DIST
+
+Metal 1 DIAGUNDER
+WIDTH Table 1 entries:  0.17
+
+Metal 1 DIAGUNDER 2
+DIST count 2 width 0.17
+0 0 3e-05 0.5
+0.17 0 2e-05 0.5
+END DIST
+
+Metal 2 RESOVER
+WIDTH Table 1 entries:  0.14
+
+Metal 2 RESOVER 0
+DIST count 2 width 0.14
+0 0 0 0.5
+0 0.14 0 0.5
+END DIST
+
+Metal 2 OVER
+WIDTH Table 1 entries:  0.14
+
+Metal 2 OVER 0
+DIST count 7 width 0.14
+0.14 7.68e-05 1.44e-05 0.5
+0.28 3.84e-05 2.88e-05 0.5
+0.42 2.56e-05 3.36e-05 0.5
+0.56 1.92e-05 3.6e-05 0.5
+0.84 1.28e-05 3.84e-05 0.5
+1.12 9.6e-06 3.96e-05 0.5
+1.68 0 4.32e-05 0.5
+END DIST
+
+Metal 2 OVER 1
+DIST count 7 width 0.14
+0.14 9.248e-05 2.04e-05 0.5
+0.28 4.624e-05 4.08e-05 0.5
+0.42 3.08267e-05 4.76e-05 0.5
+0.56 2.312e-05 5.1e-05 0.5
+0.84 1.54133e-05 5.44e-05 0.5
+1.12 1.156e-05 5.61e-05 0.5
+1.68 0 6.12e-05 0.5
+END DIST
+
+Metal 2 UNDER
+WIDTH Table 1 entries:  0.14
+
+Metal 2 UNDER 3
+DIST count 7 width 0.14
+0.14 9.248e-05 2.04e-05 0.5
+0.28 4.624e-05 4.08e-05 0.5
+0.42 3.08267e-05 4.76e-05 0.5
+0.56 2.312e-05 5.1e-05 0.5
+0.84 1.54133e-05 5.44e-05 0.5
+1.12 1.156e-05 5.61e-05 0.5
+1.68 0 6.12e-05 0.5
+END DIST
+
+Metal 2 UNDER 4
+DIST count 7 width 0.14
+0.14 9.248e-05 2.04e-05 0.5
+0.28 4.624e-05 4.08e-05 0.5
+0.42 3.08267e-05 4.76e-05 0.5
+0.56 2.312e-05 5.1e-05 0.5
+0.84 1.54133e-05 5.44e-05 0.5
+1.12 1.156e-05 5.61e-05 0.5
+1.68 0 6.12e-05 0.5
+END DIST
+
+Metal 2 DIAGUNDER
+WIDTH Table 1 entries:  0.14
+
+Metal 2 DIAGUNDER 3
+DIST count 2 width 0.14
+0 0 3e-05 0.5
+0.14 0 2e-05 0.5
+END DIST
+
+Metal 2 OVERUNDER
+WIDTH Table 1 entries:  0.14
+
+Metal 2 OVER 1 UNDER 3
+DIST count 7 width 0.14
+0.14 9.856e-05 2.64e-05 0.5
+0.28 4.928e-05 5.28e-05 0.5
+0.42 3.28533e-05 6.16e-05 0.5
+0.56 2.464e-05 6.6e-05 0.5
+0.84 1.64267e-05 7.04e-05 0.5
+1.12 1.232e-05 7.26e-05 0.5
+1.68 0 7.92e-05 0.5
+END DIST
+
+Metal 2 OVER 1 UNDER 4
+DIST count 7 width 0.14
+0.14 9.856e-05 2.64e-05 0.5
+0.28 4.928e-05 5.28e-05 0.5
+0.42 3.28533e-05 6.16e-05 0.5
+0.56 2.464e-05 6.6e-05 0.5
+0.84 1.64267e-05 7.04e-05 0.5
+1.12 1.232e-05 7.26e-05 0.5
+1.68 0 7.92e-05 0.5
+END DIST
+
+Metal 3 RESOVER
+WIDTH Table 1 entries:  0.14
+
+Metal 3 RESOVER 0
+DIST count 2 width 0.14
+0 0 0 0.5
+0 0.14 0 0.5
+END DIST
+
+Metal 3 OVER
+WIDTH Table 1 entries:  0.14
+
+Metal 3 OVER 0
+DIST count 7 width 0.14
+0.14 8.32e-05 1.56e-05 0.5
+0.28 4.16e-05 3.12e-05 0.5
+0.42 2.77333e-05 3.64e-05 0.5
+0.56 2.08e-05 3.9e-05 0.5
+0.84 1.38667e-05 4.16e-05 0.5
+1.12 1.04e-05 4.29e-05 0.5
+1.68 0 4.68e-05 0.5
+END DIST
+
+Metal 3 OVER 1
+DIST count 7 width 0.14
+0.14 9.792e-05 2.16e-05 0.5
+0.28 4.896e-05 4.32e-05 0.5
+0.42 3.264e-05 5.04e-05 0.5
+0.56 2.448e-05 5.4e-05 0.5
+0.84 1.632e-05 5.76e-05 0.5
+1.12 1.224e-05 5.94e-05 0.5
+1.68 0 6.48e-05 0.5
+END DIST
+
+Metal 3 OVER 2
+DIST count 7 width 0.14
+0.14 9.792e-05 2.16e-05 0.5
+0.28 4.896e-05 4.32e-05 0.5
+0.42 3.264e-05 5.04e-05 0.5
+0.56 2.448e-05 5.4e-05 0.5
+0.84 1.632e-05 5.76e-05 0.5
+1.12 1.224e-05 5.94e-05 0.5
+1.68 0 6.48e-05 0.5
+END DIST
+
+Metal 3 UNDER
+WIDTH Table 1 entries:  0.14
+
+Metal 3 UNDER 4
+DIST count 7 width 0.14
+0.14 9.792e-05 2.16e-05 0.5
+0.28 4.896e-05 4.32e-05 0.5
+0.42 3.264e-05 5.04e-05 0.5
+0.56 2.448e-05 5.4e-05 0.5
+0.84 1.632e-05 5.76e-05 0.5
+1.12 1.224e-05 5.94e-05 0.5
+1.68 0 6.48e-05 0.5
+END DIST
+
+Metal 3 DIAGUNDER
+WIDTH Table 1 entries:  0.14
+
+Metal 3 DIAGUNDER 4
+DIST count 2 width 0.14
+0 0 3e-05 0.5
+0.14 0 2e-05 0.5
+END DIST
+
+Metal 3 OVERUNDER
+WIDTH Table 1 entries:  0.14
+
+Metal 3 OVER 1 UNDER 4
+DIST count 7 width 0.14
+0.14 0.00010304 2.76e-05 0.5
+0.28 5.152e-05 5.52e-05 0.5
+0.42 3.43467e-05 6.44e-05 0.5
+0.56 2.576e-05 6.9e-05 0.5
+0.84 1.71733e-05 7.36e-05 0.5
+1.12 1.288e-05 7.59e-05 0.5
+1.68 0 8.28e-05 0.5
+END DIST
+
+Metal 3 OVER 2 UNDER 4
+DIST count 7 width 0.14
+0.14 0.00010304 2.76e-05 0.5
+0.28 5.152e-05 5.52e-05 0.5
+0.42 3.43467e-05 6.44e-05 0.5
+0.56 2.576e-05 6.9e-05 0.5
+0.84 1.71733e-05 7.36e-05 0.5
+1.12 1.288e-05 7.59e-05 0.5
+1.68 0 8.28e-05 0.5
+END DIST
+
+Metal 4 RESOVER
+WIDTH Table 1 entries:  0.3
+
+Metal 4 RESOVER 0
+DIST count 2 width 0.3
+0 0 0 0.5
+0 0.3 0 0.5
+END DIST
+
+Metal 4 OVER
+WIDTH Table 1 entries:  0.3
+
+Metal 4 OVER 0
+DIST count 7 width 0.3
+0.3 8.96e-05 1.68e-05 0.5
+0.6 4.48e-05 3.36e-05 0.5
+0.9 2.98667e-05 3.92e-05 0.5
+1.2 2.24e-05 4.2e-05 0.5
+1.8 1.49333e-05 4.48e-05 0.5
+2.4 1.12e-05 4.62e-05 0.5
+3.6 0 5.04e-05 0.5
+END DIST
+
+Metal 4 OVER 1
+DIST count 7 width 0.3
+0.3 0.00010336 2.28e-05 0.5
+0.6 5.168e-05 4.56e-05 0.5
+0.9 3.44533e-05 5.32e-05 0.5
+1.2 2.584e-05 5.7e-05 0.5
+1.8 1.72267e-05 6.08e-05 0.5
+2.4 1.292e-05 6.27e-05 0.5
+3.6 0 6.84e-05 0.5
+END DIST
+
+Metal 4 OVER 2
+DIST count 7 width 0.3
+0.3 0.00010336 2.28e-05 0.5
+0.6 5.168e-05 4.56e-05 0.5
+0.9 3.44533e-05 5.32e-05 0.5
+1.2 2.584e-05 5.7e-05 0.5
+1.8 1.72267e-05 6.08e-05 0.5
+2.4 1.292e-05 6.27e-05 0.5
+3.6 0 6.84e-05 0.5
+END DIST
+
+Metal 4 OVER 3
+DIST count 7 width 0.3
+0.3 0.00010336 2.28e-05 0.5
+0.6 5.168e-05 4.56e-05 0.5
+0.9 3.44533e-05 5.32e-05 0.5
+1.2 2.584e-05 5.7e-05 0.5
+1.8 1.72267e-05 6.08e-05 0.5
+2.4 1.292e-05 6.27e-05 0.5
+3.6 0 6.84e-05 0.5
+END DIST
+
+END DensityModel 0

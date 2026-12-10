@@ -300,6 +300,9 @@ skalp build design.sk -t gates -o build/gates \
 | `--lef <file>` | A LEF file of the PDK. Repeatable; the technology LEF (units, sites, layers) must be among them |
 | `--utilization <percent>` | How full the rows are to be (default 50): the area of the design's cells over the row area the well taps leave |
 | `--tap-cell <cell>` and `--tap-distance <microns>` | The well tap cell to put in the rows, and the largest distance the process allows from any point of a row to a tap. Without them no taps are placed |
+| `--max-slew <ns>` | The slowest transition a cell's output may have once the design is placed (default: half the library's `default_max_transition`). See "Repairing the loads" below |
+| `--extraction-rules <file>` | The PDK's parasitic extraction rules in OpenRCX's format (sky130: `libs.tech/openlane/rules.openrcx.sky130A.nom.calibre`), from which each net's wire is weighed. See "What a wire weighs" below |
+| `--no-repair` | Place the netlist as synthesized: no drivers sized up, no buffers added |
 
 It writes `design_placed.def`: the die, the rows, the routing tracks, every
 cell of `design_gates.v` under the same instance name on a site of a row,
@@ -316,6 +319,82 @@ that shorten the wires further. The placement is checked before it is
 written: every cell on sites of a row, turned as the row is, overlapping
 nothing.
 
+**Repairing the loads.** Synthesis maps each gate at its smallest size
+without knowing its wires, so a net with many readers, or a long one, can
+load its driver beyond what switches cleanly, and the PDK's timing analysis
+then reports slew and capacitance violations. Once the cells have places
+the loads are known (the capacitance of the pins a net reaches, plus that
+of its wire), and each net is checked against what its driver's Liberty
+transition tables and `max_capacitance` allow:
+
+- a driver over its load is replaced by the smallest cell of the same
+  function and pins that drives the load in time;
+- where no size does, the net's readers are split into groups by where
+  they are, each small enough for a buffer, and a buffer is placed in the
+  middle of each group;
+- the new and the widened cells are legalized with as little movement of
+  the rest as possible, and the loads are looked at again, until nothing
+  is over.
+
+The netlist changes, so `design_gates.v`, `design.sdc` and
+`design_placed.def` are all written after the repair and describe the same
+cells; a buffer's net is named after the net it repeats (`n42_buf0`).
+Clock nets are left as they are: a clock tree is built for them later, by
+the PDK's flow. The build prints what it did:
+
+```
+🔧 Load repair (transitions within 0.75 ns): 2 nets over their driver's load, 1 drivers sized up, 1 buffers added
+```
+
+The target is deliberately tighter than the library's limit, because the
+load model leaves out the resistance of the wires, and clock trees and
+routing detours add load later. A library that gives no
+`default_max_transition` is placed without repair unless `--max-slew`
+is given.
+
+**What a wire weighs.** No wire exists when the loads are repaired, so a
+net's wire capacitance is worked out from what placement tells of the wire
+it will get. Nothing in it is fitted to routed designs; the inputs are the
+placement, the LEF's geometry and the PDK's own extraction tables.
+
+- *Length and layers.* A spanning tree over the net's pins, each
+  connection one horizontal and one vertical run, on the lowest horizontal
+  and vertical routing layers above the layer the cells' signal pins are
+  on (met1 and met2 on sky130).
+- *Neighbours.* In a dense process close to half of a routed wire's
+  capacitance is to the wires beside it, so how near those are matters as
+  much as the length. Every net's tree, every cell's own metal (pins and
+  internal wiring) and the power rails along every row are laid over a
+  grid, each shape on every track whose centre line it covers; the share
+  of a grid square's track length they take up is the chance that any one
+  track beside a wire there holds metal. The nearest neighbour on a side is then
+  one pitch away with that chance, two pitches away with the chance that
+  the first track is free and the second is not, and so on.
+- *The process.* The extraction rules (`--extraction-rules`, the file the
+  PDK's parasitic extractor reads) tabulate, from a field solver, the
+  capacitance per length of a wire on each layer against the distance to
+  its neighbour, for each combination of layers under and over it. The
+  estimate is the expectation of those tables over the neighbour distances
+  above, and over how much of the wire the adjacent layers cover (the
+  share of the area their metal takes up).
+
+Checked against OpenROAD's routing and OpenRCX's extraction of three
+sky130 designs (2,393 nets): the estimated share of occupied tracks
+matches the routed one (met1 43 to 48%, met2 20 to 32%), and length is
+within 1% in total. Two things are left out and make the capacitance read
+somewhat low: wire a full layer pushes onto higher layers, and the
+extractor's diagonal coupling between parallel wires two layers apart.
+
+Without `--extraction-rules` a wire is weighed as if it were alone over
+the substrate, from the LEF's `CAPACITANCE` and `EDGECAPACITANCE`. That
+leaves the neighbours out and reads low (by about half on sky130), and the
+build warns of it.
+
+`skalp check-placement` prints the same estimate for any placement, and
+writes it per net with `--wire-report nets.csv` (net, pins, microns on
+the horizontal and the vertical layer, femtofarads), to compare with a
+parasitic extraction of the routed design.
+
 Placement minimizes wirelength alone. It does not yet look at timing or at
 routing congestion, and clock trees, routing and power grids are still the
 work of the PDK's own flow.
@@ -325,6 +404,10 @@ Two commands work on DEF files directly, with the same `--lef` options:
 ```bash
 # Is a placement legal, and how long are its wires? (Any tool's DEF.)
 skalp check-placement build/gates/design_placed.def --lef tech.tlef --lef cells.lef
+
+# ... and what will each net's wire weigh once routed?
+skalp check-placement build/gates/design_placed.def --lef tech.tlef --lef cells.lef \
+    --extraction-rules rules.openrcx --wire-report nets.csv
 
 # Place the cells of another tool's floorplan (its die, rows, taps and pins)
 skalp place-def floorplan.def --lef tech.tlef --lef cells.lef -o placed.def

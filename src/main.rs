@@ -204,6 +204,25 @@ enum Commands {
         #[arg(long, value_name = "MICRONS", requires = "tap_cell")]
         tap_distance: Option<f64>,
 
+        /// Slowest transition in nanoseconds a cell's output may have once
+        /// the design is placed (with --lef): drivers are sized up and
+        /// buffers added until every net is within it. Half the Liberty
+        /// library's own limit when not given
+        #[arg(long, value_name = "NS")]
+        max_slew: Option<f64>,
+
+        /// The PDK's parasitic extraction rules in OpenRCX's format (with
+        /// --lef): the capacitance of a wire against the distance to its
+        /// neighbours, from which each net's wire is weighed before it is
+        /// routed. Without them a wire is weighed as if it were alone
+        #[arg(long, value_name = "PATH")]
+        extraction_rules: Option<PathBuf>,
+
+        /// Place the netlist as synthesized (with --lef): no drivers sized
+        /// up and no buffers added for the loads placement finds
+        #[arg(long, conflicts_with = "max_slew")]
+        no_repair: bool,
+
         // === Gate-Level Optimization ===
         /// Gate optimization level (0=none, 1=basic, 2=full). Default: 1
         /// -O0 skips gate optimization (useful for debugging)
@@ -682,6 +701,17 @@ enum Commands {
         /// option once per file
         #[arg(long, value_name = "PATH", required = true)]
         lef: Vec<PathBuf>,
+
+        /// The PDK's parasitic extraction rules in OpenRCX's format, to
+        /// weigh the wires with (see --wire-report)
+        #[arg(long, value_name = "PATH")]
+        extraction_rules: Option<PathBuf>,
+
+        /// Write what each net's wire is estimated to come to once routed,
+        /// as CSV: net, pins, length on the horizontal and the vertical
+        /// routing layer in microns, capacitance in femtofarads
+        #[arg(long, value_name = "PATH")]
+        wire_report: Option<PathBuf>,
     },
 
     /// Place the cells of a floorplan read from a DEF file (another tool's,
@@ -1145,6 +1175,9 @@ fn main() -> Result<()> {
             utilization,
             tap_cell,
             tap_distance,
+            max_slew,
+            extraction_rules,
+            no_repair,
             gate_opt_level,
             architecture,
             emit,
@@ -1225,6 +1258,9 @@ fn main() -> Result<()> {
                     lef,
                     utilization_percent: utilization,
                     tap: tap_cell.zip(tap_distance),
+                    repair: !no_repair,
+                    max_slew_ns: max_slew,
+                    extraction_rules,
                 },
                 no_async_sta,
                 architecture.as_deref(),
@@ -1536,7 +1572,17 @@ fn main() -> Result<()> {
             )?;
         }
 
-        Commands::CheckPlacement { def, lef } => check_placement(&def, &lef)?,
+        Commands::CheckPlacement {
+            def,
+            lef,
+            extraction_rules,
+            wire_report,
+        } => check_placement(
+            &def,
+            &lef,
+            extraction_rules.as_deref(),
+            wire_report.as_deref(),
+        )?,
 
         Commands::PlaceDef {
             def,
@@ -2546,6 +2592,11 @@ fn build_design(
                 for warning in warnings {
                     eprintln!("⚠️  {warning}");
                 }
+                // Place the cells into rows. Repair of the loads changes
+                // the netlist, so this comes before anything is written.
+                if !placement.lef.is_empty() {
+                    place_on_pdk(&mut optimized_netlist, &library, placement, output_dir)?;
+                }
                 skalp_lir::pdk_netlist::write_structural_verilog(&optimized_netlist, &library)
                     .map_err(describe)?
             } else {
@@ -2575,11 +2626,6 @@ fn build_design(
             }
 
             check_net_drivers(&optimized_netlist)?;
-
-            // Place the cells into rows
-            if !placement.lef.is_empty() {
-                place_on_pdk(&optimized_netlist, &library, placement, output_dir)?;
-            }
 
             // Save gate netlist as JSON
             let netlist_json = serde_json::to_string_pretty(&optimized_netlist)?;
@@ -2619,12 +2665,20 @@ struct PlacementBuildOptions {
     utilization_percent: f64,
     /// Well tap cell and the largest distance to a tap in microns
     tap: Option<(String, f64)>,
+    /// Size up drivers and add buffers where the placed loads need it
+    repair: bool,
+    /// The slowest transition repair allows, in nanoseconds
+    max_slew_ns: Option<f64>,
+    /// The PDK's extraction rules, to weigh wires with
+    extraction_rules: Option<PathBuf>,
 }
 
 /// Place a netlist that is on a PDK's cells into standard cell rows and
-/// write it as `design_placed.def`
+/// write it as `design_placed.def`. Unless told not to, the netlist's
+/// loads are repaired on the way (drivers sized up, buffers added), which
+/// changes the netlist.
 fn place_on_pdk(
-    netlist: &skalp_lir::GateNetlist,
+    netlist: &mut skalp_lir::GateNetlist,
     library: &skalp_lir::TechLibrary,
     placement: &PlacementBuildOptions,
     output_dir: &Path,
@@ -2632,22 +2686,81 @@ fn place_on_pdk(
     use skalp_place_route::asic;
 
     let lef = asic::Lef::read(&placement.lef)?;
-    let view = skalp_lir::pdk_netlist::physical_netlist(netlist, library).map_err(|problems| {
-        anyhow::anyhow!(
-            "the design cannot be placed on library {}:\n  {}",
-            library.name,
-            problems.join("\n  ")
-        )
-    })?;
     let options = asic::FloorplanOptions {
         utilization: placement.utilization_percent / 100.0,
         tap: placement.tap.clone(),
         ..Default::default()
     };
-    let (design, report) = asic::place(&view, &lef, &options)?;
     let path = output_dir.join("design_placed.def");
-    fs::write(&path, asic::def::write_def(&design))?;
-    print_placement(&report, &path);
+    // Without a limit there is nothing to repair against: a library that
+    // gives none is placed as it is, and says so
+    let has_limit = placement.max_slew_ns.is_some() || library.max_transition_ps.is_some();
+    if placement.repair && !has_limit {
+        eprintln!(
+            "⚠️  Library {} gives no transition limit (`default_max_transition`), so the \
+             design's loads are not repaired; give one with --max-slew",
+            library.name
+        );
+    }
+    if placement.repair && has_limit {
+        let rules = placement
+            .extraction_rules
+            .as_deref()
+            .map(asic::ExtractionRules::read)
+            .transpose()?;
+        if rules.is_none() {
+            eprintln!(
+                "⚠️  No --extraction-rules: wires are weighed as if alone, without the \
+                 capacitance to their neighbours, so loads read low"
+            );
+        }
+        let repair = asic::RepairOptions {
+            max_slew_ps: placement.max_slew_ns.map(|ns| ns * 1000.0),
+            rules,
+        };
+        let (design, report, repaired) =
+            asic::place_and_repair(netlist, library, &lef, &options, &repair)?;
+        fs::write(&path, asic::def::write_def(&design))?;
+        print_placement(&report, &path);
+        println!(
+            "🔧 Load repair (transitions within {:.2} ns): {} nets over their driver's load, {} \
+             drivers sized up, {} buffers added",
+            repaired.max_slew_ps / 1000.0,
+            repaired.overloaded,
+            repaired.resized,
+            repaired.buffers
+        );
+        if !repaired.unrepaired.is_empty() {
+            let shown: Vec<&str> = repaired
+                .unrepaired
+                .iter()
+                .take(10)
+                .map(String::as_str)
+                .collect();
+            eprintln!(
+                "⚠️  {} nets still load their driver beyond the transition limit: {}{}",
+                repaired.unrepaired.len(),
+                shown.join(", "),
+                if repaired.unrepaired.len() > shown.len() {
+                    ", ..."
+                } else {
+                    ""
+                }
+            );
+        }
+    } else {
+        let view =
+            skalp_lir::pdk_netlist::physical_netlist(netlist, library).map_err(|problems| {
+                anyhow::anyhow!(
+                    "the design cannot be placed on library {}:\n  {}",
+                    library.name,
+                    problems.join("\n  ")
+                )
+            })?;
+        let (design, report) = asic::place(&view, &lef, &options)?;
+        fs::write(&path, asic::def::write_def(&design))?;
+        print_placement(&report, &path);
+    }
     Ok(())
 }
 
@@ -2684,7 +2797,12 @@ fn place_def(def: &Path, lef_paths: &[PathBuf], output: &Path, move_pins: bool) 
 }
 
 /// Check a placement read from a DEF file, and report its wirelength
-fn check_placement(def: &Path, lef_paths: &[PathBuf]) -> Result<()> {
+fn check_placement(
+    def: &Path,
+    lef_paths: &[PathBuf],
+    extraction_rules: Option<&Path>,
+    wire_report: Option<&Path>,
+) -> Result<()> {
     use skalp_place_route::asic;
 
     let lef = asic::Lef::read(lef_paths)?;
@@ -2709,6 +2827,50 @@ fn check_placement(def: &Path, lef_paths: &[PathBuf]) -> Result<()> {
         "   Wirelength (half perimeter): {:.0} um",
         design.hpwl(&lef) as f64 / design.dbu as f64
     );
+    if extraction_rules.is_some() || wire_report.is_some() {
+        let rules = extraction_rules
+            .map(asic::ExtractionRules::read)
+            .transpose()?;
+        let terminals = asic::Terminals::of(&design, &lef);
+        let wires = asic::WireModel::new(&design, &lef, &terminals, rules.as_ref())?;
+        let mut csv = String::from("net,pins,horizontal_um,vertical_um,capacitance_ff\n");
+        let (mut length, mut capacitance) = (0.0, 0.0);
+        for (n, net) in design.nets.iter().enumerate() {
+            let points: Vec<(i64, i64)> = terminals.nets[n]
+                .iter()
+                .map(|t| terminals.position(&design, t))
+                .collect();
+            let own = wires.footprint(&points);
+            let wire = wires.estimate(&points, Some(&own));
+            length += wire.length_um();
+            capacitance += wire.capacitance_ff;
+            csv.push_str(&format!(
+                "{},{},{:.3},{:.3},{:.4}\n",
+                net.name,
+                points.len(),
+                wire.horizontal_um,
+                wire.vertical_um,
+                wire.capacitance_ff
+            ));
+        }
+        let (horizontal, vertical) = wires.route_layers();
+        let (h_full, v_full) = wires.mean_occupancy();
+        println!(
+            "   Wires once routed (estimate, {}): {length:.0} um, {capacitance:.0} fF; tracks \
+             taken: {horizontal} {:.0}%, {vertical} {:.0}%",
+            if wires.has_rules() {
+                "from the extraction rules"
+            } else {
+                "each wire alone, from the LEF"
+            },
+            100.0 * h_full,
+            100.0 * v_full
+        );
+        if let Some(path) = wire_report {
+            fs::write(path, csv).with_context(|| format!("Failed to write {path:?}"))?;
+            println!("   Wire report: {}", path.display());
+        }
+    }
     let violations = asic::check::check(&design, &lef);
     if violations.is_empty() {
         println!("✅ The placement is legal");

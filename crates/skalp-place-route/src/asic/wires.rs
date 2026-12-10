@@ -1,0 +1,1201 @@
+//! What a placed net's wire will weigh, before there is a wire
+//!
+//! A router has not run when the netlist's loads are repaired, so a net's
+//! wire capacitance is worked out from what is known of the wire it will
+//! get:
+//!
+//! - **Its length and layers.** A spanning tree over the net's pins, each
+//!   connection an L of one horizontal and one vertical run, on the lowest
+//!   horizontal and vertical routing layers above the cells' own pin layer
+//!   ([`Lef::route_layers`]).
+//! - **Its neighbours.** Most of a routed wire's capacitance in a dense
+//!   process is to the wires beside it, and how near those are depends on
+//!   how full the layer is. Every net's tree is laid over a grid, with the
+//!   metal the cells themselves have on each layer (pins and internal
+//!   wiring) and the power rails that run the length of every row, and
+//!   each grid square's share of occupied track length is the chance that
+//!   any one track beside a wire there holds metal. A shape takes up
+//!   every track whose centre line it covers.
+//!   The nearest neighbour on a side is then one pitch away with that
+//!   chance, two pitches away with the chance the first track is free and
+//!   the second is not, and so on.
+//! - **The process.** A PDK's extraction rules ([`ExtractionRules`], the
+//!   file its parasitic extractor reads) tabulate, from a field solver,
+//!   the capacitance per length of a wire on each layer against the
+//!   distance to its neighbour, for each combination of layers lying
+//!   under and over it. The estimate is the expectation of those tables
+//!   over the neighbour distances above and over whether the adjacent
+//!   layers cover the wire (the share of the square's area their metal
+//!   takes up).
+//!
+//! Left out: wire that a full layer pushes onto the layers above (every
+//! run is weighed on the lowest pair), and the extractor's diagonal
+//! coupling between parallel wires on adjacent layers.
+//!
+//! Nothing here is fitted to routed designs: the inputs are the placement,
+//! the LEF geometry and the PDK's own tables. Without extraction rules the
+//! capacitance falls back to the LEF's figures for a wire alone over the
+//! substrate, which leaves the neighbours out and reads low.
+
+use super::design::{Design, Terminals};
+use super::lef::{Direction, Lef, Macro, MacroPin, PinUse, Rect};
+use super::{AsicError, Result};
+use crate::collections::HashMap;
+
+/// One row of an extraction table: at a distance to the neighbouring wire,
+/// the capacitance per micron to that neighbour and to everything else
+/// (the layers under and over, or the substrate), both for one side of the
+/// wire
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RuleRow {
+    /// Edge to edge, in microns
+    distance: f64,
+    /// Femtofarads per micron to the neighbour
+    coupling: f64,
+    /// Femtofarads per micron to the rest, for this side
+    fringe: f64,
+}
+
+/// A table for one layer in one surrounding: rows by rising distance, the
+/// last being the wire with no neighbour in reach
+#[derive(Debug, Clone, Default, PartialEq)]
+struct RuleTable {
+    rows: Vec<RuleRow>,
+}
+
+impl RuleTable {
+    /// Capacitance per micron of one side of a wire whose neighbour on
+    /// that side is `distance` away, in femtofarads: to the neighbour and
+    /// to the rest together
+    fn side(&self, distance: f64) -> f64 {
+        let total = |row: &RuleRow| row.coupling + row.fringe;
+        let Some(first) = self.rows.first() else {
+            return 0.0;
+        };
+        if distance <= first.distance {
+            return total(first);
+        }
+        for pair in self.rows.windows(2) {
+            if distance <= pair[1].distance {
+                let span = pair[1].distance - pair[0].distance;
+                let t = if span > 0.0 {
+                    (distance - pair[0].distance) / span
+                } else {
+                    1.0
+                };
+                return total(&pair[0]) + t * (total(&pair[1]) - total(&pair[0]));
+            }
+        }
+        self.alone()
+    }
+
+    /// One side of a wire with no neighbour in reach
+    fn alone(&self) -> f64 {
+        self.rows
+            .last()
+            .map_or(0.0, |row| row.coupling + row.fringe)
+    }
+
+    /// The distance from which a neighbour no longer counts
+    fn reach(&self) -> f64 {
+        self.rows.last().map_or(0.0, |row| row.distance)
+    }
+}
+
+/// The tables of one routing layer
+#[derive(Debug, Clone, Default, PartialEq)]
+struct RuleLayer {
+    /// By (layer under, layer over), each numbered from 1 with 0 for none
+    /// (the substrate under, nothing over)
+    tables: HashMap<(usize, usize), RuleTable>,
+}
+
+/// A PDK's extraction rules in OpenRCX's format: for each routing layer,
+/// the capacitance of a wire against the distance to its neighbour, by
+/// what lies under and over it
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExtractionRules {
+    /// By routing layer, lowest first
+    layers: Vec<RuleLayer>,
+}
+
+impl ExtractionRules {
+    /// Read a rules file
+    pub fn read(path: &std::path::Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| AsicError::Design(format!("cannot read {}: {e}", path.display())))?;
+        Self::read_text(&text, &path.display().to_string())
+    }
+
+    /// Read rules from text. The file is a list of tables, each headed by
+    /// the layer and its surrounding (`Metal 2 OVER 1 UNDER 3`) and a
+    /// `DIST count <n> width <w>` line, with rows of distance, coupling
+    /// capacitance, fringe capacitance and resistance, in picofarads and
+    /// ohms per micron. Tables of resistance (`RESOVER`) and of diagonal
+    /// coupling to the next layer (`DIAGUNDER`) are not used. Of several
+    /// process corners (`DensityModel`) the first is read.
+    pub fn read_text(text: &str, file: &str) -> Result<Self> {
+        let error = |line: usize, message: String| AsicError::Parse {
+            file: file.to_string(),
+            line: line + 1,
+            message,
+        };
+        let mut rules = ExtractionRules::default();
+        let mut declared: Option<usize> = None;
+        // The table being read: where it goes, and how many rows are left
+        let mut heading: Option<(usize, usize, usize)> = None;
+        let mut table: Option<((usize, usize, usize), RuleTable)> = None;
+        let mut models = 0;
+        for (number, line) in text.lines().enumerate() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let integer = |word: &str| {
+                word.parse::<usize>()
+                    .map_err(|_| error(number, format!("`{word}` is not a layer number")))
+            };
+            match words.as_slice() {
+                ["LayerCount", count] => declared = Some(integer(count)?),
+                ["DensityModel", _] => {
+                    models += 1;
+                }
+                // Only the first corner
+                _ if models > 1 => {}
+                ["END", "DIST"] => {
+                    if let Some(((layer, under, over), read)) = table.take() {
+                        if read.rows.is_empty() {
+                            return Err(error(number, "a table with no rows".to_string()));
+                        }
+                        if rules.layers.len() < layer {
+                            rules.layers.resize(layer, RuleLayer::default());
+                        }
+                        rules.layers[layer - 1].tables.insert((under, over), read);
+                    }
+                    heading = None;
+                }
+                ["Metal", layer, "OVER", under] => {
+                    heading = Some((integer(layer)?, integer(under)?, 0));
+                }
+                ["Metal", layer, "UNDER", over] => {
+                    heading = Some((integer(layer)?, 0, integer(over)?));
+                }
+                ["Metal", layer, "OVER", under, "UNDER", over] => {
+                    heading = Some((integer(layer)?, integer(under)?, integer(over)?));
+                }
+                // Section headings and the tables left out
+                ["Metal", ..] => heading = None,
+                ["DIST", "count", _, "width", _] => {
+                    if let Some(key) = heading {
+                        if key.0 == 0 {
+                            return Err(error(number, "layers are numbered from 1".to_string()));
+                        }
+                        table = Some((key, RuleTable::default()));
+                    }
+                }
+                [distance, coupling, fringe, _resistance] if table.is_some() => {
+                    let value = |word: &str| {
+                        word.parse::<f64>()
+                            .map_err(|_| error(number, format!("`{word}` is not a number")))
+                    };
+                    let row = RuleRow {
+                        distance: value(distance)?,
+                        // Picofarads to femtofarads
+                        coupling: 1e3 * value(coupling)?,
+                        fringe: 1e3 * value(fringe)?,
+                    };
+                    let rows = &mut table.as_mut().expect("checked above").1.rows;
+                    if rows.last().is_some_and(|last| last.distance > row.distance) {
+                        return Err(error(
+                            number,
+                            "the rows of a table must rise in distance".to_string(),
+                        ));
+                    }
+                    rows.push(row);
+                }
+                _ => {}
+            }
+        }
+        if rules.layers.is_empty() {
+            return Err(AsicError::Design(format!(
+                "{file} holds no capacitance tables (`Metal <n> OVER <m>`): it is not an \
+                 OpenRCX extraction rules file"
+            )));
+        }
+        if let Some(declared) = declared {
+            if rules.layers.len() > declared {
+                return Err(AsicError::Design(format!(
+                    "{file} declares {declared} layers and has tables for layer {}",
+                    rules.layers.len()
+                )));
+            }
+            rules.layers.resize(declared, RuleLayer::default());
+        }
+        Ok(rules)
+    }
+
+    /// How many routing layers the rules describe
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// The table of a layer (numbered from 0) for what lies under and over
+    /// it (numbered from 1, 0 for nothing). Where the rules have no table
+    /// for the pair, the nearest surrounding they do have stands in: the
+    /// same layer under with nothing over, then the wire over the
+    /// substrate.
+    fn table(&self, layer: usize, under: usize, over: usize) -> Option<&RuleTable> {
+        let tables = &self.layers.get(layer)?.tables;
+        tables
+            .get(&(under, over))
+            .or_else(|| tables.get(&(under, 0)))
+            .or_else(|| tables.get(&(0, over)))
+            .or_else(|| tables.get(&(0, 0)))
+    }
+}
+
+/// One routing layer as the estimate uses it
+#[derive(Debug, Clone)]
+struct WireLayer {
+    name: String,
+    /// Track to track, in microns
+    pitch: f64,
+    /// Of a wire, in microns
+    width: f64,
+    horizontal: bool,
+    /// Where the layer's tracks are: the centre line of one, and the step
+    /// to the next, in database units
+    track_start: i64,
+    track_step: i64,
+    /// A wire alone over the substrate, from the LEF, in femtofarads per
+    /// micron
+    alone_ff_per_um: f64,
+}
+
+/// Metal laid over the grid: per layer, per grid square, the track length
+/// it takes up, in database units
+type Laid = HashMap<(usize, usize), f64>;
+
+/// A box: x0, y0, x1, y1, in database units
+type Box = (i64, i64, i64, i64);
+
+/// A power rail: its layer's name and its box
+type Rail<'l> = (&'l str, Box);
+
+/// One connection of a tree and the two Ls it may be routed as
+type Edge = ((i64, i64), (i64, i64));
+
+/// What a net's wire comes to
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WireEstimate {
+    /// Length on the horizontal layer, in microns
+    pub horizontal_um: f64,
+    /// Length on the vertical layer, in microns
+    pub vertical_um: f64,
+    /// Capacitance of the wire, in femtofarads
+    pub capacitance_ff: f64,
+}
+
+impl WireEstimate {
+    pub fn length_um(&self) -> f64 {
+        self.horizontal_um + self.vertical_um
+    }
+}
+
+/// The wires of a placed design, as far as placement tells: how full each
+/// layer is where, and from that what any tree of wire would weigh
+#[derive(Debug, Clone)]
+pub struct WireModel<'a> {
+    rules: Option<&'a ExtractionRules>,
+    layers: Vec<WireLayer>,
+    /// Index of the layer horizontal runs are on, and vertical ones
+    horizontal: usize,
+    vertical: usize,
+    dbu: f64,
+    /// The grid: origin, square side (database units), squares each way
+    origin: (i64, i64),
+    side: i64,
+    columns: usize,
+    rows: usize,
+    /// The rows' box: x0, y0, x1, y1
+    core: (i64, i64, i64, i64),
+    /// Per layer, per square: occupied track length, in database units
+    laid: Vec<Vec<f64>>,
+    /// Per layer, per square: area under metal, in square database units
+    area: Vec<Vec<f64>>,
+}
+
+/// Grid squares are this many of the wider routing pitch on a side: wide
+/// enough that a square's share of occupied tracks is a share of many
+/// tracks, narrow enough to tell a crowded corner from an empty one
+const TRACKS_PER_SQUARE: f64 = 24.0;
+
+impl<'a> WireModel<'a> {
+    /// Lay every net's tree and every cell's own metal over the grid.
+    /// With `rules`, capacitance comes from them; without, from the LEF.
+    pub fn new(
+        design: &Design,
+        lef: &Lef,
+        terminals: &Terminals,
+        rules: Option<&'a ExtractionRules>,
+    ) -> Result<Self> {
+        let used = design
+            .components
+            .iter()
+            .filter(|c| !c.physical_only)
+            .map(|c| c.cell.as_str());
+        let Some((horizontal, vertical)) = lef.route_layers(used) else {
+            return Err(AsicError::Design(
+                "the LEF files have no horizontal and vertical routing layer above the cells' \
+                 pins to estimate wires on"
+                    .into(),
+            ));
+        };
+        if let Some(rules) = rules {
+            if rules.layer_count() != lef.layers.len() {
+                return Err(AsicError::Design(format!(
+                    "the extraction rules describe {} routing layers and the LEF files {}: \
+                     they are not of the same process",
+                    rules.layer_count(),
+                    lef.layers.len()
+                )));
+            }
+        }
+        let layers: Vec<WireLayer> = lef
+            .layers
+            .iter()
+            .map(|layer| {
+                let horizontal = layer.direction == Direction::Horizontal;
+                WireLayer {
+                    name: layer.name.clone(),
+                    // A horizontal layer's tracks are a y pitch apart
+                    pitch: if horizontal {
+                        layer.pitch.1
+                    } else {
+                        layer.pitch.0
+                    },
+                    width: layer.width,
+                    horizontal,
+                    track_start: 0,
+                    track_step: 0,
+                    alone_ff_per_um: layer.wire_ff_per_um(),
+                }
+            })
+            .collect();
+        for index in [horizontal, vertical] {
+            let layer = &layers[index];
+            if layer.pitch <= 0.0 || layer.width <= 0.0 {
+                return Err(AsicError::Design(format!(
+                    "layer {} has no pitch or width in the LEF files",
+                    layer.name
+                )));
+            }
+        }
+
+        let dbu = design.dbu as f64;
+        let (x0, y0, x1, y1) = design.die;
+        let pitch = layers[horizontal].pitch.max(layers[vertical].pitch);
+        let side = ((TRACKS_PER_SQUARE * pitch * dbu).round() as i64).max(1);
+        let squares = |span: i64| (((span.max(1)) + side - 1) / side).max(1) as usize;
+        let mut model = WireModel {
+            rules,
+            horizontal,
+            vertical,
+            dbu,
+            origin: (x0, y0),
+            side,
+            columns: squares(x1 - x0),
+            rows: squares(y1 - y0),
+            core: design.core(),
+            laid: Vec::new(),
+            area: Vec::new(),
+            layers,
+        };
+        model.laid = vec![vec![0.0; model.columns * model.rows]; model.layers.len()];
+        model.area = model.laid.clone();
+        // Tracks as the floorplan has them, else as the LEF places them
+        // from the die's corner
+        for (layer, from_lef) in model.layers.iter_mut().zip(&lef.layers) {
+            let across_x = !layer.horizontal;
+            let tracks = design
+                .tracks
+                .iter()
+                .find(|t| t.layer == layer.name && t.at_x == across_x);
+            (layer.track_start, layer.track_step) = match tracks {
+                Some(tracks) => (tracks.start, tracks.step),
+                None => {
+                    let (offset, origin) = if across_x {
+                        (from_lef.offset.0, x0)
+                    } else {
+                        (from_lef.offset.1, y0)
+                    };
+                    (
+                        origin + (offset * dbu).round() as i64,
+                        (layer.pitch * dbu).round() as i64,
+                    )
+                }
+            };
+        }
+
+        // The cells' own metal
+        let index_of: HashMap<&str, usize> = lef
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, layer)| (layer.name.as_str(), i))
+            .collect();
+        let mut laid = Laid::default();
+        let mut area = Laid::default();
+        // The power rails, the length of every row
+        let rails = Self::rails(design, lef);
+        for &(layer, shape) in &rails {
+            if let Some(&layer) = index_of.get(layer) {
+                model.lay_box(&mut laid, &mut area, layer, shape);
+            }
+        }
+        // The cells' own metal
+        for c in &design.components {
+            let Some(cell) = lef.macros.get(&c.cell) else {
+                continue;
+            };
+            let power_rails = cell
+                .pins
+                .values()
+                .filter(|pin| is_rail(pin, cell))
+                .flat_map(|pin| pin.shapes.iter());
+            let rest = cell
+                .pins
+                .values()
+                .filter(|pin| !is_rail(pin, cell))
+                .flat_map(|pin| pin.shapes.iter())
+                .chain(&cell.obstructions);
+            // A cell outside the rows (none today) keeps its own rails
+            let in_a_row = design.rows.iter().any(|row| row.y == c.y);
+            let shapes: Vec<&(String, Rect)> = if in_a_row {
+                rest.collect()
+            } else {
+                rest.chain(power_rails).collect()
+            };
+            for (layer, rect) in shapes {
+                let Some(&layer) = index_of.get(layer.as_str()) else {
+                    continue;
+                };
+                let (mut a, mut b) = (design.to_dbu(rect.x0), design.to_dbu(rect.x1));
+                let (mut lo, mut hi) = (design.to_dbu(rect.y0), design.to_dbu(rect.y1));
+                if c.orient.is_mirrored() {
+                    (a, b) = (c.width - b, c.width - a);
+                }
+                if c.orient.is_upside_down() {
+                    (lo, hi) = (c.height - hi, c.height - lo);
+                }
+                model.lay_box(
+                    &mut laid,
+                    &mut area,
+                    layer,
+                    (c.x + a, c.y + lo, c.x + b, c.y + hi),
+                );
+            }
+        }
+        // Every net's tree: a wire of the layer's width on one track
+        let mut wires = Laid::default();
+        for net in 0..design.nets.len() {
+            let points: Vec<(i64, i64)> = terminals.nets[net]
+                .iter()
+                .map(|t| terminals.position(design, t))
+                .collect();
+            model.lay_tree(&mut wires, &points);
+        }
+        for ((layer, square), length) in wires {
+            model.laid[layer][square] += length;
+            model.area[layer][square] += length * model.layers[layer].width * dbu;
+        }
+        for ((layer, square), length) in laid {
+            model.laid[layer][square] += length;
+        }
+        for ((layer, square), covered) in area {
+            model.area[layer][square] += covered;
+        }
+        Ok(model)
+    }
+
+    /// The names of the layers horizontal and vertical runs are taken to
+    /// be on
+    pub fn route_layers(&self) -> (&str, &str) {
+        (
+            &self.layers[self.horizontal].name,
+            &self.layers[self.vertical].name,
+        )
+    }
+
+    /// Whether capacitance comes from extraction rules (or from the LEF)
+    pub fn has_rules(&self) -> bool {
+        self.rules.is_some()
+    }
+
+    fn square(&self, x: i64, y: i64) -> usize {
+        let column = ((x - self.origin.0).div_euclid(self.side)).clamp(0, self.columns as i64 - 1);
+        let row = ((y - self.origin.1).div_euclid(self.side)).clamp(0, self.rows as i64 - 1);
+        row as usize * self.columns + column as usize
+    }
+
+    /// Call `f` with each grid square a run from `from` to `to` along one
+    /// axis passes through and the length of the run inside it
+    fn along(&self, horizontal: bool, at: i64, from: i64, to: i64, mut f: impl FnMut(usize, f64)) {
+        let (from, to) = (from.min(to), from.max(to));
+        if from == to {
+            return;
+        }
+        let origin = if horizontal {
+            self.origin.0
+        } else {
+            self.origin.1
+        };
+        let mut position = from;
+        while position < to {
+            let index = (position - origin).div_euclid(self.side);
+            let end = (origin + (index + 1) * self.side).min(to);
+            let square = if horizontal {
+                self.square(position, at)
+            } else {
+                self.square(at, position)
+            };
+            f(square, (end - position) as f64);
+            position = end;
+        }
+    }
+
+    /// The power rails of the design's rows: a cell's power and ground
+    /// pins that reach from one side of the cell to the other are pieces
+    /// of rails that run the length of the row, whether or not a cell
+    /// sits at every spot (the power grid draws them in full). Each rail
+    /// once, though the rows on both sides of it draw it: layer name and
+    /// box.
+    fn rails<'l>(design: &Design, lef: &'l Lef) -> Vec<Rail<'l>> {
+        // Where rails lie in a cell as drawn: layer and the span across
+        let mut spans: Vec<(&'l str, i64, i64, i64)> = Vec::new();
+        let mut seen: Vec<&str> = Vec::new();
+        for c in &design.components {
+            if seen.contains(&c.cell.as_str()) {
+                continue;
+            }
+            seen.push(&c.cell);
+            let Some(cell) = lef.macros.get(&c.cell) else {
+                continue;
+            };
+            for pin in cell.pins.values().filter(|pin| is_rail(pin, cell)) {
+                for (layer, rect) in &pin.shapes {
+                    if rect.x0 <= 0.0 && rect.x1 >= cell.width {
+                        let span = (
+                            layer.as_str(),
+                            design.to_dbu(rect.y0),
+                            design.to_dbu(rect.y1),
+                            c.height,
+                        );
+                        if !spans.contains(&span) {
+                            spans.push(span);
+                        }
+                    }
+                }
+            }
+        }
+        let mut rails: Vec<Rail<'l>> = Vec::new();
+        for row in &design.rows {
+            for &(layer, low, high, height) in &spans {
+                if height != row.height {
+                    continue;
+                }
+                let (low, high) = if row.orient.is_upside_down() {
+                    (height - high, height - low)
+                } else {
+                    (low, high)
+                };
+                let rail = (layer, (row.x, row.y + low, row.end(), row.y + high));
+                if !rails.contains(&rail) {
+                    rails.push(rail);
+                }
+            }
+        }
+        rails
+    }
+
+    /// Lay a box of metal: its length along the layer's direction on
+    /// every track whose centre line it covers (one at least: a shape
+    /// between two tracks still takes one), and its area
+    fn lay_box(&self, laid: &mut Laid, area: &mut Laid, layer: usize, shape: (i64, i64, i64, i64)) {
+        let this = &self.layers[layer];
+        let horizontal = this.horizontal;
+        let (x0, y0, x1, y1) = shape;
+        // (from, to) along the tracks and (low, high) across them
+        let ((from, to), (low, high)) = if horizontal {
+            ((x0, x1), (y0, y1))
+        } else {
+            ((y0, y1), (x0, x1))
+        };
+        if to <= from || high < low {
+            return;
+        }
+        // Area, square by square
+        let column =
+            |x: i64| ((x - self.origin.0).div_euclid(self.side)).clamp(0, self.columns as i64 - 1);
+        let row =
+            |y: i64| ((y - self.origin.1).div_euclid(self.side)).clamp(0, self.rows as i64 - 1);
+        for r in row(y0)..=row(y1) {
+            for c in column(x0)..=column(x1) {
+                let (sx, sy) = (self.origin.0 + c * self.side, self.origin.1 + r * self.side);
+                let w = (x1.min(sx + self.side) - x0.max(sx)).max(0);
+                let h = (y1.min(sy + self.side) - y0.max(sy)).max(0);
+                if w > 0 && h > 0 {
+                    let square = r as usize * self.columns + c as usize;
+                    *area.entry((layer, square)).or_insert(0.0) += w as f64 * h as f64;
+                }
+            }
+        }
+        // Tracks
+        let step = this.track_step;
+        let covered: Vec<i64> = if step > 0 {
+            let first = (low - this.track_start).div_euclid(step)
+                + i64::from((low - this.track_start).rem_euclid(step) != 0);
+            let last = (high - this.track_start).div_euclid(step);
+            (first..=last)
+                .map(|k| this.track_start + k * step)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let tracks = if covered.is_empty() {
+            vec![(low + high) / 2]
+        } else {
+            covered
+        };
+        for across in tracks {
+            self.along(horizontal, across, from, to, |square, length| {
+                *laid.entry((layer, square)).or_insert(0.0) += length;
+            });
+        }
+    }
+
+    /// The connections of a spanning tree over points (Prim's algorithm,
+    /// rectilinear distance)
+    fn tree(points: &[(i64, i64)]) -> Vec<Edge> {
+        let mut edges = Vec::with_capacity(points.len().saturating_sub(1));
+        if points.len() < 2 {
+            return edges;
+        }
+        let far = |a: (i64, i64), b: (i64, i64)| (a.0 - b.0).abs() + (a.1 - b.1).abs();
+        let mut nearest: Vec<(i64, usize)> =
+            points.iter().map(|p| (far(*p, points[0]), 0)).collect();
+        let mut joined = vec![false; points.len()];
+        joined[0] = true;
+        for _ in 1..points.len() {
+            let next = (0..points.len())
+                .filter(|&i| !joined[i])
+                .min_by_key(|&i| (nearest[i].0, i))
+                .expect("a point not yet joined");
+            joined[next] = true;
+            edges.push((points[nearest[next].1], points[next]));
+            for i in 0..points.len() {
+                if !joined[i] {
+                    let d = far(points[i], points[next]);
+                    if d < nearest[i].0 {
+                        nearest[i] = (d, next);
+                    }
+                }
+            }
+        }
+        edges
+    }
+
+    /// Call `f` for each straight run of a tree: its layer, whether it is
+    /// horizontal, the coordinate it runs at, its two ends, and its weight
+    /// (each connection is half one L and half the other)
+    fn runs(&self, points: &[(i64, i64)], mut f: impl FnMut(usize, bool, i64, i64, i64, f64)) {
+        for (a, b) in Self::tree(points) {
+            if a.1 == b.1 {
+                f(self.horizontal, true, a.1, a.0, b.0, 1.0);
+            } else if a.0 == b.0 {
+                f(self.vertical, false, a.0, a.1, b.1, 1.0);
+            } else {
+                f(self.horizontal, true, a.1, a.0, b.0, 0.5);
+                f(self.vertical, false, b.0, a.1, b.1, 0.5);
+                f(self.vertical, false, a.0, a.1, b.1, 0.5);
+                f(self.horizontal, true, b.1, a.0, b.0, 0.5);
+            }
+        }
+    }
+
+    fn lay_tree(&self, laid: &mut Laid, points: &[(i64, i64)]) {
+        self.runs(points, |layer, horizontal, at, from, to, weight| {
+            self.along(horizontal, at, from, to, |square, length| {
+                *laid.entry((layer, square)).or_insert(0.0) += weight * length;
+            });
+        });
+    }
+
+    /// What the tree over `points` takes up on the grid: to be left out
+    /// when the wire of the same net is weighed (see
+    /// [`WireModel::estimate`])
+    pub fn footprint(&self, points: &[(i64, i64)]) -> Footprint {
+        let mut laid = Laid::default();
+        self.lay_tree(&mut laid, points);
+        Footprint(laid)
+    }
+
+    /// The share of a layer's tracks in a square that hold metal, other
+    /// than `own`
+    fn occupancy(&self, layer: usize, square: usize, own: Option<&Footprint>) -> f64 {
+        let pitch = self.layers[layer].pitch * self.dbu;
+        if pitch <= 0.0 {
+            return 0.0;
+        }
+        // Track length the square has: its area over the pitch
+        let room = self.side as f64 * self.side as f64 / pitch;
+        let own = own
+            .and_then(|own| own.0.get(&(layer, square)))
+            .copied()
+            .unwrap_or(0.0);
+        ((self.laid[layer][square] - own) / room).clamp(0.0, 1.0)
+    }
+
+    /// The share of a square's area a layer's metal takes up: how much of
+    /// a wire on the next layer, anywhere in the square, has that layer
+    /// under or over it
+    fn covered(&self, layer: usize, square: usize) -> f64 {
+        (self.area[layer][square] / (self.side as f64 * self.side as f64)).clamp(0.0, 1.0)
+    }
+
+    /// Capacitance per micron of a wire on a layer in a square, in
+    /// femtofarads
+    fn ff_per_um(&self, layer: usize, square: usize, own: Option<&Footprint>) -> f64 {
+        let Some(rules) = self.rules else {
+            return self.layers[layer].alone_ff_per_um;
+        };
+        let this = &self.layers[layer];
+        let beside = self.occupancy(layer, square, own);
+        let below = layer.checked_sub(1);
+        let above = (layer + 1 < self.layers.len()).then_some(layer + 1);
+        let cover = |other: Option<usize>| other.map_or(0.0, |other| self.covered(other, square));
+        let (covered_below, covered_above) = (cover(below), cover(above));
+
+        let mut total = 0.0;
+        for (under, share_under) in [(None, 1.0 - covered_below), (below, covered_below)] {
+            for (over, share_over) in [(None, 1.0 - covered_above), (above, covered_above)] {
+                let share = share_under * share_over;
+                if share <= 0.0 {
+                    continue;
+                }
+                let key = |l: Option<usize>| l.map_or(0, |l| l + 1);
+                let Some(table) = rules.table(layer, key(under), key(over)) else {
+                    total += share * this.alone_ff_per_um;
+                    continue;
+                };
+                // The nearest neighbour on one side: k tracks away when
+                // the k-1 nearer tracks are free and that one is not
+                let mut side = 0.0;
+                let mut free = 1.0;
+                let mut k = 1.0;
+                loop {
+                    let distance = k * this.pitch - this.width;
+                    if distance >= table.reach() || free < 1e-9 {
+                        break;
+                    }
+                    side += free * beside * table.side(distance.max(0.0));
+                    free *= 1.0 - beside;
+                    k += 1.0;
+                }
+                side += free * table.alone();
+                total += share * 2.0 * side;
+            }
+        }
+        total
+    }
+
+    /// The wire of a tree over `points`. `own` is what the same net
+    /// already takes up on the grid, which is no neighbour of its own
+    /// wire.
+    pub fn estimate(&self, points: &[(i64, i64)], own: Option<&Footprint>) -> WireEstimate {
+        let mut estimate = WireEstimate::default();
+        self.runs(points, |layer, horizontal, at, from, to, weight| {
+            self.along(horizontal, at, from, to, |square, length| {
+                let um = weight * length / self.dbu;
+                if horizontal {
+                    estimate.horizontal_um += um;
+                } else {
+                    estimate.vertical_um += um;
+                }
+                estimate.capacitance_ff += um * self.ff_per_um(layer, square, own);
+            });
+        });
+        estimate
+    }
+
+    /// The share of occupied tracks on the two layers wires run on, over
+    /// the grid squares in the rows' box: horizontal, vertical
+    pub fn mean_occupancy(&self) -> (f64, f64) {
+        let (x0, y0, x1, y1) = self.core;
+        let mut inside: Vec<usize> = Vec::new();
+        for row in 0..self.rows {
+            for column in 0..self.columns {
+                let x = self.origin.0 + column as i64 * self.side + self.side / 2;
+                let y = self.origin.1 + row as i64 * self.side + self.side / 2;
+                if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                    inside.push(row * self.columns + column);
+                }
+            }
+        }
+        if inside.is_empty() {
+            inside = (0..self.columns * self.rows).collect();
+        }
+        let mean = |layer: usize| {
+            inside
+                .iter()
+                .map(|&square| self.occupancy(layer, square, None))
+                .sum::<f64>()
+                / inside.len() as f64
+        };
+        (mean(self.horizontal), mean(self.vertical))
+    }
+}
+
+/// What one net's tree takes up on a [`WireModel`]'s grid
+#[derive(Debug, Clone, Default)]
+pub struct Footprint(Laid);
+
+/// Whether a cell's pin is a piece of a power rail: a power or ground
+/// pin with a shape from one side of the cell to the other
+fn is_rail(pin: &MacroPin, cell: &Macro) -> bool {
+    matches!(pin.pin_use, PinUse::Power | PinUse::Ground)
+        && pin
+            .shapes
+            .iter()
+            .any(|(_, rect)| rect.x0 <= 0.0 && rect.x1 >= cell.width)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{demo_lef, mesh, with_taps};
+    use super::super::{place, FloorplanOptions};
+    use super::*;
+
+    const RULES: &str = include_str!("../../../../tests/fixtures/pdk/demo_sc.rules");
+
+    fn rules() -> ExtractionRules {
+        ExtractionRules::read_text(RULES, "demo_sc.rules").expect("the fixture reads")
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+    }
+
+    #[test]
+    fn the_rules_reader_keeps_the_capacitance_tables() {
+        let rules = rules();
+        assert_eq!(rules.layer_count(), 4);
+        // The lowest layer lies over the substrate or under any other
+        let mut li1: Vec<_> = rules.layers[0].tables.keys().copied().collect();
+        li1.sort();
+        assert_eq!(li1, [(0, 0), (0, 2), (0, 3), (0, 4)]);
+        // A middle layer also between two
+        let mut met1: Vec<_> = rules.layers[1].tables.keys().copied().collect();
+        met1.sort();
+        assert_eq!(met1, [(0, 0), (0, 3), (0, 4), (1, 0), (1, 3), (1, 4)]);
+        // The top layer has nothing over it; resistance and diagonal
+        // tables are not kept
+        let mut met3: Vec<_> = rules.layers[3].tables.keys().copied().collect();
+        met3.sort();
+        assert_eq!(met3, [(0, 0), (1, 0), (2, 0), (3, 0)]);
+
+        // Picofarads become femtofarads; rows are a side of the wire
+        let table = rules.table(0, 0, 0).unwrap();
+        assert_eq!(table.rows.len(), 7);
+        assert_eq!(
+            table.rows[0],
+            RuleRow {
+                distance: 0.17,
+                coupling: 1e3 * 7.04e-05,
+                fringe: 1e3 * 1.32e-05,
+            }
+        );
+        assert!(close(table.side(0.17), 0.0704 + 0.0132));
+        // nearer than the first row is the first row
+        assert!(close(table.side(0.05), table.side(0.17)));
+        // between rows, in proportion
+        let between = (table.side(0.17) + table.side(0.34)) / 2.0;
+        assert!(close(table.side(0.255), between));
+        // from the last row on the wire is alone
+        assert_eq!(table.reach(), 2.04);
+        assert!(close(table.alone(), 0.0396));
+        assert!(close(table.side(2.04), 0.0396));
+        assert!(close(table.side(50.0), 0.0396));
+
+        // A surrounding the rules do not tabulate falls back: the same
+        // layer under with nothing over, then the wire over the substrate
+        assert_eq!(rules.table(3, 2, 9), rules.table(3, 2, 0));
+        assert_eq!(rules.table(0, 7, 9), rules.table(0, 0, 0));
+        assert!(rules.table(4, 0, 0).is_none());
+    }
+
+    #[test]
+    fn the_rules_reader_says_what_is_wrong_with_a_file() {
+        let error = |text: &str| {
+            ExtractionRules::read_text(text, "bad.rules")
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(
+            error("VERSION 5.7 ;\nLAYER met1\nEND met1\n").contains("holds no capacitance tables")
+        );
+        let falling =
+            "Metal 1 OVER 0\nDIST count 2 width 0.1\n0.4 1e-5 1e-5 0\n0.2 1e-5 1e-5 0\nEND DIST\n";
+        assert_eq!(
+            error(falling),
+            "bad.rules:4: the rows of a table must rise in distance"
+        );
+        let text = "Metal 1 OVER 0\nDIST count 1 width 0.1\n0.4 x 1e-5 0\nEND DIST\n";
+        assert_eq!(error(text), "bad.rules:3: `x` is not a number");
+        let text = "Metal 0 OVER 0\nDIST count 1 width 0.1\n";
+        assert_eq!(error(text), "bad.rules:2: layers are numbered from 1");
+        let text = "Metal 1 OVER 0\nDIST count 0 width 0.1\nEND DIST\n";
+        assert_eq!(error(text), "bad.rules:3: a table with no rows");
+        let text = "LayerCount 1\nMetal 2 OVER 0\nDIST count 1 width 0.1\n0.1 0 1e-5 0\nEND DIST\n";
+        assert!(error(text).contains("declares 1 layers and has tables for layer 2"));
+
+        // Only the first process corner is read
+        let one =
+            "DensityModel 0\nMetal 1 OVER 0\nDIST count 1 width 0.1\n0.1 0 1e-5 0\nEND DIST\n";
+        let two = format!(
+            "{one}DensityModel 1\nMetal 1 OVER 0\nDIST count 1 width 0.1\n0.1 0 9e-5 0\nEND DIST\n"
+        );
+        let read = ExtractionRules::read_text(&two, "two.rules").unwrap();
+        assert_eq!(read, ExtractionRules::read_text(one, "one.rules").unwrap());
+
+        // Rules of another process are refused
+        let lef = demo_lef();
+        let (design, _) = place(&mesh(4), &lef, &with_taps()).unwrap();
+        let terminals = Terminals::of(&design, &lef);
+        let error = WireModel::new(&design, &lef, &terminals, Some(&read))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("describe 1 routing layers and the LEF files 4"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn wires_run_on_the_layers_above_the_cells_pins() {
+        let lef = demo_lef();
+        // The demo cells' signal pins are on li1: wires take met1 and met2
+        let layers = lef.route_layers(["demo_sc__nand2_1", "demo_sc__dfxtp_1"]);
+        assert_eq!(layers, Some((1, 2)));
+        assert_eq!(lef.layers[1].name, "met1");
+        assert_eq!(lef.layers[2].name, "met2");
+        // Power pins on met1 do not make met1 the cells' own layer
+        assert!(lef.macros["demo_sc__nand2_1"]
+            .pins
+            .values()
+            .any(|pin| pin.shapes.iter().any(|(layer, _)| layer == "met1")));
+        // With no cells at all, the lowest layers
+        assert_eq!(lef.route_layers([]), Some((1, 0)));
+    }
+
+    #[test]
+    fn a_wire_alone_weighs_what_the_lef_says() {
+        let lef = demo_lef();
+        let (design, _) = place(&mesh(8), &lef, &with_taps()).unwrap();
+        let terminals = Terminals::of(&design, &lef);
+        let model = WireModel::new(&design, &lef, &terminals, None).unwrap();
+        assert!(!model.has_rules());
+        assert_eq!(model.route_layers(), ("met1", "met2"));
+
+        let (met1, met2) = (&lef.layers[1], &lef.layers[2]);
+        // A straight run is on one layer
+        let wire = model.estimate(&[(10_000, 20_000), (25_000, 20_000)], None);
+        assert!(close(wire.horizontal_um, 15.0) && wire.vertical_um == 0.0);
+        assert!(close(wire.capacitance_ff, 15.0 * met1.wire_ff_per_um()));
+        let wire = model.estimate(&[(10_000, 20_000), (10_000, 14_000)], None);
+        assert!(wire.horizontal_um == 0.0 && close(wire.vertical_um, 6.0));
+        assert!(close(wire.capacitance_ff, 6.0 * met2.wire_ff_per_um()));
+        // A tree: each connection one run each way, the nearest joined
+        // first (the spanning tree of these three is 15 + 9 microns)
+        let points = [(10_000, 20_000), (25_000, 20_000), (25_000, 29_000)];
+        let wire = model.estimate(&points, None);
+        assert!(close(wire.length_um(), 24.0));
+        let bent = model.estimate(&[(10_000, 20_000), (22_000, 25_000)], None);
+        assert!(close(bent.horizontal_um, 12.0) && close(bent.vertical_um, 5.0));
+        assert!(close(
+            bent.capacitance_ff,
+            12.0 * met1.wire_ff_per_um() + 5.0 * met2.wire_ff_per_um()
+        ));
+        // One point, or none, is no wire
+        assert_eq!(model.estimate(&[(5, 5)], None), WireEstimate::default());
+        assert_eq!(model.estimate(&[], None), WireEstimate::default());
+    }
+
+    /// One side of a wire among neighbours that each hold metal with a
+    /// chance: the sum the model is meant to compute, written out
+    fn expected_side(table: &RuleTable, pitch: f64, width: f64, chance: f64) -> f64 {
+        let mut side = 0.0;
+        let mut free = 1.0;
+        for k in 1..100 {
+            let distance = k as f64 * pitch - width;
+            if distance >= table.reach() {
+                break;
+            }
+            side += free * chance * table.side(distance);
+            free *= 1.0 - chance;
+        }
+        side + free * table.alone()
+    }
+
+    #[test]
+    fn a_wire_among_neighbours_weighs_what_the_rules_say() {
+        let lef = demo_lef();
+        let rules = rules();
+        let (design, _) = place(&mesh(12), &lef, &with_taps()).unwrap();
+        let terminals = Terminals::of(&design, &lef);
+        let model = WireModel::new(&design, &lef, &terminals, Some(&rules)).unwrap();
+        assert!(model.has_rules());
+
+        // A short horizontal run inside one grid square in the core
+        let (x0, y0, x1, y1) = design.core();
+        let (x, y) = ((x0 + x1) / 2, (y0 + y1) / 2);
+        let square = model.square(x, y);
+        let length = 2_000;
+        assert_eq!(model.square(x + length, y), square, "pick another spot");
+        let wire = model.estimate(&[(x, y), (x + length, y)], None);
+
+        // By hand: met1 with li1 under it and met2 over it where they
+        // cover, each side among neighbours a pitch apart
+        let met1 = &lef.layers[1];
+        let beside = model.occupancy(1, square, None);
+        let below = model.covered(0, square);
+        let above = model.covered(2, square);
+        assert!(beside > 0.05 && beside < 1.0, "{beside}");
+        assert!(below > 0.0 && above > 0.0, "{below} {above}");
+        let side = |under, over| {
+            expected_side(
+                rules.table(1, under, over).unwrap(),
+                met1.pitch.1,
+                met1.width,
+                beside,
+            )
+        };
+        let per_um = 2.0
+            * ((1.0 - below) * (1.0 - above) * side(0, 0)
+                + below * (1.0 - above) * side(1, 0)
+                + (1.0 - below) * above * side(0, 3)
+                + below * above * side(1, 3));
+        assert!(
+            close(wire.capacitance_ff, 2.0 * per_um),
+            "{} against {}",
+            wire.capacitance_ff,
+            2.0 * per_um
+        );
+        // More than the wire alone over the substrate, less than one
+        // with a neighbour on the next track on both sides everywhere
+        let table = rules.table(1, 0, 0).unwrap();
+        assert!(per_um > 2.0 * table.alone());
+        assert!(per_um < 2.0 * table.side(met1.pitch.1 - met1.width) * 1.5);
+
+        // A net is no neighbour of itself: with its own wire left out the
+        // tracks beside it are emptier and it weighs less
+        let net = (0..design.nets.len())
+            .max_by_key(|&n| terminals.net_hpwl(&design, n))
+            .unwrap();
+        let points: Vec<(i64, i64)> = terminals.nets[net]
+            .iter()
+            .map(|t| terminals.position(&design, t))
+            .collect();
+        let own = model.footprint(&points);
+        let with_itself = model.estimate(&points, None);
+        let without = model.estimate(&points, Some(&own));
+        assert!(close(with_itself.length_um(), without.length_um()));
+        assert!(without.capacitance_ff < with_itself.capacitance_ff);
+        assert!(without.capacitance_ff > 0.0);
+    }
+
+    #[test]
+    fn fuller_tracks_mean_nearer_neighbours_and_heavier_wires() {
+        let lef = demo_lef();
+        let rules = rules();
+        let per_um = |utilization: f64| {
+            let options = FloorplanOptions {
+                utilization,
+                ..with_taps()
+            };
+            let (design, _) = place(&mesh(16), &lef, &options).unwrap();
+            let terminals = Terminals::of(&design, &lef);
+            let model = WireModel::new(&design, &lef, &terminals, Some(&rules)).unwrap();
+            let (mut length, mut capacitance) = (0.0, 0.0);
+            for net in 0..design.nets.len() {
+                let points: Vec<(i64, i64)> = terminals.nets[net]
+                    .iter()
+                    .map(|t| terminals.position(&design, t))
+                    .collect();
+                let own = model.footprint(&points);
+                let wire = model.estimate(&points, Some(&own));
+                length += wire.length_um();
+                capacitance += wire.capacitance_ff;
+            }
+            (capacitance / length, model.mean_occupancy())
+        };
+        let (sparse, sparse_use) = per_um(0.3);
+        let (dense, dense_use) = per_um(0.8);
+        // The rails take the same share of met1 either way; the wires
+        // crowd met2, which holds nothing else
+        assert!(
+            dense_use.1 > 1.5 * sparse_use.1,
+            "{dense_use:?} {sparse_use:?}"
+        );
+        assert!(dense > sparse, "{dense} against {sparse}");
+    }
+
+    #[test]
+    fn power_rails_run_the_length_of_every_row_once() {
+        let lef = demo_lef();
+        let (design, _) = place(&mesh(12), &lef, &with_taps()).unwrap();
+        // Each cell draws a ground rail along its bottom and a power rail
+        // along its top, 0.48 wide and half outside the cell; rows are
+        // turned alternately, so neighbours share a rail
+        let rails = WireModel::rails(&design, &lef);
+        assert_eq!(rails.len(), design.rows.len() + 1);
+        let (x0, y0, x1, y1) = design.core();
+        let mut lows: Vec<i64> = Vec::new();
+        for (layer, (from, low, to, high)) in &rails {
+            assert_eq!(*layer, "met1");
+            assert_eq!((*from, *to), (x0, x1));
+            assert_eq!(high - low, 480);
+            lows.push(*low);
+        }
+        lows.sort();
+        let expected: Vec<i64> = (0..=design.rows.len() as i64)
+            .map(|row| y0 + row * 2720 - 240)
+            .collect();
+        assert_eq!(lows, expected);
+        assert_eq!(lows.last().unwrap() + 240, y1);
+
+        // A rail covers the centre lines of the two tracks beside the
+        // row's edge (0.17 from it, where the rail reaches 0.24), over
+        // its whole length; a shape between two tracks takes one
+        let terminals = Terminals::of(&design, &lef);
+        let model = WireModel::new(&design, &lef, &terminals, None).unwrap();
+        let (mut laid, mut area) = (Laid::default(), Laid::default());
+        let rail = rails[1].1;
+        model.lay_box(&mut laid, &mut area, 1, rail);
+        let length = (x1 - x0) as f64;
+        assert!(close(laid.values().sum::<f64>(), 2.0 * length));
+        assert!(close(area.values().sum::<f64>(), 480.0 * length));
+        let (mut laid, mut area) = (Laid::default(), Laid::default());
+        let track = model.layers[1].track_start + 5 * model.layers[1].track_step;
+        model.lay_box(
+            &mut laid,
+            &mut area,
+            1,
+            (x0, track + 100, x0 + 3000, track + 200),
+        );
+        assert!(close(laid.values().sum::<f64>(), 3000.0));
+        assert!(close(area.values().sum::<f64>(), 300_000.0));
+
+        // With the rails and the wires, a quarter of met1's tracks at
+        // least are taken in the rows: two tracks of every eight
+        let (met1, _) = model.mean_occupancy();
+        assert!(met1 > 0.25 && met1 < 0.9, "{met1}");
+    }
+}

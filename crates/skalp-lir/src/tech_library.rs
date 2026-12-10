@@ -156,6 +156,47 @@ pub struct LibraryCell {
     /// names.
     #[serde(default)]
     pub pins: Option<CellPins>,
+
+    /// What the cell's output can drive and what its inputs load, as a
+    /// PDK's Liberty file characterizes them. `None` for the built-in
+    /// libraries.
+    #[serde(default)]
+    pub drive: Option<CellDrive>,
+}
+
+/// The electrical side of a physical library cell: how fast its output
+/// switches into a load, and how much each input loads its net
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CellDrive {
+    /// Output transition time into no load, in picoseconds (the slower of
+    /// rising and falling, over all arcs)
+    pub slew_base_ps: f64,
+    /// Added transition time per femtofarad of load
+    pub slew_ps_per_ff: f64,
+    /// The largest load the library allows on the output, in femtofarads
+    pub max_capacitance_ff: Option<f64>,
+    /// Capacitance of each input pin (clock and reset pins too), in
+    /// femtofarads
+    pub pin_capacitance_ff: IndexMap<String, f64>,
+}
+
+impl CellDrive {
+    /// Output transition time into a load, in picoseconds
+    pub fn slew_ps(&self, load_ff: f64) -> f64 {
+        self.slew_base_ps + self.slew_ps_per_ff * load_ff
+    }
+
+    /// The largest load, in femtofarads, the output drives with a
+    /// transition no slower than `slew_ps` and within the library's own
+    /// limit
+    pub fn load_limit_ff(&self, slew_ps: f64) -> f64 {
+        let by_slew = if self.slew_ps_per_ff > 0.0 {
+            ((slew_ps - self.slew_base_ps) / self.slew_ps_per_ff).max(0.0)
+        } else {
+            f64::INFINITY
+        };
+        by_slew.min(self.max_capacitance_ff.unwrap_or(f64::INFINITY))
+    }
 }
 
 /// The pins of a physical library cell, for an entry read from a PDK
@@ -675,6 +716,7 @@ impl LibraryCell {
             setup_ps: None,
             hold_ps: None,
             clk_to_q_ps: None,
+            drive: None,
             ram_info: None,
             dsp_info: None,
             pll_info: None,
@@ -1838,6 +1880,10 @@ pub struct TechLibrary {
     /// A constraint of the run, not a property of the cells: never saved.
     #[serde(skip)]
     pub mapping_clock_period_ps: Option<f64>,
+    /// The slowest transition the library allows on any pin, in
+    /// picoseconds (a Liberty file's `default_max_transition`)
+    #[serde(default)]
+    pub max_transition_ps: Option<f64>,
     /// All library cells indexed by name
     cells: IndexMap<String, LibraryCell>,
     /// Cells indexed by function
@@ -1857,6 +1903,7 @@ impl TechLibrary {
             reference_voltage: None,
             lut_size: None,
             mapping_clock_period_ps: None,
+            max_transition_ps: None,
             cells: IndexMap::new(),
             cells_by_function: IndexMap::new(),
             decomposition_rules: Vec::new(),
@@ -3147,6 +3194,7 @@ impl TomlCell {
             setup_ps: self.setup_ps,
             hold_ps: self.hold_ps,
             clk_to_q_ps: self.clk_to_q_ps,
+            drive: None,
             ram_info: self.ram_info.map(|ri| RamCellInfo {
                 block_bits: ri.block_bits,
                 aspect_ratios: ri.aspect_ratios,

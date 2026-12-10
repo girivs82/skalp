@@ -62,6 +62,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before it is written. `skalp check-placement` checks and measures any
   DEF placement; `skalp place-def` places the cells of another tool's
   floorplan
+- **Load repair after placement** — with `--lef`, a net that loads its
+  driver beyond a clean transition (Liberty transition tables and
+  `max_capacitance`, pin loads plus wire capacitance from the LEF) gets a
+  stronger driver of the same function or, where no size will do, buffers
+  placed among the readers they drive. The Verilog, SDC and DEF are written
+  after the repair. `--max-slew <ns>` sets the target (default: half the
+  library's `default_max_transition`); `--no-repair` places the netlist as
+  synthesized. Clock nets are left for the clock tree
+- **Wire capacitance before routing, from the PDK's extraction rules** —
+  `--extraction-rules <file>` (OpenRCX format) weighs each net's wire from
+  its tree over the placed pins, the routing layers above the cells' pins,
+  and the expected distance to neighbouring wires given how full the
+  tracks are around it, with nothing fitted to routed designs.
+  `skalp check-placement --wire-report nets.csv` writes the estimate per
+  net
 - **Timing constraints in the source** — a design declares its timing and
   `design.sdc` is generated from it
   - A clock's frequency (`<'clk: 100MHz>`) or the clock it is made from

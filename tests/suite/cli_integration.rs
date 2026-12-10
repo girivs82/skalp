@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -161,6 +161,220 @@ impl Counter {
     );
 }
 
+/// With `--lef` the placed loads are repaired, and every file written
+/// describes the repaired netlist
+#[test]
+fn test_build_repairs_the_loads_placement_finds() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = temp_dir.path().join("counter.sk");
+    fs::write(
+        &source,
+        r#"
+entity Counter {
+    in clk: clock
+    in rst: reset
+    in enable: bit
+    in step: bit[8]
+    out count: bit[8]
+}
+
+impl Counter {
+    signal c: bit[8] = 0
+    on(clk.rise) {
+        if (rst) {
+            c = 0
+        } else if (enable) {
+            c = c + step
+        }
+    }
+    count = c
+}
+"#,
+    )
+    .unwrap();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdk");
+    let (library, lef) = (fixtures.join("demo_sc.lib"), fixtures.join("demo_sc.lef"));
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let build = |out: &Path, extra: &[&str]| {
+        let mut command = Command::new(skalp_binary());
+        command
+            .arg("build")
+            .arg(&source)
+            .args(["-t", "gates", "--library-frequency", "50", "-o"])
+            .arg(out)
+            .arg("--library")
+            .arg(&library)
+            .arg("--lef")
+            .arg(&lef)
+            .args(["--utilization", "50", "--tap-cell", "demo_sc__tap_1"])
+            .args(["--tap-distance", "13"])
+            .args(extra);
+        command.output().expect("Failed to execute command")
+    };
+    // Instance name to cell, from the Verilog and from the DEF
+    let verilog_cells = |out: &Path| -> std::collections::BTreeMap<String, String> {
+        fs::read_to_string(out.join("design_gates.v"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.trim().strip_suffix(" ("))
+            .filter(|line| line.starts_with("demo_sc__"))
+            .map(|line| {
+                let (cell, name) = line.split_once(' ').unwrap();
+                (name.to_string(), cell.to_string())
+            })
+            .collect()
+    };
+    let def_cells = |out: &Path| -> std::collections::BTreeMap<String, String> {
+        fs::read_to_string(out.join("design_placed.def"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("    - "))
+            .filter(|line| line.contains(" + PLACED ("))
+            .map(|line| {
+                let mut words = line.split_whitespace();
+                let name = words.next().unwrap().to_string();
+                (name, words.next().unwrap().to_string())
+            })
+            .collect()
+    };
+
+    // As synthesized
+    let plain = temp_dir.path().join("plain");
+    let output = build(&plain, &["--no-repair"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(!text(&output.stdout).contains("Load repair"));
+    let synthesized = verilog_cells(&plain);
+    assert_eq!(def_cells(&plain), synthesized);
+
+    // With a limit tight enough that the counter's nets need work
+    let tight = temp_dir.path().join("tight");
+    let output = build(&tight, &["--max-slew", "0.25"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|l| l.contains("Load repair (transitions within 0.25 ns):"))
+        .unwrap_or_else(|| panic!("no repair line in {stdout}"));
+    assert!(!line.contains(": 0 nets over"), "{line}");
+    assert!(
+        !text(&output.stderr).contains("still load their driver"),
+        "{}",
+        text(&output.stderr)
+    );
+    let repaired = verilog_cells(&tight);
+    assert_eq!(def_cells(&tight), repaired);
+    assert_ne!(repaired, synthesized);
+    // Every cell synthesis made is still there, on a cell of the same kind
+    let kind = |cell: &str| cell.rsplit_once('_').unwrap().0.to_string();
+    for (name, cell) in &synthesized {
+        assert_eq!(kind(&repaired[name]), kind(cell), "{name}");
+    }
+    // What was added is buffers, and the constraints name only what exists
+    for (name, cell) in &repaired {
+        assert!(
+            synthesized.contains_key(name) || cell.starts_with("demo_sc__buf_"),
+            "{name} {cell}"
+        );
+    }
+    let sdc = fs::read_to_string(tight.join("design.sdc")).unwrap();
+    assert!(sdc.contains("create_clock"), "{sdc}");
+    let check = Command::new(skalp_binary())
+        .arg("check-placement")
+        .arg(tight.join("design_placed.def"))
+        .arg("--lef")
+        .arg(&lef)
+        .output()
+        .unwrap();
+    assert!(check.status.success(), "{}", text(&check.stdout));
+
+    // Without the PDK's extraction rules the wires are weighed alone,
+    // and the build says so; with them it does not
+    assert!(
+        text(&output.stderr).contains("No --extraction-rules"),
+        "{}",
+        text(&output.stderr)
+    );
+    let rules = fixtures.join("demo_sc.rules");
+    let ruled = temp_dir.path().join("ruled");
+    let output = Command::new(skalp_binary())
+        .arg("build")
+        .arg(&source)
+        .args(["-t", "gates", "--library-frequency", "50", "-o"])
+        .arg(&ruled)
+        .arg("--library")
+        .arg(&library)
+        .arg("--lef")
+        .arg(&lef)
+        .args(["--utilization", "50", "--tap-cell", "demo_sc__tap_1"])
+        .args(["--tap-distance", "13", "--max-slew", "0.25"])
+        .arg("--extraction-rules")
+        .arg(&rules)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(!text(&output.stderr).contains("No --extraction-rules"));
+    assert!(text(&output.stdout).contains("Load repair (transitions within 0.25 ns):"));
+    assert_eq!(def_cells(&ruled), verilog_cells(&ruled));
+
+    // `check-placement` reports each net's wire as it is estimated to be
+    // once routed: heavier among its neighbours than alone, and as long
+    let report = |extra: &[&std::ffi::OsStr], to: &Path| {
+        let output = Command::new(skalp_binary())
+            .arg("check-placement")
+            .arg(ruled.join("design_placed.def"))
+            .arg("--lef")
+            .arg(&lef)
+            .args(extra)
+            .arg("--wire-report")
+            .arg(to)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let rows: Vec<(String, f64, f64)> = fs::read_to_string(to)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let fields: Vec<&str> = line.rsplitn(5, ',').collect();
+                let number = |i: usize| fields[i].parse::<f64>().unwrap();
+                (fields[4].to_string(), number(2) + number(1), number(0))
+            })
+            .collect();
+        (text(&output.stdout), rows)
+    };
+    let (stdout, alone) = report(&[], &temp_dir.path().join("alone.csv"));
+    assert!(
+        stdout.contains("Wires once routed (estimate, each wire alone, from the LEF):"),
+        "{stdout}"
+    );
+    let (stdout, among) = report(
+        &["--extraction-rules".as_ref(), rules.as_ref()],
+        &temp_dir.path().join("among.csv"),
+    );
+    assert!(
+        stdout.contains("Wires once routed (estimate, from the extraction rules):"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("tracks taken: met1 "), "{stdout}");
+    assert!(alone.len() > 20 && alone.len() == among.len());
+    assert!(alone.iter().any(|(net, _, _)| net == "clk"));
+    for (a, b) in alone.iter().zip(&among) {
+        assert_eq!((&a.0, a.1), (&b.0, b.1));
+        assert!(b.2 >= a.2, "{a:?} {b:?}");
+    }
+    let total = |rows: &[(String, f64, f64)]| rows.iter().map(|r| r.2).sum::<f64>();
+    assert!(total(&among) > 1.1 * total(&alone));
+
+    // The two options contradict each other
+    let output = build(&tight, &["--max-slew", "0.25", "--no-repair"]);
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("cannot be used with"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
 /// `--lef` with a Liberty library also places the design: the placement is
 /// written as DEF, `check-placement` finds it legal, and `place-def` places
 /// the cells of a DEF again
@@ -226,6 +440,15 @@ impl Counter {
     let stdout = text(&output.stdout);
     assert!(stdout.contains("Placement:"), "{stdout}");
     assert!(stdout.contains("Wirelength (half perimeter):"), "{stdout}");
+    // The loads are checked against half the library's transition limit,
+    // and a counter this small is within it
+    assert!(
+        stdout.contains(
+            "Load repair (transitions within 0.75 ns): 0 nets over their driver's load, 0 \
+             drivers sized up, 0 buffers added"
+        ),
+        "{stdout}"
+    );
 
     // Every instance of the netlist is placed, and nothing else but taps
     let verilog = fs::read_to_string(out.join("design_gates.v")).unwrap();
