@@ -74,6 +74,7 @@ fn time(mut netlist: GateNetlist, library: TechLibrary, constraints: &TimingCons
         &TimingOptions {
             rules: Some(&rules),
             paths: usize::MAX,
+            propagated: false,
         },
     )
     .expect("the design is timed");
@@ -838,6 +839,7 @@ fn placing_for_timing_keeps_the_best_placement_it_measures() {
     let options = TimingOptions {
         rules: Some(&rules),
         paths: 0,
+        propagated: false,
     };
     let repair = asic::RepairOptions {
         rules: Some(rules.clone()),

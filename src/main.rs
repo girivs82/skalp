@@ -2743,6 +2743,7 @@ fn place_on_pdk(
         &asic::TimingOptions {
             rules: rules.as_ref(),
             paths: 5,
+            propagated: false,
         },
         placement.timing_driven,
     )?;
