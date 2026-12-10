@@ -228,6 +228,25 @@ enum Commands {
         #[arg(long)]
         no_timing_driven: bool,
 
+        /// Cells of the Liberty library to build clock trees from (with
+        /// --lef), by name; `*` matches any text, and the option may be
+        /// given more than once. They are read as clock buffers even
+        /// when a --library-exclude list names them, and logic is never
+        /// mapped onto them. Without it the trees are built from the
+        /// library's ordinary buffers
+        #[arg(long, value_name = "CELL")]
+        clock_buffer: Vec<String>,
+
+        /// Leave each clock as one net (with --lef): build no clock trees
+        #[arg(long)]
+        no_clock_tree: bool,
+
+        /// The slowest transition a clock net may have, in nanoseconds:
+        /// clock trees are built to it (with --lef). The limit the loads
+        /// are repaired to when not given (see --max-slew)
+        #[arg(long, value_name = "NS", conflicts_with = "no_clock_tree")]
+        max_clock_slew: Option<f64>,
+
         // === Gate-Level Optimization ===
         /// Gate optimization level (0=none, 1=basic, 2=full). Default: 1
         /// -O0 skips gate optimization (useful for debugging)
@@ -1184,6 +1203,9 @@ fn main() -> Result<()> {
             extraction_rules,
             no_repair,
             no_timing_driven,
+            clock_buffer,
+            no_clock_tree,
+            max_clock_slew,
             gate_opt_level,
             architecture,
             emit,
@@ -1268,6 +1290,9 @@ fn main() -> Result<()> {
                     max_slew_ns: max_slew,
                     extraction_rules,
                     timing_driven: !no_timing_driven,
+                    clock_tree: !no_clock_tree,
+                    clock_buffers: clock_buffer,
+                    max_clock_slew_ns: max_clock_slew,
                 },
                 no_async_sta,
                 architecture.as_deref(),
@@ -2251,8 +2276,12 @@ fn build_design(
             let library = if let (true, Some(path)) = (is_liberty, library_path) {
                 let exclude = read_cell_lists(library_exclude)?;
                 info!("Reading Liberty library from {:?}", path);
-                let (library, report) = skalp_lir::liberty::import_liberty_file(path, &exclude)
-                    .with_context(|| format!("Failed to read Liberty library {path:?}"))?;
+                let (library, report) = skalp_lir::liberty::import_liberty_file_with(
+                    path,
+                    &exclude,
+                    &placement.clock_buffers,
+                )
+                .with_context(|| format!("Failed to read Liberty library {path:?}"))?;
                 println!("📚 Liberty library {}: {}", library.name, report.summary());
                 let skipped: String = report
                     .skipped
@@ -2585,6 +2614,8 @@ fn build_design(
             }
 
             // Generate Verilog from gate netlist
+            // Whether the netlist written has its clock trees in it
+            let mut clocks_through_trees = false;
             let verilog = if is_liberty {
                 let describe = |problems: Vec<String>| {
                     anyhow::anyhow!(
@@ -2602,7 +2633,7 @@ fn build_design(
                 // Place the cells into rows. Repair of the loads changes
                 // the netlist, so this comes before anything is written.
                 if !placement.lef.is_empty() {
-                    place_on_pdk(
+                    clocks_through_trees = place_on_pdk(
                         &mut optimized_netlist,
                         &library,
                         placement,
@@ -2625,7 +2656,15 @@ fn build_design(
                     &library,
                     &timing_constraints.clone().with_made_clocks(&made_clocks),
                 ) {
-                    Ok(Some(sdc)) => fs::write(output_dir.join("design.sdc"), sdc)?,
+                    Ok(Some(mut sdc)) => {
+                        if clocks_through_trees {
+                            sdc.push_str(
+                                "# The clock trees are in the netlist: each clock arrives \
+                                 through its tree\nset_propagated_clock [all_clocks]\n",
+                            );
+                        }
+                        fs::write(output_dir.join("design.sdc"), sdc)?
+                    }
                     Ok(None) => {}
                     Err(reason) => {
                         let area_only = if library.mapping_clock_period_ps.is_none() {
@@ -2686,6 +2725,12 @@ struct PlacementBuildOptions {
     extraction_rules: Option<PathBuf>,
     /// Place again with the nets weighed by their timing slack
     timing_driven: bool,
+    /// Build the clock trees
+    clock_tree: bool,
+    /// Cell-name patterns of the buffers kept for clock trees
+    clock_buffers: Vec<String>,
+    /// The slowest transition a clock net may have, in nanoseconds
+    max_clock_slew_ns: Option<f64>,
 }
 
 /// Place a netlist that is on a PDK's cells into standard cell rows and
@@ -2698,7 +2743,7 @@ fn place_on_pdk(
     placement: &PlacementBuildOptions,
     constraints: &skalp_lir::timing_constraints::TimingConstraints,
     output_dir: &Path,
-) -> Result<()> {
+) -> Result<bool> {
     use skalp_place_route::asic;
 
     let lef = asic::Lef::read(&placement.lef)?;
@@ -2733,20 +2778,39 @@ fn place_on_pdk(
         max_slew_ps: placement.max_slew_ns.map(|ns| ns * 1000.0),
         rules: rules.clone(),
     });
-    let placed = asic::place_for_timing(
+    let timing_options = asic::TimingOptions {
+        rules: rules.as_ref(),
+        paths: 5,
+        propagated: false,
+    };
+    let mut placed = asic::place_for_timing(
         netlist,
         library,
         &lef,
         &options,
         repair.as_ref(),
         constraints,
-        &asic::TimingOptions {
-            rules: rules.as_ref(),
-            paths: 5,
-            propagated: false,
-        },
+        &timing_options,
         placement.timing_driven,
     )?;
+    // The clock trees, built to the same transition limit as the loads
+    // are repaired to
+    if placement.clock_tree && (has_limit || placement.max_clock_slew_ns.is_some()) {
+        placed = asic::build_clock_trees(
+            netlist,
+            library,
+            &lef,
+            placed,
+            &asic::RepairOptions {
+                max_slew_ps: placement.max_slew_ns.map(|ns| ns * 1000.0),
+                rules: rules.clone(),
+            },
+            placement.max_clock_slew_ns.map(|ns| ns * 1000.0),
+            constraints,
+            &timing_options,
+        )?;
+    }
+    let clock_trees = placed.clock_trees;
     let design = placed.design;
     fs::write(&path, asic::def::write_def(&design))?;
     print_placement(&placed.placement, &path);
@@ -2791,8 +2855,41 @@ fn place_on_pdk(
 
     // Timing of what was placed, against the clocks the source declares.
     // A clock with no frequency is reported where the SDC file is written.
+    if let Some(trees) = &clock_trees {
+        let buffers: usize = trees.trees.iter().map(|tree| tree.buffers()).sum();
+        println!(
+            "🌳 Clock trees (transitions within {:.2} ns): {} buffers added",
+            trees.max_slew_ps / 1000.0,
+            buffers
+        );
+        for tree in &trees.trees {
+            let levels: Vec<String> = tree
+                .levels
+                .iter()
+                .rev()
+                .map(|(cell, count)| format!("{count} {cell}"))
+                .collect();
+            println!(
+                "   {}: {} pins behind {}",
+                tree.net,
+                tree.sinks,
+                if levels.is_empty() {
+                    "no buffer".to_string()
+                } else {
+                    levels.join(", then ")
+                }
+            );
+            if tree.overloaded {
+                eprintln!(
+                    "⚠️  Clock {} still loads its source beyond the transition limit: no \
+                     buffer of the library drives what is left",
+                    tree.net
+                );
+            }
+        }
+    }
     let Some(timing) = placed.timing else {
-        return Ok(());
+        return Ok(clock_trees.is_some());
     };
     if let (Some(before), Some(after)) = (placed.for_timing.before_ps, placed.for_timing.after_ps) {
         if placed.for_timing.rounds > 0 {
@@ -2810,7 +2907,24 @@ fn place_on_pdk(
     let report_path = output_dir.join("design_timing.rpt");
     fs::write(&report_path, timing.text())?;
     fs::write(output_dir.join("design_timing.csv"), timing.ends_csv())?;
-    println!("⏱️  Timing after placement (ideal clocks):");
+    if timing.propagated {
+        println!("⏱️  Timing after placement (clocks through their trees):");
+        for clock in &timing.clocks {
+            if let Some((least, most)) = clock.latency_ps {
+                println!(
+                    "   Clock {}: reaches {} flip-flops {:.3} to {:.3} ns after its source \
+                     (skew {:.3} ns)",
+                    clock.name,
+                    clock.registers,
+                    least / 1e3,
+                    most / 1e3,
+                    (most - least) / 1e3
+                );
+            }
+        }
+    } else {
+        println!("⏱️  Timing after placement (ideal clocks):");
+    }
     for (name, slacks) in [("Setup", &timing.setup), ("Hold", &timing.hold)] {
         match slacks.worst_ps {
             Some(worst) => println!(
@@ -2822,6 +2936,15 @@ fn place_on_pdk(
             None => println!("   {name}: nothing to check"),
         }
     }
+    if let Some(ideal) = clock_trees.as_ref().and_then(|trees| trees.ideal.as_ref()) {
+        if let (Some(setup), Some(hold)) = (ideal.setup.worst_ps, ideal.hold.worst_ps) {
+            println!(
+                "   With ideal clocks, before the trees: setup {:.3} ns, hold {:.3} ns",
+                setup / 1e3,
+                hold / 1e3
+            );
+        }
+    }
     println!("   Written to {report_path:?}");
     if timing.setup.violations + timing.hold.violations > 0 {
         eprintln!(
@@ -2829,7 +2952,7 @@ fn place_on_pdk(
              worst paths"
         );
     }
-    Ok(())
+    Ok(clock_trees.is_some())
 }
 
 fn print_placement(report: &skalp_place_route::asic::PlacementReport, path: &Path) {

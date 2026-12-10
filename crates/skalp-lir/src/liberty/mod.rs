@@ -18,4 +18,7 @@ pub mod import;
 
 pub use ast::{parse_liberty, Group, LibertyParseError, Value};
 pub use expr::{BoolExpr, ExprError};
-pub use import::{import_liberty, import_liberty_file, ImportReport, LibertyImportError};
+pub use import::{
+    import_liberty, import_liberty_file, import_liberty_file_with, import_liberty_with,
+    ImportReport, LibertyImportError,
+};

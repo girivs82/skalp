@@ -100,10 +100,23 @@ pub fn import_liberty_file(
     path: &Path,
     exclude: &[String],
 ) -> Result<(TechLibrary, ImportReport), LibertyImportError> {
+    import_liberty_file_with(path, exclude, &[])
+}
+
+/// [`import_liberty_file`], with the cells clock trees are built from:
+/// `clock_buffers` lists cell-name patterns for buffers that are kept for
+/// clocks. They are imported as clock buffers ([`CellFunction::ClkBuf`]),
+/// which logic is never mapped onto, whether or not `exclude` names them
+/// (a flow's list of cells not to synthesize with usually does).
+pub fn import_liberty_file_with(
+    path: &Path,
+    exclude: &[String],
+    clock_buffers: &[String],
+) -> Result<(TechLibrary, ImportReport), LibertyImportError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| LibertyImportError::Io(format!("{}: {e}", path.display())))?;
     let library = parse_liberty(&text)?;
-    import_liberty(&library, exclude)
+    import_liberty_with(&library, exclude, clock_buffers)
 }
 
 /// Build the library the mapper targets from a parsed Liberty `library`
@@ -111,6 +124,16 @@ pub fn import_liberty_file(
 pub fn import_liberty(
     library: &Group,
     exclude: &[String],
+) -> Result<(TechLibrary, ImportReport), LibertyImportError> {
+    import_liberty_with(library, exclude, &[])
+}
+
+/// [`import_liberty`], with the cells clock trees are built from (see
+/// [`import_liberty_file_with`])
+pub fn import_liberty_with(
+    library: &Group,
+    exclude: &[String],
+    clock_buffers: &[String],
 ) -> Result<(TechLibrary, ImportReport), LibertyImportError> {
     if library.kind != "library" {
         return Err(LibertyImportError::Library(format!(
@@ -128,6 +151,29 @@ pub fn import_liberty(
     let mut entries: Vec<LibraryCell> = Vec::new();
     for cell in library.groups_of("cell") {
         let name = cell.name();
+        if clock_buffers
+            .iter()
+            .any(|pattern| glob_matches(pattern, name))
+        {
+            // Kept for clock trees: a buffer, and no cell for logic
+            let buffers: Vec<View> = recognise(cell)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|view| view.function == CellFunction::Buf)
+                .collect();
+            if buffers.is_empty() {
+                report.skipped.push((
+                    name.to_string(),
+                    "named as a clock buffer, but is no buffer".to_string(),
+                ));
+            }
+            for view in buffers {
+                let mut entry = view.into_library_cell(cell, &units, &templates);
+                entry.function = CellFunction::ClkBuf;
+                entries.push(entry);
+            }
+            continue;
+        }
         if exclude.iter().any(|pattern| glob_matches(pattern, name)) {
             report
                 .skipped
