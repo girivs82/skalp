@@ -2409,6 +2409,13 @@ fn emit_expr(expr: &HirExpression, resolver: &NameResolver) -> String {
             // Bit 0 of a one-bit signal, which is declared as a scalar:
             // SystemVerilog cannot select from a scalar
             _ if is_zero(idx) && is_scalar_bit(base, resolver) => emit_expr(base, resolver),
+            // SystemVerilog selects only from names (`(m >> i)[0]` does not
+            // parse): shift the bit down and keep one bit
+            _ if !is_selectable(base) => format!(
+                "1'(({}) >> ({}))",
+                emit_expr(base, resolver),
+                emit_expr(idx, resolver)
+            ),
             _ => format!(
                 "{}[{}]",
                 emit_expr(base, resolver),
@@ -2427,6 +2434,9 @@ fn emit_expr(expr: &HirExpression, resolver: &NameResolver) -> String {
             _ if is_zero(hi) && is_zero(lo) && is_scalar_bit(base, resolver) => {
                 emit_expr(base, resolver)
             }
+            // A part-select of an expression: shift the low bit down and
+            // keep the part's width
+            _ if !is_selectable(base) => emit_part_of_expr(base, hi, lo, resolver),
             _ => format!(
                 "{}[{}:{}]",
                 emit_expr(base, resolver),
@@ -2738,6 +2748,51 @@ fn is_host_integer_type(name: &str) -> bool {
         name,
         "usize" | "isize" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "int"
     )
+}
+
+/// Whether SystemVerilog can bit- or part-select `e` directly: a name, a
+/// struct member or an array element. Anything else (`(m >> i)`, `a + b`,
+/// a call, a concatenation) cannot be followed by `[...]`.
+fn is_selectable(e: &HirExpression) -> bool {
+    match e {
+        HirExpression::Signal(_)
+        | HirExpression::Port(_)
+        | HirExpression::Variable(_)
+        | HirExpression::Constant(_)
+        | HirExpression::GenericParam(_) => true,
+        HirExpression::FieldAccess { base, .. } | HirExpression::Index(base, _) => {
+            is_selectable(base)
+        }
+        _ => false,
+    }
+}
+
+/// `expr[hi:lo]` for an expression SystemVerilog cannot select from:
+/// `W'((expr) >> (lo))`, with W = hi - lo + 1. A width that is not a
+/// constant masks the shifted value instead.
+fn emit_part_of_expr(
+    base: &HirExpression,
+    hi: &HirExpression,
+    lo: &HirExpression,
+    resolver: &NameResolver,
+) -> String {
+    use skalp_frontend::const_eval::{ConstEvaluator, ConstValue};
+    let shifted = format!(
+        "({}) >> ({})",
+        emit_expr(base, resolver),
+        emit_expr(lo, resolver)
+    );
+    let mut eval = ConstEvaluator::new();
+    match (eval.eval(hi), eval.eval(lo)) {
+        (Ok(ConstValue::Nat(h)), Ok(ConstValue::Nat(l))) if h >= l => {
+            format!("{}'({shifted})", h - l + 1)
+        }
+        _ => format!(
+            "(({shifted}) & ((1 << (({}) - ({}) + 1)) - 1))",
+            emit_expr(hi, resolver),
+            emit_expr(lo, resolver)
+        ),
+    }
 }
 
 fn is_zero(e: &HirExpression) -> bool {

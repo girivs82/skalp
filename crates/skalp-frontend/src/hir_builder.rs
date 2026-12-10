@@ -9227,7 +9227,10 @@ impl HirBuilderContext {
             // We should skip the IdentExpr and process only the IndexExpr which contains the full expression
             if matches!(
                 child.kind(),
-                SyntaxKind::IdentExpr | SyntaxKind::FieldExpr | SyntaxKind::PathExpr
+                SyntaxKind::IdentExpr
+                    | SyntaxKind::FieldExpr
+                    | SyntaxKind::PathExpr
+                    | SyntaxKind::ParenExpr
             ) && i + 1 < call_children.len()
                 && call_children[i + 1].kind() == SyntaxKind::IndexExpr
             {
@@ -9493,7 +9496,10 @@ impl HirBuilderContext {
             if i + 1 < nodes.len()
                 && matches!(
                     nodes[i].kind(),
-                    SyntaxKind::IdentExpr | SyntaxKind::FieldExpr | SyntaxKind::PathExpr
+                    SyntaxKind::IdentExpr
+                        | SyntaxKind::FieldExpr
+                        | SyntaxKind::PathExpr
+                        | SyntaxKind::ParenExpr
                 )
                 && nodes[i + 1].kind() == SyntaxKind::IndexExpr
             {
@@ -9968,7 +9974,10 @@ impl HirBuilderContext {
                         let prev = &expr_children[i - 1];
                         if matches!(
                             prev.kind(),
-                            SyntaxKind::IdentExpr | SyntaxKind::FieldExpr | SyntaxKind::PathExpr
+                            SyntaxKind::IdentExpr
+                                | SyntaxKind::FieldExpr
+                                | SyntaxKind::PathExpr
+                                | SyntaxKind::ParenExpr
                         ) {
                             // Check if they're adjacent
                             if let (Some(prev_parent), Some(index_parent)) =
@@ -10116,6 +10125,7 @@ impl HirBuilderContext {
                                     SyntaxKind::IdentExpr
                                         | SyntaxKind::FieldExpr
                                         | SyntaxKind::PathExpr
+                                        | SyntaxKind::ParenExpr
                                 )
                             {
                                 &binary_expr_children[1]
@@ -10184,7 +10194,10 @@ impl HirBuilderContext {
                 let prev = &expr_children[i - 1];
                 if matches!(
                     prev.kind(),
-                    SyntaxKind::IdentExpr | SyntaxKind::FieldExpr | SyntaxKind::PathExpr
+                    SyntaxKind::IdentExpr
+                        | SyntaxKind::FieldExpr
+                        | SyntaxKind::PathExpr
+                        | SyntaxKind::ParenExpr
                 ) {
                     // Check if they're adjacent in the CST (no nodes/tokens between them)
                     // We can check this by seeing if prev's next sibling is the IndexExpr
@@ -10580,7 +10593,10 @@ impl HirBuilderContext {
                 && expr_children.len() >= 2
                 && matches!(
                     expr_children[expr_children.len() - 2].kind(),
-                    SyntaxKind::IdentExpr | SyntaxKind::FieldExpr | SyntaxKind::PathExpr
+                    SyntaxKind::IdentExpr
+                        | SyntaxKind::FieldExpr
+                        | SyntaxKind::PathExpr
+                        | SyntaxKind::ParenExpr
                 )
             {
                 expr_children.last()?
@@ -11665,7 +11681,10 @@ impl HirBuilderContext {
         nodes.len() >= 2
             && matches!(
                 nodes[0].kind(),
-                SyntaxKind::IdentExpr | SyntaxKind::FieldExpr | SyntaxKind::PathExpr
+                SyntaxKind::IdentExpr
+                    | SyntaxKind::FieldExpr
+                    | SyntaxKind::PathExpr
+                    | SyntaxKind::ParenExpr
             )
             && nodes[1..].iter().all(|n| {
                 matches!(
@@ -11739,6 +11758,10 @@ impl HirBuilderContext {
                     // call result is the base. Without it the whole index
                     // expression came back None and the enclosing `let`,
                     // `return` or assignment was silently dropped.
+                    // ParenExpr: `(m >> i)[0]` is [ParenExpr, IndexExpr([0])]
+                    // the same way; as an operand (`(m >> i)[0] == 1`) it
+                    // has no other route to its base, so the comparison,
+                    // and the assignment holding it, used to vanish.
                     if matches!(
                         prev.kind(),
                         SyntaxKind::IdentExpr
@@ -11746,6 +11769,7 @@ impl HirBuilderContext {
                             | SyntaxKind::IndexExpr
                             | SyntaxKind::PathExpr
                             | SyntaxKind::CallExpr
+                            | SyntaxKind::ParenExpr
                     ) {
                         base_expr = Some(prev.clone());
                     }
