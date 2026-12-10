@@ -29,6 +29,7 @@
 //! repairs the netlist and places what repair adds.
 
 pub mod check;
+pub mod clock_tree;
 pub mod def;
 pub mod design;
 pub mod detail;
@@ -225,6 +226,49 @@ fn finish_report(report: &mut PlacementReport, design: &Design, lef: &Lef) {
     report.hpwl_um = design.hpwl(lef) as f64 / design.dbu as f64;
 }
 
+/// A changed netlist on the floorplan of the design it was changed from:
+/// every cell where it was, each new cell as near as it legally fits to
+/// where `hints` wants it (instance name to lower left corner)
+fn carry_over(
+    view: &PhysicalNetlist,
+    lef: &Lef,
+    design: &Design,
+    hints: &HashMap<String, (i64, i64)>,
+) -> Result<Design> {
+    let mut next = Design::from_netlist(view, lef)?;
+    next.die = design.die;
+    next.rows = design.rows.clone();
+    next.tracks = design.tracks.clone();
+    {
+        let placed = design.component_index();
+        for c in &mut next.components {
+            if let Some(&old) = placed.get(c.name.as_str()) {
+                let old = &design.components[old];
+                (c.x, c.y, c.orient) = (old.x, old.y, old.orient);
+            } else if let Some(&(x, y)) = hints.get(&c.name) {
+                (c.x, c.y) = (x, y);
+            }
+            c.status = Status::Placed;
+        }
+    }
+    next.components.extend(
+        design
+            .components
+            .iter()
+            .filter(|c| c.physical_only)
+            .cloned(),
+    );
+    for (pin, old) in next.pins.iter_mut().zip(&design.pins) {
+        debug_assert_eq!(pin.name, old.name);
+        let net = pin.net;
+        *pin = old.clone();
+        pin.net = net;
+    }
+    legalize::legalize(&mut next)?;
+    detail::refine(&mut next, lef);
+    Ok(next)
+}
+
 /// Repair the loads of a placed netlist (see [`place_and_repair`]):
 /// `design` is the placement of `netlist`, and the design returned that
 /// of the netlist as repaired.
@@ -269,41 +313,8 @@ fn repair_placed(
         repaired.resized += round.resized;
         repaired.buffers += round.buffers;
 
-        // The changed netlist on the same floorplan: every cell where it
-        // was, the new buffers where repair wants them
         view = view_of(netlist, library)?;
-        let mut next = Design::from_netlist(&view, lef)?;
-        next.die = design.die;
-        next.rows = design.rows.clone();
-        next.tracks = design.tracks.clone();
-        {
-            let placed = design.component_index();
-            for c in &mut next.components {
-                if let Some(&old) = placed.get(c.name.as_str()) {
-                    let old = &design.components[old];
-                    (c.x, c.y, c.orient) = (old.x, old.y, old.orient);
-                } else if let Some(&(x, y)) = round.hints.get(&c.name) {
-                    (c.x, c.y) = (x, y);
-                }
-                c.status = Status::Placed;
-            }
-        }
-        next.components.extend(
-            design
-                .components
-                .iter()
-                .filter(|c| c.physical_only)
-                .cloned(),
-        );
-        for (pin, old) in next.pins.iter_mut().zip(&design.pins) {
-            debug_assert_eq!(pin.name, old.name);
-            let net = pin.net;
-            *pin = old.clone();
-            pin.net = net;
-        }
-        design = next;
-        legalize::legalize(&mut design)?;
-        detail::refine(&mut design, lef);
+        design = carry_over(&view, lef, &design, &round.hints)?;
     }
 
     let violations = check::check(&design, lef);
@@ -365,6 +376,262 @@ pub struct Placed {
     /// When the design has clocks to time it against
     pub timing: Option<TimingReport>,
     pub for_timing: TimingPlacementReport,
+    /// When the clock trees were built ([`build_clock_trees`])
+    pub clock_trees: Option<ClockTreeReport>,
+}
+
+/// What building the clock trees did
+#[derive(Debug, Clone, Default)]
+pub struct ClockTreeReport {
+    /// The slew target the trees were built to, in picoseconds
+    pub max_slew_ps: f64,
+    /// The clocks that got buffers
+    pub trees: Vec<clock_tree::Tree>,
+    /// The design's timing before, with ideal clocks
+    pub ideal: Option<TimingReport>,
+    /// When a check failed with the first trees and they were built
+    /// again tighter: what they started from. The trees here are those
+    /// of all rounds that fail the least.
+    pub tightened: Option<Tightened>,
+}
+
+/// Build the clock trees of a placed netlist (see [`clock_tree`]): the
+/// buffers are added to the netlist and placed as near as they legally
+/// fit to where the trees want them, and the design is timed again with
+/// its clocks followed through the trees. `placed.timing` is then that
+/// timing, and the timing with ideal clocks is kept in the report.
+///
+/// `clock_slew_ps` is the slowest transition a clock net may have; without
+/// it, the target the loads are repaired to (see [`repair`]).
+#[allow(clippy::too_many_arguments)]
+pub fn build_clock_trees(
+    netlist: &mut skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    placed: Placed,
+    repair_options: &RepairOptions,
+    clock_slew_ps: Option<f64>,
+    constraints: &skalp_lir::timing_constraints::TimingConstraints,
+    timing_options: &TimingOptions,
+) -> Result<Placed> {
+    let slew_ps = match clock_slew_ps {
+        Some(slew_ps) if slew_ps > 0.0 => slew_ps,
+        Some(slew_ps) => {
+            return Err(AsicError::Design(format!(
+                "a clock slew limit of {slew_ps} ps is not positive"
+            )))
+        }
+        None => repair::slew_target_ps(library, repair_options)?,
+    };
+    let start = (netlist.clone(), placed);
+    let mut aims: HashMap<String, f64> = HashMap::default();
+    let (mut for_slew, mut for_timing) = (0, 0);
+    // The best trees so far by what their timing fails, with the netlist
+    // they are in
+    let mut best: Option<(f64, usize, skalp_lir::GateNetlist, Placed)> = None;
+    let mut first: Option<(f64, f64)> = None;
+    loop {
+        *netlist = start.0.clone();
+        let (mut placed, trees, ideal) = clock_tree_round(
+            netlist,
+            library,
+            lef,
+            start.1.clone(),
+            repair_options,
+            slew_ps,
+            &aims,
+            constraints,
+            timing_options,
+        )?;
+        let measured = |net: &str| {
+            placed
+                .timing
+                .iter()
+                .flat_map(|timing| &timing.clocks)
+                .find(|clock| clock.name == net)
+                .and_then(|clock| clock.slew_ps)
+        };
+        // A tree is built to its limit on the wire its groups are
+        // estimated to take, with each buffer at the middle of its group;
+        // the tree as placed is what timing analysis measures. A clock
+        // that comes out slower than the limit is built again from the
+        // same placement, to a limit tighter by as much as it was over.
+        let mut over = false;
+        if for_slew + 1 < CLOCK_TREE_ROUNDS {
+            for tree in &trees {
+                if let Some(measured) = measured(&tree.net) {
+                    if measured > slew_ps && !tree.overloaded && !tree.levels.is_empty() {
+                        *aims.entry(tree.net.clone()).or_insert(slew_ps) *= slew_ps / measured;
+                        over = true;
+                    }
+                }
+            }
+        }
+        if over {
+            for_slew += 1;
+            continue;
+        }
+        // Within its limit a tree is as light as it can be. A lighter
+        // tree is a later and less even clock; that is worth buffers only
+        // when a check fails with it. Then the clocks of the failing
+        // checks are built again to half the transition they have, while
+        // that helps: the trees kept are those that fail the least.
+        let (setup, hold): (f64, f64) = placed.timing.as_ref().map_or((0.0, 0.0), |timing| {
+            (
+                timing.setup.worst_ps.unwrap_or(0.0),
+                timing.hold.worst_ps.unwrap_or(0.0),
+            )
+        });
+        let short = setup.min(0.0) + hold.min(0.0);
+        first.get_or_insert((setup, hold));
+        let failing: std::collections::HashSet<&str> = placed
+            .timing
+            .iter()
+            .flat_map(|timing| timing.setup.ends.iter().chain(&timing.hold.ends))
+            .filter(|end| end.slack_ps < 0.0)
+            .flat_map(|end| [end.launch.as_str(), end.capture.as_str()])
+            .collect();
+        let mut tighter = false;
+        if short < 0.0 && for_timing < CLOCK_TREE_TIMING_ROUNDS {
+            for tree in &trees {
+                if !failing.contains(tree.net.as_str()) || tree.overloaded || tree.levels.is_empty()
+                {
+                    continue;
+                }
+                if let Some(measured) = measured(&tree.net) {
+                    let aim = aims.entry(tree.net.clone()).or_insert(slew_ps);
+                    *aim = aim.min(measured) / 2.0;
+                    tighter = true;
+                }
+            }
+        }
+        placed.clock_trees = Some(ClockTreeReport {
+            max_slew_ps: slew_ps,
+            trees,
+            ideal,
+            tightened: None,
+        });
+        if best.as_ref().is_none_or(|(least, ..)| short > *least) {
+            best = Some((short, for_timing, netlist.clone(), placed));
+        }
+        if !tighter {
+            break;
+        }
+        for_timing += 1;
+        for_slew = 0;
+    }
+    let (_, kept_round, kept, mut placed) = best.expect("a round was kept");
+    *netlist = kept;
+    if for_timing > 0 {
+        if let (Some(report), Some((setup_ps, hold_ps))) = (placed.clock_trees.as_mut(), first) {
+            report.tightened = Some(Tightened {
+                rounds: for_timing,
+                kept: kept_round,
+                setup_ps,
+                hold_ps,
+            });
+        }
+    }
+    Ok(placed)
+}
+
+/// How often a clock's tree is built again to a tighter limit when the
+/// tree as placed is slower than asked
+const CLOCK_TREE_ROUNDS: usize = 4;
+
+/// How often the trees of failing checks are built again to half their
+/// transition
+const CLOCK_TREE_TIMING_ROUNDS: usize = 4;
+
+/// What building trees again for timing started from
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tightened {
+    /// Times the trees were built again
+    pub rounds: usize,
+    /// Which of them is kept: 0 when none failed less than the first
+    pub kept: usize,
+    /// Worst setup and hold slack with the first trees, in picoseconds
+    pub setup_ps: f64,
+    pub hold_ps: f64,
+}
+
+/// One building of the clock trees of [`build_clock_trees`]: the placement
+/// with the trees, the trees, and the timing with ideal clocks from before
+#[allow(clippy::too_many_arguments)]
+fn clock_tree_round(
+    netlist: &mut skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    mut placed: Placed,
+    repair_options: &RepairOptions,
+    slew_ps: f64,
+    aims: &HashMap<String, f64>,
+    constraints: &skalp_lir::timing_constraints::TimingConstraints,
+    timing_options: &TimingOptions,
+) -> Result<(Placed, Vec<clock_tree::Tree>, Option<TimingReport>)> {
+    let view = view_of(netlist, library)?;
+    let built = clock_tree::build(
+        netlist,
+        library,
+        &view,
+        &placed.design,
+        lef,
+        slew_ps,
+        aims,
+        repair_options.rules.as_ref(),
+    )?;
+    let view = view_of(netlist, library)?;
+    if !built.hints.is_empty() {
+        placed.design = carry_over(&view, lef, &placed.design, &built.hints)?;
+        let violations = check::check(&placed.design, lef);
+        if !violations.is_empty() {
+            return Err(AsicError::Design(format!(
+                "the placement is not legal with its clock trees (a defect in the placer): {}",
+                violations
+                    .iter()
+                    .take(5)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )));
+        }
+        finish_report(&mut placed.placement, &placed.design, lef);
+    }
+    // Every net of a tree is a clock net, whatever pins are on it
+    {
+        let name_of: HashMap<skalp_lir::gate_netlist::GateNetId, &str> = view
+            .net_ids
+            .iter()
+            .zip(&view.nets)
+            .map(|(id, name)| (*id, name.as_str()))
+            .collect();
+        let clock: std::collections::HashSet<&str> = built
+            .nets
+            .iter()
+            .filter_map(|id| name_of.get(id).copied())
+            .collect();
+        for net in &mut placed.design.nets {
+            if clock.contains(net.name.as_str()) {
+                net.is_clock = true;
+            }
+        }
+    }
+    let ideal = placed.timing.take();
+    placed.timing = match skalp_lir::pdk_netlist::TimedDesign::of(netlist, constraints) {
+        Ok(Some(timed)) => Some(timing::analyze(
+            netlist,
+            library,
+            &placed.design,
+            lef,
+            &timed,
+            &TimingOptions {
+                propagated: true,
+                ..*timing_options
+            },
+        )?),
+        _ => None,
+    };
+    Ok((placed, built.trees, ideal))
 }
 
 /// [`place_and_repair`] (or [`place`] alone, without `repair_options`),
@@ -515,5 +782,6 @@ pub fn place_for_timing(
         repair: repaired,
         timing: timed,
         for_timing: outcome,
+        clock_trees: None,
     })
 }

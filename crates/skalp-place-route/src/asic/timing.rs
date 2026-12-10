@@ -14,7 +14,11 @@
 //!   read at the capacitance that takes the charge the net really takes
 //!   in the stretch of the edge that decides the figure (up to the
 //!   edge's middle for the delay, between the slew thresholds for the
-//!   transition time);
+//!   transition time). The transition is then reshaped: into that net
+//!   the output starts fast and ends in a slow tail through the wire, so
+//!   the cell, taken as the ramp behind a resistor its table describes
+//!   there, drives the reduced net and the transition is read off the
+//!   waveform at its pin ([`super::wires::Source`]);
 //! - the wire to each pin is one time constant, its Elmore sum, and the
 //!   edge a straight ramp: what comes out the far end, how much later
 //!   and how much slower, is that ramp's exact response. (Elmore's sum
@@ -32,16 +36,26 @@
 //! [`TimedDesign`] that the SDC file for other tools is written from, so
 //! that Skalp and they check the same thing.
 //!
-//! Clocks are ideal here: every flip-flop sees its clock's edge at the
-//! same moment, sharp. That is what there is to say before a clock tree
-//! is built, and what sign-off tools assume of a placement too.
+//! Clocks are ideal until a clock tree is built: every flip-flop sees its
+//! clock's edge at the same moment, sharp. That is what there is to say
+//! of a placement, and what sign-off tools assume of one too. With the
+//! clock trees in the netlist ([`super::clock_tree`]) the clocks are
+//! followed like data ([`TimingOptions::propagated`]): each clock's edge
+//! from its source through the tree's buffers and wires to every clock
+//! pin, where it arrives late by the tree's delay and with the
+//! transition time the tree gives it. Data is then launched that much
+//! later, and checked against the reading edge where and when it
+//! arrives: the latest data against the earliest the reading edge can
+//! be for setup, the earliest data against the latest for hold. Ports
+//! stay timed against their clock at its source.
 //!
 //! Not looked at: the pulse a clock must have, clocks gated by logic that
 //! data reaches, and paths that start at a clock used as data.
 
 use super::design::{Design, NetPin, Terminals};
 use super::wires::{
-    elmore_ps, net_wires, pi_load, ramp_through, ExtractionRules, NetWire, PiLoad, WireModel,
+    elmore_ps, net_wires, pi_load, ramp_through, ExtractionRules, NetWire, PiLoad, Source,
+    WireModel,
 };
 use super::{AsicError, Lef, Result};
 use crate::collections::HashMap;
@@ -67,6 +81,10 @@ pub struct TimingOptions<'a> {
     pub rules: Option<&'a ExtractionRules>,
     /// How many of the worst ends of each kind to trace the path of
     pub paths: usize,
+    /// Follow each clock through the netlist to the pins it clocks (its
+    /// tree's delay and transition times), not ideal clocks: for a netlist
+    /// with its clock trees built
+    pub propagated: bool,
 }
 
 /// One pin along a path
@@ -121,6 +139,13 @@ pub struct ClockReport {
     pub period_ps: f64,
     /// Flip-flops it clocks
     pub registers: usize,
+    /// With propagated clocks: the earliest and the latest its edge
+    /// reaches a flip-flop after leaving its source, in picoseconds. The
+    /// difference is the clock's skew.
+    pub latency_ps: Option<(f64, f64)>,
+    /// With propagated clocks: the slowest transition its edge has at a
+    /// flip-flop's clock pin, in picoseconds
+    pub slew_ps: Option<f64>,
 }
 
 /// What timing analysis found
@@ -137,6 +162,9 @@ pub struct TimingReport {
     pub looped: usize,
     /// Whether wires were weighed with extraction rules
     pub with_rules: bool,
+    /// Whether clocks were followed through the netlist
+    /// ([`TimingOptions::propagated`])
+    pub propagated: bool,
     /// Per net of the design: its setup slack in picoseconds (how much
     /// later its driver could switch with every check still met), or
     /// `None` on no checked path
@@ -166,13 +194,20 @@ struct Tag {
     rising: bool,
 }
 
+/// A time per late/early, per pin, per rise/fall
+type Times = [Vec<[f64; 2]>; 2];
+
+/// Per late/early, per pin, per rise/fall: the pin and edge an arrival
+/// comes from
+type Before = [Vec<[(u32, u8); 2]>; 2];
+
 /// Arrivals of the data one clock edge launches
 struct Pass {
     tag: Tag,
     /// Per late/early, per pin, per rise/fall: picoseconds after the edge
-    arrival: [Vec<[f64; 2]>; 2],
+    arrival: Times,
     /// The pin and edge before, on the path that decides the arrival
-    before: [Vec<[(u32, u8); 2]>; 2],
+    before: Before,
     /// Per pin, per rise/fall: when the latest arrival must be there for
     /// every check beyond the pin to be met
     required: Vec<[f64; 2]>,
@@ -213,14 +248,33 @@ struct Analysis<'a> {
     /// Elmore delay), picoseconds
     wire_ps: Vec<[f64; 2]>,
     /// Per late/early, per pin, per rise/fall: transition time
-    slew: [Vec<[f64; 2]>; 2],
+    slew: Times,
     /// The shares of a swing a transition time is measured between
     thresholds: (f64, f64),
+    /// How a cell's output moves on a wire with resistance
+    source: Source,
     /// Per design port: its entry in the constraints' ports, unless it
     /// never changes
     port_timing: HashMap<usize, usize>,
     /// Per pin: the exception of the register whose data pin it is
     excepted: Vec<Option<TimingException>>,
+    /// Per clock: the net it starts on
+    clock_start: Vec<Option<usize>>,
+    /// Whether clocks are followed through the netlist
+    propagated: bool,
+    /// Then, per clock, per late/early, per pin, per rise/fall: how long
+    /// after leaving the clock's source the edge that makes the pin rise
+    /// or fall is there
+    clock_time: Vec<Times>,
+}
+
+/// The edge of its clock pin a clocked arc or a check goes by
+fn active(clock_rising: bool) -> usize {
+    if clock_rising {
+        RISE
+    } else {
+        FALL
+    }
 }
 
 /// The output edges an input edge makes through an arc
@@ -344,6 +398,25 @@ impl<'a> Analysis<'a> {
         (load.charged_ff(ramp(for_slew), 0.0, 0.5), for_slew)
     }
 
+    /// The transition time of a cell's output on its net, for an edge
+    /// that comes in with `input_slew`: the table's, read where the net
+    /// loads the cell, and reshaped by the wire's resistance (see
+    /// [`Source`])
+    fn leaves(
+        &self,
+        net: usize,
+        arc: &DelayArc,
+        edge: usize,
+        input_slew: f64,
+        table: &LookupTable,
+    ) -> f64 {
+        self.source.slew_into(
+            &self.load[net][edge],
+            self.seen(net, arc, edge, input_slew).1,
+            |load_ff| table.at(input_slew, load_ff),
+        )
+    }
+
     /// The delay a wire adds to an edge on its way to a pin, and the
     /// edge's transition time there
     fn through_wire(&self, pin: usize, edge: usize, slew: f64) -> (f64, f64) {
@@ -355,6 +428,163 @@ impl<'a> Analysis<'a> {
     fn edge_at(&self, clock: usize, rising: bool) -> (f64, f64) {
         let period = self.timed.clocks[clock].period_ps;
         (period, if rising { 0.0 } else { period / 2.0 })
+    }
+
+    /// A clock's edge at one of its clock pins: how much later than at
+    /// the clock's source, and its transition time. Ideal clocks are
+    /// there at once, sharp.
+    fn clock_edge(&self, clock: usize, which: usize, pin: usize, edge: usize) -> (f64, f64) {
+        if !self.propagated {
+            return (0.0, 0.0);
+        }
+        let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
+        (
+            self.clock_time
+                .get(clock)
+                .map_or(0.0, |time| finite(time[which][pin][edge])),
+            finite(self.slew[which][pin][edge]),
+        )
+    }
+
+    /// The transition time of the clock edge at a clock pin, whatever
+    /// clock it is
+    fn clock_slew(&self, which: usize, pin: usize, edge: usize) -> f64 {
+        let slew = self.slew[which][pin][edge];
+        if self.propagated && slew.is_finite() {
+            slew
+        } else {
+            0.0
+        }
+    }
+
+    /// Carry arrivals to a pin at the far end of a wire from the net's
+    /// driver. False when the pin is no such pin.
+    fn along_wire(&self, pin: usize, arrival: &mut Times, mut before: Option<&mut Before>) -> bool {
+        let net = self.pins[pin].net;
+        if self.driver[net] == Some(pin) {
+            return false;
+        }
+        let Some(driver) = self.driver[net] else {
+            return true;
+        };
+        for which in [LATE, EARLY] {
+            for edge in [RISE, FALL] {
+                let at_driver = arrival[which][driver][edge];
+                let slew = self.slew[which][driver][edge];
+                if at_driver.is_finite() && slew.is_finite() {
+                    arrival[which][pin][edge] = at_driver + self.through_wire(pin, edge, slew).0;
+                    if let Some(before) = before.as_deref_mut() {
+                        before[which][pin][edge] = (driver as u32, edge as u8);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Carry arrivals to a cell's output pin from the cell's inputs
+    fn through_cell(&self, pin: usize, arrival: &mut Times, mut before: Option<&mut Before>) {
+        let net = self.pins[pin].net;
+        for (from, arc) in &self.arcs_into[pin] {
+            for which in [LATE, EARLY] {
+                for input in [RISE, FALL] {
+                    let at_input = arrival[which][*from][input];
+                    let slew = self.slew[which][*from][input];
+                    if !at_input.is_finite() || !slew.is_finite() {
+                        continue;
+                    }
+                    for &edge in out_edges(arc.sense, input) {
+                        let Some(table) = delay_table(arc, edge) else {
+                            continue;
+                        };
+                        let arrives = at_input + table.at(slew, self.seen(net, arc, edge, slew).0);
+                        if takes(which, arrives, arrival[which][pin][edge]) {
+                            arrival[which][pin][edge] = arrives;
+                            if let Some(before) = before.as_deref_mut() {
+                                before[which][pin][edge] = (*from as u32, input as u8);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Follow every clock's edges from its source to the pins it reaches
+    /// (see [`Analysis::clock_time`]). A clock made by a register starts
+    /// when its master's edge has reached that register and come out of
+    /// it.
+    fn follow_clocks(&mut self) {
+        let count = self.pins.len();
+        let unreached = || {
+            [
+                vec![[unset(LATE); 2]; count],
+                vec![[unset(EARLY); 2]; count],
+            ]
+        };
+        let mut times: Vec<Option<Times>> = vec![None; self.timed.clocks.len()];
+        loop {
+            let mut progress = false;
+            for clock in 0..self.timed.clocks.len() {
+                if times[clock].is_some() {
+                    continue;
+                }
+                let mut time = unreached();
+                let Some(source) = self.clock_start[clock].and_then(|net| self.driver[net]) else {
+                    times[clock] = Some(time);
+                    progress = true;
+                    continue;
+                };
+                match self.timed.clocks[clock].source {
+                    ClockSource::Port(_) => {
+                        time[LATE][source] = [0.0; 2];
+                        time[EARLY][source] = [0.0; 2];
+                    }
+                    ClockSource::Register { master, .. } => {
+                        let Some(of_master) = times.get(master).and_then(|t| t.as_ref()) else {
+                            continue;
+                        };
+                        let net = self.pins[source].net;
+                        for (clock_pin, arc) in &self.launches[source] {
+                            let edge_in = active(arc.clock_rising == Some(true));
+                            for which in [LATE, EARLY] {
+                                let at_pin = of_master[which][*clock_pin][edge_in];
+                                let at_pin = if at_pin.is_finite() { at_pin } else { 0.0 };
+                                let slew = self.clock_slew(which, *clock_pin, edge_in);
+                                for edge in [RISE, FALL] {
+                                    let Some(table) = delay_table(arc, edge) else {
+                                        continue;
+                                    };
+                                    let out =
+                                        at_pin + table.at(slew, self.seen(net, arc, edge, slew).0);
+                                    if takes(which, out, time[which][source][edge]) {
+                                        time[which][source][edge] = out;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for index in 0..self.order.len() {
+                    let pin = self.order[index];
+                    if pin == source || self.along_wire(pin, &mut time, None) {
+                        continue;
+                    }
+                    if matches!(self.pins[pin].on, On::Cell(_)) {
+                        self.through_cell(pin, &mut time, None);
+                    }
+                }
+                times[clock] = Some(time);
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+        self.clock_time = times
+            .into_iter()
+            .map(|time| time.unwrap_or_else(unreached))
+            .collect();
     }
 
     /// Transition times everywhere, latest and earliest: each pin from
@@ -386,11 +616,13 @@ impl<'a> Analysis<'a> {
             }
             for which in [LATE, EARLY] {
                 let mut found = [unset(which); 2];
-                // A clock's edge is sharp
-                for (_, arc) in &self.launches[pin] {
+                // An ideal clock's edge is sharp
+                for (clock_pin, arc) in &self.launches[pin] {
+                    let clock_slew =
+                        self.clock_slew(which, *clock_pin, active(arc.clock_rising == Some(true)));
                     for edge in [RISE, FALL] {
                         if let Some(table) = slew_table(arc, edge) {
-                            let slew = table.at(0.0, self.seen(net, arc, edge, 0.0).1);
+                            let slew = self.leaves(net, arc, edge, clock_slew, table);
                             if takes(which, slew, found[edge]) {
                                 found[edge] = slew;
                             }
@@ -408,8 +640,7 @@ impl<'a> Analysis<'a> {
                                 continue;
                             }
                             if let Some(table) = slew_table(arc, edge) {
-                                let slew =
-                                    table.at(at_input, self.seen(net, arc, edge, at_input).1);
+                                let slew = self.leaves(net, arc, edge, at_input, table);
                                 if takes(which, slew, found[edge]) {
                                     found[edge] = slew;
                                 }
@@ -436,21 +667,7 @@ impl<'a> Analysis<'a> {
         };
         for &pin in &self.order {
             let net = self.pins[pin].net;
-            if self.driver[net] != Some(pin) {
-                let Some(driver) = self.driver[net] else {
-                    continue;
-                };
-                for which in [LATE, EARLY] {
-                    for edge in [RISE, FALL] {
-                        let at_driver = pass.arrival[which][driver][edge];
-                        let slew = self.slew[which][driver][edge];
-                        if at_driver.is_finite() && slew.is_finite() {
-                            pass.arrival[which][pin][edge] =
-                                at_driver + self.through_wire(pin, edge, slew).0;
-                            pass.before[which][pin][edge] = (driver as u32, edge as u8);
-                        }
-                    }
-                }
+            if self.along_wire(pin, &mut pass.arrival, Some(&mut pass.before)) {
                 continue;
             }
             if let On::Port(port) = self.pins[pin].on {
@@ -488,41 +705,23 @@ impl<'a> Analysis<'a> {
                 if !launched {
                     continue;
                 }
+                // The clock's edge at the clock pin, then through the cell
+                let edge_in = active(arc.clock_rising == Some(true));
                 for edge in [RISE, FALL] {
                     let Some(table) = delay_table(arc, edge) else {
                         continue;
                     };
-                    let delay = table.at(0.0, self.seen(net, arc, edge, 0.0).0);
                     for which in [LATE, EARLY] {
-                        if takes(which, delay, pass.arrival[which][pin][edge]) {
-                            pass.arrival[which][pin][edge] = delay;
-                            pass.before[which][pin][edge] = (*clock_pin as u32, RISE as u8);
+                        let (at_pin, slew) = self.clock_edge(tag.clock, which, *clock_pin, edge_in);
+                        let out = at_pin + table.at(slew, self.seen(net, arc, edge, slew).0);
+                        if takes(which, out, pass.arrival[which][pin][edge]) {
+                            pass.arrival[which][pin][edge] = out;
+                            pass.before[which][pin][edge] = (*clock_pin as u32, edge_in as u8);
                         }
                     }
                 }
             }
-            for (from, arc) in &self.arcs_into[pin] {
-                for which in [LATE, EARLY] {
-                    for input in [RISE, FALL] {
-                        let at_input = pass.arrival[which][*from][input];
-                        let slew = self.slew[which][*from][input];
-                        if !at_input.is_finite() || !slew.is_finite() {
-                            continue;
-                        }
-                        for &edge in out_edges(arc.sense, input) {
-                            let Some(table) = delay_table(arc, edge) else {
-                                continue;
-                            };
-                            let arrival =
-                                at_input + table.at(slew, self.seen(net, arc, edge, slew).0);
-                            if takes(which, arrival, pass.arrival[which][pin][edge]) {
-                                pass.arrival[which][pin][edge] = arrival;
-                                pass.before[which][pin][edge] = (*from as u32, input as u8);
-                            }
-                        }
-                    }
-                }
-            }
+            self.through_cell(pin, &mut pass.arrival, Some(&mut pass.before));
         }
         pass
     }
@@ -696,7 +895,10 @@ impl<'a> Analysis<'a> {
                     feeds[driving].push(pin);
                 }
                 _ => {
-                    for (from, _) in &arcs_into[pin] {
+                    // A clocked output also waits for its clock pin: the
+                    // edge there has a transition time of its own once
+                    // clocks are followed through the netlist
+                    for (from, _) in arcs_into[pin].iter().chain(&launches[pin]) {
                         waits[pin] += 1;
                         feeds[*from].push(pin);
                     }
@@ -738,6 +940,7 @@ impl<'a> Analysis<'a> {
             .filter_map(|(id, name)| Some((*id, *net_of_name.get(name.as_str())?)))
             .collect();
         let mut clocks_at: HashMap<usize, Vec<(usize, bool)>> = HashMap::default();
+        let mut clock_start: Vec<Option<usize>> = vec![None; timed.clocks.len()];
         for (index, clock) in timed.clocks.iter().enumerate() {
             let source = match clock.source {
                 ClockSource::Port(net) => Some(net),
@@ -749,6 +952,7 @@ impl<'a> Analysis<'a> {
             let Some(&start) = source.and_then(|net| net_of.get(&net)) else {
                 continue;
             };
+            clock_start[index] = Some(start);
             let mut seen: Vec<(usize, bool)> = Vec::new();
             let mut stack = vec![(start, false)];
             while let Some((net, turned)) = stack.pop() {
@@ -823,10 +1027,17 @@ impl<'a> Analysis<'a> {
                 vec![[unset(EARLY); 2]; count],
             ],
             thresholds: (lower, upper),
+            source: Source::new(lower, upper),
             port_timing,
             excepted,
+            clock_start,
+            propagated: options.propagated,
+            clock_time: Vec::new(),
         };
         analysis.settle_slews();
+        if analysis.propagated {
+            analysis.follow_clocks();
+        }
         Ok((analysis, model.has_rules()))
     }
 
@@ -885,6 +1096,14 @@ impl<'a> Analysis<'a> {
                     let reading = self.edge_at(capture, check.clock_rising != turned);
                     let (setup, hold) = relation(launch, reading);
                     let which = if check.kind.is_late() { LATE } else { EARLY };
+                    // The latest data is read by the earliest the reading
+                    // edge can be there, the earliest by the latest
+                    let (reads_at, clock_slew) = self.clock_edge(
+                        capture,
+                        if which == LATE { EARLY } else { LATE },
+                        *clock_pin,
+                        active(check.clock_rising),
+                    );
                     for edge in [RISE, FALL] {
                         let arrival = pass.arrival[which][pin][edge];
                         let table = if edge == RISE {
@@ -895,18 +1114,18 @@ impl<'a> Analysis<'a> {
                         let (true, Some(table)) = (arrival.is_finite(), table) else {
                             continue;
                         };
-                        // The clock's edge is sharp
-                        let needs = table.at(0.0, self.slew[which][pin][edge]);
+                        let needs = table.at(clock_slew, self.slew[which][pin][edge]);
                         let required = if which == LATE {
-                            match self.excepted[pin] {
-                                Some(TimingException::MaxDelay(ps)) => ps as f64 - needs,
-                                Some(TimingException::Multicycle(cycles)) => {
-                                    setup + cycles.saturating_sub(1) as f64 * reading.0 - needs
+                            reads_at
+                                + match self.excepted[pin] {
+                                    Some(TimingException::MaxDelay(ps)) => ps as f64 - needs,
+                                    Some(TimingException::Multicycle(cycles)) => {
+                                        setup + cycles.saturating_sub(1) as f64 * reading.0 - needs
+                                    }
+                                    _ => setup - needs,
                                 }
-                                _ => setup - needs,
-                            }
                         } else {
-                            hold + needs
+                            reads_at + hold + needs
                         };
                         let slack = if which == LATE {
                             let at = &mut pass.required[pin][edge];
@@ -1050,8 +1269,13 @@ impl<'a> Analysis<'a> {
                 pin: self.pin_name(pin),
                 cell: self.cell_name(pin),
                 rising: edge == RISE,
-                // A clock pin: the launching edge itself
-                arrival_ps: if arrival.is_finite() { arrival } else { 0.0 },
+                // A clock pin: the launching edge itself, when its clock
+                // brings it there
+                arrival_ps: if arrival.is_finite() {
+                    arrival
+                } else {
+                    self.clock_edge(pass.tag.clock, which, pin, edge).0
+                },
             });
             let (before, before_edge) = pass.before[which][pin][edge];
             if before == START || !arrival.is_finite() {
@@ -1148,13 +1372,26 @@ pub fn analyze(
         .count();
     let longest_path_ps = worst[LATE].values().map(|w| w.arrival).fold(0.0, f64::max);
     let mut registers = vec![0usize; timed.clocks.len()];
+    let mut latency: Vec<Option<(f64, f64)>> = vec![None; timed.clocks.len()];
+    let mut slowest: Vec<Option<f64>> = vec![None; timed.clocks.len()];
     // A flip-flop is counted once for each output its clock launches
     for arcs in &analysis.launches {
-        let Some((clock_pin, _)) = arcs.first() else {
+        let Some((clock_pin, arc)) = arcs.first() else {
             continue;
         };
         for &(clock, _) in analysis.clocks_at.get(clock_pin).into_iter().flatten() {
             registers[clock] += 1;
+            if !analysis.propagated {
+                continue;
+            }
+            let edge = active(arc.clock_rising == Some(true));
+            let early = analysis.clock_edge(clock, EARLY, *clock_pin, edge).0;
+            let (late, slew) = analysis.clock_edge(clock, LATE, *clock_pin, edge);
+            let slowest = slowest[clock].get_or_insert(slew);
+            *slowest = slowest.max(slew);
+            let (least, most) = latency[clock].get_or_insert((early, late));
+            *least = least.min(early);
+            *most = most.max(late);
         }
     }
     Ok(TimingReport {
@@ -1162,10 +1399,13 @@ pub fn analyze(
             .clocks
             .iter()
             .zip(registers)
-            .map(|(clock, registers)| ClockReport {
+            .zip(latency.into_iter().zip(slowest))
+            .map(|((clock, registers), (latency_ps, slew_ps))| ClockReport {
                 name: clock.name.clone(),
                 period_ps: clock.period_ps,
                 registers,
+                latency_ps,
+                slew_ps,
             })
             .collect(),
         setup: analysis.slacks(LATE, &worst[LATE], &passes, options.paths),
@@ -1173,6 +1413,7 @@ pub fn analyze(
         unreached,
         looped: analysis.pins.len() - analysis.order.len(),
         with_rules,
+        propagated: options.propagated,
         net_slack_ps: analysis.net_slacks(&passes),
         longest_path_ps,
     })
@@ -1186,7 +1427,12 @@ impl TimingReport {
         let mut out = String::from("Timing after placement\n");
         let _ = writeln!(
             out,
-            "Clocks are ideal; wires are estimated from the placement{}.\n",
+            "Clocks are {}; wires are estimated from the placement{}.\n",
+            if self.propagated {
+                "followed through their trees"
+            } else {
+                "ideal"
+            },
             if self.with_rules {
                 " and the PDK's extraction rules"
             } else {
@@ -1194,13 +1440,26 @@ impl TimingReport {
             }
         );
         for clock in &self.clocks {
-            let _ = writeln!(
+            let _ = write!(
                 out,
                 "Clock {}: period {:.3} ns, {} flip-flops",
                 clock.name,
                 ns(clock.period_ps),
                 clock.registers
             );
+            if let Some((least, most)) = clock.latency_ps {
+                let _ = write!(
+                    out,
+                    ", reaches them {:.3} to {:.3} ns after its source (skew {:.3} ns)",
+                    ns(least),
+                    ns(most),
+                    ns(most - least)
+                );
+            }
+            if let Some(slew) = clock.slew_ps {
+                let _ = write!(out, ", its transition there at most {:.3} ns", ns(slew));
+            }
+            let _ = writeln!(out);
         }
         for (name, slacks) in [("Setup", &self.setup), ("Hold", &self.hold)] {
             match slacks.worst_ps {

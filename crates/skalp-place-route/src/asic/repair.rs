@@ -23,7 +23,8 @@
 //! own inputs more, and the net above a row of buffers may itself need
 //! buffers: later rounds see both with real positions.
 //!
-//! Clock nets are left alone: a clock tree is built for them later.
+//! Clock nets are left alone: a clock tree is built for them once the
+//! placement is settled (see `clock_tree`).
 
 use super::design::{Design, Terminals};
 use super::lef::{Lef, PinDirection};

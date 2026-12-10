@@ -493,6 +493,170 @@ pub fn ramp_through(tau_ps: f64, slew_ps: f64, lower: f64, upper: f64) -> (f64, 
     )
 }
 
+/// The transition time of a cell's output on a net whose wire has
+/// resistance.
+///
+/// A library's table gives the transition into a plain capacitor. Behind
+/// a resistive wire the output does not move like that: the near part of
+/// the net charges at once and the far part follows through the wire, so
+/// the edge starts fast and ends in a slow tail, and takes longer between
+/// its thresholds than into any one capacitor that takes the same charge.
+///
+/// The cell is taken as what its table says it is around the load it
+/// works against: a ramp behind a resistor, the two chosen so that into a
+/// plain capacitor they give the table's transition at that load and its
+/// growth with load there. That source then drives the net as the driver
+/// sees it ([`PiLoad`]), and the transition is read off the waveform at
+/// the cell's pin. Without wire resistance this is the table's own value.
+#[derive(Debug, Clone)]
+pub struct Source {
+    /// The shares of the swing a transition is timed between
+    lower: f64,
+    upper: f64,
+    /// Ramp lengths in time constants, rising, and for each how much the
+    /// transition into a capacitor grows when the capacitor grows by
+    /// [`Source::STEP`]: from all of it (a step) to none (a ramp far
+    /// longer than the time constant)
+    lengths: Vec<f64>,
+    growths: Vec<f64>,
+}
+
+impl Source {
+    /// The growth in load the table's slope is taken over
+    const STEP: f64 = 0.05;
+    /// Ramp lengths tabulated: this many, evenly by ratio, between these
+    const POINTS: usize = 512;
+    const SHORTEST: f64 = 1e-3;
+    const LONGEST: f64 = 1e4;
+
+    /// For transitions timed between the shares `lower` and `upper` of
+    /// the swing
+    pub fn new(lower: f64, upper: f64) -> Self {
+        let mut source = Source {
+            lower,
+            upper,
+            lengths: Vec::with_capacity(Self::POINTS),
+            growths: Vec::with_capacity(Self::POINTS),
+        };
+        let ratio = (Self::LONGEST / Self::SHORTEST).ln() / (Self::POINTS - 1) as f64;
+        for point in 0..Self::POINTS {
+            let x = Self::SHORTEST * (ratio * point as f64).exp();
+            source.lengths.push(x);
+            source
+                .growths
+                .push((1.0 + Self::STEP) * source.shape(x / (1.0 + Self::STEP)) / source.shape(x));
+        }
+        source
+    }
+
+    /// Into a capacitor, a ramp `x` time constants long comes out with a
+    /// transition of this many time constants
+    fn shape(&self, x: f64) -> f64 {
+        ramp_through(1.0, x * (self.upper - self.lower), self.lower, self.upper).1
+    }
+
+    /// The ramp length, in time constants, at which the transition grows
+    /// by `growth` with the load: between the tabulated lengths on a
+    /// straight line by the length's logarithm
+    fn length(&self, growth: f64) -> f64 {
+        // Growths fall as lengths rise
+        let above = self.growths.partition_point(|g| *g > growth);
+        if above == 0 {
+            return 0.0;
+        }
+        if above == self.growths.len() {
+            return f64::INFINITY;
+        }
+        let (g0, g1) = (self.growths[above - 1], self.growths[above]);
+        let (x0, x1) = (self.lengths[above - 1], self.lengths[above]);
+        let share = if g0 > g1 {
+            (g0 - growth) / (g0 - g1)
+        } else {
+            0.0
+        };
+        x0 * (x1 / x0).powf(share)
+    }
+
+    /// The transition time, in picoseconds, of a cell's output on a net
+    /// it sees as `load`, where `slew_at` reads the cell's table at a
+    /// capacitance in femtofarads and `at_ff` is the capacitance the net
+    /// is to the cell (see [`PiLoad::charged_ff`])
+    pub fn slew_into(&self, load: &PiLoad, at_ff: f64, slew_at: impl Fn(f64) -> f64) -> f64 {
+        let table = slew_at(at_ff);
+        if load.ohm <= 0.0 || load.far_ff <= 0.0 || at_ff <= 0.0 || table <= 0.0 {
+            return table;
+        }
+        let growth = slew_at(at_ff * (1.0 + Self::STEP)) / table;
+        let x = if growth > 1.0 {
+            self.length(growth)
+        } else {
+            f64::INFINITY
+        };
+        if !x.is_finite() {
+            // The table does not feel the load: a ramp with nothing
+            // behind it, which no wire reshapes
+            return table;
+        }
+        // In picoseconds: the source's time constant into `at_ff`, its
+        // ramp, and from the first its resistance (ps per fF)
+        let tau = table / self.shape(x);
+        let ramp = x * tau;
+        let resistance = tau / at_ff;
+        // The source's resistor, the near capacitor, the wire, the far
+        // capacitor: two time constants and one zero
+        let wire = load.ohm * 1e-3;
+        let sum = resistance * (load.near_ff + load.far_ff) + wire * load.far_ff;
+        let product = resistance * wire * load.near_ff * load.far_ff;
+        let slow = (sum + (sum * sum - 4.0 * product).max(0.0).sqrt()) / 2.0;
+        let fast = product / slow;
+        let zero = wire * load.far_ff;
+        if slow - fast <= 1e-12 * slow {
+            return table;
+        }
+        let weights = [
+            (slow, (slow - zero) / (slow - fast)),
+            (fast, (fast - zero) / (fast - slow)),
+        ];
+        // The pin's voltage under a ramp that never ends, times the
+        // ramp's length; the real ramp is that less the same a ramp's
+        // length later
+        let endless = |t: f64| -> f64 {
+            if t <= 0.0 {
+                return 0.0;
+            }
+            t + weights
+                .iter()
+                .filter(|(tau, _)| *tau > 0.0)
+                .map(|(tau, weight)| weight * tau * (-t / tau).exp_m1())
+                .sum::<f64>()
+        };
+        let at = |t: f64| -> f64 {
+            if ramp <= 0.0 {
+                1.0 - weights
+                    .iter()
+                    .filter(|(tau, _)| *tau > 0.0)
+                    .map(|(tau, weight)| weight * (-t / tau).exp())
+                    .sum::<f64>()
+            } else {
+                (endless(t) - endless(t - ramp)) / ramp
+            }
+        };
+        let crossing = |level: f64| -> f64 {
+            let (mut low, mut high) = (0.0, ramp + 50.0 * slow);
+            for _ in 0..64 {
+                let middle = (low + high) / 2.0;
+                if at(middle) < level {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            (low + high) / 2.0
+        };
+        crossing(self.upper) - crossing(self.lower)
+    }
+}
+
 /// What a net's wire comes to
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct WireEstimate {
@@ -1542,5 +1706,77 @@ mod tests {
         assert!(slew > 60.0 && slew < 60.0 + tau * 4f64.ln(), "{slew}");
         // No wire, no change
         assert_eq!(ramp_through(0.0, 60.0, 0.2, 0.8), (0.0, 60.0));
+    }
+
+    #[test]
+    fn a_cells_edge_on_a_resistive_wire_is_slower_than_its_table_says() {
+        let source = Source::new(0.2, 0.8);
+        // A cell that is a 100 ps ramp behind 2 kilohms, as its table
+        // would show it: the transition into a plain capacitor
+        let (ramp, kilohm) = (100.0, 2.0);
+        let table = |ff: f64| ramp_through(kilohm * ff, ramp * 0.6, 0.2, 0.8).1;
+        // No resistance in the wire: the table's own value, at any load
+        let plain = PiLoad {
+            total_ff: 80.0,
+            near_ff: 80.0,
+            far_ff: 0.0,
+            ohm: 0.0,
+        };
+        assert_eq!(source.slew_into(&plain, 80.0, table), table(80.0));
+
+        // 30 fF at the pin and 50 fF behind 3 kilohms: the same cell and
+        // net stepped through time, the pin's voltage read at 20% and 80%
+        let load = PiLoad {
+            total_ff: 80.0,
+            near_ff: 30.0,
+            far_ff: 50.0,
+            ohm: 3000.0,
+        };
+        let stepped = {
+            let (dt, mut near, mut far) = (0.001, 0.0_f64, 0.0_f64);
+            let (mut at_20, mut at_80) = (None, None);
+            let mut t = 0.0;
+            while at_80.is_none() {
+                let drive = (t / ramp).min(1.0);
+                let into_near = (drive - near) / kilohm - (near - far) / 3.0;
+                let into_far = (near - far) / 3.0;
+                near += dt * into_near / load.near_ff;
+                far += dt * into_far / load.far_ff;
+                t += dt;
+                if at_20.is_none() && near >= 0.2 {
+                    at_20 = Some(t);
+                }
+                if near >= 0.8 {
+                    at_80 = Some(t);
+                }
+            }
+            at_80.unwrap() - at_20.unwrap()
+        };
+        // Whatever single capacitor the net is taken for, the cell is
+        // found again from its table, and the edge comes out the same
+        for at_ff in [40.0, 55.0, 80.0] {
+            let slew = source.slew_into(&load, at_ff, table);
+            assert!(
+                (slew - stepped).abs() < 0.002 * stepped,
+                "{slew} against {stepped}"
+            );
+        }
+        // The tail through the wire makes it slower than into the
+        // capacitor that takes the same charge between the thresholds
+        let ramp_at_pin = |ff: f64| table(ff) / 0.6;
+        let mut charged = load.total_ff;
+        for _ in 0..50 {
+            charged = load.charged_ff(ramp_at_pin(charged), 0.2, 0.8);
+        }
+        assert!(charged > load.near_ff && charged < load.total_ff);
+        assert!(
+            stepped > table(charged),
+            "{stepped} against {}",
+            table(charged)
+        );
+
+        // A table that does not feel the load has nothing behind its
+        // ramp, and no wire reshapes it
+        assert_eq!(source.slew_into(&load, 55.0, |_| 75.0), 75.0);
     }
 }

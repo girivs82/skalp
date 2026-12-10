@@ -102,6 +102,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   placement with the best measured timing is kept (never worse than the
   first). A design that meets its timing keeps the shortest wires.
   `--no-timing-driven` turns it off
+- **Clock trees on a PDK** — after placement each clock net becomes a
+  tree of buffers, even by construction: its pins are halved by position
+  to the same depth everywhere, every group of a level gets the same
+  buffer cell within the transition limit, and a clock port drives one
+  buffer. The buffers are legalized into the rows and written to the
+  netlist and the DEF. Timing analysis then follows each clock through
+  its tree (late and early arrival and transition at every clock pin) and
+  reports latency and skew; `design.sdc` gains `set_propagated_clock`.
+  `--clock-buffer` names the library's clock buffers, `--max-clock-slew`
+  the clocks' own transition limit, `--no-clock-tree` keeps ideal clocks.
+  Trees are as light as the limit allows, and are built again tighter
+  only when a setup or hold check fails with them
+- **Output transitions on resistive wires** — timing on a PDK reads a
+  cell's transition time off the waveform of the cell (the ramp behind a
+  resistor its table describes) driving its net, not from the table at
+  one capacitance: on long nets the edge has a slow tail the table does
+  not show
 - **Timing constraints in the source** — a design declares its timing and
   `design.sdc` is generated from it
   - A clock's frequency (`<'clk: 100MHz>`) or the clock it is made from
