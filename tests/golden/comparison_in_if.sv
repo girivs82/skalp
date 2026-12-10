@@ -2,18 +2,24 @@
 // Design: main
 
 module TestComparison (
-    input clk,
-    input rst,
-    input [1:0] x,
-    output y
+    input logic clk,
+    input logic rst,
+    input logic [1:0] x,
+    output logic y
 );
 
-    reg result = 0;
+    logic result = 0;
 
     assign y = result;
-
     always_ff @(posedge clk) begin
-        result <= (rst) ? (0) : (((x == 0)) ? (1) : (0));
+        if (rst) begin
+            result <= 0;
+        end else begin
+            if ((x == 0)) begin
+                result <= 1;
+            end else begin
+                result <= 0;
+            end
+        end
     end
-
 endmodule

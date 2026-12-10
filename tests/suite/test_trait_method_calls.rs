@@ -127,10 +127,11 @@ impl ScaleC {
     std::fs::write(&path, src).unwrap();
 
     let ctx = skalp_frontend::parse_and_build_compilation_context(&path).expect("parse");
-    let mir = skalp_mir::MirCompiler::new()
+    let compiler = skalp_mir::MirCompiler::new();
+    let mir = compiler
         .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
         .expect("`v[i].mul(k)` must lower");
-    let sv = skalp_codegen::generate_systemverilog_from_mir(&mir).expect("sv");
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("sv");
 
     // Each element must reach its own multiplier WHOLE, and each result must
     // come back out. Both halves have been wrong at some point: an early cut
@@ -148,10 +149,14 @@ impl ScaleC {
             "element {i} must not be bit-selected:\n{sv}"
         );
         assert!(
-            sv.contains(&format!("assign o[{i}] = out_v_{i};")),
-            "element {i} must be driven onto the output:\n{sv}"
+            sv.contains(&format!("assign out_v[{i}] = __mul{i}_result;")),
+            "element {i} must be driven from its multiplier:\n{sv}"
         );
     }
+    assert!(
+        sv.contains("assign o = out_v;"),
+        "the whole array must reach the output:\n{sv}"
+    );
 }
 
 /// Reading a whole vector output off an instance into an output PORT. Only a
@@ -183,17 +188,26 @@ impl Par {
     std::fs::write(&path, src).unwrap();
 
     let ctx = skalp_frontend::parse_and_build_compilation_context(&path).expect("parse");
-    let mir = skalp_mir::MirCompiler::new()
+    let compiler = skalp_mir::MirCompiler::new();
+    let mir = compiler
         .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
         .expect("`o = c.o` must lower");
-    let sv = skalp_codegen::generate_systemverilog_from_mir(&mir).expect("sv");
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("sv");
 
-    for i in 0..3 {
-        assert!(
-            sv.contains(&format!("assign o[{i}] = c_o_{i};")),
-            "element {i} must be wired through:\n{sv}"
-        );
-    }
+    // The child's whole output arrives as one unpacked array and is driven
+    // onto the port whole, so no element can be dropped.
+    assert!(
+        sv.contains("logic [31:0] c_o [0:2];"),
+        "the instance output must be a whole array:\n{sv}"
+    );
+    assert!(
+        sv.contains(".o(c_o)"),
+        "the child's output must be connected whole:\n{sv}"
+    );
+    assert!(
+        sv.contains("assign o = c_o;"),
+        "every element must be wired through:\n{sv}"
+    );
 }
 
 /// Reading a whole ARRAY output off an instance, with no vectors involved.
@@ -215,17 +229,26 @@ impl APar {
 }
 "#;
     let hir = skalp_frontend::parse_and_build_hir(src).expect("parse");
-    let mir = skalp_mir::MirCompiler::new()
+    let compiler = skalp_mir::MirCompiler::new();
+    let mir = compiler
         .compile_to_mir(&hir)
         .expect("`o = c.o` between array ports must lower");
-    let sv = skalp_codegen::generate_systemverilog_from_mir(&mir).expect("sv");
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("sv");
 
-    for i in 0..4 {
-        assert!(
-            sv.contains(&format!("assign o[{i}] = c_o_{i};")),
-            "element {i} must be wired through:\n{sv}"
-        );
-    }
+    // The child's whole output arrives as one unpacked array and is driven
+    // onto the port whole, so no element can be dropped.
+    assert!(
+        sv.contains("logic [7:0] c_o [0:3];"),
+        "the instance output must be a whole array:\n{sv}"
+    );
+    assert!(
+        sv.contains(".o(c_o)"),
+        "the child's output must be connected whole:\n{sv}"
+    );
+    assert!(
+        sv.contains("assign o = c_o;"),
+        "every element must be wired through:\n{sv}"
+    );
 }
 
 /// A child with TWO aggregate outputs, reading the second. The element-wise
@@ -279,14 +302,27 @@ impl TwoPar {
     std::fs::write(&path, src).unwrap();
 
     let ctx = skalp_frontend::parse_and_build_compilation_context(&path).expect("parse");
-    let mir = skalp_mir::MirCompiler::new()
+    let compiler = skalp_mir::MirCompiler::new();
+    let mir = compiler
         .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
         .expect("reading the second aggregate output must lower");
-    let sv = skalp_codegen::generate_systemverilog_from_mir(&mir).expect("sv");
-    for i in 0..3 {
-        assert!(
-            sv.contains(&format!("assign o[{i}] = c_p_{i};")),
-            "element {i} must come from the SECOND output:\n{sv}"
-        );
-    }
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("sv");
+    // The child's whole output arrives as one unpacked array and is driven
+    // onto the port whole, so no element can be dropped.
+    assert!(
+        sv.contains("logic [31:0] c_p [0:2];"),
+        "the instance output must be a whole array:\n{sv}"
+    );
+    assert!(
+        sv.contains(".p(c_p)"),
+        "the child's output must be connected whole:\n{sv}"
+    );
+    assert!(
+        sv.contains("assign o = c_p;"),
+        "every element must be wired through:\n{sv}"
+    );
+    assert!(
+        !sv.contains("assign o = c_o;"),
+        "the output must come from the SECOND child output:\n{sv}"
+    );
 }

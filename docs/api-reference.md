@@ -191,33 +191,36 @@ for violation in violations {
 
 ## Code Generation API
 
-### SystemVerilog Generator
+### SystemVerilog, VHDL and Skalp source
+
+Source is emitted from HIR by `skalp-hir-codegen`. For SystemVerilog,
+compile to MIR first: the compile prepares the HIR (inlines hardware
+functions, expands operator traits, adds pipeline stages and NCL bridges)
+and knows which modules the design is made of.
 
 ```rust
-use skalp_codegen::SystemVerilogGenerator;
+use skalp_mir::MirCompiler;
 
-let mut generator = SystemVerilogGenerator::new();
+let compiler = MirCompiler::new();
+let mir = compiler.compile_to_mir(&hir)?;
+let prepared = compiler.prepared_hir().expect("kept by the compile");
+let mir_only: Vec<String> = compiler
+    .hardware_passes()
+    .iter()
+    .map(|p| p.to_string())
+    .collect();
 
-// Configure generator
-generator.set_indent_width(4);
-generator.set_use_always_ff(true);
+// One file, as `skalp build -t sv` writes it
+let sv = skalp_hir_codegen::generate_systemverilog_design(
+    &prepared,
+    &compiler.reachable_modules(),
+    &mir.name,
+    &mir_only,
+)?;
 
-// Generate code
-let verilog_code = generator.generate(&mir)?;
-
-// Write to file
-generator.write_to_file(&mir, "output.sv")?;
-```
-
-### VHDL Generator
-
-```rust
-use skalp_codegen::VhdlGenerator;
-
-let mut generator = VhdlGenerator::new();
-generator.set_standard(VhdlStandard::VHDL2008);
-
-let vhdl_code = generator.generate(&mir)?;
+// VHDL or Skalp source, one file per entity
+let vhdl = skalp_hir_codegen::generate_vhdl_files(&hir)?;
+let skalp = skalp_hir_codegen::generate_skalp_files(&hir)?;
 ```
 
 ---

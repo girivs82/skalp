@@ -3,7 +3,6 @@
 
 #[cfg(test)]
 mod formal_verification_tests {
-    use skalp_codegen::generate_systemverilog_from_mir;
     use skalp_frontend::hir::{
         Hir, HirAssertionKind, HirFormalPropertyType, HirProperty, HirSequence,
     };
@@ -23,10 +22,11 @@ mod formal_verification_tests {
 
     fn sv(source: &str) -> String {
         let hir = build(source);
-        let mir = MirCompiler::new()
+        let compiler = MirCompiler::new();
+        let mir = compiler
             .compile_to_mir(&hir)
             .unwrap_or_else(|e| panic!("should lower to MIR: {e}"));
-        generate_systemverilog_from_mir(&mir).expect("should generate SystemVerilog")
+        crate::sv_output::systemverilog(&compiler, &mir).expect("should generate SystemVerilog")
     }
 
     /// A request counter whose implementation holds `body`
@@ -187,7 +187,6 @@ impl ReqCounter {{
 /// These tests verify the HIR -> MIR -> SystemVerilog pipeline generates correct SVA
 #[cfg(test)]
 mod sva_generation_tests {
-    use skalp_codegen::generate_systemverilog_from_mir;
     use skalp_frontend::parse_and_build_hir;
     use skalp_mir::{MirCompiler, OptimizationLevel};
 
@@ -220,8 +219,8 @@ mod sva_generation_tests {
             .compile_to_mir(&hir)
             .expect("Failed to compile to MIR");
         // Generate SystemVerilog
-        let sv_code =
-            generate_systemverilog_from_mir(&mir).expect("Failed to generate SystemVerilog");
+        let sv_code = crate::sv_output::systemverilog(&compiler, &mir)
+            .expect("Failed to generate SystemVerilog");
 
         println!("Generated SystemVerilog:\n{}", sv_code);
 
@@ -264,8 +263,8 @@ mod sva_generation_tests {
             .compile_to_mir(&hir)
             .expect("Failed to compile to MIR");
         // Generate SystemVerilog
-        let sv_code =
-            generate_systemverilog_from_mir(&mir).expect("Failed to generate SystemVerilog");
+        let sv_code = crate::sv_output::systemverilog(&compiler, &mir)
+            .expect("Failed to generate SystemVerilog");
 
         println!("Generated SystemVerilog:\n{}", sv_code);
 
@@ -302,8 +301,8 @@ mod sva_generation_tests {
             .compile_to_mir(&hir)
             .expect("Failed to compile to MIR");
         // Generate SystemVerilog
-        let sv_code =
-            generate_systemverilog_from_mir(&mir).expect("Failed to generate SystemVerilog");
+        let sv_code = crate::sv_output::systemverilog(&compiler, &mir)
+            .expect("Failed to generate SystemVerilog");
 
         println!("Generated SystemVerilog:\n{}", sv_code);
 
@@ -353,8 +352,8 @@ mod sva_generation_tests {
             .compile_to_mir(&hir)
             .expect("Failed to compile to MIR");
         // Generate SystemVerilog
-        let sv_code =
-            generate_systemverilog_from_mir(&mir).expect("Failed to generate SystemVerilog");
+        let sv_code = crate::sv_output::systemverilog(&compiler, &mir)
+            .expect("Failed to generate SystemVerilog");
 
         println!("Generated SystemVerilog:\n{}", sv_code);
 

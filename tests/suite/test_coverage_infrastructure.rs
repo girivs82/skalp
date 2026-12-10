@@ -3,7 +3,6 @@
 
 #[cfg(test)]
 mod coverage_infrastructure_tests {
-    use skalp_codegen::generate_systemverilog_from_mir;
     use skalp_frontend::hir::{Hir, HirBinsType, HirBinsValue, HirClockEdge, HirCovergroup};
     use skalp_frontend::parse_and_build_hir;
     use skalp_mir::MirCompiler;
@@ -21,10 +20,11 @@ mod coverage_infrastructure_tests {
 
     fn sv(source: &str) -> String {
         let hir = build(source);
-        let mir = MirCompiler::new()
+        let compiler = MirCompiler::new();
+        let mir = compiler
             .compile_to_mir(&hir)
             .unwrap_or_else(|e| panic!("should lower to MIR: {e}"));
-        generate_systemverilog_from_mir(&mir).expect("should generate SystemVerilog")
+        crate::sv_output::systemverilog(&compiler, &mir).expect("should generate SystemVerilog")
     }
 
     /// A memory port whose implementation holds `body`

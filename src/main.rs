@@ -1877,9 +1877,7 @@ fn build_design(
     emit: Option<&str>,
     device: Option<&str>,
 ) -> Result<()> {
-    use skalp_codegen::systemverilog::{
-        generate_constraints_toml, generate_systemverilog_from_mir,
-    };
+    use skalp_codegen::constraints::generate_constraints_toml;
     use skalp_frontend::parse_and_build_compilation_context_for_device;
 
     info!("Building design from {:?} to {}", source, target);
@@ -1955,23 +1953,22 @@ fn build_design(
             // the HIR does not describe yet
             let compiler = skalp_mir::MirCompiler::new()
                 .with_optimization_level(skalp_mir::OptimizationLevel::None);
-            let mir = compiler
+            compiler
                 .compile_to_mir_with_modules(&hir, &module_hirs)
                 .map_err(|e| anyhow::anyhow!("Failed to compile HIR to MIR: {}", e))?;
+            check_systemverilog_possible(&compiler)?;
+            let prepared = compiler
+                .prepared_hir()
+                .ok_or_else(|| anyhow::anyhow!("the MIR compile kept no prepared HIR"))?;
+            let files = skalp_hir_codegen::generate_systemverilog_files_for(
+                &prepared,
+                &compiler.reachable_modules(),
+            )?;
             fs::create_dir_all(output_dir)?;
-            match systemverilog_output(&compiler, &mir)? {
-                SystemVerilogOutput::FromMir(sv) => {
-                    let path = output_dir.join("design.sv");
-                    fs::write(&path, sv)?;
-                    println!("📄 Output: {:?}", path);
-                }
-                SystemVerilogOutput::FromHir(files) => {
-                    for file in &files {
-                        let path = output_dir.join(format!("{}.sv", file.name.to_lowercase()));
-                        fs::write(&path, &file.code)?;
-                        println!("📄 Output: {:?}", path);
-                    }
-                }
+            for file in &files {
+                let path = output_dir.join(format!("{}.sv", file.name.to_lowercase()));
+                fs::write(&path, &file.code)?;
+                println!("📄 Output: {:?}", path);
             }
             return Ok(());
         }
@@ -2012,21 +2009,10 @@ fn build_design(
 
     // Generate target output
     let output_file = match target {
-        "sv" | "systemverilog" | "sv-mir" => {
-            info!("Generating SystemVerilog...");
-            // From HIR (one file, the types package first), or from MIR
-            // where the design has hardware only MIR passes add; `sv-mir`
-            // asks for the MIR emitter
-            let sv_code = if target == "sv-mir" {
-                generate_systemverilog_from_mir(&mir)?
-            } else {
-                match systemverilog_output(&compiler, &mir)? {
-                    SystemVerilogOutput::FromMir(sv) => sv,
-                    SystemVerilogOutput::FromHir(files) => {
-                        single_systemverilog_file(&mir.name, files)
-                    }
-                }
-            };
+        "sv" | "systemverilog" => {
+            info!("Generating SystemVerilog from HIR...");
+            // One file, the types package first
+            let sv_code = systemverilog_design(&compiler, &mir.name)?;
             let output_path = output_dir.join("design.sv");
             fs::write(&output_path, sv_code)?;
 
@@ -11957,65 +11943,32 @@ fn run_timed_sim(args: &TimedSimArgs) -> Result<()> {
     Ok(())
 }
 
-/// SystemVerilog of a design compiled to MIR by `compiler`
-enum SystemVerilogOutput {
-    /// One file per entity (and the types package), emitted from HIR
-    FromHir(Vec<skalp_hir_codegen::GeneratedFile>),
-    /// One file emitted from MIR, because the design has hardware only MIR
-    /// passes add (issue #24); it says so in a header
-    FromMir(String),
-}
-
-/// The design's SystemVerilog: from the prepared HIR, unless MIR passes
-/// added hardware the HIR does not describe, which the MIR emitter has
-fn systemverilog_output(
-    compiler: &skalp_mir::MirCompiler,
-    mir: &skalp_mir::Mir,
-) -> Result<SystemVerilogOutput> {
-    let passes = compiler.hardware_passes();
-    if !passes.is_empty() {
-        let reasons: Vec<String> = passes.iter().map(|p| p.to_string()).collect();
-        eprintln!(
-            "⚠️  SystemVerilog: emitting from MIR instead of HIR, because the design has \
-             hardware that only MIR passes add:\n   - {}",
-            reasons.join("\n   - ")
-        );
-        let mut sv = String::from(
-            "// Emitted from MIR, not HIR: these passes add hardware the HIR\n\
-             // emitter does not see yet (skalp issue #24):\n",
-        );
-        for reason in &reasons {
-            sv.push_str(&format!("//   - {reason}\n"));
-        }
-        sv.push_str(&skalp_codegen::systemverilog::generate_systemverilog_from_mir(mir)?);
-        return Ok(SystemVerilogOutput::FromMir(sv));
-    }
-    info!("Generating SystemVerilog from HIR...");
+/// The design's SystemVerilog as one file, from the HIR the MIR compile
+/// prepared (`skalp_hir_codegen::generate_systemverilog_design`)
+fn systemverilog_design(compiler: &skalp_mir::MirCompiler, design: &str) -> Result<String> {
     let prepared = compiler
         .prepared_hir()
         .ok_or_else(|| anyhow::anyhow!("the MIR compile kept no prepared HIR"))?;
-    Ok(SystemVerilogOutput::FromHir(
-        skalp_hir_codegen::generate_systemverilog_files_for(
-            &prepared,
-            &compiler.reachable_modules(),
-        )?,
-    ))
+    let mir_only: Vec<String> = compiler
+        .hardware_passes()
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+    skalp_hir_codegen::generate_systemverilog_design(
+        &prepared,
+        &compiler.reachable_modules(),
+        design,
+        &mir_only,
+    )
 }
 
-/// Per-entity SystemVerilog files as one, under the header the MIR emitter
-/// writes too: the types package first, since the modules import it
-fn single_systemverilog_file(
-    design: &str,
-    mut files: Vec<skalp_hir_codegen::GeneratedFile>,
-) -> String {
-    files.sort_by_key(|f| f.name != "skalp_types");
-    let mut sv = format!("// Generated by SKALP compiler\n// Design: {design}\n\n");
-    sv.push_str(
-        &files
-            .into_iter()
-            .map(|f| f.code)
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
-    sv
+/// An error if the design has hardware only MIR lowering adds (the
+/// SystemVerilog is emitted from HIR, which does not describe it)
+fn check_systemverilog_possible(compiler: &skalp_mir::MirCompiler) -> Result<()> {
+    let mir_only: Vec<String> = compiler
+        .hardware_passes()
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+    skalp_hir_codegen::check_no_mir_only_hardware(&mir_only)
 }

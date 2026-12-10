@@ -1483,13 +1483,12 @@ impl Mem {
 }
 "#;
         let hir = skalp_frontend::parse_and_build_hir(src).expect("parse");
-        let mir = skalp_mir::MirCompiler::new()
-            .compile_to_mir(&hir)
-            .expect("mir");
-        let sv = skalp_codegen::generate_systemverilog_from_mir(&mir).expect("sv");
+        let compiler = skalp_mir::MirCompiler::new();
+        let mir = compiler.compile_to_mir(&hir).expect("mir");
+        let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("sv");
 
         assert!(
-            sv.contains("reg [31:0] ram [0:1023];"),
+            sv.contains("logic [31:0] ram [0:1023];"),
             "memory must declare the ELEMENT width:\n{sv}"
         );
         assert!(
@@ -1573,10 +1572,9 @@ impl M {{
 
     fn sv(style: &str) -> String {
         let hir = skalp_frontend::parse_and_build_hir(&design(style)).expect("parse");
-        let mir = skalp_mir::MirCompiler::new()
-            .compile_to_mir(&hir)
-            .expect("mir");
-        skalp_codegen::generate_systemverilog_from_mir(&mir).expect("sv")
+        let compiler = skalp_mir::MirCompiler::new();
+        let mir = compiler.compile_to_mir(&hir).expect("mir");
+        crate::sv_output::systemverilog(&compiler, &mir).expect("sv")
     }
 
     /// Every style the guide documents must reach the emitted attribute.
@@ -2005,14 +2003,13 @@ impl Prio {
 }
 "#;
         let hir = skalp_frontend::parse_and_build_hir(src).expect("parse");
-        let mir = skalp_mir::MirCompiler::new()
-            .compile_to_mir(&hir)
-            .expect("mir");
-        let sv = skalp_codegen::generate_systemverilog_from_mir(&mir).expect("sv");
+        let compiler = skalp_mir::MirCompiler::new();
+        let mir = compiler.compile_to_mir(&hir).expect("mir");
+        let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("sv");
 
         assert!(
-            sv.contains("reg [7:0] r"),
-            "a signal driven by a priority chain must be a reg:\n{sv}"
+            sv.contains("logic [7:0] r"),
+            "a signal driven by a priority chain must be a variable:\n{sv}"
         );
         assert!(
             !sv.contains("wire [7:0] r"),
@@ -2090,10 +2087,9 @@ impl Counter {
 mod resolved_conditional_ssa {
     fn sv_of(src: &str) -> String {
         let hir = skalp_frontend::parse_and_build_hir(src).expect("parse");
-        let mir = skalp_mir::MirCompiler::new()
-            .compile_to_mir(&hir)
-            .expect("mir");
-        skalp_codegen::generate_systemverilog_from_mir(&mir).expect("sv")
+        let compiler = skalp_mir::MirCompiler::new();
+        let mir = compiler.compile_to_mir(&hir).expect("mir");
+        crate::sv_output::systemverilog(&compiler, &mir).expect("sv")
     }
 
     const SRC: &str = r#"
@@ -2158,25 +2154,16 @@ impl W2 {
         }
     }
 
-    /// The width scan skipped ResolvedConditional too, so the chain's target
-    /// kept its declared 8 bits and truncated a 32-bit concat.
+    /// `let mut v: bit[8]` is declared 8 bits wide: a 32-bit concat assigned
+    /// to it in the chain keeps its low 8 bits, as an assignment to any
+    /// signal declared with a width does (an explicit type is a contract,
+    /// Triage #15). The SystemVerilog declares `v` as written.
     #[test]
-    fn chain_target_is_widened_to_the_widest_arm() {
+    fn chain_target_keeps_its_declared_width() {
         let sv = sv_of(SRC);
-        // The chain target is the SSA version that receives the concat mux.
-        // (The `let` initializer's own version, `v = 0`, keeps its declared
-        // 8 bits: an unsized literal has no width to widen it to.)
-        let target = sv
-            .lines()
-            .map(str::trim)
-            .find(|l| l.contains("<=") && l.contains("{x, y, x, y}"))
-            .and_then(|l| l.split("<=").next())
-            .map(|lhs| lhs.trim().to_string())
-            .unwrap_or_else(|| panic!("no chain assignment in:\n{sv}"));
-        assert!(
-            sv.contains(&format!("logic [31:0] {target};")),
-            "the chain target `{target}` must be widened to hold a 32-bit concat:\n{sv}"
-        );
+        assert!(sv.contains("logic [7:0] v;"), "{sv}");
+        assert!(sv.contains("v = {x, y, x, y};"), "{sv}");
+        assert!(sv.contains("r <= v;"), "{sv}");
     }
 }
 
@@ -2338,10 +2325,11 @@ impl Top {
 
         let ctx = skalp_frontend::parse_and_build_compilation_context(&path)
             .expect("CordicSqrt must compile — a dropped assignment used to fail this");
-        let mir = skalp_mir::MirCompiler::new()
+        let compiler = skalp_mir::MirCompiler::new();
+        let mir = compiler
             .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
             .expect("MIR conversion");
-        let sv = skalp_codegen::generate_systemverilog_from_mir(&mir).expect("sv");
+        let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("sv");
 
         let fp_sub = sv
             .split("module FpSub_fp32")
@@ -2374,10 +2362,9 @@ impl Top {
 mod symbolic_generate_for_instances {
     fn sv(src: &str) -> String {
         let hir = skalp_frontend::parse_and_build_hir(src).expect("parse");
-        let mir = skalp_mir::MirCompiler::new()
-            .compile_to_mir(&hir)
-            .expect("mir");
-        skalp_codegen::generate_systemverilog_from_mir(&mir).expect("sv")
+        let compiler = skalp_mir::MirCompiler::new();
+        let mir = compiler.compile_to_mir(&hir).expect("mir");
+        crate::sv_output::systemverilog(&compiler, &mir).expect("sv")
     }
 
     const DESIGN: &str = r#"
@@ -2445,8 +2432,8 @@ impl TopG {
         let sv = sv(DESIGN);
         for i in 0..4 {
             assert!(
-                sv.contains(&format!("assign products_{i} = m__g{i}_result;")),
-                "products_{i} must be driven directly by iteration {i}:\n{sv}"
+                sv.contains(&format!("assign products[{i}] = m__g{i}_result;")),
+                "products[{i}] must be driven directly by iteration {i}:\n{sv}"
             );
             assert!(
                 sv.contains(&format!("assign ovf[{i}] = m__g{i}_overflow;")),
@@ -2454,7 +2441,7 @@ impl TopG {
             );
         }
         assert!(
-            !sv.contains("? m__g0_result : products_0"),
+            !sv.contains("? m__g0_result : products"),
             "a constant index must not emit the self-referencing dynamic form:\n{sv}"
         );
     }
@@ -2480,8 +2467,8 @@ impl TopG {
                 "literal-bound iteration {i} must have its own instance:\n{sv}"
             );
             assert!(
-                sv.contains(&format!("assign products_{i} = m__g{i}_result;")),
-                "literal-bound products_{i} must come from iteration {i}:\n{sv}"
+                sv.contains(&format!("assign products[{i}] = m__g{i}_result;")),
+                "literal-bound products[{i}] must come from iteration {i}:\n{sv}"
             );
         }
     }

@@ -118,10 +118,11 @@ impl TopS {
         "T must bind to the ELEMENT fp32, not vec3<fp32> or bit[5]; got {names:?}"
     );
 
-    let mir = skalp_mir::MirCompiler::new()
+    let compiler = skalp_mir::MirCompiler::new();
+    let mir = compiler
         .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
         .expect("the specialized entity must lower");
-    let sv = skalp_codegen::generate_systemverilog_from_mir(&mir).expect("sv");
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("sv");
 
     // Each element multiplied whole, by its own multiplier.
     for i in 0..3 {

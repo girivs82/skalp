@@ -578,7 +578,6 @@ impl CdcCodegenTest {
 "#;
 
     // Use full compilation pipeline
-    use skalp_codegen::generate_systemverilog_from_mir;
     use skalp_frontend::parse_and_build_hir;
     use skalp_mir::{MirCompiler, OptimizationLevel};
 
@@ -589,7 +588,7 @@ impl CdcCodegenTest {
         .expect("Failed to compile to MIR");
 
     // Generate SystemVerilog
-    let sv = generate_systemverilog_from_mir(&mir).expect("SV codegen should succeed");
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("SV codegen should succeed");
 
     println!("Generated SystemVerilog:\n{}", sv);
 
@@ -629,7 +628,6 @@ impl CdcGrayTest {
 "#;
 
     // Use full compilation pipeline
-    use skalp_codegen::generate_systemverilog_from_mir;
     use skalp_frontend::parse_and_build_hir;
     use skalp_mir::{MirCompiler, OptimizationLevel};
 
@@ -640,7 +638,7 @@ impl CdcGrayTest {
         .expect("Failed to compile to MIR");
 
     // Generate SystemVerilog
-    let sv = generate_systemverilog_from_mir(&mir).expect("SV codegen should succeed");
+    let sv = crate::sv_output::systemverilog(&compiler, &mir).expect("SV codegen should succeed");
 
     println!("Generated SystemVerilog:\n{}", sv);
 

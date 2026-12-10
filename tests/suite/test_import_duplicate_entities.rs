@@ -18,10 +18,11 @@ fn build_sv(src: &str) -> String {
     let path = dir.path().join("m.sk");
     std::fs::write(&path, src).unwrap();
     let ctx = skalp_frontend::parse_and_build_compilation_context(&path).expect("parse");
-    let mir = skalp_mir::MirCompiler::new()
+    let compiler = skalp_mir::MirCompiler::new();
+    let mir = compiler
         .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
         .expect("lower");
-    skalp_codegen::generate_systemverilog_from_mir(&mir).expect("sv")
+    crate::sv_output::systemverilog(&compiler, &mir).expect("sv")
 }
 
 /// Module names must be unique. A repeated name is not cosmetic: each copy is

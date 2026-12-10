@@ -15,8 +15,21 @@ pub(crate) fn emit_per_entity(
     hir: &Hir,
     resolver: &NameResolver,
 ) -> Result<Vec<crate::GeneratedFile>> {
+    // A part of a vendor primitive's simulation model is not hardware: the
+    // wrapper instantiates the vendor's own primitive instead
+    let model_only = model_only_entities(hir);
+    let entities: Vec<&HirEntity> = entities
+        .iter()
+        .copied()
+        .filter(|e| !model_only.contains(&e.id))
+        .collect();
+    let entities = entities.as_slice();
     let types = collect_design_types(hir, entities);
     let mut resolver = resolver.clone();
+    // Instances name the module each entity is written out as
+    for entity in &hir.entities {
+        resolver.entities.insert(entity.id, sv_module_name(entity));
+    }
     resolver.enum_members = enum_member_names(&types);
     for def in &types {
         if let TypeDef::Enum(e) = def {
@@ -65,7 +78,7 @@ fn emit_types_package(types: &[TypeDef], resolver: &NameResolver) -> String {
                     writeln!(
                         out,
                         "{ind}    {} {};",
-                        emit_type(&f.field_type),
+                        emit_type(&f.field_type, resolver),
                         sv_id(&f.name)
                     )
                     .unwrap();
@@ -78,7 +91,7 @@ fn emit_types_package(types: &[TypeDef], resolver: &NameResolver) -> String {
                     writeln!(
                         out,
                         "{ind}    {} {};",
-                        emit_type(&f.field_type),
+                        emit_type(&f.field_type, resolver),
                         sv_id(&f.name)
                     )
                     .unwrap();
@@ -115,7 +128,7 @@ fn emit_types_package(types: &[TypeDef], resolver: &NameResolver) -> String {
                 }
             }
             TypeDef::Alias(name, target) => {
-                writeln!(out, "{ind}typedef {} {name};", emit_type(target)).unwrap();
+                writeln!(out, "{ind}typedef {} {name};", emit_type(target, resolver)).unwrap();
             }
         }
     }
@@ -134,7 +147,7 @@ fn emit_module(
     emit_comments(out, &entity.comments, "//", "");
     let module_start = out.len();
 
-    write!(out, "module {}", sv_id(&entity.name)).unwrap();
+    write!(out, "module {}", sv_id(&sv_module_name(entity))).unwrap();
     if import_types {
         write!(out, "\n    import {TYPES_PACKAGE}::*;").unwrap();
     }
@@ -176,10 +189,21 @@ fn emit_module(
         }
     }
 
-    // Ports
-    if !entity.ports.is_empty() {
+    // Ports. A vendor primitive's simulation-model clock is not a port of
+    // the primitive.
+    let ports: Vec<&HirPort> = entity
+        .ports
+        .iter()
+        .filter(|p| {
+            entity
+                .vendor_ip_config
+                .as_ref()
+                .is_none_or(|c| !c.sim_clocks.contains(&p.name))
+        })
+        .collect();
+    if !ports.is_empty() {
         writeln!(out, " (").unwrap();
-        for (i, port) in entity.ports.iter().enumerate() {
+        for (i, port) in ports.iter().enumerate() {
             emit_comments(out, &port.comments, "//", &indent(1));
             let ind = indent(1);
             let dir = match port.direction {
@@ -192,12 +216,12 @@ fn emit_module(
             // `output reg [7:0] q`, never `output reg logic`
             let is_seq = matches!(port.direction, HirPortDirection::Output)
                 && imp.is_some_and(|imp| is_port_sequential(port.id, imp));
-            let decl = emit_decl(&port.port_type, &sv_id(&port.name));
+            let decl = emit_decl(&port.port_type, &sv_id(&port.name), resolver);
             let decl = match decl.strip_prefix("logic") {
                 Some(rest) if is_seq => format!("reg{rest}"),
                 _ => decl,
             };
-            let sep = if i + 1 < entity.ports.len() { "," } else { "" };
+            let sep = if i + 1 < ports.len() { "," } else { "" };
             writeln!(out, "{ind}{dir} {decl}{sep}").unwrap();
         }
         writeln!(out, ");").unwrap();
@@ -269,13 +293,48 @@ fn emit_module(
         let ind = indent(1);
         writeln!(out, "{ind}// Power Isolation Logic").unwrap();
         for signal in &entity_iso_signals {
-            emit_sv_isolation_logic(out, signal, 1);
+            emit_sv_isolation_logic(out, signal, resolver, 1);
         }
         writeln!(out).unwrap();
     }
 
     // Module body
     if let Some(imp) = imp {
+        // Constants, ahead of the declarations whose widths use them. One
+        // that repeats a generic (VHDL's elaboration copies each generic
+        // into a constant) is the module parameter itself.
+        let parameters: std::collections::HashSet<&str> = entity
+            .generics
+            .iter()
+            .filter(|g| {
+                matches!(
+                    g.param_type,
+                    HirGenericType::Const(_) | HirGenericType::Width
+                )
+            })
+            .map(|g| g.name.as_str())
+            .collect();
+        for constant in imp
+            .constants
+            .iter()
+            .filter(|c| !parameters.contains(c.name.as_str()))
+        {
+            let ind = indent(1);
+            emit_comments(out, &constant.comments, "//", &ind);
+            // A host integer type (`usize`) is no SystemVerilog type: such
+            // a constant is an untyped parameter
+            let decl = match &constant.const_type {
+                HirType::Custom(name) if is_host_integer_type(name) => sv_id(&constant.name),
+                ty => emit_decl(ty, &sv_id(&constant.name), resolver),
+            };
+            writeln!(
+                out,
+                "{ind}localparam {decl} = {};",
+                emit_expr(&constant.value, resolver)
+            )
+            .unwrap();
+        }
+
         // Signal declarations (with synthesis attributes for power/CDC)
         for signal in &imp.signals {
             let ind = indent(1);
@@ -286,19 +345,6 @@ fn emit_module(
                 writeln!(out, "{ind}(* ASYNC_REG = \"TRUE\" *)").unwrap();
             }
             emit_signal_decl(out, signal, resolver, &ind);
-        }
-
-        // Constants
-        for constant in &imp.constants {
-            let ind = indent(1);
-            emit_comments(out, &constant.comments, "//", &ind);
-            writeln!(
-                out,
-                "{ind}localparam {} = {};",
-                emit_decl(&constant.const_type, &sv_id(&constant.name)),
-                emit_expr(&constant.value, resolver)
-            )
-            .unwrap();
         }
 
         // Variables: impl-level `let` bindings (driven by continuous
@@ -318,11 +364,22 @@ fn emit_module(
             }
             let ind = indent(1);
             emit_comments(out, &var.comments, "//", &ind);
-            writeln!(out, "{ind}{};", emit_decl(&var.var_type, &sv_id(&var.name))).unwrap();
+            writeln!(
+                out,
+                "{ind}{};",
+                emit_decl(&var.var_type, &sv_id(&var.name), resolver)
+            )
+            .unwrap();
             declared_vars = true;
         }
         for (_, name, ty) in &resolver.block_lets {
-            writeln!(out, "{}{};", indent(1), emit_decl(ty, &sv_id(name))).unwrap();
+            writeln!(
+                out,
+                "{}{};",
+                indent(1),
+                emit_decl(ty, &sv_id(name), resolver)
+            )
+            .unwrap();
             declared_vars = true;
         }
 
@@ -364,7 +421,7 @@ fn emit_module(
             let ind = indent(1);
             writeln!(out, "{ind}// Power Isolation Logic").unwrap();
             for signal in &isolation_signals {
-                emit_sv_isolation_logic(out, signal, 1);
+                emit_sv_isolation_logic(out, signal, resolver, 1);
             }
             writeln!(out).unwrap();
         }
@@ -381,6 +438,30 @@ fn emit_module(
             for signal in &cdc_signals {
                 emit_sv_cdc_synchronizer(out, signal, 1);
             }
+            writeln!(out).unwrap();
+        }
+
+        // Nets driven by instance outputs that the port map leaves open;
+        // reads of `inst.port` use them, so they are declared before any
+        // assignment reads one
+        let mut declared_nets = false;
+        for inst in &imp.instances {
+            for port in instance_open_outputs(inst, resolver) {
+                writeln!(
+                    out,
+                    "{}{};",
+                    indent(1),
+                    emit_decl(
+                        &port.port_type,
+                        &instance_output_net(&inst.name, &port.name, resolver),
+                        resolver
+                    )
+                )
+                .unwrap();
+                declared_nets = true;
+            }
+        }
+        if declared_nets {
             writeln!(out).unwrap();
         }
 
@@ -408,30 +489,12 @@ fn emit_module(
             let ind = indent(1);
             emit_comments(out, &assign.comments, "//", &ind);
             let lhs = emit_lvalue(&assign.lhs, resolver);
-            let rhs = emit_expr(&assign.rhs, resolver);
+            let rhs = emit_value_for(
+                lvalue_type(&assign.lhs, resolver).as_ref(),
+                &assign.rhs,
+                resolver,
+            );
             writeln!(out, "{ind}assign {lhs} = {rhs};").unwrap();
-        }
-
-        // Nets driven by instance outputs that the port map leaves open;
-        // reads of `inst.port` use them
-        let mut declared_nets = false;
-        for inst in &imp.instances {
-            for port in instance_open_outputs(inst, resolver) {
-                writeln!(
-                    out,
-                    "{}{};",
-                    indent(1),
-                    emit_decl(
-                        &port.port_type,
-                        &instance_output_net(&inst.name, &port.name, resolver)
-                    )
-                )
-                .unwrap();
-                declared_nets = true;
-            }
-        }
-        if declared_nets {
-            writeln!(out).unwrap();
         }
 
         // Instances
@@ -462,6 +525,9 @@ fn emit_module(
             writeln!(out, "`ifndef SYNTHESIS").unwrap();
             for stmt in immediate {
                 emit_sv_deferred_check(out, stmt, resolver, 1);
+            }
+            if imp.formal_blocks.iter().any(|fb| !fb.properties.is_empty()) {
+                writeln!(out, "{}// Concurrent Assertions", indent(1)).unwrap();
             }
             for fb in &imp.formal_blocks {
                 emit_sv_formal_block(out, fb, resolver, 1);
@@ -821,14 +887,95 @@ fn emit_sv_instance(out: &mut String, inst: &HirInstance, resolver: &NameResolve
 /// other initializer drives it continuously and is emitted as an `assign`
 /// with the module's other continuous assignments.
 fn emit_signal_decl(out: &mut String, signal: &HirSignal, resolver: &NameResolver, ind: &str) {
-    let decl = emit_decl(&signal.signal_type, &sv_id(&signal.name));
+    if let Some(memory) = &signal.memory_config {
+        emit_memory_decl(out, signal, memory, ind);
+        return;
+    }
+    let decl = emit_decl(&signal.signal_type, &sv_id(&signal.name), resolver);
     match signal
         .initial_value
         .as_ref()
         .filter(|i| is_constant_expr(i))
     {
-        Some(init) => writeln!(out, "{ind}{decl} = {};", emit_expr(init, resolver)).unwrap(),
+        Some(init) => writeln!(
+            out,
+            "{ind}{decl} = {};",
+            emit_value_for(Some(&signal.signal_type), init, resolver)
+        )
+        .unwrap(),
         None => writeln!(out, "{ind}{decl};").unwrap(),
+    }
+}
+
+/// A `#[memory]` signal: an array of words (unpacked, as RAM inference
+/// wants it), its synthesis style, and its contents at power-up
+fn emit_memory_decl(out: &mut String, signal: &HirSignal, memory: &MemoryConfig, ind: &str) {
+    let element = match &signal.signal_type {
+        HirType::Array(element, _) => element.as_ref().clone(),
+        other => other.clone(),
+    };
+    let width = memory.width.or_else(|| scalar_width(&element)).unwrap_or(1);
+    let name = sv_id(&signal.name);
+    writeln!(
+        out,
+        "{ind}// Memory: depth={}, width={width}, ports={}, read_latency={}{}",
+        memory.depth,
+        memory.ports,
+        memory.read_latency,
+        if memory.read_only { ", read_only" } else { "" }
+    )
+    .unwrap();
+    let style = match memory.style {
+        MemoryStyle::Auto => None,
+        MemoryStyle::Block => Some("block"),
+        MemoryStyle::Distributed => Some("distributed"),
+        MemoryStyle::Ultra => Some("ultra"),
+        MemoryStyle::Register => Some("registers"),
+    };
+    if let Some(style) = style {
+        writeln!(out, "{ind}(* ram_style = \"{style}\" *)").unwrap();
+    }
+    let word = if width > 1 {
+        format!("logic [{}:0]", width - 1)
+    } else {
+        "logic".to_string()
+    };
+    writeln!(out, "{ind}{word} {name} [0:{}];", memory.depth - 1).unwrap();
+    // Contents at power-up, from the init file or an array literal of
+    // words; words past the given ones start at zero
+    let literal_words = || -> Option<Vec<u64>> {
+        let Some(HirExpression::ArrayLiteral(elements)) = &signal.initial_value else {
+            return None;
+        };
+        elements
+            .iter()
+            .map(|e| match e {
+                HirExpression::Literal(HirLiteral::Integer(v)) => Some(*v),
+                // LSB first
+                HirExpression::Literal(HirLiteral::BitVector(bits)) if bits.len() <= 64 => Some(
+                    bits.iter()
+                        .enumerate()
+                        .fold(0u64, |acc, (i, &b)| acc | (u64::from(b) << i)),
+                ),
+                _ => None,
+            })
+            .collect()
+    };
+    if let Some(words) = memory.init.clone().or_else(literal_words) {
+        writeln!(out, "{ind}initial begin").unwrap();
+        if words.len() < memory.depth as usize {
+            writeln!(
+                out,
+                "{ind}    for (int i = {}; i < {}; i++) {name}[i] = '0;",
+                words.len(),
+                memory.depth
+            )
+            .unwrap();
+        }
+        for (address, value) in words.iter().enumerate() {
+            writeln!(out, "{ind}    {name}[{address}] = {width}'h{value:x};").unwrap();
+        }
+        writeln!(out, "{ind}end").unwrap();
     }
 }
 
@@ -918,12 +1065,18 @@ fn emit_sv_function(out: &mut String, func: &HirFunction, resolver: &NameResolve
     let ret = func
         .return_type
         .as_ref()
-        .map(emit_type)
+        .map(|t| emit_type(t, resolver))
         .unwrap_or_else(|| "void".to_string());
     let params: Vec<String> = func
         .params
         .iter()
-        .map(|p| format!("input {} {}", emit_type(&p.param_type), sv_id(&p.name)))
+        .map(|p| {
+            format!(
+                "input {} {}",
+                emit_type(&p.param_type, resolver),
+                sv_id(&p.name)
+            )
+        })
         .collect();
     writeln!(
         out,
@@ -949,7 +1102,12 @@ fn emit_sv_function(out: &mut String, func: &HirFunction, resolver: &NameResolve
                     n += 1;
                 }
                 used.insert(name.clone());
-                writeln!(out, "{ind}    {};", emit_decl(&l.var_type, &sv_id(&name))).unwrap();
+                writeln!(
+                    out,
+                    "{ind}    {};",
+                    emit_decl(&l.var_type, &sv_id(&name), resolver)
+                )
+                .unwrap();
                 r.instances.remove(&l.id);
                 r.variables.insert(l.id, (name, l.var_type.clone()));
             }
@@ -1009,7 +1167,11 @@ fn emit_sv_statement(
         HirStatement::Assignment(assign) => {
             emit_comments(out, &assign.comments, "//", &ind);
             let lhs = emit_lvalue(&assign.lhs, resolver);
-            let rhs = emit_expr(&assign.rhs, resolver);
+            let rhs = emit_value_for(
+                lvalue_type(&assign.lhs, resolver).as_ref(),
+                &assign.rhs,
+                resolver,
+            );
             // A `let` variable is procedure-local: assigned immediately
             let local = matches!(assign.lhs, HirLValue::Variable(_));
             let op = if is_sequential && !local { "<=" } else { "=" };
@@ -1357,6 +1519,98 @@ fn emit_sv_clock_edge(edge: &HirClockEdge, resolver: &NameResolver) -> String {
     }
 }
 
+/// The vendor's own module that a vendor IP wrapper instantiates
+fn vendor_ip_module_name(config: &VendorIpConfig) -> String {
+    // Xilinx Parameterized Macros live under an `xpm_` prefix
+    if config.vendor == VendorType::Xilinx
+        && config.library.as_deref() == Some("xpm")
+        && !config.ip_name.starts_with("xpm_")
+    {
+        return format!("xpm_{}", config.ip_name);
+    }
+    config.ip_name.clone()
+}
+
+/// The name an entity's module is written out under. A vendor primitive
+/// declared under its own name (`ODDRX4`, so a design instantiates it by that
+/// name) wraps the vendor's module of the same name; the wrapper takes a
+/// suffix so it does not define, and then instantiate, itself, and the vendor
+/// library still provides the primitive.
+fn sv_module_name(entity: &HirEntity) -> String {
+    match &entity.vendor_ip_config {
+        Some(config) if !config.black_box && vendor_ip_module_name(config) == entity.name => {
+            format!("{}_wrap", entity.name)
+        }
+        _ => entity.name.clone(),
+    }
+}
+
+/// Entities instantiated only inside vendor primitives' simulation models
+/// (directly, or through other such entities). A vendor IP entity is written
+/// as a wrapper around the vendor's primitive, so nothing in the output
+/// instantiates them.
+fn model_only_entities(hir: &Hir) -> std::collections::HashSet<EntityId> {
+    fn body_instances<'a>(body: &'a HirGenerateBody, out: &mut Vec<&'a HirInstance>) {
+        out.extend(&body.instances);
+        statement_instances(&body.generate_stmts, out);
+    }
+    fn statement_instances<'a>(stmts: &'a [HirStatement], out: &mut Vec<&'a HirInstance>) {
+        for stmt in stmts {
+            match stmt {
+                HirStatement::GenerateFor(g) => body_instances(&g.body, out),
+                HirStatement::GenerateIf(g) => {
+                    body_instances(&g.then_body, out);
+                    if let Some(e) = &g.else_body {
+                        body_instances(e, out);
+                    }
+                }
+                HirStatement::GenerateMatch(g) => {
+                    for arm in &g.arms {
+                        body_instances(&arm.body, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // (parent entity, instantiated entity)
+    let mut edges: Vec<(EntityId, EntityId)> = Vec::new();
+    for imp in &hir.implementations {
+        let mut insts: Vec<&HirInstance> = imp.instances.iter().collect();
+        statement_instances(&imp.statements, &mut insts);
+        edges.extend(insts.iter().map(|i| (imp.entity, i.entity)));
+    }
+    let is_vendor = |id: EntityId| {
+        hir.entities
+            .iter()
+            .any(|e| e.id == id && e.vendor_ip_config.is_some())
+    };
+    let mut model_only = std::collections::HashSet::new();
+    loop {
+        let mut changed = false;
+        for entity in &hir.entities {
+            if model_only.contains(&entity.id) {
+                continue;
+            }
+            let mut parents = edges
+                .iter()
+                .filter(|(_, child)| *child == entity.id)
+                .map(|(parent, _)| *parent)
+                .peekable();
+            if parents.peek().is_none() {
+                continue;
+            }
+            if parents.all(|p| is_vendor(p) || model_only.contains(&p)) {
+                model_only.insert(entity.id);
+                changed = true;
+            }
+        }
+        if !changed {
+            return model_only;
+        }
+    }
+}
+
 /// Emit a vendor IP wrapper module body.
 fn emit_sv_vendor_ip_wrapper(
     out: &mut String,
@@ -1399,29 +1653,57 @@ fn emit_sv_vendor_ip_wrapper(
         .map(|(e, ip)| (e.as_str(), ip.as_str()))
         .collect();
 
-    // IP instantiation
-    write!(out, "{ind}{}", config.ip_name).unwrap();
+    // `LOC` on a Lattice primitive is SKALP's placement of it (a PLL's
+    // corner), not a parameter of the vendor's module
+    let is_placement = |key: &str| config.vendor == VendorType::Lattice && key == "LOC";
+    if let Some((_, loc)) = config.parameters.iter().find(|(k, _)| is_placement(k)) {
+        writeln!(out, "{ind}// placed by SKALP at {loc}").unwrap();
+    }
 
-    // Parameters
-    if !config.parameters.is_empty() {
+    // IP instantiation
+    write!(out, "{ind}{}", vendor_ip_module_name(config)).unwrap();
+
+    // Parameters: the attribute's own, or else the entity's generics passed
+    // through by name
+    let mut params: Vec<String> = config
+        .parameters
+        .iter()
+        .filter(|(key, _)| !is_placement(key))
+        .map(|(key, value)| format!(".{key}({value})"))
+        .collect();
+    if params.is_empty() {
+        params = entity
+            .generics
+            .iter()
+            .filter(|g| {
+                matches!(
+                    g.param_type,
+                    HirGenericType::Const(_) | HirGenericType::Width
+                )
+            })
+            .map(|g| format!(".{0}({0})", g.name))
+            .collect();
+    }
+    if !params.is_empty() {
         writeln!(out, " #(").unwrap();
-        for (i, (name, val)) in config.parameters.iter().enumerate() {
-            let sep = if i + 1 < config.parameters.len() {
-                ","
-            } else {
-                ""
-            };
-            writeln!(out, "{ind}    .{name}({val}){sep}").unwrap();
+        for (i, param) in params.iter().enumerate() {
+            let sep = if i + 1 < params.len() { "," } else { "" };
+            writeln!(out, "{ind}    {param}{sep}").unwrap();
         }
         write!(out, "{ind})").unwrap();
     }
 
-    writeln!(out, " ip_inst (").unwrap();
+    writeln!(out, " {}_inst (", entity.name).unwrap();
 
-    // Port connections
+    // Port connections (a simulation model's own clock is not a port of the
+    // primitive)
     let mut connections = Vec::new();
 
-    for port in &entity.ports {
+    for port in entity
+        .ports
+        .iter()
+        .filter(|p| !config.sim_clocks.contains(&p.name))
+    {
         let ip_port = port_map
             .get(port.name.as_str())
             .copied()
@@ -1549,12 +1831,17 @@ fn emit_sv_power_attributes(out: &mut String, signal: &HirSignal, level: usize) 
 }
 
 /// Emit isolation mux logic for a power-isolated signal.
-fn emit_sv_isolation_logic(out: &mut String, signal: &HirSignal, level: usize) {
+fn emit_sv_isolation_logic(
+    out: &mut String,
+    signal: &HirSignal,
+    resolver: &NameResolver,
+    level: usize,
+) {
     let ind = indent(level);
     if let Some(ref pc) = signal.power_config {
         if let Some(ref iso) = pc.isolation {
             if let Some(ref enable) = iso.enable_signal {
-                let ty = emit_type(&signal.signal_type);
+                let ty = emit_type(&signal.signal_type, resolver);
                 let isolated = format!("{}_isolated", signal.name);
                 writeln!(out, "{ind}{ty} {isolated};").unwrap();
                 let clamp_val = match iso.clamp {
@@ -1630,9 +1917,24 @@ fn emit_sv_formal_block(
     let _scope = AssertionScope::enter(resolver);
     let ind = indent(level);
     if let Some(ref name) = fb.name {
-        writeln!(out, "{ind}// Formal verification block: {name}").unwrap();
+        writeln!(out, "{ind}// Formal block: {name}").unwrap();
     }
     for fp in &fb.properties {
+        // The property's class and bounds, which SVA has no syntax for
+        let class = match fp.class {
+            HirFormalPropertyType::Assertion => None,
+            HirFormalPropertyType::Invariant => Some("invariant"),
+            HirFormalPropertyType::Safety => Some("safety"),
+            HirFormalPropertyType::Liveness => Some("liveness"),
+        };
+        let bounds = fp.bounds.as_ref().map(|b| match b.min_depth {
+            Some(min) => format!("bounded depth {min}..{}", b.max_depth),
+            None => format!("bounded depth {}", b.max_depth),
+        });
+        let notes: Vec<&str> = class.into_iter().chain(bounds.as_deref()).collect();
+        if !notes.is_empty() {
+            writeln!(out, "{ind}// {}", notes.join(", ")).unwrap();
+        }
         let mut body = format!("@({})", emit_sv_clock_edge(&fp.clock, resolver));
         if let Some(disable) = &fp.disable_iff {
             write!(body, " disable iff ({})", emit_expr(disable, resolver)).unwrap();
@@ -1648,9 +1950,14 @@ fn emit_sv_formal_block(
             .as_ref()
             .map(|name| format!("{name}: "))
             .unwrap_or_default();
+        // The message keeps the escapes of its source string literal, which
+        // SystemVerilog strings share
         let action = match (&fp.message, fp.kind) {
-            (Some(msg), HirAssertionKind::Assert) => format!(" else $error(\"{msg}\")"),
-            _ => String::new(),
+            (Some(msg), HirAssertionKind::Assert | HirAssertionKind::Assume) => {
+                format!(" else $error(\"{msg}\")")
+            }
+            (Some(msg), HirAssertionKind::Cover) => format!(" $info(\"{msg}\")"),
+            (None, _) => String::new(),
         };
         writeln!(out, "{ind}{label}{kw} property ({body}){action};").unwrap();
     }
@@ -1733,7 +2040,7 @@ fn emit_sv_generate_body(
         writeln!(
             out,
             "{ind}{};",
-            emit_decl(&signal.signal_type, &sv_id(&signal.name))
+            emit_decl(&signal.signal_type, &sv_id(&signal.name), resolver)
         )
         .unwrap();
     }
@@ -1747,7 +2054,11 @@ fn emit_sv_generate_body(
         let ind = indent(level);
         emit_comments(out, &assign.comments, "//", &ind);
         let lhs = emit_lvalue(&assign.lhs, resolver);
-        let rhs = emit_expr(&assign.rhs, resolver);
+        let rhs = emit_value_for(
+            lvalue_type(&assign.lhs, resolver).as_ref(),
+            &assign.rhs,
+            resolver,
+        );
         writeln!(out, "{ind}assign {lhs} = {rhs};").unwrap();
     }
     for stmt in &body.generate_stmts {
@@ -1759,6 +2070,7 @@ fn emit_sv_generate_body(
 fn emit_sv_pattern(pat: &HirPattern, resolver: &NameResolver) -> String {
     match pat {
         HirPattern::Literal(lit) => emit_sv_literal(lit),
+        HirPattern::Variable(name) if names_value(name, resolver) => sv_id(name),
         HirPattern::Path(enum_name, variant) => {
             emit_enum_variant(enum_name, variant, &[], resolver)
         }
@@ -1771,12 +2083,22 @@ fn emit_sv_pattern(pat: &HirPattern, resolver: &NameResolver) -> String {
 fn pattern_is_case_label(pat: &HirPattern, resolver: &NameResolver) -> bool {
     match pat {
         HirPattern::Literal(_) | HirPattern::Wildcard => true,
+        HirPattern::Variable(name) => names_value(name, resolver),
         HirPattern::Path(enum_name, _) => resolver
             .enums
             .get(enum_name)
             .is_none_or(|e| !enum_has_payloads(e)),
         _ => false,
     }
+}
+
+/// Whether a name in a pattern is a value of the module (a signal, port
+/// or constant: `IDLE` after `signal IDLE: nat[2] = 0`), which the pattern
+/// compares with, as MIR lowering does, rather than a new binding
+fn names_value(name: &str, resolver: &NameResolver) -> bool {
+    resolver.signals.values().any(|(n, _)| n == name)
+        || resolver.ports.values().any(|(n, _)| n == name)
+        || resolver.constants.values().any(|(n, _)| n == name)
 }
 
 /// What matching a pattern against a value tests, and what it binds
@@ -1810,6 +2132,9 @@ fn pattern_test(pat: &HirPattern, sel: &str, resolver: &NameResolver) -> Pattern
         bindings: Vec::new(),
     };
     match pat {
+        HirPattern::Variable(name) if names_value(name, resolver) => {
+            none(Some(format!("{sel} == {}", sv_id(name))))
+        }
         HirPattern::Wildcard | HirPattern::Variable(_) => none(None),
         HirPattern::Literal(lit) => none(Some(format!("{sel} == {}", emit_sv_literal(lit)))),
         HirPattern::Path(enum_name, variant) => match resolver.enums.get(enum_name) {
@@ -1858,6 +2183,8 @@ fn pattern_test(pat: &HirPattern, sel: &str, resolver: &NameResolver) -> Pattern
 
 fn emit_sv_literal(lit: &HirLiteral) -> String {
     match lit {
+        // An unsized literal is 32 bits: a wider value carries its width
+        HirLiteral::Integer(n) if *n > u64::from(u32::MAX) => format!("64'd{n}"),
         HirLiteral::Integer(n) => n.to_string(),
         HirLiteral::Boolean(b) => {
             if *b {
@@ -2063,24 +2390,50 @@ fn emit_expr(expr: &HirExpression, resolver: &NameResolver) -> String {
             if let Some(text) = emit_bit_builtin(call, resolver) {
                 return text;
             }
+            if let Some(text) = emit_math_builtin(call, resolver) {
+                return text;
+            }
             let args: Vec<_> = call.args.iter().map(|a| emit_expr(a, resolver)).collect();
             format!("{}({})", call.function, args.join(", "))
         }
-        HirExpression::Index(base, idx) => {
-            format!(
+        // A select of a part-select (`a[39:32][5:2]`) is not SystemVerilog:
+        // it is a select of the whole, offset by the part's low bit
+        HirExpression::Index(base, idx) => match base.as_ref() {
+            HirExpression::Range(inner, _, low) => {
+                format!(
+                    "{}[{}]",
+                    emit_expr(inner, resolver),
+                    offset_index(low, idx, resolver)
+                )
+            }
+            // Bit 0 of a one-bit signal, which is declared as a scalar:
+            // SystemVerilog cannot select from a scalar
+            _ if is_zero(idx) && is_scalar_bit(base, resolver) => emit_expr(base, resolver),
+            _ => format!(
                 "{}[{}]",
                 emit_expr(base, resolver),
                 emit_expr(idx, resolver)
-            )
-        }
-        HirExpression::Range(base, hi, lo) => {
-            format!(
+            ),
+        },
+        HirExpression::Range(base, hi, lo) => match base.as_ref() {
+            HirExpression::Range(inner, _, low) => {
+                let folded = HirExpression::Range(
+                    inner.clone(),
+                    Box::new(offset_expr(low, hi)),
+                    Box::new(offset_expr(low, lo)),
+                );
+                emit_expr(&folded, resolver)
+            }
+            _ if is_zero(hi) && is_zero(lo) && is_scalar_bit(base, resolver) => {
+                emit_expr(base, resolver)
+            }
+            _ => format!(
                 "{}[{}:{}]",
                 emit_expr(base, resolver),
                 emit_expr(hi, resolver),
                 emit_expr(lo, resolver)
-            )
-        }
+            ),
+        },
         // `rst.active` / `rst.inactive`: the reset's level, by its polarity
         HirExpression::FieldAccess { base, field }
             if (field == "active" || field == "inactive")
@@ -2147,12 +2500,30 @@ fn emit_expr(expr: &HirExpression, resolver: &NameResolver) -> String {
             )
         }
         HirExpression::Cast(cast) => emit_sv_cast(&cast.expr, &cast.target_type, resolver),
+        // `{N{v}}` / `[v; N]`: aggregates are packed here, so replicating
+        // a sized value builds both a vector and an array; an unsized
+        // literal cannot be replicated, it fills the elements of a pattern
         HirExpression::ArrayRepeat { value, count } => {
-            format!(
-                "'{{{} {{{}}}}}",
-                emit_expr(count, resolver),
-                emit_expr(value, resolver)
-            )
+            if matches!(
+                value.as_ref(),
+                HirExpression::Literal(HirLiteral::Integer(_))
+            ) {
+                format!(
+                    "'{{{} {{{}}}}}",
+                    emit_expr(count, resolver),
+                    emit_expr(value, resolver)
+                )
+            } else {
+                format!(
+                    "{{{}{{{}}}}}",
+                    emit_expr(count, resolver),
+                    emit_expr(value, resolver)
+                )
+            }
+        }
+        HirExpression::ArrayLiteral(elements) => {
+            let parts: Vec<_> = elements.iter().map(|e| emit_expr(e, resolver)).collect();
+            format!("'{{{}}}", parts.join(", "))
         }
         HirExpression::If(if_expr) => {
             format!(
@@ -2227,13 +2598,187 @@ fn emit_enum_variant(
     format!("{enum_name}'({{{}}})", parts.join(", "))
 }
 
+/// The one argument of a call to `name` that the design does not define
+/// itself (a VHDL standard or `ieee.math_real` function)
+fn builtin_arg<'a>(
+    expr: &'a HirExpression,
+    names: &[&str],
+    resolver: &NameResolver,
+) -> Option<&'a HirExpression> {
+    match expr {
+        HirExpression::Call(c)
+            if c.args.len() == 1
+                && names.contains(&c.function.as_str())
+                && !resolver.functions.values().any(|f| f == &c.function) =>
+        {
+            Some(&c.args[0])
+        }
+        _ => None,
+    }
+}
+
+/// VHDL's numeric conversions and `ieee.math_real` functions, which width
+/// expressions use (`natural(ceil(log2(real(N))))`), as SystemVerilog
+/// constant functions. `ceil(log2(real(N)))` and `floor(log2(real(N)))` are
+/// written with `$clog2`, which is exact where real arithmetic may not be.
+fn emit_math_builtin(call: &HirCallExpr, resolver: &NameResolver) -> Option<String> {
+    let whole = HirExpression::Call(call.clone());
+    let log2_of = |e: &HirExpression| -> Option<String> {
+        let x = builtin_arg(e, &["log2"], resolver)?;
+        let n = builtin_arg(x, &["real"], resolver)?;
+        Some(emit_expr(n, resolver))
+    };
+    // Through a conversion to an integer: the value is already one
+    let unwrapped = builtin_arg(&whole, &["natural", "integer", "positive"], resolver)
+        .filter(|inner| {
+            builtin_arg(inner, &["ceil", "floor"], resolver)
+                .and_then(log2_of)
+                .is_some()
+        })
+        .unwrap_or(&whole);
+    if let Some(n) = builtin_arg(unwrapped, &["ceil"], resolver).and_then(log2_of) {
+        return Some(format!("$clog2({n})"));
+    }
+    if let Some(n) = builtin_arg(unwrapped, &["floor"], resolver).and_then(log2_of) {
+        return Some(format!("($clog2(({n}) + 1) - 1)"));
+    }
+    let arg = builtin_arg(
+        &whole,
+        &[
+            "natural", "integer", "positive", "real", "log2", "ceil", "floor", "sqrt",
+        ],
+        resolver,
+    )?;
+    let a = emit_expr(arg, resolver);
+    Some(match call.function.as_str() {
+        // VHDL rounds a real to the nearest integer, as `int'` does
+        "natural" | "integer" | "positive" => format!("int'({a})"),
+        "real" => format!("real'({a})"),
+        "log2" => format!("($ln({a}) / $ln(2.0))"),
+        "ceil" => format!("$ceil({a})"),
+        "floor" => format!("$floor({a})"),
+        _ => format!("$sqrt({a})"),
+    })
+}
+
+/// The declared type of what `lval` names, when it names a whole signal,
+/// port or variable
+fn lvalue_type(lval: &HirLValue, resolver: &NameResolver) -> Option<HirType> {
+    match lval {
+        HirLValue::Signal(id) => resolver.signal_type(*id).cloned(),
+        HirLValue::Port(id) => resolver.port_type(*id).cloned(),
+        HirLValue::Variable(id) => resolver.variables.get(id).map(|(_, t)| t.clone()),
+        _ => None,
+    }
+}
+
+/// `value` written for a destination of type `target`. An integer literal
+/// stored in an enum (VHDL lowers enumeration literals to their positions)
+/// is the member with that value, since SystemVerilog does not convert an
+/// integer to an enum implicitly; one wider than a sized destination (VHDL's
+/// `(others => '1')` is all ones) is cut to the destination's width.
+fn emit_value_for(
+    target: Option<&HirType>,
+    value: &HirExpression,
+    resolver: &NameResolver,
+) -> String {
+    let HirExpression::Literal(HirLiteral::Integer(n)) = value else {
+        return emit_expr(value, resolver);
+    };
+    let enum_name = match target {
+        Some(HirType::Enum(e)) => Some(e.name.as_str()),
+        Some(HirType::Custom(name)) => Some(name.as_str()),
+        _ => None,
+    };
+    if let Some(e) = enum_name.and_then(|name| resolver.enums.get(name)) {
+        if !enum_has_payloads(e) {
+            return match (0..e.variants.len())
+                .find(|&i| enum_variant_value(e, i) == Some(*n as i64))
+            {
+                Some(i) => emit_enum_variant(&e.name, &e.variants[i].name, &[], resolver),
+                None => format!("{}'({n})", e.name),
+            };
+        }
+    }
+    match target.and_then(scalar_width) {
+        Some(w) if w > 0 && w < 64 && *n >> w != 0 => {
+            format!("{w}'d{}", *n & ((1u64 << w) - 1))
+        }
+        _ => emit_expr(value, resolver),
+    }
+}
+
 fn emit_sv_cast(expr: &HirExpression, target: &HirType, resolver: &NameResolver) -> String {
     let inner = emit_expr(expr, resolver);
     match target {
+        // Width 0: a conversion that keeps the width (VHDL's `unsigned(x)`,
+        // `signed(x)`), so only the signedness changes
+        HirType::Int(0) => format!("$signed({inner})"),
+        HirType::Nat(0) => format!("$unsigned({inner})"),
+        HirType::Bit(0) | HirType::Logic(0) => inner,
         HirType::Int(n) => format!("$signed({n}'({inner}))"),
         HirType::Nat(n) => format!("{n}'({inner})"),
+        // `(W)'b0`: an unsized literal sized (it is 32 bits, and not
+        // allowed in a concatenation, otherwise)
+        HirType::Bit(n) | HirType::Logic(n)
+            if matches!(
+                expr,
+                HirExpression::Literal(HirLiteral::Integer(_) | HirLiteral::Boolean(_))
+            ) =>
+        {
+            format!("{n}'({inner})")
+        }
         _ => inner,
     }
+}
+
+/// A Rust-style integer type name a constant may be declared with
+fn is_host_integer_type(name: &str) -> bool {
+    matches!(
+        name,
+        "usize" | "isize" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "int"
+    )
+}
+
+fn is_zero(e: &HirExpression) -> bool {
+    matches!(e, HirExpression::Literal(HirLiteral::Integer(0)))
+}
+
+/// A signal declared as one bit (`logic s`, no range)
+fn is_scalar_bit(e: &HirExpression, resolver: &NameResolver) -> bool {
+    matches!(
+        e,
+        HirExpression::Signal(_) | HirExpression::Port(_) | HirExpression::Variable(_)
+    ) && matches!(
+        operator_type(e, resolver),
+        Some(
+            HirType::Bit(1)
+                | HirType::Logic(1)
+                | HirType::Bool
+                | HirType::Clock(_)
+                | HirType::Reset { .. }
+        )
+    )
+}
+
+/// `low + index`, folded to a literal when both are constants
+fn offset_expr(low: &HirExpression, index: &HirExpression) -> HirExpression {
+    use skalp_frontend::const_eval::{ConstEvaluator, ConstValue};
+    let sum = HirExpression::Binary(HirBinaryExpr {
+        left: Box::new(low.clone()),
+        op: HirBinaryOp::Add,
+        right: Box::new(index.clone()),
+        is_trait_op: false,
+        impl_style: ImplStyle::Primitive,
+    });
+    match ConstEvaluator::new().eval(&sum) {
+        Ok(ConstValue::Nat(n)) => HirExpression::Literal(HirLiteral::Integer(n as u64)),
+        _ => sum,
+    }
+}
+
+fn offset_index(low: &HirExpression, index: &HirExpression, resolver: &NameResolver) -> String {
+    emit_expr(&offset_expr(low, index), resolver)
 }
 
 fn emit_sv_binary_op(op: &HirBinaryOp) -> &'static str {
@@ -2260,7 +2805,7 @@ fn emit_sv_binary_op(op: &HirBinaryOp) -> &'static str {
     }
 }
 
-fn emit_type(ty: &HirType) -> String {
+fn emit_type(ty: &HirType, resolver: &NameResolver) -> String {
     match ty {
         HirType::Bit(1) => "logic".to_string(),
         HirType::Bit(n) => format!("logic [{n_1}:0]", n_1 = n - 1),
@@ -2272,10 +2817,12 @@ fn emit_type(ty: &HirType) -> String {
         HirType::Clock(_) => "logic".to_string(),
         HirType::Reset { .. } => "logic".to_string(),
         // Packed: element i of `logic [0:3][7:0] a` is `a[i]`
-        HirType::Array(inner, n) => with_packed_dim(&emit_type(inner), &format!("[0:{}]", n - 1)),
+        HirType::Array(inner, n) => {
+            with_packed_dim(&emit_type(inner, resolver), &format!("[0:{}]", n - 1))
+        }
         HirType::ArrayExpr(inner, n) => with_packed_dim(
-            &emit_type(inner),
-            &format!("[0:{}-1]", sk_expr(n, &NameResolver::from_empty())),
+            &emit_type(inner, resolver),
+            &format!("[0:{}-1]", emit_expr(n, resolver)),
         ),
         HirType::Custom(name) => name.clone(),
         HirType::Struct(s) => s.name.clone(),
@@ -2288,25 +2835,18 @@ fn emit_type(ty: &HirType) -> String {
         HirType::NatParam(p) => format!("logic [{p}-1:0]"),
         HirType::IntParam(p) => format!("logic signed [{p}-1:0]"),
         HirType::LogicParam(p) => format!("logic [{p}-1:0]"),
-        HirType::BitExpr(e) => {
-            let w = sk_expr(e, &NameResolver::from_empty());
-            format!("logic [{w}-1:0]")
+        // A width a generic or a constant sets: `logic [(W)-1:0]`
+        HirType::BitExpr(e) | HirType::NatExpr(e) | HirType::LogicExpr(e) => {
+            format!("logic [({})-1:0]", emit_expr(e, resolver))
         }
-        HirType::NatExpr(e) => {
-            let w = sk_expr(e, &NameResolver::from_empty());
-            format!("logic [{w}-1:0]")
-        }
-        HirType::IntExpr(e) => {
-            let w = sk_expr(e, &NameResolver::from_empty());
-            format!("logic signed [{w}-1:0]")
-        }
+        HirType::IntExpr(e) => format!("logic signed [({})-1:0]", emit_expr(e, resolver)),
         // A tuple is a packed struct of its elements, `_0` first (the most
         // significant bits); `t.0` reads `t._0`
         HirType::Tuple(elements) => {
             let members: Vec<String> = elements
                 .iter()
                 .enumerate()
-                .map(|(i, t)| format!("{} _{i};", emit_type(t)))
+                .map(|(i, t)| format!("{} _{i};", emit_type(t, resolver)))
                 .collect();
             format!("struct packed {{ {} }}", members.join(" "))
         }
@@ -2324,7 +2864,7 @@ fn with_packed_dim(ty: &str, dim: &str) -> String {
 
 /// A declaration of `name` with type `ty`. Arrays are unpacked (`logic
 /// [7:0] mem [0:15]`), as memories are written; their elements are packed.
-fn emit_decl(ty: &HirType, name: &str) -> String {
+fn emit_decl(ty: &HirType, name: &str, resolver: &NameResolver) -> String {
     let mut dims = Vec::new();
     let mut t = ty;
     loop {
@@ -2334,16 +2874,16 @@ fn emit_decl(ty: &HirType, name: &str) -> String {
                 t = inner;
             }
             HirType::ArrayExpr(inner, n) => {
-                dims.push(format!("[0:{}-1]", sk_expr(n, &NameResolver::from_empty())));
+                dims.push(format!("[0:{}-1]", emit_expr(n, resolver)));
                 t = inner;
             }
             _ => break,
         }
     }
     if dims.is_empty() {
-        format!("{} {name}", emit_type(t))
+        format!("{} {name}", emit_type(t, resolver))
     } else {
-        format!("{} {name} {}", emit_type(t), dims.join(""))
+        format!("{} {name} {}", emit_type(t, resolver), dims.join(""))
     }
 }
 

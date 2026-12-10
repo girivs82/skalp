@@ -1326,3 +1326,128 @@ impl TupleSv {
     assert!(sv.contains("t._0"), "{sv}");
     assert!(!sv.contains("unsupported"), "{sv}");
 }
+
+/// A function with `let mut` and nested `if` statements is inlined on HIR:
+/// a new value of a variable is a new signal, and after an `if` a select of
+/// the branches' values
+#[test]
+fn test_fp32_mutable_function_inlined_on_hir() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fp_mutable_function.sk");
+    let ctx = skalp_frontend::parse_and_build_compilation_context(&path).unwrap();
+    let compiler = skalp_mir::MirCompiler::new();
+    compiler
+        .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
+        .unwrap();
+    assert_eq!(compiler.hardware_passes(), vec![]);
+    let files = skalp_hir_codegen::generate_systemverilog_files_for(
+        &compiler.prepared_hir().unwrap(),
+        &compiler.reachable_modules(),
+    )
+    .unwrap();
+    let top = files
+        .iter()
+        .find(|f| f.name == "FpMutableFunction")
+        .unwrap();
+    // `r = a * b` under `if a[31]`: the product, then a select
+    assert!(
+        top.code
+            .contains("assign __pick0_r_3 = (__pick0_cond1 ? __pick0_r_2 : __pick0_r);"),
+        "{}",
+        top.code
+    );
+    assert!(!top.code.contains("function"), "{}", top.code);
+}
+
+/// Early returns, `match` statements and `for` loops in a function whose
+/// body builds fp32 hardware are inlined on HIR: a returning `if` selects
+/// between its branches' results, `match` arms test in order, and loops are
+/// unrolled (issue #24)
+#[test]
+fn test_fp32_control_flow_inlined_on_hir() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fp_control_flow.sk");
+    let ctx = skalp_frontend::parse_and_build_compilation_context(&path).unwrap();
+    let compiler = skalp_mir::MirCompiler::new();
+    compiler
+        .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
+        .unwrap();
+    assert_eq!(compiler.hardware_passes(), vec![]);
+    let files = skalp_hir_codegen::generate_systemverilog_files_for(
+        &compiler.prepared_hir().unwrap(),
+        &compiler.reachable_modules(),
+    )
+    .unwrap();
+    let top = files.iter().find(|f| f.name == "FpControlFlow").unwrap();
+    for expected in [
+        // `if a[31] { return a * b }; return a + b`
+        "assign __pick_early0_result = (__pick_early0_cond1 ? __mul0_result : __add1_result);",
+        // The `acc - b` after the inner `if` runs on both other paths
+        "assign __nested1_result = (__nested1_cond1 ? (__nested1_cond3 ? __mul5_result : __nested1_acc_4) : __nested1_acc_5);",
+        // `match op { 0 => return .., 1 => return .., _ => {} }`
+        "assign __by_op2_cond1 = (sel == 0);",
+        "assign __by_op2_result = (__by_op2_cond1 ? __add6_result : (__by_op2_cond2 ? __mul7_result : __sub8_result));",
+        // One multiplier per iteration, kept where `m[i]` is set
+        "assign __scaled3_acc_12 = (__scaled3_cond10 ? __scaled3_acc_11 : __scaled3_acc_9);",
+        // The first `m[i]` set returns
+        // A computed value matched: tested once per arm, `n` reads it
+        "assign __by_sign5_cond1 = ((a[31] ^ b[31]) == 0);",
+        "assign __by_sign5_r_3 = (__mul22_result ^ (a[31] ^ b[31]));",
+        "assign __first_set4_result = (__first_set4_cond2 ? __mul17_result : (__first_set4_cond4 ? __mul18_result : (__first_set4_cond6 ? __mul19_result : (__first_set4_cond8 ? __mul20_result : __first_set4_acc_7))));",
+    ] {
+        assert!(top.code.contains(expected), "{expected}\n{}", top.code);
+    }
+    assert!(!top.code.contains("function"), "{}", top.code);
+}
+
+/// `T::ZERO` / `T::ONE` in a specialization resolve on HIR to the bound
+/// type's constants, as bit patterns
+#[test]
+fn test_associated_constants_resolved_on_hir() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("consts.sk");
+    std::fs::write(
+        &path,
+        r#"
+entity Pick<T> {
+    in s: bit
+    out y: T
+}
+
+impl Pick<T> {
+    y = s ? T::ONE : T::ZERO
+}
+
+entity Top {
+    in s: bit
+    out y: bit[32]
+}
+
+impl Top {
+    signal r: fp32
+    inst p = Pick<fp32> { s: s }
+    r = p.y
+    y = r as bit[32]
+}
+"#,
+    )
+    .unwrap();
+    let ctx = skalp_frontend::parse_and_build_compilation_context(&path).unwrap();
+    let compiler = skalp_mir::MirCompiler::new();
+    compiler
+        .compile_to_mir_with_modules(&ctx.main_hir, &ctx.module_hirs)
+        .unwrap();
+    let files = skalp_hir_codegen::generate_systemverilog_files_for(
+        &compiler.prepared_hir().unwrap(),
+        &compiler.reachable_modules(),
+    )
+    .unwrap();
+    let pick = files.iter().find(|f| f.name.starts_with("Pick")).unwrap();
+    // fp32 ONE is 0x3F800000
+    assert!(
+        pick.code.contains("32'b00111111100000000000000000000000"),
+        "{}",
+        pick.code
+    );
+    assert!(!pick.code.contains("::"), "{}", pick.code);
+}

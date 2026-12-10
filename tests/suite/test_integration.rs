@@ -7,7 +7,6 @@
 #[cfg(test)]
 #[cfg(feature = "disabled_old_lir_api")]
 mod integration_tests {
-    use skalp_codegen::generate_systemverilog_from_mir;
     use skalp_frontend::parse_and_build_hir;
     use skalp_lir::lower_to_lir;
     use skalp_mir::{MirCompiler, OptimizationLevel};

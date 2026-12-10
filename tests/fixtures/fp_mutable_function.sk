@@ -1,6 +1,6 @@
-// fp32 operators in a function with a mutable variable and control flow.
-// HIR inlines only `let` bodies, so this call stays a function that MIR
-// lowering inlines and expands (issue #24: emitted from MIR, with a note).
+// fp32 operators in functions with mutable variables and `if` statements,
+// inlined on HIR: each new value of a variable is a signal, and after an
+// `if` a variable a branch changed is a select of the two branches' values.
 
 pub fn pick(a: bit[32], b: bit[32]) -> bit[32] {
     let mut r: fp32 = (a as fp32) + (b as fp32);
@@ -10,12 +10,38 @@ pub fn pick(a: bit[32], b: bit[32]) -> bit[32] {
     return r as bit[32]
 }
 
+pub fn steps(sel: bit[2], a: bit[32], b: bit[32]) -> bit[32] {
+    let x = a as fp32;
+    let y = b as fp32;
+    let mut acc: fp32 = x;
+    let mut n: bit[8] = 0;
+    if sel[0] {
+        acc = acc + y;
+        n = n + 1;
+        if sel[1] {
+            acc = acc * y;
+        } else {
+            acc = acc - y;
+            n = n + 2;
+        }
+    } else if sel[1] {
+        acc = x * x;
+    } else {
+        n = 7;
+    }
+    acc = acc + x;
+    return (acc as bit[32]) ^ {24'b0, n}
+}
+
 entity FpMutableFunction {
+    in sel: bit[2]
     in a: bit[32]
     in b: bit[32]
     out y: bit[32]
+    out z: bit[32]
 }
 
 impl FpMutableFunction {
     y = pick(a, b)
+    z = steps(sel, a, b)
 }

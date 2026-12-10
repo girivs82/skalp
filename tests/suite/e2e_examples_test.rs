@@ -31,10 +31,14 @@ fn compile_to_verilog(source: &str) -> Result<String, String> {
     })?;
 
     // Lower to MIR
-    let mir = skalp_mir::lower_to_mir(&hir).map_err(|e| format!("MIR lowering failed: {}", e))?;
+    let compiler =
+        skalp_mir::MirCompiler::new().with_optimization_level(skalp_mir::OptimizationLevel::None);
+    let mir = compiler
+        .compile_to_mir(&hir)
+        .map_err(|e| format!("MIR lowering failed: {}", e))?;
 
     // Generate SystemVerilog directly from MIR
-    skalp_codegen::generate_systemverilog_from_mir(&mir).map_err(|e| e.to_string())
+    crate::sv_output::systemverilog(&compiler, &mir).map_err(|e| e.to_string())
 }
 
 /// Assert that source compiles successfully to Verilog

@@ -2,11 +2,10 @@
 // Design: main
 
 module Adder (
-    input [7:0] a,
-    input [7:0] b,
-    output [8:0] sum
+    input logic [7:0] a,
+    input logic [7:0] b,
+    output logic [8:0] sum
 );
 
     assign sum = 8'(a + b);
-
 endmodule
