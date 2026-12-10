@@ -200,3 +200,437 @@ fn a_synthesized_design_is_placed_legally() {
         .all(|c| c.physical_only == (c.status == Status::Fixed)
             && c.physical_only == (c.cell == "demo_sc__tap_1")));
 }
+
+// ---------------------------------------------------------------------
+// Load repair: drivers sized up and buffers added for the placed loads
+// ---------------------------------------------------------------------
+
+use skalp_lir::gate_netlist::{Cell, CellId, GateNetId, GateNetlist};
+use skalp_lir::TechLibrary;
+use skalp_place_route::asic::repair::{repair_round, slew_target_ps};
+use skalp_place_route::asic::RepairOptions;
+
+fn demo_library() -> TechLibrary {
+    let liberty = parse_liberty(LIBERTY).expect("the fixture library parses");
+    import_liberty(&liberty, &[])
+        .expect("the fixture library imports")
+        .0
+}
+
+fn tapped(utilization: f64) -> FloorplanOptions {
+    FloorplanOptions {
+        utilization,
+        tap: Some(("demo_sc__tap_1".to_string(), 13.0)),
+        ..Default::default()
+    }
+}
+
+fn comb(netlist: &mut GateNetlist, cell: &str, path: String, inputs: &[GateNetId], out: GateNetId) {
+    netlist.add_cell(Cell::new_comb(
+        CellId(0),
+        format!("demo_sc__{cell}"),
+        "demo_sc_tt".to_string(),
+        0.0,
+        path,
+        inputs.to_vec(),
+        vec![out],
+    ));
+}
+
+/// Input `a` through one `driver` cell onto net `heavy`, read by `readers`
+/// inverters that each drive an output
+fn fan(driver: &str, readers: usize, library: &TechLibrary) -> GateNetlist {
+    let mut netlist = GateNetlist::new("Fan".to_string(), library.name.clone());
+    let a = netlist.add_input("a".to_string());
+    let heavy = netlist.add_net(skalp_lir::gate_netlist::GateNet::new(
+        GateNetId(0),
+        "heavy".to_string(),
+    ));
+    comb(&mut netlist, driver, "fan.driver".to_string(), &[a], heavy);
+    for i in 0..readers {
+        let y = netlist.add_output(format!("y{i}"));
+        comb(&mut netlist, "inv_1", format!("fan.r{i}"), &[heavy], y);
+    }
+    netlist.rebuild_net_connectivity();
+    fit_to_library(&mut netlist, library).expect("the netlist fits the library");
+    netlist
+}
+
+/// Whether the Verilog and the placement name the same instances on the
+/// same cells with the same nets on every pin
+fn assert_placement_is_of(design: &asic::Design, netlist: &GateNetlist, library: &TechLibrary) {
+    let verilog = write_structural_verilog(netlist, library).expect("the netlist is written");
+    let instances = verilog_instances(&verilog);
+    let mut placed = 0;
+    for c in design.components.iter().filter(|c| !c.physical_only) {
+        assert_eq!(instances[&c.name].0, c.cell, "{}", c.name);
+        placed += 1;
+    }
+    assert_eq!(placed, instances.len());
+    let view = physical_netlist(netlist, library).expect("the netlist can be placed");
+    let mut ends: BTreeMap<(String, String), String> = BTreeMap::new();
+    for net in &design.nets {
+        for pin in &net.pins {
+            if let NetPin::Cell { component, pin } = pin {
+                let name = design.components[*component].name.clone();
+                assert!(ends.insert((name, pin.clone()), net.name.clone()).is_none());
+            }
+        }
+    }
+    for instance in &view.instances {
+        for (pin, net) in &instance.connections {
+            assert_eq!(
+                ends[&(instance.name.clone(), pin.clone())],
+                view.nets[*net],
+                "{}.{pin}",
+                instance.name
+            );
+        }
+    }
+}
+
+/// The nets a further round of repair still finds over their driver's load
+fn still_overloaded(
+    netlist: &GateNetlist,
+    library: &TechLibrary,
+    design: &asic::Design,
+    lef: &Lef,
+    slew_ps: f64,
+) -> Vec<String> {
+    let view = physical_netlist(netlist, library).expect("the netlist can be placed");
+    let mut scratch = netlist.clone();
+    repair_round(&mut scratch, library, &view, design, lef, slew_ps)
+        .expect("the round runs")
+        .overloaded
+}
+
+#[test]
+fn the_library_says_what_each_cell_drives() {
+    let library = demo_library();
+    assert_eq!(library.max_transition_ps, Some(1500.0));
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-6 * b.abs().max(1.0);
+
+    let inv = library.get_cell("demo_sc__inv_1").unwrap();
+    let drive = inv.drive.as_ref().expect("the inverter is characterized");
+    // The slower edge (rising): 40 ps into nothing, 30 ps per femtofarad
+    assert!(close(drive.slew_base_ps, 40.0), "{drive:?}");
+    assert!(close(drive.slew_ps_per_ff, 30.0), "{drive:?}");
+    assert_eq!(drive.max_capacitance_ff, Some(50.0));
+    assert!(close(drive.pin_capacitance_ff["A"], 2.0), "{drive:?}");
+    assert!(close(drive.slew_ps(10.0), 340.0));
+    // 750 ps is reached at 23.67 fF; a slow enough target leaves the
+    // library's own limit on the load
+    assert!(close(drive.load_limit_ff(750.0), 710.0 / 30.0));
+    assert!(close(drive.load_limit_ff(3000.0), 50.0));
+    assert_eq!(drive.load_limit_ff(10.0), 0.0);
+
+    let strong = library.get_cell("demo_sc__inv_4").unwrap();
+    let strong = strong.drive.as_ref().unwrap();
+    assert!(close(strong.slew_ps_per_ff, 7.5), "{strong:?}");
+    assert!(close(strong.pin_capacitance_ff["A"], 8.0), "{strong:?}");
+
+    let flop = library.get_cell("demo_sc__dfrtp_1").unwrap();
+    let pins = &flop.drive.as_ref().unwrap().pin_capacitance_ff;
+    assert_eq!(
+        pins.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["D", "CLK", "RESET_B"]
+    );
+    // A tie cell has no arcs and no limit: nothing is known of its drive
+    assert!(library
+        .get_cell("demo_sc__conb_1:HI")
+        .unwrap()
+        .drive
+        .is_none());
+
+    // The target is half the library's limit unless one is given
+    let target = |max_slew_ps| slew_target_ps(&library, &RepairOptions { max_slew_ps });
+    assert_eq!(target(None).unwrap(), 750.0);
+    assert_eq!(target(Some(300.0)).unwrap(), 300.0);
+    let error = target(Some(0.0)).unwrap_err().to_string();
+    assert!(error.contains("is not positive"), "{error}");
+    let mut unlimited = library.clone();
+    unlimited.max_transition_ps = None;
+    let error = slew_target_ps(&unlimited, &RepairOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("gives no transition limit"), "{error}");
+
+    // Wire capacitance comes from the LEF's layers: plate and two edges
+    let lef = demo_lef();
+    let met2 = lef.layers.iter().find(|l| l.name == "met2").unwrap();
+    assert!(close(
+        met2.wire_ff_per_um(),
+        1e3 * (0.0000175 * 0.14 + 2.0 * 0.0000378)
+    ));
+    assert_eq!(met2.sheet_resistance, 0.125);
+}
+
+#[test]
+fn a_driver_over_its_load_is_sized_up() {
+    let library = demo_library();
+    let lef = demo_lef();
+    // Fourteen inverter inputs are 28 fF before any wire; the smallest
+    // inverter reaches 750 ps at 23.7 fF, the next size at 47.3 fF
+    let mut netlist = fan("inv_1", 14, &library);
+    let before = netlist.cells.len();
+    let (design, report, repaired) = asic::place_and_repair(
+        &mut netlist,
+        &library,
+        &lef,
+        &tapped(0.5),
+        &RepairOptions::default(),
+    )
+    .expect("the design places");
+    assert_eq!(repaired.max_slew_ps, 750.0);
+    assert_eq!(
+        (repaired.overloaded, repaired.resized, repaired.buffers),
+        (1, 1, 0),
+        "{repaired:?}"
+    );
+    assert_eq!(repaired.unrepaired, Vec::<String>::new());
+    assert_eq!(netlist.cells.len(), before);
+    assert_eq!(netlist.cells[0].cell_type, "demo_sc__inv_2");
+    assert!(netlist.cells[1..]
+        .iter()
+        .all(|c| c.cell_type == "demo_sc__inv_1"));
+    assert_eq!(asic::check::check(&design, &lef), Vec::<String>::new());
+    assert_eq!(report.cells, before);
+    assert_placement_is_of(&design, &netlist, &library);
+    assert!(still_overloaded(&netlist, &library, &design, &lef, 750.0).is_empty());
+
+    // A design within its limits is left as it was
+    let mut light = fan("inv_1", 4, &library);
+    let untouched = write_structural_verilog(&light, &library).unwrap();
+    let (_, _, repaired) = asic::place_and_repair(
+        &mut light,
+        &library,
+        &lef,
+        &tapped(0.5),
+        &RepairOptions::default(),
+    )
+    .expect("the design places");
+    assert_eq!(
+        (repaired.overloaded, repaired.resized, repaired.buffers),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        write_structural_verilog(&light, &library).unwrap(),
+        untouched
+    );
+}
+
+#[test]
+fn a_net_no_size_of_its_driver_can_drive_is_buffered() {
+    let library = demo_library();
+    let lef = demo_lef();
+    // 120 inverter inputs are 240 fF: beyond the largest inverter (94.7 fF)
+    // and beyond one of the largest buffer (189.3 fF)
+    let mut netlist = fan("inv_1", 120, &library);
+    let (design, report, repaired) = asic::place_and_repair(
+        &mut netlist,
+        &library,
+        &lef,
+        &tapped(0.5),
+        &RepairOptions::default(),
+    )
+    .expect("the design places");
+    assert_eq!(repaired.overloaded, 1, "{repaired:?}");
+    assert!(repaired.buffers >= 2, "{repaired:?}");
+    assert_eq!(repaired.unrepaired, Vec::<String>::new());
+    assert_eq!(netlist.cells.len(), 121 + repaired.buffers);
+    assert_eq!(report.cells, netlist.cells.len());
+    assert_eq!(asic::check::check(&design, &lef), Vec::<String>::new());
+    assert_placement_is_of(&design, &netlist, &library);
+    assert!(still_overloaded(&netlist, &library, &design, &lef, 750.0).is_empty());
+
+    // Every reader is behind a buffer or still on the driver's net, the
+    // buffers read the driver's net, and each is named after it
+    let view = physical_netlist(&netlist, &library).unwrap();
+    let buffers: Vec<&_> = view
+        .instances
+        .iter()
+        .filter(|i| i.cell.starts_with("demo_sc__buf_"))
+        .collect();
+    assert_eq!(buffers.len(), repaired.buffers);
+    let mut behind: BTreeSet<&str> = BTreeSet::new();
+    for buffer in &buffers {
+        let pins: BTreeMap<&str, &str> = buffer
+            .connections
+            .iter()
+            .map(|(pin, net)| (pin.as_str(), view.nets[*net].as_str()))
+            .collect();
+        assert_eq!(pins["A"], "heavy", "{}", buffer.name);
+        assert!(pins["X"].starts_with("heavy_buf"), "{}", buffer.name);
+        assert!(behind.insert(pins["X"]));
+    }
+    let mut readers = 0;
+    for instance in view.instances.iter().filter(|i| i.cell == "demo_sc__inv_1") {
+        let (_, net) = instance.connections.iter().find(|c| c.0 == "A").unwrap();
+        let net = view.nets[*net].as_str();
+        if net != "a" {
+            assert!(net == "heavy" || behind.contains(net), "{net}");
+            readers += 1;
+        }
+    }
+    assert_eq!(readers, 120);
+
+    // Each buffer sits among the cells it drives: within the box around them
+    let at: BTreeMap<&str, (i64, i64)> = design
+        .components
+        .iter()
+        .map(|c| (c.name.as_str(), (c.x, c.y)))
+        .collect();
+    for net in design
+        .nets
+        .iter()
+        .filter(|n| n.name.starts_with("heavy_buf"))
+    {
+        let cells: Vec<(&str, &str)> = net
+            .pins
+            .iter()
+            .filter_map(|p| match p {
+                NetPin::Cell { component, pin } => {
+                    Some((design.components[*component].name.as_str(), pin.as_str()))
+                }
+                NetPin::Port(_) => None,
+            })
+            .collect();
+        let driver = cells.iter().find(|c| c.1 == "X").unwrap().0;
+        let read: Vec<(i64, i64)> = cells
+            .iter()
+            .filter(|c| c.1 == "A")
+            .map(|c| at[c.0])
+            .collect();
+        let slack = 5 * design.rows[0].height;
+        let (x, y) = at[driver];
+        assert!(
+            x >= read.iter().map(|p| p.0).min().unwrap() - slack
+                && x <= read.iter().map(|p| p.0).max().unwrap() + slack
+                && y >= read.iter().map(|p| p.1).min().unwrap() - slack
+                && y <= read.iter().map(|p| p.1).max().unwrap() + slack,
+            "{driver} at {x},{y} drives {read:?}"
+        );
+    }
+
+    // The same run again gives the same netlist and placement
+    let mut again = fan("inv_1", 120, &library);
+    let (design_again, _, _) = asic::place_and_repair(
+        &mut again,
+        &library,
+        &lef,
+        &tapped(0.5),
+        &RepairOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        def::write_def(&design_again) == def::write_def(&design),
+        "repair is not deterministic"
+    );
+}
+
+#[test]
+fn an_input_port_is_buffered_and_a_clock_is_left_for_its_tree() {
+    let library = demo_library();
+    let lef = demo_lef();
+    // 120 flip-flops read one input and one clock: 240 fF on each
+    let mut netlist = GateNetlist::new("Bank".to_string(), library.name.clone());
+    let clk = netlist.add_input("clk".to_string());
+    netlist.clocks.push(clk);
+    netlist.nets[clk.0 as usize].is_clock = true;
+    let d = netlist.add_input("d".to_string());
+    for i in 0..120 {
+        let q = netlist.add_output(format!("q{i}"));
+        netlist.add_cell(Cell::new_seq(
+            CellId(0),
+            "demo_sc__dfxtp_1".to_string(),
+            library.name.clone(),
+            0.0,
+            format!("bank.r{i}"),
+            vec![d],
+            vec![q],
+            clk,
+            None,
+        ));
+    }
+    netlist.rebuild_net_connectivity();
+    fit_to_library(&mut netlist, &library).expect("the netlist fits the library");
+
+    let (design, _, repaired) = asic::place_and_repair(
+        &mut netlist,
+        &library,
+        &lef,
+        &tapped(0.5),
+        &RepairOptions::default(),
+    )
+    .expect("the design places");
+    assert_eq!(repaired.overloaded, 1, "{repaired:?}");
+    assert!(
+        repaired.buffers >= 2 && repaired.resized == 0,
+        "{repaired:?}"
+    );
+    assert_eq!(repaired.unrepaired, Vec::<String>::new());
+    assert_eq!(asic::check::check(&design, &lef), Vec::<String>::new());
+    assert_placement_is_of(&design, &netlist, &library);
+
+    // All 120 clock pins are still on the port's own net
+    let clock = design.nets.iter().find(|n| n.name == "clk").unwrap();
+    assert!(clock.is_clock);
+    assert_eq!(clock.pins.len(), 121);
+    // and no flip-flop reads `d` past more than a buffer
+    let data = design.nets.iter().find(|n| n.name == "d").unwrap();
+    assert!(data.pins.len() < 121, "{}", data.pins.len());
+}
+
+#[test]
+fn a_tighter_limit_repairs_a_synthesized_design_and_the_files_agree() {
+    let library = demo_library();
+    let lef = demo_lef();
+    let synthesized = || {
+        let hir = parse_and_build_hir(COUNTER).expect("the design parses");
+        let mir = MirCompiler::new()
+            .compile(&hir)
+            .expect("the design compiles");
+        let lir = lower_mir_module_to_lir(mir.modules.first().unwrap());
+        let mut netlist = synthesize(&lir.lir, &library, SynthPreset::Balanced).netlist;
+        fit_to_library(&mut netlist, &library).expect("the netlist fits the library");
+        netlist
+    };
+
+    // At the library's own target the counter needs nothing
+    let mut netlist = synthesized();
+    let cells = netlist.cells.len();
+    let (_, _, repaired) = asic::place_and_repair(
+        &mut netlist,
+        &library,
+        &lef,
+        &tapped(0.6),
+        &RepairOptions::default(),
+    )
+    .expect("the design places");
+    assert_eq!(
+        (repaired.overloaded, repaired.resized, repaired.buffers),
+        (0, 0, 0),
+        "{repaired:?}"
+    );
+    assert_eq!(netlist.cells.len(), cells);
+
+    // At 250 ps the smallest cells drive 7 fF: three inputs and their wire
+    let mut netlist = synthesized();
+    let options = RepairOptions {
+        max_slew_ps: Some(250.0),
+    };
+    let (design, report, repaired) =
+        asic::place_and_repair(&mut netlist, &library, &lef, &tapped(0.6), &options)
+            .expect("the design places");
+    assert!(repaired.overloaded > 0, "{repaired:?}");
+    assert!(repaired.resized + repaired.buffers > 0, "{repaired:?}");
+    assert_eq!(repaired.unrepaired, Vec::<String>::new());
+    assert_eq!(netlist.cells.len(), cells + repaired.buffers);
+    assert_eq!(report.cells, netlist.cells.len());
+    assert_eq!(asic::check::check(&design, &lef), Vec::<String>::new());
+    assert_placement_is_of(&design, &netlist, &library);
+    assert!(still_overloaded(&netlist, &library, &design, &lef, 250.0).is_empty());
+    // The clock still reaches every flip-flop directly
+    let clock = design.nets.iter().find(|n| n.name == "clk").unwrap();
+    assert_eq!(clock.pins.len(), 10);
+}

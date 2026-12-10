@@ -55,6 +55,22 @@ pub struct Layer {
     pub width: f64,
     /// The smallest area a shape on the layer may have, in square microns
     pub min_area: Option<f64>,
+    /// Capacitance of a wire to what lies under it, in picofarads per
+    /// square micron (`CAPACITANCE CPERSQDIST`)
+    pub area_capacitance: f64,
+    /// Capacitance of each edge of a wire, in picofarads per micron
+    /// (`EDGECAPACITANCE`)
+    pub edge_capacitance: f64,
+    /// Resistance of a square of wire, in ohms (`RESISTANCE RPERSQ`)
+    pub sheet_resistance: f64,
+}
+
+impl Layer {
+    /// Capacitance of a wire of the default width, in femtofarads per
+    /// micron of its length
+    pub fn wire_ff_per_um(&self) -> f64 {
+        1e3 * (self.area_capacitance * self.width + 2.0 * self.edge_capacitance)
+    }
 }
 
 /// What a cell is for, from its `CLASS`
@@ -460,6 +476,7 @@ impl<'a> Parser<'a> {
         let mut offset = None;
         let mut width = 0.0;
         let mut min_area = None;
+        let (mut area_capacitance, mut edge_capacitance, mut sheet_resistance) = (0.0, 0.0, 0.0);
         loop {
             match self.next()? {
                 "END" if self.peek() == Some(name) => {
@@ -468,6 +485,20 @@ impl<'a> Parser<'a> {
                 }
                 "AREA" => {
                     min_area = Some(self.number()?);
+                    self.statement()?;
+                }
+                "EDGECAPACITANCE" => {
+                    edge_capacitance = self.number()?;
+                    self.statement()?;
+                }
+                "CAPACITANCE" if self.peek() == Some("CPERSQDIST") => {
+                    self.at += 1;
+                    area_capacitance = self.number()?;
+                    self.statement()?;
+                }
+                "RESISTANCE" if self.peek() == Some("RPERSQ") => {
+                    self.at += 1;
+                    sheet_resistance = self.number()?;
                     self.statement()?;
                 }
                 "TYPE" => routing = self.statement()?.first() == Some(&"ROUTING"),
@@ -519,6 +550,9 @@ impl<'a> Parser<'a> {
             offset: offset.unwrap_or((pitch.0 / 2.0, pitch.1 / 2.0)),
             width,
             min_area,
+            area_capacitance,
+            edge_capacitance,
+            sheet_resistance,
         }))
     }
 

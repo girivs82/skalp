@@ -31,6 +31,7 @@ fn mesh(side: usize) -> PhysicalNetlist {
     let mut netlist = PhysicalNetlist {
         name: "mesh".to_string(),
         nets: Vec::new(),
+        net_ids: Vec::new(),
         ports: Vec::new(),
         instances: Vec::new(),
     };

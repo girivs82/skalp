@@ -16,7 +16,11 @@
 //! - [`check`] verifies a placement: every cell on a site of a row, inside
 //!   the core, overlapping nothing.
 //!
-//! [`place`] runs them in order.
+//! - [`repair`] sizes up drivers and adds buffers where a placed net loads
+//!   its driver beyond a clean transition.
+//!
+//! [`place`] runs the placement steps in order; [`place_and_repair`] also
+//! repairs the netlist and places what repair adds.
 
 pub mod check;
 pub mod def;
@@ -25,6 +29,7 @@ pub mod detail;
 pub mod floorplan;
 pub mod global;
 pub mod lef;
+pub mod repair;
 
 pub mod legalize;
 #[cfg(test)]
@@ -33,6 +38,7 @@ mod tests;
 pub use design::{Component, Design, Net, NetPin, Orient, Pin, Row, Status};
 pub use floorplan::FloorplanOptions;
 pub use lef::Lef;
+pub use repair::{RepairOptions, RepairReport};
 
 use skalp_lir::pdk_netlist::PhysicalNetlist;
 
@@ -157,4 +163,115 @@ pub fn place_design(design: &mut Design, lef: &Lef, move_pins: bool) -> Result<P
             to_um(moved) / cells as f64
         },
     })
+}
+
+/// Rounds of repair at most: each places its buffers before the next
+/// looks at the loads again
+const MAX_REPAIR_ROUNDS: usize = 8;
+
+/// Place a netlist and repair its loads: [`place`], then rounds of
+/// [`repair::repair_round`], each followed by placing the buffers it added
+/// (and making room for the cells it widened) with as little movement of
+/// the rest as legalization allows. The netlist is changed by the repair,
+/// and the design returned is of the changed netlist.
+pub fn place_and_repair(
+    netlist: &mut skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    options: &FloorplanOptions,
+    repair_options: &RepairOptions,
+) -> Result<(Design, PlacementReport, RepairReport)> {
+    let view_of = |netlist: &skalp_lir::GateNetlist| {
+        skalp_lir::pdk_netlist::physical_netlist(netlist, library).map_err(|problems| {
+            AsicError::Design(format!(
+                "the design cannot be placed on library {}:\n  {}",
+                library.name,
+                problems.join("\n  ")
+            ))
+        })
+    };
+    let slew_ps = repair::slew_target_ps(library, repair_options)?;
+    let mut view = view_of(netlist)?;
+    let (mut design, mut report) = place(&view, lef, options)?;
+    let mut repaired = RepairReport {
+        max_slew_ps: slew_ps,
+        ..Default::default()
+    };
+
+    for round_number in 0..=MAX_REPAIR_ROUNDS {
+        let round = repair::repair_round(netlist, library, &view, &design, lef, slew_ps)?;
+        if round_number == 0 {
+            repaired.overloaded = round.overloaded.len();
+        }
+        log::debug!(
+            "repair round {round_number}: {} nets over their load, {} drivers resized, {} \
+             buffers added",
+            round.overloaded.len(),
+            round.resized,
+            round.buffers
+        );
+        if !round.changed() || round_number == MAX_REPAIR_ROUNDS {
+            repaired.unrepaired = round.overloaded;
+            break;
+        }
+        repaired.resized += round.resized;
+        repaired.buffers += round.buffers;
+
+        // The changed netlist on the same floorplan: every cell where it
+        // was, the new buffers where repair wants them
+        view = view_of(netlist)?;
+        let mut next = Design::from_netlist(&view, lef)?;
+        next.die = design.die;
+        next.rows = design.rows.clone();
+        next.tracks = design.tracks.clone();
+        {
+            let placed = design.component_index();
+            for c in &mut next.components {
+                if let Some(&old) = placed.get(c.name.as_str()) {
+                    let old = &design.components[old];
+                    (c.x, c.y, c.orient) = (old.x, old.y, old.orient);
+                } else if let Some(&(x, y)) = round.hints.get(&c.name) {
+                    (c.x, c.y) = (x, y);
+                }
+                c.status = Status::Placed;
+            }
+        }
+        next.components.extend(
+            design
+                .components
+                .iter()
+                .filter(|c| c.physical_only)
+                .cloned(),
+        );
+        for (pin, old) in next.pins.iter_mut().zip(&design.pins) {
+            debug_assert_eq!(pin.name, old.name);
+            let net = pin.net;
+            *pin = old.clone();
+            pin.net = net;
+        }
+        design = next;
+        legalize::legalize(&mut design)?;
+        detail::refine(&mut design, lef);
+    }
+
+    let violations = check::check(&design, lef);
+    if !violations.is_empty() {
+        return Err(AsicError::Design(format!(
+            "the placement is not legal after repair (a defect in the placer): {}",
+            violations
+                .iter()
+                .take(5)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )));
+    }
+    report.cells = design
+        .components
+        .iter()
+        .filter(|c| !c.physical_only)
+        .count();
+    report.utilization = design.utilization();
+    report.hpwl_um = design.hpwl(lef) as f64 / design.dbu as f64;
+    Ok((design, report, repaired))
 }

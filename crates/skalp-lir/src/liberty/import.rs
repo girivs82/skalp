@@ -33,7 +33,7 @@ use super::expr::{BoolExpr, ExprError};
 use crate::glob::glob_matches;
 use crate::primitive_eval::{cell_function_to_primitive, evaluate_primitive};
 use crate::tech_library::{
-    CellFunction, CellPins, CellTiming, LibraryCell, TechLibrary, TimingArc,
+    CellDrive, CellFunction, CellPins, CellTiming, LibraryCell, TechLibrary, TimingArc,
 };
 use indexmap::IndexMap;
 use std::fmt;
@@ -155,6 +155,9 @@ pub fn import_liberty(
     });
 
     let mut tech = TechLibrary::new(library.name());
+    tech.max_transition_ps = library
+        .number("default_max_transition")
+        .map(|limit| limit * units.to_ps);
     tech.reference_voltage = library.number("nom_voltage");
     tech.reference_temperature = library.number("nom_temperature");
     for entry in entries {
@@ -754,6 +757,49 @@ impl View {
             entry.setup_ps = constraint("setup_");
             entry.hold_ps = constraint("hold_");
         }
+        // What the output drives: the slowest transition of any arc, as a
+        // line in the load, and the library's limit on the load
+        let mut drive = CellDrive::default();
+        for name in self.inputs.iter().chain(&self.clock).chain(&self.reset) {
+            if let Some(capacitance) = pin(name).and_then(|p| p.number("capacitance")) {
+                drive
+                    .pin_capacitance_ff
+                    .insert(name.clone(), capacitance * units.to_ff);
+            }
+        }
+        let mut characterized = false;
+        for output in &self.outputs {
+            let Some(output_pin) = pin(output) else {
+                continue;
+            };
+            if let Some(limit) = output_pin.number("max_capacitance") {
+                let limit = limit * units.to_ff;
+                drive.max_capacitance_ff = Some(
+                    drive
+                        .max_capacitance_ff
+                        .map_or(limit, |l: f64| l.min(limit)),
+                );
+                characterized = true;
+            }
+            for timing in output_pin.groups_of("timing") {
+                for kind in ["rise_transition", "fall_transition"] {
+                    let fit = timing.group(kind).and_then(|table| {
+                        fit_delay_table(table, templates.get(table.name()).copied(), units)
+                    });
+                    if let Some((base, slope)) = fit {
+                        // The slower at a typical load decides
+                        if base + 10.0 * slope > drive.slew_base_ps + 10.0 * drive.slew_ps_per_ff {
+                            (drive.slew_base_ps, drive.slew_ps_per_ff) = (base, slope);
+                        }
+                        characterized = true;
+                    }
+                }
+            }
+        }
+        if characterized {
+            entry.drive = Some(drive);
+        }
+
         if !arcs.is_empty() {
             entry.timing = Some(CellTiming {
                 arcs,

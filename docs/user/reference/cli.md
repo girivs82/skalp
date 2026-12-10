@@ -300,6 +300,8 @@ skalp build design.sk -t gates -o build/gates \
 | `--lef <file>` | A LEF file of the PDK. Repeatable; the technology LEF (units, sites, layers) must be among them |
 | `--utilization <percent>` | How full the rows are to be (default 50): the area of the design's cells over the row area the well taps leave |
 | `--tap-cell <cell>` and `--tap-distance <microns>` | The well tap cell to put in the rows, and the largest distance the process allows from any point of a row to a tap. Without them no taps are placed |
+| `--max-slew <ns>` | The slowest transition a cell's output may have once the design is placed (default: half the library's `default_max_transition`). See "Repairing the loads" below |
+| `--no-repair` | Place the netlist as synthesized: no drivers sized up, no buffers added |
 
 It writes `design_placed.def`: the die, the rows, the routing tracks, every
 cell of `design_gates.v` under the same instance name on a site of a row,
@@ -315,6 +317,40 @@ with the least movement (Abacus), and local moves, swaps and mirrorings
 that shorten the wires further. The placement is checked before it is
 written: every cell on sites of a row, turned as the row is, overlapping
 nothing.
+
+**Repairing the loads.** Synthesis maps each gate at its smallest size
+without knowing its wires, so a net with many readers, or a long one, can
+load its driver beyond what switches cleanly, and the PDK's timing analysis
+then reports slew and capacitance violations. Once the cells have places
+the loads are known (the capacitance of the pins a net reaches, plus that
+of a spanning tree of wire over them at the capacitance the LEF gives its
+routing layers), and each net is checked against what its driver's Liberty
+transition tables and `max_capacitance` allow:
+
+- a driver over its load is replaced by the smallest cell of the same
+  function and pins that drives the load in time;
+- where no size does, the net's readers are split into groups by where
+  they are, each small enough for a buffer, and a buffer is placed in the
+  middle of each group;
+- the new and the widened cells are legalized with as little movement of
+  the rest as possible, and the loads are looked at again, until nothing
+  is over.
+
+The netlist changes, so `design_gates.v`, `design.sdc` and
+`design_placed.def` are all written after the repair and describe the same
+cells; a buffer's net is named after the net it repeats (`n42_buf0`).
+Clock nets are left as they are: a clock tree is built for them later, by
+the PDK's flow. The build prints what it did:
+
+```
+🔧 Load repair (transitions within 0.75 ns): 2 nets over their driver's load, 1 drivers sized up, 1 buffers added
+```
+
+The target is deliberately tighter than the library's limit, because the
+load model leaves out the resistance of the wires, and clock trees and
+routing detours add load later. A library that gives no
+`default_max_transition` is placed without repair unless `--max-slew`
+is given.
 
 Placement minimizes wirelength alone. It does not yet look at timing or at
 routing congestion, and clock trees, routing and power grids are still the

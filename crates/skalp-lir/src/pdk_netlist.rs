@@ -552,6 +552,8 @@ pub struct PhysicalNetlist {
     pub name: String,
     /// Net names; instances and ports refer to a net by its index here
     pub nets: Vec<String>,
+    /// The netlist's net behind each entry of `nets`
+    pub net_ids: Vec<GateNetId>,
     /// The module's ports, one per bit
     pub ports: Vec<PhysicalPort>,
     /// The cells
@@ -569,7 +571,7 @@ pub struct PhysicalPort {
     pub net: usize,
 }
 
-/// One cell instance
+/// One cell instance. Instance `i` of the view is cell `i` of the netlist.
 #[derive(Debug, Clone)]
 pub struct PhysicalInstance {
     /// Instance name (`U12`)
@@ -612,6 +614,7 @@ pub fn physical_netlist(
     let mut view = PhysicalNetlist {
         name: netlist.name.clone(),
         nets: Vec::new(),
+        net_ids: Vec::new(),
         ports: Vec::new(),
         instances: Vec::with_capacity(netlist.cells.len()),
     };
@@ -629,6 +632,7 @@ pub fn physical_netlist(
                 None => layout_name(&netlist.nets[id.0 as usize].name),
             };
             view.nets.push(name);
+            view.net_ids.push(id);
             view.nets.len() - 1
         })
     };

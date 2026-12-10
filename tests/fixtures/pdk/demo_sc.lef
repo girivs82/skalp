@@ -20,6 +20,9 @@ END demo_core
 
 LAYER li1
   TYPE ROUTING ;
+  RESISTANCE RPERSQ 12.8 ;
+  CAPACITANCE CPERSQDIST 0.0000369 ;
+  EDGECAPACITANCE 0.0000406 ;
   DIRECTION VERTICAL ;
   PITCH 0.46 0.34 ;
   OFFSET 0.23 0.17 ;
@@ -32,6 +35,9 @@ END mcon
 
 LAYER met1
   TYPE ROUTING ;
+  RESISTANCE RPERSQ 0.125 ;
+  CAPACITANCE CPERSQDIST 0.0000258 ;
+  EDGECAPACITANCE 0.0000404 ;
   DIRECTION HORIZONTAL ;
   PITCH 0.34 ;
   OFFSET 0.17 ;
@@ -45,6 +51,9 @@ END via
 
 LAYER met2
   TYPE ROUTING ;
+  RESISTANCE RPERSQ 0.125 ;
+  CAPACITANCE CPERSQDIST 0.0000175 ;
+  EDGECAPACITANCE 0.0000378 ;
   DIRECTION VERTICAL ;
   PITCH 0.46 ;
   OFFSET 0.23 ;
@@ -58,6 +67,9 @@ END via2
 
 LAYER met3
   TYPE ROUTING ;
+  RESISTANCE RPERSQ 0.047 ;
+  CAPACITANCE CPERSQDIST 0.0000121 ;
+  EDGECAPACITANCE 0.0000409 ;
   DIRECTION HORIZONTAL ;
   PITCH 0.68 ;
   OFFSET 0.34 ;
@@ -116,6 +128,92 @@ MACRO demo_sc__inv_1
   END VPWR
 END demo_sc__inv_1
 
+MACRO demo_sc__inv_2
+  CLASS CORE ;
+  FOREIGN demo_sc__inv_2 ;
+  ORIGIN 0.000 0.000 ;
+  SIZE 2.300 BY 2.720 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 0.145 0.650 0.315 1.330 ;
+    END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 0.605 0.990 0.775 1.670 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    SHAPE ABUTMENT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.000 -0.240 2.300 0.240 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    SHAPE ABUTMENT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.000 2.480 2.300 2.960 ;
+    END
+  END VPWR
+END demo_sc__inv_2
+
+MACRO demo_sc__inv_4
+  CLASS CORE ;
+  FOREIGN demo_sc__inv_4 ;
+  ORIGIN 0.000 0.000 ;
+  SIZE 4.140 BY 2.720 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 0.145 0.650 0.315 1.330 ;
+    END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 0.605 0.990 0.775 1.670 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    SHAPE ABUTMENT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.000 -0.240 4.140 0.240 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    SHAPE ABUTMENT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.000 2.480 4.140 2.960 ;
+    END
+  END VPWR
+END demo_sc__inv_4
+
 MACRO demo_sc__buf_1
   CLASS CORE ;
   FOREIGN demo_sc__buf_1 ;
@@ -158,6 +256,135 @@ MACRO demo_sc__buf_1
     END
   END VPWR
 END demo_sc__buf_1
+
+MACRO demo_sc__buf_2
+  CLASS CORE ;
+  FOREIGN demo_sc__buf_2 ;
+  ORIGIN 0.000 0.000 ;
+  SIZE 2.300 BY 2.720 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 0.145 0.650 0.315 1.330 ;
+    END
+  END A
+  PIN X
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 0.605 0.990 0.775 1.670 ;
+    END
+  END X
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    SHAPE ABUTMENT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.000 -0.240 2.300 0.240 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    SHAPE ABUTMENT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.000 2.480 2.300 2.960 ;
+    END
+  END VPWR
+END demo_sc__buf_2
+
+MACRO demo_sc__buf_4
+  CLASS CORE ;
+  FOREIGN demo_sc__buf_4 ;
+  ORIGIN 0.000 0.000 ;
+  SIZE 3.220 BY 2.720 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 0.145 0.650 0.315 1.330 ;
+    END
+  END A
+  PIN X
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 0.605 0.990 0.775 1.670 ;
+    END
+  END X
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    SHAPE ABUTMENT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.000 -0.240 3.220 0.240 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    SHAPE ABUTMENT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.000 2.480 3.220 2.960 ;
+    END
+  END VPWR
+END demo_sc__buf_4
+
+MACRO demo_sc__buf_8
+  CLASS CORE ;
+  FOREIGN demo_sc__buf_8 ;
+  ORIGIN 0.000 0.000 ;
+  SIZE 5.060 BY 2.720 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 0.145 0.650 0.315 1.330 ;
+    END
+  END A
+  PIN X
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 0.605 0.990 0.775 1.670 ;
+    END
+  END X
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    SHAPE ABUTMENT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.000 -0.240 5.060 0.240 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    SHAPE ABUTMENT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.000 2.480 5.060 2.960 ;
+    END
+  END VPWR
+END demo_sc__buf_8
 
 MACRO demo_sc__nand2_1
   CLASS CORE ;
@@ -209,6 +436,57 @@ MACRO demo_sc__nand2_1
     END
   END VPWR
 END demo_sc__nand2_1
+
+MACRO demo_sc__nand2_2
+  CLASS CORE ;
+  FOREIGN demo_sc__nand2_2 ;
+  ORIGIN 0.000 0.000 ;
+  SIZE 2.300 BY 2.720 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 0.145 0.650 0.315 1.330 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 0.605 0.990 0.775 1.670 ;
+    END
+  END B
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 1.065 1.330 1.235 2.010 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    SHAPE ABUTMENT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.000 -0.240 2.300 0.240 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    SHAPE ABUTMENT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.000 2.480 2.300 2.960 ;
+    END
+  END VPWR
+END demo_sc__nand2_2
 
 MACRO demo_sc__nand3_1
   CLASS CORE ;
@@ -2089,6 +2367,57 @@ MACRO demo_sc__dfxtp_1
     END
   END VPWR
 END demo_sc__dfxtp_1
+
+MACRO demo_sc__dfxtp_2
+  CLASS CORE ;
+  FOREIGN demo_sc__dfxtp_2 ;
+  ORIGIN 0.000 0.000 ;
+  SIZE 8.280 BY 2.720 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_core ;
+  PIN CLK
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT
+      LAYER li1 ;
+        RECT 0.145 0.650 0.315 1.330 ;
+    END
+  END CLK
+  PIN D
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 0.605 0.990 0.775 1.670 ;
+    END
+  END D
+  PIN Q
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 1.065 1.330 1.235 2.010 ;
+    END
+  END Q
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    SHAPE ABUTMENT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.000 -0.240 8.280 0.240 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    SHAPE ABUTMENT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.000 2.480 8.280 2.960 ;
+    END
+  END VPWR
+END demo_sc__dfxtp_2
 
 MACRO demo_sc__dfrtp_1
   CLASS CORE ;
