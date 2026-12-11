@@ -1228,10 +1228,22 @@ impl<'a> WireModel<'a> {
 pub struct Footprint(Laid);
 
 /// The metal a placed design has before any net is routed, as layer
-/// names and boxes: the power rails the length of every row, and every
-/// cell's own pins and obstructions where the cell is placed
+/// names and boxes: the power rails the length of every row, the power
+/// grid above them where one is laid (straps and the pads of its vias),
+/// and every cell's own pins and obstructions where the cell is placed
 pub(super) fn fixed_metal<'l>(design: &Design, lef: &'l Lef) -> Vec<Rail<'l>> {
     let mut metal = WireModel::rails(design, lef);
+    if let Some(grid) = &design.power {
+        for (layer, shape, rail) in grid.metal() {
+            // The rails are there already, once each
+            if rail {
+                continue;
+            }
+            if let Some(layer) = lef.layers.iter().find(|l| l.name == layer) {
+                metal.push((layer.name.as_str(), shape));
+            }
+        }
+    }
     for c in &design.components {
         let Some(cell) = lef.macros.get(&c.cell) else {
             continue;

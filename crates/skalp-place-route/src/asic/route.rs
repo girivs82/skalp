@@ -18,9 +18,21 @@
 //!   below, are the cells' own: nets leave them at once and are routed
 //!   above (see [`Lef::route_layers`]).
 //! - **Room.** A track crosses from one grid cell to the next when no
-//!   metal that is there before routing (see [`fixed_metal`]) comes
+//!   metal that is there before routing (the cells' own, the rails and
+//!   the power grid: see [`fixed_metal`]) comes
 //!   nearer to it than a wire may, between the middles of the two cells.
 //!   The crossing's capacity is the number of such tracks.
+//! - **Pins and vias.** A net reaches a pin below the routed layers by a
+//!   via whose pad lies on the nearest track of the lowest routed layer,
+//!   over the pin; a port's metal lies where the floorplan drew it. Such
+//!   a landing keeps other nets off its track like any metal, so it is
+//!   taken out of the crossing's tracks before routing; the net itself
+//!   runs on from its landing along that track and is not counted there
+//!   again. A via anywhere else leaves a pad on a track of each of its
+//!   two layers, somewhere in its grid cell: on the half towards one
+//!   neighbour or the half towards the other, so it takes half a track,
+//!   as an expectation, of each of the two crossings beside it, except
+//!   of one the net's own wire goes over (the pad is that wire's end).
 //! - **Ways.** A net's ends are joined one after another, each by the
 //!   cheapest way from what is joined already (Dijkstra's search over
 //!   grid cells and layers). A step costs its length, a via costs
@@ -36,8 +48,7 @@
 //! the route guides a detailed router follows), how full each layer is,
 //! and where it is over.
 //!
-//! Not done: the wires of a power grid above the rails as blockages (no
-//! grid is built yet), timing as a cost (every net takes its cheapest
+//! Not done: timing as a cost (every net takes its cheapest
 //! way by length and room), and estimating each net's resistance and
 //! capacitance from its route instead of from a tree over its pins.
 
@@ -82,6 +93,9 @@ pub struct GridLayer {
     /// Per crossing: the tracks that cross, and the nets routed over it
     pub capacity: Vec<u32>,
     pub usage: Vec<u32>,
+    /// Per crossing: the half tracks that the pads of other nets' vias
+    /// are expected to take there (see the module's text on vias)
+    pub pads: Vec<u32>,
 }
 
 /// A place on the grid: layer, column, row
@@ -95,6 +109,9 @@ pub struct NetRoute {
     /// Each end's grid cell, the layer its pin is on, and the place its
     /// route starts from
     pub ends: Vec<(usize, Place)>,
+    /// The crossings (layer and index) its own landings are on: there
+    /// its wire runs on the landing's track and is not counted
+    pub own: Vec<(usize, usize)>,
 }
 
 /// A design's nets routed over the grid
@@ -119,9 +136,12 @@ pub struct Routed {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayerUse {
     pub name: String,
-    /// Wire on the layer, in microns (steps between grid cells)
+    /// Wire on the layer, in microns (steps between grid cells; a net's
+    /// steps over its own landings count here, not in `usage`)
     pub wire_um: f64,
-    /// Tracks over all crossings, and nets over all crossings
+    /// Tracks over all crossings, and the tracks taken over all
+    /// crossings: by nets' wires, and by the pads of vias (two halves to
+    /// a track)
     pub capacity: u64,
     pub usage: u64,
     /// Nets beyond the tracks, over all crossings that are over
@@ -131,6 +151,12 @@ pub struct LayerUse {
 }
 
 impl GridLayer {
+    /// What is taken of a crossing, in half tracks: a wire takes a
+    /// track, a via's pad beside the crossing half of one
+    fn halves(&self, index: usize) -> u32 {
+        2 * self.usage[index] + self.pads[index]
+    }
+
     /// Crossings along a row (horizontal layer) or up a column
     fn crossings(horizontal: bool, columns: usize, rows: usize) -> usize {
         if horizontal {
@@ -145,29 +171,42 @@ impl Routed {
     /// Use of every routed layer
     pub fn layer_use(&self) -> Vec<LayerUse> {
         let um = self.side as f64 / self.dbu as f64;
+        // Wire is every step of every net, also those on a net's own
+        // landing tracks, which take no room
+        let mut steps = vec![0usize; self.layers.len()];
+        for net in self.nets.iter().flatten() {
+            for (a, b) in &net.steps {
+                if a.0 == b.0 {
+                    steps[a.0] += 1;
+                }
+            }
+        }
         self.layers
             .iter()
-            .filter(|layer| layer.routed)
-            .map(|layer| {
+            .zip(steps)
+            .filter(|(layer, _)| layer.routed)
+            .map(|(layer, steps)| {
                 let mut used = LayerUse {
                     name: layer.name.clone(),
-                    wire_um: 0.0,
+                    wire_um: steps as f64 * um,
                     capacity: 0,
                     usage: 0,
                     overflow: 0,
                     fullest: 0.0,
                 };
-                for (&capacity, &usage) in layer.capacity.iter().zip(&layer.usage) {
+                let mut halves = 0u64;
+                for (index, &capacity) in layer.capacity.iter().enumerate() {
+                    let taken = layer.halves(index);
                     used.capacity += u64::from(capacity);
-                    used.usage += u64::from(usage);
-                    used.overflow += u64::from(usage.saturating_sub(capacity));
-                    used.wire_um += f64::from(usage) * um;
-                    if usage > 0 {
-                        let full = f64::from(usage) / f64::from(capacity.max(1));
+                    halves += u64::from(taken);
+                    used.overflow += u64::from(taken.saturating_sub(2 * capacity).div_ceil(2));
+                    if taken > 0 {
+                        let full = f64::from(taken) / f64::from(2 * capacity.max(1));
                         let full = if capacity == 0 { f64::INFINITY } else { full };
                         used.fullest = used.fullest.max(full);
                     }
                 }
+                used.usage = halves.div_ceil(2);
                 used
             })
             .collect()
@@ -354,6 +393,10 @@ struct Router<'a> {
     from: Vec<u32>,
     stamp: Vec<u32>,
     search: u32,
+    /// Per net: the crossings its own landings are on. Its wire there
+    /// runs on the landing's track, which the capacity leaves out
+    /// already: it takes no room and pays no price for fullness.
+    owned: Vec<Vec<(usize, usize)>>,
 }
 
 impl Router<'_> {
@@ -368,16 +411,118 @@ impl Router<'_> {
     }
 
     /// What a step over a crossing costs a net that is not on it yet
-    fn step(&self, layer: usize, index: usize) -> f64 {
+    fn step(&self, net: usize, layer: usize, index: usize) -> f64 {
+        if self.owned[net].contains(&(layer, index)) {
+            return 1.0;
+        }
         let this = &self.layers[layer];
-        let over = (this.usage[index] + 1).saturating_sub(this.capacity[index]);
-        (1.0 + self.history[layer][index]) * (1.0 + self.pressure * f64::from(over))
+        let over = (this.halves(index) + 2).saturating_sub(2 * this.capacity[index]);
+        (1.0 + self.history[layer][index]) * (1.0 + self.pressure * f64::from(over) / 2.0)
+    }
+
+    /// The crossings of a layer at a grid cell: to the cell before and
+    /// to the cell after, along the layer's direction
+    fn beside(&self, place: Place) -> [Option<usize>; 2] {
+        let (layer, column, row) = place;
+        let horizontal = self.layers[layer].horizontal;
+        if horizontal {
+            [
+                (column > 0)
+                    .then(|| crossing(true, self.columns, (column - 1, row), (column, row))),
+                (column + 1 < self.columns)
+                    .then(|| crossing(true, self.columns, (column, row), (column + 1, row))),
+            ]
+        } else {
+            [
+                (row > 0).then(|| crossing(false, self.columns, (column, row - 1), (column, row))),
+                (row + 1 < self.rows)
+                    .then(|| crossing(false, self.columns, (column, row), (column, row + 1))),
+            ]
+        }
+    }
+
+    /// Whether a via of the net at a place leaves its pad among the
+    /// layer's tracks there: not on a layer nets are not routed on, and
+    /// not where the net lands itself (the pad is the landing, or on its
+    /// track)
+    fn pad_counts(&self, net: usize, place: Place) -> bool {
+        self.layers[place.0].routed
+            && !self
+                .beside(place)
+                .into_iter()
+                .flatten()
+                .any(|index| self.owned[net].contains(&(place.0, index)))
+    }
+
+    /// What a via between two places costs a net: the via itself, more
+    /// where the crossings beside it are full, since its pad takes half
+    /// a track of each that the net's own wire does not go over
+    fn via(&self, net: usize, a: Place, b: Place) -> f64 {
+        let (mut sum, mut number) = (0.0, 0usize);
+        for place in [a, b] {
+            if !self.pad_counts(net, place) {
+                continue;
+            }
+            let this = &self.layers[place.0];
+            for index in self.beside(place).into_iter().flatten() {
+                if this.capacity[index] == 0 {
+                    continue;
+                }
+                let over = (this.halves(index) + 1).saturating_sub(2 * this.capacity[index]);
+                sum += (1.0 + self.history[place.0][index])
+                    * (1.0 + self.pressure * f64::from(over) / 2.0);
+                number += 1;
+            }
+        }
+        if number == 0 {
+            self.options.via
+        } else {
+            self.options.via * sum / number as f64
+        }
+    }
+
+    /// The crossings a net's vias take half a track of: at every place a
+    /// via of its begins or ends, those beside it that have tracks and
+    /// that the net's own wire does not go over
+    fn pads(&self, net: usize, steps: &[(Place, Place)]) -> Vec<(usize, usize)> {
+        let mut wired: Vec<(usize, usize)> = Vec::new();
+        let mut at: Vec<Place> = Vec::new();
+        for (a, b) in steps {
+            if a.0 == b.0 {
+                let horizontal = self.layers[a.0].horizontal;
+                wired.push((
+                    a.0,
+                    crossing(horizontal, self.columns, (a.1, a.2), (b.1, b.2)),
+                ));
+            } else {
+                at.push(*a);
+                at.push(*b);
+            }
+        }
+        wired.sort_unstable();
+        at.sort_unstable();
+        at.dedup();
+        let mut pads = Vec::new();
+        for place in at {
+            if !self.pad_counts(net, place) {
+                continue;
+            }
+            for index in self.beside(place).into_iter().flatten() {
+                if self.layers[place.0].capacity[index] > 0
+                    && wired.binary_search(&(place.0, index)).is_err()
+                {
+                    pads.push((place.0, index));
+                }
+            }
+        }
+        pads
     }
 
     /// Join `ends` (places, the first joined first) by cheapest ways,
     /// inside the box `within` (columns and rows, inclusive)
     fn join(
         &mut self,
+        net: usize,
         ends: &[Place],
         within: (usize, usize, usize, usize),
     ) -> Vec<(Place, Place)> {
@@ -425,17 +570,20 @@ impl Router<'_> {
                     for (slot, neighbour) in neighbours.into_iter().enumerate() {
                         if let Some(to) = neighbour {
                             let index = crossing(horizontal, self.columns, (column, row), to);
-                            next[slot] = (Some((layer, to.0, to.1)), self.step(layer, index));
+                            next[slot] = (Some((layer, to.0, to.1)), self.step(net, layer, index));
                         }
                     }
                 }
                 // Through a via: up, and down as far as the cells' own
                 // layers (a pin may be on one)
+                let here = (layer, column, row);
                 if layer + 1 < self.layers.len() {
-                    next[2] = (Some((layer + 1, column, row)), self.options.via);
+                    let to = (layer + 1, column, row);
+                    next[2] = (Some(to), self.via(net, here, to));
                 }
                 if layer > 0 {
-                    next[3] = (Some((layer - 1, column, row)), self.options.via);
+                    let to = (layer - 1, column, row);
+                    next[3] = (Some(to), self.via(net, here, to));
                 }
                 for (to, price) in next {
                     let Some(to) = to else {
@@ -472,14 +620,26 @@ impl Router<'_> {
         steps
     }
 
-    /// Count a net's steps on the crossings they go over, or take them off
-    fn count(&mut self, steps: &[(Place, Place)], on: bool) {
+    /// Count a net's steps on the crossings they go over and its vias'
+    /// pads on the crossings beside them, or take them off
+    fn count(&mut self, net: usize, steps: &[(Place, Place)], on: bool) {
+        for (layer, index) in self.pads(net, steps) {
+            let pads = &mut self.layers[layer].pads[index];
+            if on {
+                *pads += 1;
+            } else {
+                *pads -= 1;
+            }
+        }
         for (a, b) in steps {
             if a.0 != b.0 {
                 continue;
             }
             let horizontal = self.layers[a.0].horizontal;
             let index = crossing(horizontal, self.columns, (a.1, a.2), (b.1, b.2));
+            if self.owned[net].contains(&(a.0, index)) {
+                continue;
+            }
             let usage = &mut self.layers[a.0].usage[index];
             if on {
                 *usage += 1;
@@ -489,17 +649,29 @@ impl Router<'_> {
         }
     }
 
-    /// Whether any of a net's steps goes over a crossing that is over
-    fn is_over(&self, steps: &[(Place, Place)]) -> bool {
+    /// Whether any of a net's steps goes over a crossing that is over,
+    /// or any of its vias has its pad beside one
+    fn is_over(&self, net: usize, steps: &[(Place, Place)]) -> bool {
+        let over = |layer: usize, index: usize| {
+            let this = &self.layers[layer];
+            this.halves(index) > 2 * this.capacity[index]
+        };
         steps.iter().any(|(a, b)| {
             a.0 == b.0 && {
-                let this = &self.layers[a.0];
-                let index = crossing(this.horizontal, self.columns, (a.1, a.2), (b.1, b.2));
-                this.usage[index] > this.capacity[index]
+                let horizontal = self.layers[a.0].horizontal;
+                let index = crossing(horizontal, self.columns, (a.1, a.2), (b.1, b.2));
+                !self.owned[net].contains(&(a.0, index)) && over(a.0, index)
             }
-        })
+        }) || self
+            .pads(net, steps)
+            .into_iter()
+            .any(|(layer, index)| over(layer, index))
     }
 }
+
+/// Where a net lands on a routed layer: the net, the landing's box, and
+/// whether it is put on the nearest track
+type Landing = (usize, (i64, i64, i64, i64), bool);
 
 /// Route every net of a placed design over the grid
 pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Routed> {
@@ -544,6 +716,58 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
         }
     }
 
+    // Every net's ends on the grid
+    let terminals = Terminals::of(design, lef);
+    let column_of = |x: i64| ((x - x0).div_euclid(side)).clamp(0, columns as i64 - 1) as usize;
+    let row_of = |y: i64| ((y - y0).div_euclid(side)).clamp(0, rows as i64 - 1) as usize;
+    let mut ends: Vec<Vec<(usize, Place)>> = Vec::with_capacity(design.nets.len());
+    // Where nets land on the routed layers before they go anywhere: per
+    // layer, the net, the landing's box, and whether it is put on the
+    // nearest track (a via's pad) or lies where it is drawn (a port)
+    let mut landings: Vec<Vec<Landing>> = vec![Vec::new(); lef.layers.len()];
+    for (n, (net, its)) in design.nets.iter().zip(&terminals.nets).enumerate() {
+        let mut found = Vec::with_capacity(its.len());
+        for (pin, terminal) in net.pins.iter().zip(its) {
+            let (x, y) = terminals.position(design, terminal);
+            let pin_layer = match pin {
+                NetPin::Port(port) => index_of.get(design.pins[*port].layer.as_str()).copied(),
+                NetPin::Cell { component, pin } => lef
+                    .macros
+                    .get(&design.components[*component].cell)
+                    .and_then(|cell| cell.pins.get(pin))
+                    .and_then(|pin| {
+                        pin.shapes
+                            .iter()
+                            .filter_map(|(layer, _)| index_of.get(layer.as_str()).copied())
+                            .min()
+                    }),
+            }
+            .unwrap_or(lowest);
+            if net.pins.len() >= 2 {
+                match pin {
+                    // A port's metal is where the floorplan drew it
+                    NetPin::Port(port) if pin_layer >= lowest => {
+                        let (a, b, c, d) = design.pins[*port].shape;
+                        landings[pin_layer].push((n, (x + a, y + b, x + c, y + d), false));
+                    }
+                    // A pin below the routed layers is reached by a via
+                    // from the lowest of them, whose pad takes a piece
+                    // of the track over the pin
+                    _ if pin_layer < lowest => {
+                        let half = (lef.layers[lowest].width * dbu / 2.0).round() as i64;
+                        landings[lowest].push((n, (x - half, y - half, x + half, y + half), true));
+                    }
+                    _ => {}
+                }
+            }
+            // A pin below the routed layers is left through vias at once
+            found.push((pin_layer, (pin_layer.max(lowest), column_of(x), row_of(y))));
+        }
+        ends.push(found);
+    }
+
+    // Per net: the crossings its own landings are on
+    let mut owned: Vec<Vec<(usize, usize)>> = vec![Vec::new(); design.nets.len()];
     let mut layers: Vec<GridLayer> = Vec::with_capacity(lef.layers.len());
     for (index, layer) in lef.layers.iter().enumerate() {
         let is_horizontal = layer.direction == Direction::Horizontal;
@@ -554,6 +778,7 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
             routed: index >= lowest,
             capacity: vec![0; count],
             usage: vec![0; count],
+            pads: vec![0; count],
         };
         if this.routed {
             // The layer's tracks: as the floorplan has them, else as the
@@ -602,13 +827,62 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
                     }
                 }
             }
-            // Crossings: the tracks free between the two cells' middles
             let (along, across) = if is_horizontal {
                 (columns, rows)
             } else {
                 (rows, columns)
             };
             let (along_origin, across_origin) = if is_horizontal { (x0, y0) } else { (y0, x0) };
+            // The nets' own landings keep other nets' wires off their
+            // tracks the same way; the net itself runs on from its
+            // landing along that track
+            if step > 0 && number > 0 {
+                for &(net, (bx0, by0, bx1, by1), on_track) in &landings[index] {
+                    let ((from, to), (mut low, mut high)) = if is_horizontal {
+                        ((bx0, bx1), (by0, by1))
+                    } else {
+                        ((by0, by1), (bx0, bx1))
+                    };
+                    if on_track {
+                        let middle = (low + high) / 2;
+                        let nearest = ((middle - start) as f64 / step as f64).round() as i64;
+                        let at = start + nearest.clamp(0, number - 1) * step;
+                        (low, high) = (at - half, at + half);
+                    }
+                    let first = (low - clear + 1 - start).div_euclid(step)
+                        + i64::from((low - clear + 1 - start).rem_euclid(step) != 0);
+                    let last = (high + clear - 1 - start).div_euclid(step);
+                    for track in first.max(0)..=last.min(number - 1) {
+                        kept.entry(track)
+                            .or_default()
+                            .push((from - clear, to + clear));
+                        // The crossings this stretch of the track is on
+                        let lane = ((start + track * step - across_origin).div_euclid(side))
+                            .clamp(0, across as i64 - 1)
+                            as usize;
+                        for at in 0..along.saturating_sub(1) {
+                            let middle = along_origin + at as i64 * side + side / 2;
+                            if to + clear > middle && from - clear < middle + side {
+                                let place = if is_horizontal {
+                                    (at, lane)
+                                } else {
+                                    (lane, at)
+                                };
+                                let next = if is_horizontal {
+                                    (at + 1, lane)
+                                } else {
+                                    (lane, at + 1)
+                                };
+                                let own = (index, crossing(is_horizontal, columns, place, next));
+                                if !owned[net].contains(&own) {
+                                    owned[net].push(own);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Crossings: the tracks free between the two cells' middles
             for lane in 0..across {
                 let low = across_origin + lane as i64 * side;
                 let high = low + side;
@@ -645,35 +919,6 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
         layers.push(this);
     }
 
-    // Every net's ends on the grid
-    let terminals = Terminals::of(design, lef);
-    let column_of = |x: i64| ((x - x0).div_euclid(side)).clamp(0, columns as i64 - 1) as usize;
-    let row_of = |y: i64| ((y - y0).div_euclid(side)).clamp(0, rows as i64 - 1) as usize;
-    let mut ends: Vec<Vec<(usize, Place)>> = Vec::with_capacity(design.nets.len());
-    for (net, its) in design.nets.iter().zip(&terminals.nets) {
-        let mut found = Vec::with_capacity(its.len());
-        for (pin, terminal) in net.pins.iter().zip(its) {
-            let (x, y) = terminals.position(design, terminal);
-            let pin_layer = match pin {
-                NetPin::Port(port) => index_of.get(design.pins[*port].layer.as_str()).copied(),
-                NetPin::Cell { component, pin } => lef
-                    .macros
-                    .get(&design.components[*component].cell)
-                    .and_then(|cell| cell.pins.get(pin))
-                    .and_then(|pin| {
-                        pin.shapes
-                            .iter()
-                            .filter_map(|(layer, _)| index_of.get(layer.as_str()).copied())
-                            .min()
-                    }),
-            }
-            .unwrap_or(lowest);
-            // A pin below the routed layers is left through vias at once
-            found.push((pin_layer, (pin_layer.max(lowest), column_of(x), row_of(y))));
-        }
-        ends.push(found);
-    }
-
     let nodes = layers.len() * rows * columns;
     let mut router = Router {
         options,
@@ -686,6 +931,7 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
         from: vec![u32::MAX; nodes],
         stamp: vec![0; nodes],
         search: 0,
+        owned,
     };
 
     // Short nets first: they have the least choice of way
@@ -717,7 +963,7 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
                 r0.saturating_sub(margin),
                 (r1 + margin).min(rows - 1),
             );
-            let steps = router.join(&places, within);
+            let steps = router.join(net, &places, within);
             if !steps.is_empty() || within == (0, columns - 1, 0, rows - 1) {
                 return steps;
             }
@@ -726,10 +972,11 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
     };
     for &net in &order {
         let steps = route_net(&mut router, net, 0);
-        router.count(&steps, true);
+        router.count(net, &steps, true);
         routes[net] = Some(NetRoute {
             steps,
             ends: ends[net].clone(),
+            own: router.owned[net].clone(),
         });
     }
     let mut rounds = 0;
@@ -740,7 +987,7 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
             .filter(|&net| {
                 routes[net]
                     .as_ref()
-                    .is_some_and(|r| router.is_over(&r.steps))
+                    .is_some_and(|r| router.is_over(net, &r.steps))
             })
             .collect();
         if over.is_empty() {
@@ -750,21 +997,24 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
         // What is over now is remembered against the crossing
         for (layer, history) in router.layers.iter().zip(router.history.iter_mut()) {
             for (index, past) in history.iter_mut().enumerate() {
-                let beyond = layer.usage[index].saturating_sub(layer.capacity[index]);
+                let beyond = layer
+                    .halves(index)
+                    .saturating_sub(2 * layer.capacity[index]);
                 if beyond > 0 {
-                    *past += f64::from(beyond) / f64::from(layer.capacity[index].max(1));
+                    *past += f64::from(beyond) / f64::from(2 * layer.capacity[index].max(1));
                 }
             }
         }
         router.pressure *= 1.5;
         for net in over {
             let old = routes[net].take().expect("the net was routed");
-            router.count(&old.steps, false);
+            router.count(net, &old.steps, false);
             let steps = route_net(&mut router, net, rounds);
-            router.count(&steps, true);
+            router.count(net, &steps, true);
             routes[net] = Some(NetRoute {
                 steps,
                 ends: old.ends,
+                own: old.own,
             });
         }
     }
@@ -854,8 +1104,10 @@ mod tests {
                         (a.2.abs_diff(b.2), a.1.abs_diff(b.1))
                     };
                     assert_eq!((along, across), (1, 0), "{} on {}", net.name, layer.name);
-                    usage[a.0]
-                        [crossing(layer.horizontal, routed.columns, (a.1, a.2), (b.1, b.2))] += 1;
+                    let index = crossing(layer.horizontal, routed.columns, (a.1, a.2), (b.1, b.2));
+                    if !route.own.contains(&(a.0, index)) {
+                        usage[a.0][index] += 1;
+                    }
                 } else {
                     // Through a via: the same cell, the next layer
                     assert_eq!((a.1, a.2), (b.1, b.2));
@@ -872,6 +1124,71 @@ mod tests {
         for (layer, counted) in routed.layers.iter().zip(&usage) {
             assert_eq!(&layer.usage, counted, "{}", layer.name);
         }
+        // Vias' pads: half a track of each crossing beside a via that
+        // has tracks and that the net's wire does not go over, except
+        // where the net lands itself
+        let mut pads: Vec<Vec<u32>> = routed
+            .layers
+            .iter()
+            .map(|l| vec![0; l.pads.len()])
+            .collect();
+        for route in routed.nets.iter().flatten() {
+            let index_of = |a: Place, b: Place| {
+                crossing(
+                    routed.layers[a.0].horizontal,
+                    routed.columns,
+                    (a.1, a.2),
+                    (b.1, b.2),
+                )
+            };
+            let wired: Vec<(usize, usize)> = route
+                .steps
+                .iter()
+                .filter(|(a, b)| a.0 == b.0)
+                .map(|(a, b)| (a.0, index_of(*a, *b)))
+                .collect();
+            let mut vias: Vec<Place> = route
+                .steps
+                .iter()
+                .filter(|(a, b)| a.0 != b.0)
+                .flat_map(|(a, b)| [*a, *b])
+                .filter(|place| routed.layers[place.0].routed)
+                .collect();
+            vias.sort_unstable();
+            vias.dedup();
+            for (layer, column, row) in vias {
+                let here = (layer, column, row);
+                let mut beside = Vec::new();
+                if routed.layers[layer].horizontal {
+                    if column > 0 {
+                        beside.push(index_of((layer, column - 1, row), here));
+                    }
+                    if column + 1 < routed.columns {
+                        beside.push(index_of(here, (layer, column + 1, row)));
+                    }
+                } else {
+                    if row > 0 {
+                        beside.push(index_of((layer, column, row - 1), here));
+                    }
+                    if row + 1 < routed.rows {
+                        beside.push(index_of(here, (layer, column, row + 1)));
+                    }
+                }
+                if beside.iter().any(|i| route.own.contains(&(layer, *i))) {
+                    continue;
+                }
+                for index in beside {
+                    if routed.layers[layer].capacity[index] > 0 && !wired.contains(&(layer, index))
+                    {
+                        pads[layer][index] += 1;
+                    }
+                }
+            }
+        }
+        for (layer, counted) in routed.layers.iter().zip(&pads) {
+            assert_eq!(&layer.pads, counted, "{}", layer.name);
+        }
+        assert!(pads.iter().flatten().sum::<u32>() > 0);
         assert_eq!(routed.overflow(), 0);
         assert!(routed.wire_um() > 0.0 && routed.vias() > 0);
         // A mesh placed as a mesh needs about its half perimeter of wire:
@@ -894,8 +1211,12 @@ mod tests {
     #[test]
     fn a_crossing_holds_the_tracks_that_metal_leaves_free() {
         let lef = demo_lef();
-        let (design, _) = place(&mesh(8), &lef, &with_taps()).expect("the mesh places");
-        let routed = route(&design, &lef, &RouteOptions::default()).expect("the mesh routes");
+        let (placed, _) = place(&mesh(8), &lef, &with_taps()).expect("the mesh places");
+        // First the cells alone, no net landing anywhere
+        let mut design = placed.clone();
+        design.nets.clear();
+        design.pins.clear();
+        let routed = route(&design, &lef, &RouteOptions::default()).expect("nothing routes");
         let layer = |name: &str| routed.layers.iter().find(|l| l.name == name).unwrap();
         let side_um = routed.side as f64 / design.dbu as f64;
         // met2 has no metal of the cells: every crossing holds all the
@@ -937,6 +1258,54 @@ mod tests {
         assert!(over_rows > 0);
         // The cells' own layer is not routed on
         assert!(layer("li1").capacity.iter().all(|&c| c == 0));
+
+        // With the nets, every pin is reached by a via from met1 whose
+        // pad takes the track over the pin on the crossing it lies on:
+        // met1 has fewer tracks free by about that many, never more
+        let with_nets = route(&placed, &lef, &RouteOptions::default()).expect("the mesh routes");
+        let free = |routed: &Routed, name: &str| -> u32 {
+            let layer = routed.layers.iter().find(|l| l.name == name).unwrap();
+            layer.capacity.iter().sum()
+        };
+        let pins: usize = placed
+            .nets
+            .iter()
+            .map(|net| {
+                net.pins
+                    .iter()
+                    .filter(|pin| matches!(pin, NetPin::Cell { .. }))
+                    .count()
+            })
+            .sum();
+        let taken = free(&routed, "met1") - free(&with_nets, "met1");
+        assert!(
+            taken as usize > pins / 4 && taken as usize <= 2 * pins,
+            "{taken} for {pins} pins"
+        );
+        for (bare, netted) in routed.layers.iter().zip(&with_nets.layers) {
+            assert!(bare
+                .capacity
+                .iter()
+                .zip(&netted.capacity)
+                .all(|(b, n)| n <= b));
+        }
+        // A net's own landings are on crossings it may use for nothing
+        for (net, route) in placed.nets.iter().zip(&with_nets.nets) {
+            let route = route.as_ref().unwrap();
+            let on_cells = net
+                .pins
+                .iter()
+                .any(|pin| matches!(pin, NetPin::Cell { .. }));
+            assert_eq!(
+                on_cells,
+                route
+                    .own
+                    .iter()
+                    .any(|(layer, _)| with_nets.layers[*layer].name == "met1"),
+                "{}",
+                net.name
+            );
+        }
     }
 
     /// `count` nets straight across a die of `rows` grid cells' height,
@@ -954,6 +1323,7 @@ mod tests {
             components: Vec::new(),
             pins: Vec::new(),
             nets: Vec::new(),
+            power: None,
         };
         let y = (rows / 2) * side + 100;
         for net in 0..count {
@@ -1012,6 +1382,62 @@ mod tests {
         for net in routed.nets.iter().flatten() {
             assert!(joined(net));
         }
+    }
+
+    #[test]
+    fn a_via_takes_half_a_track_beside_it_where_its_net_has_no_wire() {
+        let lef = demo_lef();
+        // One net from the lower left to the upper right: along met1,
+        // up a vertical layer, along met1 again, or the like
+        let mut design = across(1, 5);
+        design.pins[0].y = 100;
+        let routed = route(&design, &lef, &RouteOptions::default()).expect("the net routes");
+        let net = routed.nets[0].as_ref().unwrap();
+        assert!(joined(net));
+        // The wire up the die is on one layer, in one column
+        let up: Vec<(Place, Place)> = net
+            .steps
+            .iter()
+            .copied()
+            .filter(|(a, b)| a.0 == b.0 && !routed.layers[a.0].horizontal)
+            .collect();
+        assert!(!up.is_empty(), "{:?}", net.steps);
+        let (vertical, column) = (up[0].0 .0, up[0].0 .1);
+        assert!(up
+            .iter()
+            .all(|(a, b)| (a.0, a.1, b.1) == (vertical, column, column)));
+        let (low, high) = up.iter().fold((usize::MAX, 0), |(low, high), (a, b)| {
+            (low.min(a.2).min(b.2), high.max(a.2).max(b.2))
+        });
+        // The wire's own crossings carry the wire and no pad; the one
+        // past either end, where there is one, half a track for the pad
+        // of the via the wire ends in
+        let layer = &routed.layers[vertical];
+        let at = |row: usize| crossing(false, routed.columns, (column, row), (column, row + 1));
+        for row in low..high {
+            assert_eq!((layer.usage[at(row)], layer.pads[at(row)]), (1, 0));
+        }
+        let mut halves = 0;
+        if low > 0 {
+            assert_eq!((layer.usage[at(low - 1)], layer.pads[at(low - 1)]), (0, 1));
+            halves += 1;
+        }
+        if high + 1 < routed.rows {
+            assert_eq!((layer.usage[at(high)], layer.pads[at(high)]), (0, 1));
+            halves += 1;
+        }
+        assert_eq!(layer.pads.iter().sum::<u32>(), halves);
+        // Half tracks count towards what is used of the layer
+        let used = routed
+            .layer_use()
+            .into_iter()
+            .find(|l| l.name == layer.name)
+            .unwrap();
+        assert_eq!(
+            used.usage,
+            (2 * (high - low) as u64 + u64::from(halves)).div_ceil(2)
+        );
+        assert_eq!(routed.overflow(), 0);
     }
 
     #[test]

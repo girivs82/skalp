@@ -39,6 +39,7 @@ pub mod detail;
 pub mod floorplan;
 pub mod global;
 pub mod lef;
+pub mod power;
 pub mod repair;
 pub mod route;
 pub mod spef;
@@ -52,6 +53,7 @@ mod tests;
 pub use design::{Component, Design, Net, NetPin, Orient, Pin, Row, Status, Terminals};
 pub use floorplan::FloorplanOptions;
 pub use lef::Lef;
+pub use power::{PowerGrid, PowerOptions};
 pub use repair::{RepairOptions, RepairReport};
 pub use timing::{TimingOptions, TimingReport};
 pub use wires::{ExtractionRules, WireEstimate, WireModel};
@@ -73,6 +75,9 @@ pub enum AsicError {
     /// A design that cannot be placed as asked
     #[error("{0}")]
     Design(String),
+    /// A power grid that cannot be laid as asked
+    #[error("{0}")]
+    Power(String),
 }
 
 pub type Result<T> = std::result::Result<T, AsicError>;
@@ -267,6 +272,12 @@ fn carry_over(
         let net = pin.net;
         *pin = old.clone();
         pin.net = net;
+    }
+    // The grid lies on the floorplan; cells that are new may bring
+    // power pins of other names
+    next.power = design.power.clone();
+    if let Some(grid) = &mut next.power {
+        grid.connect(&next.components, lef);
     }
     legalize::legalize(&mut next)?;
     detail::refine(&mut next, lef);
