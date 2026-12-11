@@ -684,9 +684,18 @@ net's wire as its route lays it:
   LEF (`RESISTANCE`, one cut), also the vias from a cell's pin up to the
   layer its route starts on;
 - each stretch has the capacitance the extraction rules give a wire of
-  its layer where it runs, with the tracks beside, under and over it
-  taken up by what the other nets' routes put there, instead of by trees
-  over their pins;
+  its layer with what lies beside it, track by track. A piece that ends
+  on pins lies on the track over them. A stretch from one grid cell to
+  the next is free to lie on any track of its grid cells, and they are
+  given their tracks as a router assigns them: the longest first, each
+  on the track with the least metal in its way, the nearest to its pins
+  among equals. What is then on the tracks next to a wire, a few tracks'
+  width at a time along it, is its neighbours; wires still left on one
+  track are taken to lie side by side. (Before routing a wire is weighed
+  by how full its part of the chip is on average. A clock's trunk
+  between flip-flops and a stub among a gate's pins are in the same part
+  of the chip with quite different company, which only the tracks tell.)
+  What covers it from the layers under and over it is taken as before;
 - the delay to each pin is then worked out over that tree as before, the
   clocks through their trees included.
 

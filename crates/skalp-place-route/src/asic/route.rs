@@ -510,6 +510,13 @@ impl Routed {
                     }
                     let horizontal = self.layers[a.0].horizontal;
                     let (p, q) = (points[from], points[to]);
+                    // It may lie anywhere across the row (or column) of
+                    // grid cells it runs along
+                    let low = if horizontal {
+                        self.origin.1 + a.2 as i64 * self.side
+                    } else {
+                        self.origin.0 + a.1 as i64 * self.side
+                    };
                     let run = if horizontal {
                         Run {
                             layer: a.0,
@@ -518,6 +525,7 @@ impl Routed {
                             from: p.0,
                             to: q.0,
                             weight: 1.0,
+                            within: Some((low, low + self.side - 1)),
                         }
                     } else {
                         Run {
@@ -527,6 +535,7 @@ impl Routed {
                             from: p.1,
                             to: q.1,
                             weight: 1.0,
+                            within: Some((low, low + self.side - 1)),
                         }
                     };
                     edges.push((from, to, vec![run], 0.0));

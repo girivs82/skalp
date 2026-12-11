@@ -118,7 +118,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   design is timed again with every net's wire as its route lays it: the
   stretches on each layer from the driver to each pin, the resistance of
   the vias (the technology LEF's cut `RESISTANCE`), and capacitance to
-  the wires that the other routes put beside, under and over it. The
+  what lies on the tracks beside it once the routed stretches are given
+  tracks, and to what the routes put under and over it. The
   timing report is then of the routed wires, with the figures from
   before routing beside it; `design_routed.spef` holds the wires and
   `design_routed_wires.csv` what each comes to
