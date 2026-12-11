@@ -358,6 +358,21 @@ fn no_metal_is_nearer_to_other_metal_than_the_layers_rule() {
         }
     }
     assert!(pairs > 1000, "{pairs} pairs measured");
+    // No patch is a sliver: each is as long one way as the layer's wires
+    // are wide at least
+    let mut patches = 0;
+    for wiring in wired.nets.iter().flatten() {
+        for &(layer, r) in &wiring.patches {
+            let least = design.to_dbu(lef.layers[layer].width);
+            assert!(
+                (r.2 - r.0).max(r.3 - r.1) >= least,
+                "a patch of {r:?} on {}",
+                lef.layers[layer].name
+            );
+            patches += 1;
+        }
+    }
+    assert!(patches > 0);
     // The design has places where a net's pads would leave such a gap
     assert!(closed > 0, "no gap in a net's metal had to be closed");
 }

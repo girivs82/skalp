@@ -1822,8 +1822,14 @@ impl Router<'_> {
                 if !self.shapes.open_between(slot, shape, other, &own) {
                     continue;
                 }
+                // Where the two face each other over less than the
+                // layer's least width, the space between is too narrow
+                // a piece of metal by itself: like two that lie corner
+                // to corner, they are joined by a bar
                 let (dx, dy) = gaps(shape, other);
-                let fill = if dx > 0 && dy > 0 {
+                let facing = if dx > 0 { -dy } else { -dx };
+                let least = self.design.to_dbu(self.lef.layers[slot].width);
+                let fill = if (dx > 0 && dy > 0) || facing < least {
                     self.bar(slot, shape, other)
                 } else {
                     between(shape, other)
