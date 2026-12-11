@@ -66,6 +66,66 @@ pub struct Layer {
     /// The cut layer between this layer and the next routing layer above
     /// it, where the LEF files give one with its rules
     pub cut_above: Option<Cut>,
+    /// How far apart two shapes on the layer must be
+    pub spacing: Spacing,
+}
+
+/// A routing layer's spacing rule: the least distance between two
+/// shapes, by the width of the wider one and by how far they run side
+/// by side (`SPACINGTABLE PARALLELRUNLENGTH`; a plain `SPACING` is a
+/// table of one entry)
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Spacing {
+    /// The run lengths the columns start at, in microns, rising
+    pub lengths: Vec<f64>,
+    /// Per width a row starts at, rising: the spacing for each column
+    pub rows: Vec<(f64, Vec<f64>)>,
+}
+
+impl Spacing {
+    /// The least distance, in microns, between two shapes of which the
+    /// wider is `width` wide and that run `side_by_side` microns beside
+    /// each other (0 or less when they only meet at corners). 0 when the
+    /// LEF gives the layer no rule.
+    pub fn between(&self, width: f64, side_by_side: f64) -> f64 {
+        const EPS: f64 = 1e-9;
+        let Some((_, row)) = self
+            .rows
+            .iter()
+            .rev()
+            .find(|(from, _)| width >= *from - EPS)
+            .or(self.rows.first())
+        else {
+            return 0.0;
+        };
+        let column = self
+            .lengths
+            .iter()
+            .rposition(|from| side_by_side >= *from - EPS)
+            .unwrap_or(0);
+        row.get(column).or(row.last()).copied().unwrap_or(0.0)
+    }
+
+    /// The spacing between two wires of the layer's least width
+    pub fn least(&self) -> f64 {
+        self.rows
+            .first()
+            .and_then(|(_, row)| row.first())
+            .copied()
+            .unwrap_or(0.0)
+    }
+}
+
+/// A via the LEF defines (`VIA <name> [DEFAULT]` with its shapes): a
+/// cut and the metal around it on the layers it joins
+#[derive(Debug, Clone, PartialEq)]
+pub struct Via {
+    pub name: String,
+    /// One the router may use for signal wires (`DEFAULT`)
+    pub default: bool,
+    /// Layer name and rectangle, relative to the via's middle, in
+    /// microns
+    pub shapes: Vec<(String, Rect)>,
 }
 
 impl Layer {
@@ -202,6 +262,8 @@ pub struct Lef {
     /// Routing layers, lowest first
     pub layers: Vec<Layer>,
     pub macros: IndexMap<String, Macro>,
+    /// The vias defined with fixed shapes
+    pub vias: IndexMap<String, Via>,
 }
 
 impl Lef {
@@ -465,8 +527,13 @@ impl<'a> Parser<'a> {
                     let cell = self.cell()?;
                     lef.macros.insert(cell.name.clone(), cell);
                 }
+                "VIA" => {
+                    if let Some(via) = self.via()? {
+                        lef.vias.insert(via.name.clone(), via);
+                    }
+                }
                 // Blocks that end with `END <their name>`
-                "VIA" | "VIARULE" | "NONDEFAULTRULE" => {
+                "VIARULE" | "NONDEFAULTRULE" => {
                     let name = self.next()?;
                     self.skip_block(name)?;
                 }
@@ -549,6 +616,61 @@ impl<'a> Parser<'a> {
         Ok(site)
     }
 
+    /// A `VIA` block; `None` for one that has no shapes of its own (it
+    /// names a rule to generate them from)
+    fn via(&mut self) -> Result<Option<Via>> {
+        let name = self.next()?;
+        let mut via = Via {
+            name: name.to_string(),
+            default: false,
+            shapes: Vec::new(),
+        };
+        if self.peek() == Some("DEFAULT") {
+            self.at += 1;
+            via.default = true;
+        }
+        let mut layer: Option<&str> = None;
+        loop {
+            match self.next()? {
+                "END" if self.peek() == Some(name) => {
+                    self.at += 1;
+                    break;
+                }
+                "LAYER" => layer = self.statement()?.first().copied(),
+                "RECT" => {
+                    let words = self.statement()?;
+                    // `RECT [MASK n] x0 y0 x1 y1`
+                    let numbers: Vec<f64> = words
+                        .iter()
+                        .rev()
+                        .take(4)
+                        .filter_map(|w| w.parse().ok())
+                        .collect();
+                    match (layer, numbers.as_slice()) {
+                        (Some(layer), [y1, x1, y0, x0]) => via.shapes.push((
+                            layer.to_string(),
+                            Rect {
+                                x0: x0.min(*x1),
+                                y0: y0.min(*y1),
+                                x1: x0.max(*x1),
+                                y1: y0.max(*y1),
+                            },
+                        )),
+                        _ => {
+                            return self.error(format!(
+                                "via `{name}`: expected `RECT x0 y0 x1 y1` after a LAYER"
+                            ))
+                        }
+                    }
+                }
+                _ => {
+                    self.statement()?;
+                }
+            }
+        }
+        Ok((!via.shapes.is_empty()).then_some(via))
+    }
+
     /// A `LAYER` block; `None` for a layer that carries no wires and
     /// joins none (or a cut layer without its rules)
     fn layer(&mut self) -> Result<Option<LayerRead>> {
@@ -564,6 +686,8 @@ impl<'a> Parser<'a> {
         let mut width = 0.0;
         let mut min_area = None;
         let (mut area_capacitance, mut edge_capacitance, mut sheet_resistance) = (0.0, 0.0, 0.0);
+        let mut plain_spacing: Option<f64> = None;
+        let mut table = Spacing::default();
         loop {
             match self.next()? {
                 "END" if self.peek() == Some(name) => {
@@ -606,6 +730,45 @@ impl<'a> Parser<'a> {
                     // number is for cases a plain array does not meet
                     if self.statement()?.is_empty() && spacing.is_none() {
                         spacing = Some(value);
+                    }
+                }
+                // A routing layer's plain spacing (one with conditions
+                // after the number is for cases the table covers)
+                "SPACING" => {
+                    let value = self.number()?;
+                    if self.statement()?.is_empty() && plain_spacing.is_none() {
+                        plain_spacing = Some(value);
+                    }
+                }
+                // `SPACINGTABLE PARALLELRUNLENGTH l.. WIDTH w s.. ... ;`
+                "SPACINGTABLE" => {
+                    let words = self.statement()?;
+                    if words.first() == Some(&"PARALLELRUNLENGTH") {
+                        let mut read = Spacing::default();
+                        let mut row: Option<(f64, Vec<f64>)> = None;
+                        for word in &words[1..] {
+                            if *word == "WIDTH" {
+                                read.rows.extend(row.take());
+                                row = Some((f64::NAN, Vec::new()));
+                                continue;
+                            }
+                            let Ok(value) = word.parse::<f64>() else {
+                                return self.error(format!(
+                                    "layer `{name}`: expected a number in SPACINGTABLE, found `{word}`"
+                                ));
+                            };
+                            match &mut row {
+                                None => read.lengths.push(value),
+                                Some((width, _)) if width.is_nan() => *width = value,
+                                Some((_, spacings)) => spacings.push(value),
+                            }
+                        }
+                        read.rows.extend(row);
+                        read.rows
+                            .retain(|(width, row)| !width.is_nan() && !row.is_empty());
+                        if !read.rows.is_empty() {
+                            table = read;
+                        }
                     }
                 }
                 "ENCLOSURE" if cut => {
@@ -693,6 +856,14 @@ impl<'a> Parser<'a> {
             edge_capacitance,
             sheet_resistance,
             cut_above: None,
+            spacing: match plain_spacing {
+                _ if !table.rows.is_empty() => table,
+                Some(spacing) => Spacing {
+                    lengths: vec![0.0],
+                    rows: vec![(0.0, vec![spacing])],
+                },
+                None => table,
+            },
         })))
     }
 

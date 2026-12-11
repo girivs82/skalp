@@ -1928,7 +1928,7 @@ pub(super) fn fixed_metal<'l>(design: &Design, lef: &'l Lef) -> Vec<Rail<'l>> {
 
 /// The wires of the power grid: the rows' rails and the straps and via
 /// pads over them
-fn power_metal<'l>(design: &Design, lef: &'l Lef) -> Vec<Rail<'l>> {
+pub(super) fn power_metal<'l>(design: &Design, lef: &'l Lef) -> Vec<Rail<'l>> {
     let mut metal = WireModel::rails(design, lef);
     if let Some(grid) = &design.power {
         for (layer, shape, rail) in grid.metal() {
