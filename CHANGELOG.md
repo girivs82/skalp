@@ -151,6 +151,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
+- **Detailed routing on a PDK** — after global routing the wires
+  themselves are drawn and written to `design_routed.def` (`+ ROUTED`
+  nets): pieces of wire on the layers' tracks joined by the vias the
+  LEF defines, from pin to pin inside each net's global route. Pins on
+  the cells' local interconnect are reached through a via inside their
+  metal, stacked up to the next layer where no track passes over them.
+  Every shape is measured against the metal on its layer with the LEF's
+  spacing rules before it is laid; nets that crowd each other are taken
+  up and routed again at rising prices; shapes below a layer's least
+  area are lengthened. `design_wiring.rpt` holds a check of the
+  finished wires (shorts, spacing, area, opens). The technology LEF's
+  `SPACING`, `SPACINGTABLE PARALLELRUNLENGTH` and `VIA` definitions are
+  read for it. `--no-detailed-route` turns it off
 - **Global routing on a PDK** — every placed net gets a way over a grid
   of routing tracks, layer by layer: crossings hold the tracks the power
   rails and the cells' metal leave free, nets through crossings that are

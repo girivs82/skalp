@@ -565,6 +565,49 @@ impl Counter {
         routing.contains(" 0 nets over the tracks of a crossing"),
         "{routing}"
     );
+    // and its wires are drawn on the tracks: every net routed, nothing
+    // too near anything, and the DEF carries them
+    assert!(stdout.contains("Detailed routing ("), "{stdout}");
+    assert!(
+        stdout.contains("No rule this router checks is broken"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("could not be routed"), "{stdout}");
+    let wiring = fs::read_to_string(out.join("design_wiring.rpt")).unwrap();
+    assert!(
+        wiring.contains("Not routed: 0\n") && wiring.contains("Violations: 0\n"),
+        "{wiring}"
+    );
+    let routed_def = fs::read_to_string(out.join("design_routed.def")).unwrap();
+    for net in ["clk", "clk_tree0", "count[0]", "rst"] {
+        let from = routed_def
+            .find(&format!("    - {net} ( "))
+            .unwrap_or_else(|| panic!("{net} is in the routed DEF"));
+        let statement = &routed_def[from..from + routed_def[from..].find(" ;\n").unwrap()];
+        assert!(statement.contains("+ ROUTED met"), "{statement}");
+        assert!(statement.contains(" L1M1_PR"), "{statement}");
+    }
+    // Without them the build writes no routed DEF
+    let unwired = temp_dir.path().join("unwired");
+    let output = run(&[
+        "build".as_ref(),
+        source.as_ref(),
+        "-t".as_ref(),
+        "gates".as_ref(),
+        "--library-frequency".as_ref(),
+        "50".as_ref(),
+        "-o".as_ref(),
+        unwired.as_ref(),
+        "--library".as_ref(),
+        library.as_ref(),
+        "--lef".as_ref(),
+        lef.as_ref(),
+        "--no-detailed-route".as_ref(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(!text(&output.stdout).contains("Detailed routing"));
+    assert!(unwired.join("design.guide").exists());
+    assert!(!unwired.join("design_routed.def").exists());
 
     // through the clock tree the build put in: one buffer between the
     // port and the flip-flops, which is in the netlist and the placement
@@ -768,6 +811,8 @@ impl Counter {
     assert!(!stdout.contains("Clock trees"), "{stdout}");
     assert!(!stdout.contains("Global routing"), "{stdout}");
     assert!(!plain.join("design.guide").exists());
+    assert!(!stdout.contains("Detailed routing"), "{stdout}");
+    assert!(!plain.join("design_routed.def").exists());
     assert!(!plain.join("design_routed.spef").exists());
     assert!(!plain.join("design_routed_wires.csv").exists());
     assert!(
