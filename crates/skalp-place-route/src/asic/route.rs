@@ -26,10 +26,14 @@
 //!   via whose pad lies on the nearest track of the lowest routed layer,
 //!   over the pin; a port's metal lies where the floorplan drew it. Such
 //!   a landing keeps other nets off its track like any metal, so it is
-//!   taken out of the crossing's tracks before routing; the net itself
+//!   taken out of the crossing's tracks before routing. The net itself
 //!   runs on from its landing along that track and is not counted there
-//!   again. A via anywhere else leaves a pad on a track of each of its
-//!   two layers, somewhere in its grid cell: on the half towards one
+//!   again, where the track is clear from the landing to the middle of
+//!   the next grid cell; where another net's landing or other metal is
+//!   in its way on that track, it has to change tracks and takes one
+//!   like any other net. A via anywhere else leaves a pad on a track of
+//!   each of its two layers, somewhere in its grid cell: on the half
+//!   towards one
 //!   neighbour or the half towards the other, so it takes half a track,
 //!   as an expectation, of each of the two crossings beside it, except
 //!   of one the net's own wire goes over (the pad is that wire's end).
@@ -119,9 +123,13 @@ pub struct NetRoute {
     /// Each end's grid cell, the layer its pin is on, and the place its
     /// route starts from
     pub ends: Vec<(usize, Place)>,
-    /// The crossings (layer and index) its own landings are on: there
-    /// its wire runs on the landing's track and is not counted
+    /// The crossings (layer and index) its own landings are on where
+    /// the landing's track is clear from there to the next grid cell:
+    /// there its wire runs on that track and is not counted
     pub own: Vec<(usize, usize)>,
+    /// All the crossings its landings are on: a via of the net beside
+    /// one has the landing for its pad
+    pub lands: Vec<(usize, usize)>,
 }
 
 /// A design's nets routed over the grid
@@ -832,6 +840,10 @@ struct Router<'a> {
     /// runs on the landing's track, which the capacity leaves out
     /// already: it takes no room and pays no price for fullness.
     owned: Vec<Vec<(usize, usize)>>,
+    /// Per net: the crossings beside its landings, whether or not it
+    /// can run on over them. A via of the net there has the landing for
+    /// its pad, which the capacity leaves out already.
+    lands: Vec<Vec<(usize, usize)>>,
 }
 
 impl Router<'_> {
@@ -886,7 +898,7 @@ impl Router<'_> {
                 .beside(place)
                 .into_iter()
                 .flatten()
-                .any(|index| self.owned[net].contains(&(place.0, index)))
+                .any(|index| self.lands[net].contains(&(place.0, index)))
     }
 
     /// What a via between two places costs a net: the via itself, more
@@ -1203,6 +1215,7 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
 
     // Per net: the crossings its own landings are on
     let mut owned: Vec<Vec<(usize, usize)>> = vec![Vec::new(); design.nets.len()];
+    let mut lands: Vec<Vec<(usize, usize)>> = vec![Vec::new(); design.nets.len()];
     let mut layers: Vec<GridLayer> = Vec::with_capacity(lef.layers.len());
     for (index, layer) in lef.layers.iter().enumerate() {
         let is_horizontal = layer.direction == Direction::Horizontal;
@@ -1269,52 +1282,99 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
             };
             let (along_origin, across_origin) = if is_horizontal { (x0, y0) } else { (y0, x0) };
             // The nets' own landings keep other nets' wires off their
-            // tracks the same way; the net itself runs on from its
-            // landing along that track
+            // tracks the same way. The net itself runs on from its
+            // landing along that track, over the crossing to the next
+            // grid cell, where nothing else on the track is in its way
+            // there: no other net's landing and none of the metal above
+            let tracks_of = |low: i64, high: i64| {
+                let first = (low - clear + 1 - start).div_euclid(step)
+                    + i64::from((low - clear + 1 - start).rem_euclid(step) != 0);
+                let last = (high + clear - 1 - start).div_euclid(step);
+                first.max(0)..=last.min(number - 1)
+            };
+            let across_of = |&(_, (bx0, by0, bx1, by1), on_track): &Landing| {
+                let ((from, to), (mut low, mut high)) = if is_horizontal {
+                    ((bx0, bx1), (by0, by1))
+                } else {
+                    ((by0, by1), (bx0, bx1))
+                };
+                if on_track {
+                    let middle = (low + high) / 2;
+                    let nearest = ((middle - start) as f64 / step as f64).round() as i64;
+                    let at = start + nearest.clamp(0, number - 1) * step;
+                    (low, high) = (at - half, at + half);
+                }
+                ((from, to), (low, high))
+            };
             if step > 0 && number > 0 {
-                for &(net, (bx0, by0, bx1, by1), on_track) in &landings[index] {
-                    let ((from, to), (mut low, mut high)) = if is_horizontal {
-                        ((bx0, bx1), (by0, by1))
-                    } else {
-                        ((by0, by1), (bx0, bx1))
-                    };
-                    if on_track {
-                        let middle = (low + high) / 2;
-                        let nearest = ((middle - start) as f64 / step as f64).round() as i64;
-                        let at = start + nearest.clamp(0, number - 1) * step;
-                        (low, high) = (at - half, at + half);
+                // Per track: what lands on it, and whose it is
+                let mut landed: HashMap<i64, Vec<(i64, i64, usize)>> = HashMap::default();
+                for landing in &landings[index] {
+                    let ((from, to), (low, high)) = across_of(landing);
+                    for track in tracks_of(low, high) {
+                        landed.entry(track).or_default().push((
+                            from - clear,
+                            to + clear,
+                            landing.0,
+                        ));
                     }
-                    let first = (low - clear + 1 - start).div_euclid(step)
-                        + i64::from((low - clear + 1 - start).rem_euclid(step) != 0);
-                    let last = (high + clear - 1 - start).div_euclid(step);
-                    for track in first.max(0)..=last.min(number - 1) {
-                        kept.entry(track)
-                            .or_default()
-                            .push((from - clear, to + clear));
+                }
+                for landing in &landings[index] {
+                    let net = landing.0;
+                    let ((from, to), (low, high)) = across_of(landing);
+                    for track in tracks_of(low, high) {
                         // The crossings this stretch of the track is on
                         let lane = ((start + track * step - across_origin).div_euclid(side))
                             .clamp(0, across as i64 - 1)
                             as usize;
                         for at in 0..along.saturating_sub(1) {
                             let middle = along_origin + at as i64 * side + side / 2;
-                            if to + clear > middle && from - clear < middle + side {
-                                let place = if is_horizontal {
-                                    (at, lane)
-                                } else {
-                                    (lane, at)
-                                };
-                                let next = if is_horizontal {
-                                    (at + 1, lane)
-                                } else {
-                                    (lane, at + 1)
-                                };
-                                let own = (index, crossing(is_horizontal, columns, place, next));
-                                if !owned[net].contains(&own) {
-                                    owned[net].push(own);
-                                }
+                            if to + clear <= middle || from - clear >= middle + side {
+                                continue;
+                            }
+                            let place = if is_horizontal {
+                                (at, lane)
+                            } else {
+                                (lane, at)
+                            };
+                            let next = if is_horizontal {
+                                (at + 1, lane)
+                            } else {
+                                (lane, at + 1)
+                            };
+                            let own = (index, crossing(is_horizontal, columns, place, next));
+                            if !lands[net].contains(&own) {
+                                lands[net].push(own);
+                            }
+                            // From the landing over the boundary to
+                            // the far end of the crossing
+                            let boundary = along_origin + (at as i64 + 1) * side;
+                            let (begin, end) = if from + to < 2 * boundary {
+                                (to + clear, middle + side)
+                            } else {
+                                (middle, from - clear)
+                            };
+                            let in_the_way = |a: i64, b: i64| a < end && b > begin;
+                            let clear_of_metal = kept
+                                .get(&track)
+                                .is_none_or(|all| !all.iter().any(|&(a, b)| in_the_way(a, b)));
+                            let clear_of_landings = landed.get(&track).is_none_or(|all| {
+                                !all.iter()
+                                    .any(|&(a, b, other)| other != net && in_the_way(a, b))
+                            });
+                            if !(clear_of_metal && clear_of_landings) {
+                                continue;
+                            }
+                            if !owned[net].contains(&own) {
+                                owned[net].push(own);
                             }
                         }
                     }
+                }
+                for (track, stretches) in landed {
+                    kept.entry(track)
+                        .or_default()
+                        .extend(stretches.into_iter().map(|(a, b, _)| (a, b)));
                 }
             }
             // Crossings: the tracks free between the two cells' middles
@@ -1367,6 +1427,7 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
         stamp: vec![0; nodes],
         search: 0,
         owned,
+        lands,
     };
 
     // Short nets first: they have the least choice of way
@@ -1412,6 +1473,7 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
             steps,
             ends: ends[net].clone(),
             own: router.owned[net].clone(),
+            lands: router.lands[net].clone(),
         });
     }
     let mut rounds = 0;
@@ -1450,6 +1512,7 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
                 steps,
                 ends: old.ends,
                 own: old.own,
+                lands: old.lands,
             });
         }
     }
@@ -1609,7 +1672,7 @@ mod tests {
                         beside.push(index_of(here, (layer, column, row + 1)));
                     }
                 }
-                if beside.iter().any(|i| route.own.contains(&(layer, *i))) {
+                if beside.iter().any(|i| route.lands.contains(&(layer, *i))) {
                     continue;
                 }
                 for index in beside {
@@ -1724,23 +1787,80 @@ mod tests {
                 .zip(&netted.capacity)
                 .all(|(b, n)| n <= b));
         }
-        // A net's own landings are on crossings it may use for nothing
+        // A net's landings are on crossings of met1, some of which it
+        // may use for nothing
+        let mut free_rides = 0;
         for (net, route) in placed.nets.iter().zip(&with_nets.nets) {
             let route = route.as_ref().unwrap();
             let on_cells = net
                 .pins
                 .iter()
                 .any(|pin| matches!(pin, NetPin::Cell { .. }));
-            assert_eq!(
-                on_cells,
-                route
-                    .own
-                    .iter()
-                    .any(|(layer, _)| with_nets.layers[*layer].name == "met1"),
-                "{}",
-                net.name
-            );
+            let on_met1 = |(layer, _): &(usize, usize)| with_nets.layers[*layer].name == "met1";
+            assert_eq!(on_cells, route.lands.iter().any(on_met1), "{}", net.name);
+            assert!(route.own.iter().all(|own| route.lands.contains(own)));
+            free_rides += route.own.len();
         }
+        assert!(free_rides > 0);
+    }
+
+    #[test]
+    fn a_net_runs_on_from_its_landing_only_where_its_track_is_clear() {
+        let lef = demo_lef();
+        // Four nets from the middle of the die to its right edge. The
+        // first two land on one track of met1, the second right in the
+        // first one's way to the next grid cell; the third lands alone
+        // on a track of its own; the fourth lands on the first two's
+        // track, well before them
+        let mut design = across(4, 3);
+        let side = 6900;
+        let track = |k: i64| 170 + 340 * k;
+        let y = track((side + side / 2) / 340);
+        assert_eq!(y / side, 1);
+        for (net, x, at) in [
+            (0, 5 * side + 4000, y),
+            (1, 5 * side + 6000, y),
+            (2, 5 * side + 4000, track(y / 340 + 4)),
+            (3, 3 * side + 1000, y),
+        ] {
+            design.pins[2 * net].x = x;
+            design.pins[2 * net].y = at;
+            // each to its own height at the right edge
+            design.pins[2 * net + 1].y = side + 1000 + 1020 * net as i64;
+        }
+        let routed = route(&design, &lef, &RouteOptions::default()).expect("the nets route");
+        let met1 = routed.layers.iter().position(|l| l.name == "met1").unwrap();
+        let over = |column: usize| (met1, crossing(true, 20, (column, 1), (column + 1, 1)));
+        let net = |n: usize| routed.nets[n].as_ref().unwrap();
+        // Each lands on the crossing whose stretch (from the middle of
+        // one grid cell to the middle of the next) it lies in
+        assert!(net(0).lands.contains(&over(5)));
+        assert!(net(1).lands.contains(&over(5)));
+        assert!(net(2).lands.contains(&over(5)));
+        assert!(net(3).lands.contains(&over(2)));
+        // The first cannot run on to the right past the second, the
+        // others can
+        assert!(!net(0).own.contains(&over(5)));
+        assert!(net(1).own.contains(&over(5)));
+        assert!(net(2).own.contains(&over(5)));
+        assert!(net(3).own.contains(&over(2)));
+        // The two tracks landed on are out of that crossing's count,
+        // once each
+        let capacity = |column: usize| routed.layers[met1].capacity[over(column).1];
+        assert_eq!(capacity(5) + 2, capacity(8));
+        assert_eq!(capacity(2) + 1, capacity(8));
+        // Where the first net crosses there all the same it takes a
+        // track like any other net (as the fourth does, come from
+        // farther off); the second and third take none
+        let crosses = |n: usize| {
+            net(n)
+                .steps
+                .iter()
+                .any(|(a, b)| a.0 == met1 && b.0 == met1 && a.2 == 1 && a.1.min(b.1) == 5)
+        };
+        let counted = [0, 3].into_iter().filter(|&n| crosses(n)).count() as u32;
+        assert_eq!(routed.layers[met1].usage[over(5).1], counted);
+        assert_eq!(routed.overflow(), 0);
     }
 
     /// `count` nets straight across a die of `rows` grid cells' height,

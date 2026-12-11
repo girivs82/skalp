@@ -636,8 +636,12 @@ every net is given a way over a grid:
 - a net reaches a cell's pin by a via from the lowest routed layer, whose
   pad takes the track over the pin: that track is taken out of the
   crossing it lies on for all other nets, and the net itself runs on
-  along it without being counted again. A port's metal counts the same
-  way. A via anywhere else leaves a pad somewhere in its grid cell on
+  along it without being counted again, where the track is clear from
+  the pad to the middle of the next grid cell. Where another net's pad
+  or other metal is in its way there, it has to change tracks and takes
+  one like any other net: so a crossing among many pins holds fewer
+  wires on the lowest layer than it has tracks free, and the rest go
+  over the layer above the next. A port's metal counts the same way. A via anywhere else leaves a pad somewhere in its grid cell on
   both its layers, and takes half a track of each crossing beside it
   that the net's own wire does not go over;
 - each net's pins are joined one after another by the cheapest way from
@@ -649,11 +653,12 @@ every net is given a way over a grid:
 
 ```
 🛣️  Global routing (31 x 30 grid cells of 5.10 um):
-   met1: 11317 um of wire, 14.9% of its tracks, fullest crossing 100%
-   met2: 12067 um of wire, 37.4% of its tracks, fullest crossing 100%
-   met3: 224 um of wire, 2.0% of its tracks, fullest crossing 80%
-   met4: 291 um of wire, 2.1% of its tracks, fullest crossing 100%
-   23899 um of wire and 5539 vias in all, after 4 rounds of routing again
+   met1: 11042 um of wire, 21.0% of its tracks, fullest crossing 100%
+   met2: 12102 um of wire, 37.6% of its tracks, fullest crossing 100%
+   met3: 454 um of wire, 2.9% of its tracks, fullest crossing 80%
+   met4: 306 um of wire, 2.1% of its tracks, fullest crossing 100%
+   met5: 15 um of wire, 0.4% of its tracks, fullest crossing 100%
+   23919 um of wire and 5568 vias in all, after 3 rounds of routing again
    Every crossing has room for its nets
 ```
 
@@ -715,8 +720,8 @@ net's wire as its route lays it:
 
 ```
 ⏱️  Timing after global routing (clocks through their trees):
-   Setup: worst slack 0.866 ns, 0 of 68 ends fail
-   Hold: worst slack 1.616 ns, 0 of 68 ends fail
+   Setup: worst slack 0.874 ns, 0 of 68 ends fail
+   Hold: worst slack 1.614 ns, 0 of 68 ends fail
    With wires as estimated before routing: setup 0.836 ns, hold 1.620 ns
    With ideal clocks, before the trees: setup 0.327 ns, hold 2.143 ns
 ```
