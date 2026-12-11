@@ -337,7 +337,15 @@ fn timing_lists_the_short_ends_and_where_delay_could_go() {
                     if *component == pin.component && *name == pin.pin
             )));
             assert!(pin.slew_ps.is_finite() && pin.slew_ps > 0.0);
+            assert!(pin.gain_ps >= 0.0);
         }
+        // Delay at the end itself is in the way of all its data; further
+        // back it gains no more than nearer the end
+        assert!(last.gain_ps.is_infinite());
+        assert!(short
+            .pins
+            .windows(2)
+            .all(|pair| pair[0].gain_ps <= pair[1].gain_ps));
     }
 
     // Without the option nothing is listed
@@ -433,6 +441,9 @@ fn no_setup_check_is_failed_to_meet_a_hold_check() {
     // Delay was added as far as setup allowed, and no further
     assert!(report.added() > 0);
     assert!(after.hold.worst_ps.unwrap() > before.hold.worst_ps.unwrap());
+    // The checks that failed outright came first, and are met
+    assert!(before.hold.violations > 0);
+    assert_eq!(after.hold.violations, 0, "{:?}", after.hold.worst_ps);
     assert_eq!(after.setup.violations, 0, "{:?}", after.setup.worst_ps);
     assert!(!report.unrepaired.is_empty());
     assert!(report.held_by_setup > 0 && report.held_by_setup <= report.unrepaired.len());
@@ -459,6 +470,7 @@ fn delay_cells_take_no_more_room_than_the_rows_have() {
         "{report:?}"
     );
     assert!(after.hold.worst_ps.unwrap() > before.hold.worst_ps.unwrap());
+    assert_eq!(after.hold.violations, 0, "{:?}", after.hold.worst_ps);
     assert_eq!(after.setup.violations, 0);
     assert_eq!(
         asic::check::check(&placed.design, &built.lef),
@@ -467,4 +479,105 @@ fn delay_cells_take_no_more_room_than_the_rows_have() {
     let utilization = placed.design.utilization();
     assert!(utilization <= 1.0, "{utilization}");
     assert_eq!(added(&built).len(), report.added());
+}
+
+/// One register read by 24 flip-flops, each through a gate whose other
+/// input comes from a port, later than the register's output does
+const FANOUT: &str = r#"
+entity Fanout<'clk: 100MHz> {
+    in clk: clock<'clk>
+    in x: bit
+    in a: bit[24]
+    out q: bit[24]
+}
+
+impl Fanout {
+    signal r: bit = 0
+    signal s: bit[24] = 0
+
+    on(clk.rise) {
+        r = x
+        s = (r ? 0xFFFFFF : 0) ^ a
+    }
+    q = s
+}
+"#;
+
+#[test]
+fn ends_behind_one_net_share_a_row_of_delay_cells() {
+    // All 24 ends have their earliest data from the one register, and
+    // the way from the ports is later by more than the margin asks: the
+    // delay goes on the register's net, once for all of them
+    let mut built = build_on(library(false), lef(false), FANOUT, None);
+    let before = built.placed.timing.clone().unwrap();
+    let margin = before.hold.worst_ps.unwrap() + 100.0;
+    let cells_before = built.netlist.cells.len();
+    let placed = repaired(&mut built, margin);
+    let report = placed.hold.as_ref().unwrap();
+    let after = placed.timing.as_ref().unwrap();
+    assert_eq!(report.short, 24);
+    assert!(report.unrepaired.is_empty(), "{:?}", report.unrepaired);
+    assert!(after.hold.worst_ps.unwrap() >= margin);
+    assert_eq!(after.setup.violations, 0);
+    assert!(
+        report.added() > 0 && report.added() < report.short / 2,
+        "{} cells for {} ends",
+        report.added(),
+        report.short
+    );
+    assert_eq!(built.netlist.cells.len(), cells_before + report.added());
+    // A row's last cell drives more than one reader
+    let shared = added(&built)
+        .iter()
+        .filter(|cell| built.netlist.nets[cell.outputs[0].0 as usize].fanout.len() > 1)
+        .count();
+    assert!(shared > 0);
+    assert_eq!(
+        asic::check::check(&placed.design, &built.lef),
+        Vec::<String>::new()
+    );
+}
+
+/// A register of five bits decoded into 24 flip-flops: each of them
+/// reads several of the same five nets through a gate or two
+const DECODER: &str = r#"
+entity Decoder<'clk: 100MHz> {
+    in clk: clock<'clk>
+    in k: bit[5]
+    out q: bit[24]
+}
+
+impl Decoder {
+    signal r: bit[5] = 0
+    signal s: bit[24] = 0
+
+    on(clk.rise) {
+        r = k
+        s = 1 << r
+    }
+    q = s
+}
+"#;
+
+#[test]
+fn delay_goes_where_no_other_way_into_the_end_is_as_early() {
+    // Every end's earliest data comes from one bit of the register, and
+    // nearly as early from another: delay on one bit's net would leave
+    // the end as early by the other. The delay goes in front of each
+    // end instead, and one round is enough
+    let mut built = build_on(library(false), lef(false), DECODER, None);
+    let before = built.placed.timing.clone().unwrap();
+    let margin = before.hold.worst_ps.unwrap() + 300.0;
+    let placed = repaired(&mut built, margin);
+    let report = placed.hold.as_ref().unwrap();
+    let after = placed.timing.as_ref().unwrap();
+    assert!(report.unrepaired.is_empty(), "{:?}", report.unrepaired);
+    assert!(after.hold.worst_ps.unwrap() >= margin);
+    assert_eq!(report.rounds, 1);
+    for cell in added(&built) {
+        assert_eq!(
+            built.netlist.nets[cell.outputs[0].0 as usize].fanout.len(),
+            1
+        );
+    }
 }
