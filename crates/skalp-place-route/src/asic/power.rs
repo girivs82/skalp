@@ -13,8 +13,8 @@
 //!   Its name is the net's (`VPWR`, `VGND`); other power and ground pins
 //!   of the cells (well connections) join the same nets.
 //! - **Straps.** On the highest routing layer that crosses the rails,
-//!   one strap of each net every [`PowerOptions::pitch_um`], evenly over
-//!   the core. If there is a layer above it, the same again across those
+//!   straps of each net evenly over the core, as many as keep those of
+//!   a net within [`PowerOptions::pitch_um`] of each other. If there is a layer above it, the same again across those
 //!   straps, joining them.
 //! - **Vias.** Where a strap crosses a rail or a strap of its own net,
 //!   the two are joined through every layer between them: on each cut
@@ -46,8 +46,9 @@ type Box = (i64, i64, i64, i64);
 /// How the grid is laid
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PowerOptions {
-    /// From one strap of a net to the next of the same net, in microns;
-    /// ten row heights when not given
+    /// The most from one strap of a net to the next of the same net, in
+    /// microns: as many straps as keep within it are spread evenly over
+    /// the core. Ten row heights when not given
     pub pitch_um: Option<f64>,
     /// The least width of a strap, in microns; what the layer and the
     /// vias need when not given
@@ -78,6 +79,9 @@ pub struct PowerWire {
     pub layer: String,
     /// A rail along a row (the cells' own pins lie on it) or a strap
     pub rail: bool,
+    /// What DEF calls its shape (`FOLLOWPIN`, `STRIPE`, another tool's
+    /// `DRCFILL` and so on); empty when it has none
+    pub drawn: String,
     pub shape: Box,
 }
 
@@ -709,7 +713,9 @@ pub fn build(design: &Design, lef: &Lef, options: &PowerOptions) -> Result<Power
             .map(|t| (t.start, t.step, t.count))
     };
     let fits = |span: i64, width: i64, layer: usize| -> Result<i64> {
-        let pairs = (span / pitch.max(1)).max(1);
+        // As many as keep straps of a net no farther apart than asked
+        let pitch = pitch.max(1);
+        let pairs = ((span + pitch - 1) / pitch).max(1);
         // Two straps to a stretch, each with as much room beside it
         if span / pairs < 4 * width {
             return Err(AsicError::Power(format!(
@@ -729,6 +735,7 @@ pub fn build(design: &Design, lef: &Lef, options: &PowerOptions) -> Result<Power
             net: net_of(*ground),
             layer: layer.clone(),
             rail: true,
+            drawn: "FOLLOWPIN".to_string(),
             shape: *shape,
         })
         .collect();
@@ -763,6 +770,7 @@ pub fn build(design: &Design, lef: &Lef, options: &PowerOptions) -> Result<Power
             net: net_of(ground),
             layer: lef.layers[lower].name.clone(),
             rail: false,
+            drawn: "STRIPE".to_string(),
             shape,
         });
         for (_, _, _, rail) in rails.iter().filter(|rail| rail.1 == ground) {
@@ -800,6 +808,7 @@ pub fn build(design: &Design, lef: &Lef, options: &PowerOptions) -> Result<Power
                 net: net_of(ground),
                 layer: lef.layers[upper].name.clone(),
                 rail: false,
+                drawn: "STRIPE".to_string(),
                 shape,
             });
             if !pins.iter().any(|(net, ..)| *net == net_of(ground)) {
@@ -1070,6 +1079,7 @@ mod tests {
                     SPECIALNETS 2 ;\n- VPWR ( * VPWR ) ( * VPB ) + USE POWER\n\
                     + ROUTED met1 480 + SHAPE FOLLOWPIN ( 1000 5000 ) ( 9000 * )\n\
                     NEW met2 280 + SHAPE STRIPE ( 5000 3000 ) ( * 7000 )\n\
+                    NEW met3 300 + SHAPE DRCFILL ( 4000 5000 ) ( 6000 5000 )\n\
                     NEW met1 0 + SHAPE STRIPE ( 5000 5000 ) v12 ;\n\
                     - clk ( u1 CLK ) + USE CLOCK ;\nEND SPECIALNETS\nEND DESIGN\n";
         let design = read_def(text, "t.def", &lef).expect("the DEF reads");
@@ -1093,6 +1103,7 @@ mod tests {
             [
                 ("met1", true, (1000, 4760, 9000, 5240)),
                 ("met2", false, (4860, 3000, 5140, 7000)),
+                ("met3", false, (4000, 4850, 6000, 5150)),
             ]
         );
         assert_eq!(
@@ -1189,7 +1200,8 @@ mod tests {
             })
             .collect();
         power.sort_unstable();
-        assert_eq!(power.len() as i64, (core.2 - core.0) / 8000);
+        assert_eq!(power.len() as i64, (core.2 - core.0 + 7999) / 8000);
+        assert!(power.windows(2).all(|pair| pair[1] - pair[0] <= 8000 + 460));
         // Evenly: the core's width over their number apart, to a track
         let stretch = (core.2 - core.0) / power.len() as i64;
         for pair in power.windows(2) {

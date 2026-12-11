@@ -257,8 +257,8 @@ enum Commands {
         #[arg(long)]
         no_power_grid: bool,
 
-        /// From one power strap to the next of the same net, in microns
-        /// (with --lef). Ten row heights when not given
+        /// The most from one power strap to the next of the same net, in
+        /// microns (with --lef). Ten row heights when not given
         #[arg(long, value_name = "UM", conflicts_with = "no_power_grid")]
         power_strap_pitch: Option<f64>,
 

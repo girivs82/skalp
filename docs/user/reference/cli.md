@@ -308,7 +308,7 @@ skalp build design.sk -t gates -o build/gates \
 | `--max-clock-slew <ns>` | The slowest transition a clock net may have: the trees are built to it (default: the target of `--max-slew`) |
 | `--no-clock-tree` | Leave each clock as one net, and time the design with ideal clocks |
 | `--no-global-route` | Do not route the nets over the routing grid: no congestion report and no `design.guide`. See "Global routing" below |
-| `--power-strap-pitch <microns>` | From one power strap to the next of the same net (default: ten row heights). See "The power grid" below |
+| `--power-strap-pitch <microns>` | The most from one power strap to the next of the same net (default: ten row heights): as many straps as keep within it are spread evenly over the core. See "The power grid" below |
 | `--power-strap-width <microns>` | The least width of a power strap (default: what the layer and the vias need) |
 | `--no-power-grid` | Lay no power grid: the DEF has no power nets, straps or vias |
 
@@ -583,8 +583,9 @@ floorplan lays a grid over them:
   reaches from one side of its cell to the other. Its name is the net's
   (sky130: `VPWR`, `VGND`), and the cells' other power and ground pins
   (`VPB`, `VNB`) are put on the same nets;
-- on the highest routing layer that crosses the rails, a strap of each
-  net every `--power-strap-pitch`, evenly over the core; on the layer
+- on the highest routing layer that crosses the rails, straps of each
+  net evenly over the core, as many as keep those of a net within
+  `--power-strap-pitch` of each other; on the layer
   above, if there is one, the same again along the rails, joining those
   straps (sky130: met4 and met5);
 - where a strap crosses a rail or a strap of its own net, vias join them
@@ -600,9 +601,9 @@ floorplan lays a grid over them:
 ```
 ⚡ Power grid: VPWR, VGND
    met1: 49 rails 0.48 um wide, 6582 um in all
-   met4: 8 straps 1.18 um wide, 1048 um in all
-   met5: 8 straps 1.60 um wide, 1075 um in all
-   620 vias, 1992 cuts
+   met4: 10 straps 1.18 um wide, 1310 um in all
+   met5: 10 straps 1.60 um wide, 1343 um in all
+   785 vias, 2500 cuts
 ```
 
 `design_placed.def` carries it: the vias (`VIAS`, each as its

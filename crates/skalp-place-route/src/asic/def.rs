@@ -173,7 +173,11 @@ fn write_power(out: &mut String, grid: &PowerGrid) {
         let mut rectangles: Vec<&PowerWire> = Vec::new();
         for wire in grid.wires.iter().filter(|wire| wire.net == index) {
             let (x0, y0, x1, y1) = wire.shape;
-            let shape = if wire.rail { "FOLLOWPIN" } else { "STRIPE" };
+            let shape = if wire.drawn.is_empty() {
+                String::new()
+            } else {
+                format!(" + SHAPE {}", wire.drawn)
+            };
             let (width, from, to) = if x1 - x0 >= y1 - y0 {
                 (y1 - y0, (x0, (y0 + y1) / 2), (x1, (y0 + y1) / 2))
             } else {
@@ -186,7 +190,7 @@ fn write_power(out: &mut String, grid: &PowerGrid) {
             start(out);
             let _ = write!(
                 out,
-                "{} {width} + SHAPE {shape} ( {} {} ) ( {} {} )",
+                "{} {width}{shape} ( {} {} ) ( {} {} )",
                 wire.layer, from.0, from.1, to.0, to.1
             );
         }
@@ -716,9 +720,9 @@ fn special_nets(r: &mut Reader, grid: &mut PowerGrid) -> Result<()> {
         let mut powers = false;
         let mut wires: Vec<PowerWire> = Vec::new();
         let mut joins: Vec<Join> = Vec::new();
-        // The path being read: its layer, width, whether it is a rail,
-        // and the point it has come to
-        let mut path: Option<(String, i64, bool)> = None;
+        // The path being read: its layer, width, the shape it is said to
+        // be, and the point it has come to
+        let mut path: Option<(String, i64, String)> = None;
         let mut last: Option<(i64, i64)> = None;
         loop {
             let word = r.next()?;
@@ -752,7 +756,7 @@ fn special_nets(r: &mut Reader, grid: &mut PowerGrid) -> Result<()> {
                     };
                     // An extension value may follow
                     while r.next()? != ")" {}
-                    let (layer, width, rail) = path.clone().expect("a path is open");
+                    let (layer, width, drawn) = path.clone().expect("a path is open");
                     if let Some((from_x, from_y)) = last {
                         if (from_x, from_y) != (x, y) && width > 0 {
                             let half = width / 2;
@@ -764,7 +768,8 @@ fn special_nets(r: &mut Reader, grid: &mut PowerGrid) -> Result<()> {
                             wires.push(PowerWire {
                                 net: index,
                                 layer,
-                                rail,
+                                rail: drawn == "FOLLOWPIN",
+                                drawn,
                                 shape,
                             });
                         }
@@ -774,7 +779,7 @@ fn special_nets(r: &mut Reader, grid: &mut PowerGrid) -> Result<()> {
                 "NEW" => {
                     let layer = r.next()?.to_string();
                     let width = r.integer()?;
-                    path = Some((layer, width, false));
+                    path = Some((layer, width, String::new()));
                     last = None;
                 }
                 "+" => match r.next()? {
@@ -789,13 +794,13 @@ fn special_nets(r: &mut Reader, grid: &mut PowerGrid) -> Result<()> {
                     "ROUTED" | "FIXED" | "COVER" => {
                         let layer = r.next()?.to_string();
                         let width = r.integer()?;
-                        path = Some((layer, width, false));
+                        path = Some((layer, width, String::new()));
                         last = None;
                     }
                     "SHAPE" => {
                         let shape = r.next()?;
                         if let Some(path) = &mut path {
-                            path.2 = shape == "FOLLOWPIN";
+                            path.2 = shape.to_string();
                         }
                     }
                     "RECT" => {
@@ -808,6 +813,7 @@ fn special_nets(r: &mut Reader, grid: &mut PowerGrid) -> Result<()> {
                             net: index,
                             layer,
                             rail: false,
+                            drawn: String::new(),
                             shape: (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)),
                         });
                     }
