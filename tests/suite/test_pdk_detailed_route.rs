@@ -243,7 +243,7 @@ fn wires_lie_on_their_layers_tracks() {
 }
 
 #[test]
-fn no_two_nets_metal_is_nearer_than_the_layers_rule() {
+fn no_metal_is_nearer_to_other_metal_than_the_layers_rule() {
     let (built, wired) = wired();
     let design = &built.placed.design;
     let lef = &built.lef;
@@ -258,6 +258,7 @@ fn no_two_nets_metal_is_nearer_than_the_layers_rule() {
         }
     }
     let mut pairs = 0u64;
+    let mut closed = 0u64;
     for (name, mut shapes) in by_layer {
         let layer = lef.layers.iter().find(|l| l.name == name).unwrap();
         // The cells' local interconnect carries only the vias' lower
@@ -273,10 +274,59 @@ fn no_two_nets_metal_is_nearer_than_the_layers_rule() {
                 if dx > design.to_dbu(1.0) {
                     break;
                 }
-                if net == other {
+                let dy = (a.1 - b.3).max(b.1 - a.3);
+                // Metal of one net may be joined; a gap in it is
+                // measured like any other, unless the net's own metal
+                // fills the space between
+                if net == other && dx <= 0 && dy <= 0 {
                     continue;
                 }
-                let dy = (a.1 - b.3).max(b.1 - a.3);
+                let filled = net == other && {
+                    let (x0, x1) = (
+                        a.2.min(b.2).min(a.0.max(b.0)),
+                        a.2.min(b.2).max(a.0.max(b.0)),
+                    );
+                    let (y0, y1) = (
+                        a.3.min(b.3).min(a.1.max(b.1)),
+                        a.3.min(b.3).max(a.1.max(b.1)),
+                    );
+                    let own: Vec<Box> = shapes
+                        .iter()
+                        .filter(|(n, _)| *n == net)
+                        .map(|(_, r)| *r)
+                        .collect();
+                    // Every point of the space between, a database unit
+                    // inside each piece the net's edges cut it into
+                    let cuts = |lo: i64, hi: i64, edges: Vec<i64>| {
+                        let mut at: Vec<i64> = edges
+                            .into_iter()
+                            .filter(|e| *e > lo && *e < hi)
+                            .chain([lo, hi])
+                            .collect();
+                        at.sort_unstable();
+                        at.dedup();
+                        at
+                    };
+                    let xs = cuts(x0, x1, own.iter().flat_map(|r| [r.0, r.2]).collect());
+                    let ys = cuts(y0, y1, own.iter().flat_map(|r| [r.1, r.3]).collect());
+                    let metal = |x0: i64, y0: i64, x1: i64, y1: i64| {
+                        own.iter()
+                            .any(|r| r.0 <= x0 && r.2 >= x1 && r.1 <= y0 && r.3 >= y1)
+                    };
+                    let all = xs
+                        .windows(2)
+                        .all(|x| ys.windows(2).all(|y| metal(x[0], y[0], x[1], y[1])));
+                    // Corner to corner there is something to measure
+                    // only where both corners stand out of the net's
+                    // metal: with metal on the inside of one, the
+                    // outline has a step there, not a corner
+                    let step = dx > 0 && dy > 0 && {
+                        let rising = (a.2 <= b.0) == (a.3 <= b.1);
+                        let (low, high) = if rising { (y0, y1 - 1) } else { (y1 - 1, y0) };
+                        metal(x0, low, x0 + 1, low + 1) || metal(x1 - 1, high, x1, high + 1)
+                    };
+                    all || step
+                };
                 let width = |r: Box| (r.2 - r.0).min(r.3 - r.1) as f64 / design.dbu as f64;
                 let beside = if dx > 0 && dy > 0 {
                     0
@@ -297,15 +347,19 @@ fn no_two_nets_metal_is_nearer_than_the_layers_rule() {
                     dx.max(dy) >= wanted
                 };
                 assert!(
-                    apart,
+                    apart || filled,
                     "{name}: {} at {a:?} and {} at {b:?}",
-                    design.nets[net].name, design.nets[other].name
+                    design.nets[net].name,
+                    design.nets[other].name
                 );
+                closed += u64::from(!apart);
                 pairs += 1;
             }
         }
     }
     assert!(pairs > 1000, "{pairs} pairs measured");
+    // The design has places where a net's pads would leave such a gap
+    assert!(closed > 0, "no gap in a net's metal had to be closed");
 }
 
 #[test]

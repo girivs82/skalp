@@ -159,8 +159,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   metal, stacked up to the next layer where no track passes over them.
   Every shape is measured against the metal on its layer with the LEF's
   spacing rules before it is laid; nets that crowd each other are taken
-  up and routed again at rising prices; shapes below a layer's least
-  area are lengthened. `design_wiring.rpt` holds a check of the
+  up and routed again at rising prices; a gap in one net's own metal
+  narrower than the rule is closed with metal; the room of a pin's
+  only via is kept for it; shapes below a layer's least area are
+  lengthened. `design_wiring.rpt` holds a check of the
   finished wires (shorts, spacing, area, opens). The technology LEF's
   `SPACING`, `SPACINGTABLE PARALLELRUNLENGTH` and `VIA` definitions are
   read for it. `--no-detailed-route` turns it off

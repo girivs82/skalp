@@ -825,7 +825,7 @@ LEF's vias between them):
   a track of the layer above or below crosses. A net goes from pin to
   pin over those crossings, by the cheapest way (length, and a fixed
   length for each via) inside the grid cells its global route passes
-  and those beside them;
+  and those beside them, on the layers of its global route;
 - a pin below the routing layers is reached through a via whose lower
   metal lies inside the pin: on a track of the lowest routing layer
   that passes over it, or, where none does, through a second via
@@ -839,12 +839,19 @@ LEF's vias between them):
   takes the other up to be routed again; the price rises each time,
   and in the end other nets block too. A net left with no way is
   reported as not routed;
+- a net's own metal is one shape where its pieces touch. Where two of
+  its pieces would lie nearer than the spacing rule without touching
+  (two via pads on neighbouring tracks, a pad beside a pad), the gap
+  between them is closed with metal, written as a `RECT` on the net;
+- where a pin can be reached through one via only, the room of that
+  via is kept for it from the start;
 - metal that stands alone and is smaller than the layer's least area
   (the pads of stacked vias) is lengthened along the layer's direction.
 
 The finished wires are measured once more as a whole, and
 `design_wiring.rpt` lists what was found: nets not routed, shapes of
-two nets touching or too near, shapes below the least area, nets in
+two nets touching or too near, gaps in one net's metal narrower than
+the rule, shapes below the least area, nets in
 more than one piece. The rules known are width, spacing by width and
 by length side by side, cut spacing and least area. End-of-line
 spacing, minimum step, enclosed area and antenna rules are not, so a
