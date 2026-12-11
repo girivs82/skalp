@@ -277,6 +277,11 @@ enum Commands {
         #[arg(long)]
         no_global_route: bool,
 
+        /// Do not draw the routed nets' wires on the tracks (with
+        /// --lef): no `design_routed.def`
+        #[arg(long)]
+        no_detailed_route: bool,
+
         /// Lay no power grid over the rows (with --lef): the DEF then
         /// has no power nets, straps or vias
         #[arg(long)]
@@ -1255,6 +1260,7 @@ fn main() -> Result<()> {
             no_clock_tree,
             max_clock_slew,
             no_global_route,
+            no_detailed_route,
             no_power_grid,
             power_strap_pitch,
             power_strap_width,
@@ -1349,6 +1355,7 @@ fn main() -> Result<()> {
                     hold_buffers: hold_buffer,
                     hold_margin_ns: hold_margin,
                     global_route: !no_global_route,
+                    detailed_route: !no_detailed_route,
                     power: (!no_power_grid).then_some(skalp_place_route::asic::PowerOptions {
                         pitch_um: power_strap_pitch,
                         width_um: power_strap_width,
@@ -2801,6 +2808,7 @@ struct PlacementBuildOptions {
     hold_margin_ns: f64,
     /// Route the nets over the routing grid
     global_route: bool,
+    detailed_route: bool,
     /// Lay a power grid over the rows, and how
     power: Option<skalp_place_route::asic::PowerOptions>,
 }
@@ -3141,6 +3149,39 @@ fn place_on_pdk(
             "   Routed wires written to {:?}",
             output_dir.join("design_routed.spef")
         );
+        // The wires themselves, on the tracks
+        if placement.detailed_route {
+            let started = std::time::Instant::now();
+            let wired = asic::wiring::wire(
+                &design,
+                &lef,
+                &routed,
+                &asic::wiring::WiringOptions::default(),
+            )?;
+            let routed_def = output_dir.join("design_routed.def");
+            fs::write(&routed_def, asic::def::write_routed_def(&design, &wired))?;
+            fs::write(output_dir.join("design_wiring.rpt"), wired.text(&design))?;
+            println!(
+                "🧵 Detailed routing ({:.1} s): {} nets, {} taken up and routed again",
+                started.elapsed().as_secs_f64(),
+                wired.nets.iter().flatten().count(),
+                wired.reroutes
+            );
+            for (layer, um) in wired.wire_um() {
+                println!("   {layer}: {um:.0} um of wire");
+            }
+            for (via, count) in wired.via_counts() {
+                println!("   {via}: {count}");
+            }
+            if !wired.unrouted.is_empty() {
+                println!("⚠️  {} nets could not be routed", wired.unrouted.len());
+            }
+            match wired.violations.len() {
+                0 => println!("   No rule this router checks is broken"),
+                count => println!("⚠️  {count} violations (see design_wiring.rpt)"),
+            }
+            println!("   Wires written to {routed_def:?}");
+        }
     }
 
     let Some(placed_timing) = placed.timing else {

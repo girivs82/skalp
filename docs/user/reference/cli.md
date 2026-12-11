@@ -311,6 +311,7 @@ skalp build design.sk -t gates -o build/gates \
 | `--hold-margin <ns>` | How much later than its hold check asks the earliest data must come (default 0): delay is added to that, as room for what routing changes |
 | `--no-hold-repair` | Add no delay where data comes too early: hold violations are reported only |
 | `--no-global-route` | Do not route the nets over the routing grid: no congestion report, no `design.guide`, and timing stays that of the placement's estimated wires. See "Global routing" below |
+| `--no-detailed-route` | Do not draw the routed nets' wires on the tracks: no `design_routed.def`. See "Detailed routing" below |
 | `--power-strap-pitch <microns>` | The most from one power strap to the next of the same net (default: ten row heights): as many straps as keep within it are spread evenly over the core. See "The power grid" below |
 | `--power-strap-width <microns>` | The least width of a power strap (default: what the layer and the vias need) |
 | `--no-power-grid` | Lay no power grid: the DEF has no power nets, straps or vias |
@@ -810,11 +811,53 @@ With `--no-global-route` the timing stays that of the placement.
 Nets that are still over after the last round are counted and warned of:
 the placement does not fit its wires there, and a lower `--utilization`
 is the remedy today (placement does not yet move cells for room). The
-wires themselves (detailed routing) are still the work of the PDK's own
-flow, so the timing from the routes is of the ways the nets were given,
-not of final metal. The clock trees are not balanced by wire length or
-by added delay, and hold repair does not look at the routed wires (see
-`--hold-margin`).
+timing from the routes is of the ways the nets were given, not of the
+wires as drawn (see "Detailed routing"). The clock trees are not
+balanced by wire length or by added delay, and hold repair does not
+look at the routed wires (see `--hold-margin`).
+
+**Detailed routing.** After global routing the wires themselves are
+drawn, and `design_routed.def` holds the placed design with them
+(`+ ROUTED` on every net: pieces of wire on the layers' tracks, the
+LEF's vias between them):
+
+- a layer's wires run along its tracks, and end or change layers where
+  a track of the layer above or below crosses. A net goes from pin to
+  pin over those crossings, by the cheapest way (length, and a fixed
+  length for each via) inside the grid cells its global route passes
+  and those beside them, on the layers of its global route;
+- a pin below the routing layers is reached through a via whose lower
+  metal lies inside the pin: on a track of the lowest routing layer
+  that passes over it, or, where none does, through a second via
+  stacked on it up to a track of the next layer;
+- every piece of wire and every via pad is measured, before it is
+  laid, against the metal already on its layer (other nets, the cells'
+  own metal, the power grid) with the technology LEF's spacing rule
+  for the layer (`SPACING`, `SPACINGTABLE PARALLELRUNLENGTH`), and
+  cuts against cuts. Metal that never moves blocks a wire. Another
+  net's wire costs a price instead, and the net that comes too near
+  takes the other up to be routed again; the price rises each time,
+  and in the end other nets block too. A net left with no way is
+  reported as not routed;
+- a net's own metal is one shape where its pieces touch. Where two of
+  its pieces would lie nearer than the spacing rule without touching
+  (two via pads on neighbouring tracks, a pad beside a pad), the gap
+  between them is closed with metal, written as a `RECT` on the net;
+- where a pin can be reached through one via only, the room of that
+  via is kept for it from the start;
+- metal that stands alone and is smaller than the layer's least area
+  (the pads of stacked vias) is lengthened along the layer's direction.
+
+The finished wires are measured once more as a whole, and
+`design_wiring.rpt` lists what was found: nets not routed, shapes of
+two nets touching or too near, gaps in one net's metal narrower than
+the rule, shapes below the least area, nets in
+more than one piece. The rules known are width, spacing by width and
+by length side by side, cut spacing and least area. End-of-line
+spacing, minimum step, enclosed area and antenna rules are not, so a
+sign-off check of the PDK's own may still find what this one does not.
+Timing is still that of the global routes, and no wire runs across its
+layer's direction except the short pieces at pins.
 
 Two commands work on DEF files directly, with the same `--lef` options:
 

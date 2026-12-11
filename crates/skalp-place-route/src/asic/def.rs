@@ -11,6 +11,7 @@
 use super::design::{Component, Design, Net, NetPin, Orient, Pin, Row, Status, Tracks};
 use super::lef::{tokenize, Lef, PinUse};
 use super::power::{Join, PowerGrid, PowerNet, PowerWire, Via};
+use super::wiring::Wired;
 use super::{AsicError, Result};
 use crate::collections::{HashMap, HashMapExt};
 use std::fmt::Write as _;
@@ -21,6 +22,16 @@ type PowerPin = (String, String, (i64, i64, i64, i64));
 
 /// The design as DEF text
 pub fn write_def(design: &Design) -> String {
+    write(design, None)
+}
+
+/// The design with its nets' wires as detailed routing drew them
+/// (`+ ROUTED` in `NETS`)
+pub fn write_routed_def(design: &Design, wired: &Wired) -> String {
+    write(design, Some(wired))
+}
+
+fn write(design: &Design, wired: Option<&Wired>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "VERSION 5.8 ;");
     let _ = writeln!(out, "DIVIDERCHAR \"/\" ;");
@@ -126,7 +137,7 @@ pub fn write_def(design: &Design) -> String {
     }
 
     let _ = writeln!(out, "NETS {} ;", design.nets.len());
-    for net in &design.nets {
+    for (index, net) in design.nets.iter().enumerate() {
         let _ = write!(out, "    - {}", net.name);
         for pin in &net.pins {
             match pin {
@@ -138,11 +149,48 @@ pub fn write_def(design: &Design) -> String {
                 }
             }
         }
-        let _ = writeln!(
+        let _ = write!(
             out,
-            " + USE {} ;",
+            " + USE {}",
             if net.is_clock { "CLOCK" } else { "SIGNAL" }
         );
+        let wiring = wired.and_then(|wired| Some((wired, wired.nets.get(index)?.as_ref()?)));
+        if let Some((wired, wiring)) = wiring {
+            let mut first = true;
+            let mut start = |out: &mut String, layer: &str| {
+                let word = if std::mem::take(&mut first) {
+                    "+ ROUTED"
+                } else {
+                    "  NEW"
+                };
+                let _ = write!(out, "\n      {word} {layer}");
+            };
+            for s in &wiring.segments {
+                start(&mut out, wired.layer_name(s.layer));
+                let _ = write!(
+                    out,
+                    " ( {} {} ) ( {} {} )",
+                    s.from.0, s.from.1, s.to.0, s.to.1
+                );
+            }
+            for (via, layer) in wiring
+                .vias
+                .iter()
+                .map(|via| (via, wired.via_layer(via.via)))
+            {
+                start(&mut out, layer);
+                let _ = write!(
+                    out,
+                    " ( {} {} ) {}",
+                    via.at.0, via.at.1, wired.vias[via.via]
+                );
+            }
+            for (layer, (x0, y0, x1, y1)) in &wiring.patches {
+                start(&mut out, wired.layer_name(*layer));
+                let _ = write!(out, " ( {x0} {y0} ) RECT ( 0 0 {} {} )", x1 - x0, y1 - y0);
+            }
+        }
+        let _ = writeln!(out, " ;");
     }
     let _ = writeln!(out, "END NETS");
     let _ = writeln!(out, "END DESIGN");

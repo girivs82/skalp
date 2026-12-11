@@ -48,6 +48,7 @@ pub mod route;
 pub mod spef;
 pub mod timing;
 pub mod wires;
+pub mod wiring;
 
 pub mod legalize;
 #[cfg(test)]

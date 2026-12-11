@@ -1,0 +1,2173 @@
+//! Detailed routing: the wires themselves
+//!
+//! Global routing says which way each net goes over a coarse grid and
+//! that the ways fit ([`super::route`]). This module draws the wires:
+//! every net as pieces of metal on the routing layers' tracks, joined by
+//! the vias the LEF defines, from pin to pin, with every piece far
+//! enough from every other net's metal.
+//!
+//! - **Where wires may lie.** A layer's wires run along its tracks (the
+//!   floorplan's `TRACKS`). On a track a wire may end or change layers
+//!   where a track of the layer above or below crosses it: those
+//!   crossings are the places a net moves between (a graph of them, per
+//!   layer). A via joins two layers where their tracks cross.
+//! - **Pins.** A pin on a routing layer is reached by a wire on a track
+//!   that passes through its metal. A pin one layer below the lowest
+//!   routing layer (the cells' local interconnect) is reached through a
+//!   via whose lower metal lies inside the pin: on a track of the lowest
+//!   routing layer where one passes over the pin, with a short piece of
+//!   wire to the next crossing if the via is between two; and otherwise
+//!   with a second via stacked on it, up to a track of the layer above
+//!   that passes over the pin.
+//! - **Room.** Nothing is assumed about what fits beside what: every
+//!   piece of wire and every pad of a via is a rectangle, and before it
+//!   is laid it is measured against the metal already there on its
+//!   layer (other nets' wires and pads, the cells' own metal, the power
+//!   grid) with the layer's spacing rule: the distance wanted between
+//!   two shapes by the width of the wider and by how far they run side
+//!   by side, as the LEF's table gives it. Cuts are measured against
+//!   cuts the same way.
+//! - **One net's own metal.** Pieces of one net that touch are one
+//!   shape. Two that do not touch and lie nearer than the rule allows
+//!   leave a gap in the net's own metal, which the rule forbids like
+//!   any other: a notch between two pads on neighbouring tracks, a pad
+//!   beside a pad with a thin wire between. Such a gap is closed with
+//!   metal (the space between the edges that face each other; a bar
+//!   of the layer's least width through the gap where two shapes lie
+//!   corner to corner), which is measured and priced like any shape,
+//!   and so is whatever gap that metal would leave in turn. Two cuts
+//!   of one net keep the cut spacing.
+//! - **A pin's only way up.** Where a pin can be reached through one
+//!   via only, the room of that via is the pin's from the start, like
+//!   the pin's own metal: another net's wire there would have to go
+//!   again as soon as the pin's net is routed.
+//! - **Ways.** A net's pins are joined one after another, each by the
+//!   cheapest way from what is joined already (A* over the crossings),
+//!   inside the grid cells its global route passes and those beside
+//!   them, no higher than the highest layer of its global route (but
+//!   on the second routing layer at least). A net with no way there
+//!   may go anywhere. A step costs its length and a via a fixed
+//!   length. Metal that
+//!   never moves blocks a step. Another net's wire does not: stepping
+//!   too near it costs a price, and a net that does so takes the other
+//!   up, which is then routed again; each time a net is taken up the
+//!   price of crowding it rises, and the places fought over get dearer
+//!   for everyone. When that has gone on for long enough, other nets'
+//!   wires block like any metal, and a net with no way left is reported
+//!   as not routed.
+//! - **Smallest shapes.** A piece of metal that stands alone on a layer
+//!   (the pads of a via stack with no wire) may be smaller than the
+//!   layer allows; it is then lengthened along the layer's direction,
+//!   where there is room.
+//!
+//! The result is checked once more as a whole ([`Wired::violations`]):
+//! shapes of different nets too near each other, gaps in one net's
+//! metal, shapes too small, nets in more than one piece.
+//!
+//! Not done: wires across a layer's direction other than at pins,
+//! rules beyond width, spacing, cut spacing and least area (end-of-line
+//! spacing, minimum step, enclosed area, antenna), timing as a cost.
+
+use super::design::{Design, NetPin};
+use super::lef::{Direction, Lef, MacroPin, PinUse, Rect};
+use super::route::Routed;
+use super::wires::power_metal;
+use super::{AsicError, Result};
+use crate::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
+use std::fmt::Write as _;
+
+/// A rectangle in database units: x0, y0, x1, y1
+pub type Box = (i64, i64, i64, i64);
+
+/// Metal of no net: it never moves and nothing may come near it
+const NONE: u32 = u32::MAX;
+/// A shape that was taken up
+const GONE: u32 = u32::MAX - 1;
+
+/// How the wires are drawn
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WiringOptions {
+    /// How often, for each net of the design, a net may be taken up and
+    /// routed again before other nets' wires block like fixed metal
+    pub rounds: usize,
+    /// Grid cells of the global route beside a net's own that its wires
+    /// may use
+    pub margin: usize,
+    /// What a via costs, in pitches of the lowest routing layer
+    pub via: f64,
+}
+
+impl Default for WiringOptions {
+    fn default() -> Self {
+        WiringOptions {
+            rounds: 8,
+            margin: 1,
+            via: 2.0,
+        }
+    }
+}
+
+/// A straight piece of wire of its layer's width, from the middle of
+/// one end to the middle of the other (the metal reaches half a width
+/// beyond each)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Segment {
+    /// Index of the layer in [`Lef::layers`]
+    pub layer: usize,
+    pub from: (i64, i64),
+    pub to: (i64, i64),
+}
+
+/// A via and where its middle is
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViaAt {
+    /// Index into [`Wired::vias`]
+    pub via: usize,
+    pub at: (i64, i64),
+}
+
+/// One net's wires
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NetWiring {
+    pub segments: Vec<Segment>,
+    pub vias: Vec<ViaAt>,
+    /// Metal added to bring a shape to the layer's least area: layer
+    /// and rectangle
+    pub patches: Vec<(usize, Box)>,
+}
+
+/// What is wrong with the wires as drawn
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViolationKind {
+    /// Shapes of two nets touch or overlap
+    Short,
+    /// Shapes of two nets are nearer than the layer's rule allows
+    Spacing,
+    /// A shape is smaller than the layer allows
+    Area,
+    /// A net's wires are in more than one piece
+    Open,
+}
+
+/// One thing wrong: what, on which layer, where, and the nets it is
+/// about
+#[derive(Debug, Clone, PartialEq)]
+pub struct Violation {
+    pub kind: ViolationKind,
+    pub layer: String,
+    pub at: Box,
+    pub nets: Vec<String>,
+}
+
+/// A design's nets as wires
+#[derive(Debug, Clone)]
+pub struct Wired {
+    /// The names of the vias used, as the LEF defines them
+    pub vias: Vec<String>,
+    /// Per net of the design; `None` for a net with fewer than two ends
+    /// and for one that could not be routed
+    pub nets: Vec<Option<NetWiring>>,
+    /// Nets with two ends or more that have no wires: no way was left
+    /// for them, or a pin of theirs cannot be reached
+    pub unrouted: Vec<usize>,
+    /// What the check of the finished wires found
+    pub violations: Vec<Violation>,
+    /// How often a net was taken up and routed again
+    pub reroutes: usize,
+    dbu: i64,
+    layers: Vec<String>,
+    /// Per via: the layer of its lower metal
+    via_layers: Vec<usize>,
+}
+
+impl Wired {
+    /// The name of the layer a via's lower metal is on
+    pub fn via_layer(&self, via: usize) -> &str {
+        &self.layers[self.via_layers[via]]
+    }
+
+    /// Wire on each layer in microns (middle line of the segments), by
+    /// layer name, for the layers that carry any
+    pub fn wire_um(&self) -> Vec<(String, f64)> {
+        let mut length = vec![0i64; self.layers.len()];
+        for net in self.nets.iter().flatten() {
+            for s in &net.segments {
+                length[s.layer] += (s.to.0 - s.from.0).abs() + (s.to.1 - s.from.1).abs();
+            }
+        }
+        self.layers
+            .iter()
+            .zip(length)
+            .filter(|(_, length)| *length > 0)
+            .map(|(name, length)| (name.clone(), length as f64 / self.dbu as f64))
+            .collect()
+    }
+
+    /// Vias of each kind, by name, for the kinds in use
+    pub fn via_counts(&self) -> Vec<(String, usize)> {
+        let mut count = vec![0usize; self.vias.len()];
+        for net in self.nets.iter().flatten() {
+            for via in &net.vias {
+                count[via.via] += 1;
+            }
+        }
+        self.vias
+            .iter()
+            .cloned()
+            .zip(count)
+            .filter(|(_, count)| *count > 0)
+            .collect()
+    }
+
+    /// The name of a layer of a [`Segment`] or patch
+    pub fn layer_name(&self, layer: usize) -> &str {
+        &self.layers[layer]
+    }
+
+    /// A report of the wires: length by layer, vias by kind, what could
+    /// not be routed and what the check found
+    pub fn text(&self, design: &Design) -> String {
+        let mut out = String::new();
+        let routed = self.nets.iter().flatten().count();
+        let _ = writeln!(
+            out,
+            "Detailed routing: {routed} nets, {} taken up and routed again",
+            self.reroutes
+        );
+        for (layer, um) in self.wire_um() {
+            let _ = writeln!(out, "  {layer:<8} {um:>12.3} um");
+        }
+        for (via, count) in self.via_counts() {
+            let _ = writeln!(out, "  {via:<12} {count:>8}");
+        }
+        let _ = writeln!(out, "Not routed: {}", self.unrouted.len());
+        for &net in &self.unrouted {
+            let _ = writeln!(out, "  {}", design.nets[net].name);
+        }
+        let _ = writeln!(out, "Violations: {}", self.violations.len());
+        let um = |v: i64| v as f64 / self.dbu as f64;
+        for v in &self.violations {
+            let _ = writeln!(
+                out,
+                "  {:?} on {} at ( {:.3} {:.3} ) ( {:.3} {:.3} ): {}",
+                v.kind,
+                v.layer,
+                um(v.at.0),
+                um(v.at.1),
+                um(v.at.2),
+                um(v.at.3),
+                v.nets.join(", ")
+            );
+        }
+        out
+    }
+}
+
+/// One routing layer's tracks and the places on them
+struct Grid {
+    /// Index of the layer in [`Lef::layers`]
+    layer: usize,
+    horizontal: bool,
+    /// Where the tracks are, across the layer's direction, rising
+    tracks: Vec<i64>,
+    /// Where on a track a wire may end or change layers, rising: the
+    /// tracks of the layers below and above
+    stops: Vec<i64>,
+    /// The first place's number; a place is `base + track * stops + stop`
+    base: u32,
+    /// Half the wire's width
+    half: i64,
+    /// Per stop: the track of the layer above (below) that is there
+    stop_up: Vec<u32>,
+    stop_down: Vec<u32>,
+    /// Per track: the stop of the layer above (below) that it is
+    track_up: Vec<u32>,
+    track_down: Vec<u32>,
+}
+
+impl Grid {
+    fn place(&self, track: usize, stop: usize) -> u32 {
+        self.base + (track * self.stops.len() + stop) as u32
+    }
+
+    fn point(&self, track: usize, stop: usize) -> (i64, i64) {
+        if self.horizontal {
+            (self.stops[stop], self.tracks[track])
+        } else {
+            (self.tracks[track], self.stops[stop])
+        }
+    }
+
+    /// A point as (across the direction, along it)
+    fn split(&self, (x, y): (i64, i64)) -> (i64, i64) {
+        if self.horizontal {
+            (y, x)
+        } else {
+            (x, y)
+        }
+    }
+
+    /// The metal of a wire on a track at `across` from `a` to `b` along
+    fn wire(&self, across: i64, a: i64, b: i64) -> Box {
+        let (lo, hi) = (a.min(b) - self.half, a.max(b) + self.half);
+        if self.horizontal {
+            (lo, across - self.half, hi, across + self.half)
+        } else {
+            (across - self.half, lo, across + self.half, hi)
+        }
+    }
+}
+
+/// A via as the LEF defines it, in database units about its middle
+struct ViaKind {
+    name: String,
+    /// Slots of the metal below, the cut and the metal above
+    slots: [usize; 3],
+    shapes: [Box; 3],
+}
+
+/// A layer's spacing rule in database units
+#[derive(Default)]
+struct Rule {
+    lengths: Vec<i64>,
+    rows: Vec<(i64, Vec<i64>)>,
+    /// The largest distance the rule ever asks for
+    reach: i64,
+    /// A cut layer: cuts of one net keep the distance too
+    cut: bool,
+}
+
+impl Rule {
+    fn between(&self, width: i64, side_by_side: i64) -> i64 {
+        let Some((_, row)) = self
+            .rows
+            .iter()
+            .rev()
+            .find(|(from, _)| width >= *from)
+            .or(self.rows.first())
+        else {
+            return 0;
+        };
+        let column = self
+            .lengths
+            .iter()
+            .rposition(|from| side_by_side >= *from)
+            .unwrap_or(0);
+        row.get(column).or(row.last()).copied().unwrap_or(0)
+    }
+}
+
+struct Shape {
+    rect: Box,
+    net: u32,
+    slot: u16,
+}
+
+/// Every shape on every layer, findable by where it is
+struct Shapes {
+    bin: i64,
+    rules: Vec<Rule>,
+    /// Per slot, per bin (rows of `across` bins over the chip, from
+    /// `corner`): the shapes that reach into it
+    bins: Vec<Vec<Vec<u32>>>,
+    corner: (i64, i64),
+    across: usize,
+    up: usize,
+    all: Vec<Shape>,
+    /// How many of the shapes, the first, never move: cells' and the
+    /// power grid's metal, pins, and the one way onto a pin that has
+    /// no other
+    permanent: u32,
+}
+
+/// How two rectangles lie: the gap in x and in y (negative where they
+/// overlap in that direction)
+fn gaps(a: Box, b: Box) -> (i64, i64) {
+    ((a.0 - b.2).max(b.0 - a.2), (a.1 - b.3).max(b.1 - a.3))
+}
+
+/// The space between two rectangles that face each other: across the
+/// gap, and as far along as both reach (a corner's box where neither
+/// reaches along the other)
+fn between(a: Box, b: Box) -> Box {
+    let order = |p: i64, q: i64| (p.min(q), p.max(q));
+    let (x0, x1) = order(a.2.min(b.2), a.0.max(b.0));
+    let (y0, y1) = order(a.3.min(b.3), a.1.max(b.1));
+    (x0, y0, x1, y1)
+}
+
+fn narrow(r: Box) -> i64 {
+    (r.2 - r.0).min(r.3 - r.1)
+}
+
+impl Shapes {
+    /// The bins a rectangle reaches into (those at the chip's edge
+    /// hold what lies beyond it)
+    fn bins_of(&self, r: Box) -> impl Iterator<Item = usize> {
+        let column =
+            |x: i64| ((x - self.corner.0).div_euclid(self.bin)).clamp(0, self.across as i64 - 1);
+        let row = |y: i64| ((y - self.corner.1).div_euclid(self.bin)).clamp(0, self.up as i64 - 1);
+        let (x0, x1) = (column(r.0), column(r.2));
+        let (y0, y1) = (row(r.1), row(r.3));
+        let across = self.across;
+        (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| y as usize * across + x as usize))
+    }
+
+    fn add(&mut self, slot: usize, rect: Box, net: u32) -> u32 {
+        let id = self.all.len() as u32;
+        self.all.push(Shape {
+            rect,
+            net,
+            slot: slot as u16,
+        });
+        let keys: Vec<usize> = self.bins_of(rect).collect();
+        for key in keys {
+            self.bins[slot][key].push(id);
+        }
+        id
+    }
+
+    fn remove(&mut self, id: u32) {
+        let (slot, rect) = {
+            let shape = &mut self.all[id as usize];
+            shape.net = GONE;
+            (shape.slot as usize, shape.rect)
+        };
+        let keys: Vec<usize> = self.bins_of(rect).collect();
+        for key in keys {
+            self.bins[slot][key].retain(|other| *other != id);
+        }
+    }
+
+    /// Whether `b` is nearer to `a` than the slot's rule allows:
+    /// `Some(true)` when they touch or overlap
+    fn too_near(&self, slot: usize, a: Box, b: Box) -> Option<bool> {
+        let (dx, dy) = gaps(a, b);
+        if dx <= 0 && dy <= 0 {
+            return Some(true);
+        }
+        let rule = &self.rules[slot];
+        let side_by_side = if dx > 0 && dy > 0 {
+            0
+        } else if dx > 0 {
+            -dy
+        } else {
+            -dx
+        };
+        let wanted = rule.between(narrow(a).max(narrow(b)), side_by_side);
+        let near = if dx > 0 && dy > 0 {
+            dx * dx + dy * dy < wanted * wanted
+        } else {
+            dx.max(dy) < wanted
+        };
+        near.then_some(false)
+    }
+
+    /// Whether two shapes of different nets, or two cuts, may not lie
+    /// as they do: `Some(true)` when they touch or overlap,
+    /// `Some(false)` when they are nearer than the slot's rule allows.
+    /// Two cuts of one net keep their distance too, unless they are the
+    /// same cut; metal of one net is measured with what lies between
+    /// (see [`Shapes::open_between`]).
+    fn clash(&self, slot: usize, a: Box, b: Box, one_net: bool) -> Option<bool> {
+        if one_net && (!self.rules[slot].cut || a == b) {
+            return None;
+        }
+        self.too_near(slot, a, b)
+    }
+
+    /// Whether two pieces of one net's metal are too near each other
+    /// with open space between them: they do not touch, the slot's
+    /// rule wants them farther apart, and the space between the edges
+    /// that face each other is not all metal of the net (`own`). Metal
+    /// of one net is one shape where it is joined; where a gap is left
+    /// in it, the gap is measured like any other.
+    fn open_between(&self, slot: usize, a: Box, b: Box, own: &[Box]) -> bool {
+        let (dx, dy) = gaps(a, b);
+        if (dx <= 0 && dy <= 0) || self.too_near(slot, a, b).is_none() {
+            return false;
+        }
+        let (x0, y0, x1, y1) = between(a, b);
+        let clipped: Vec<Box> = own
+            .iter()
+            .map(|r| (r.0.max(x0), r.1.max(y0), r.2.min(x1), r.3.min(y1)))
+            .filter(|r| r.0 < r.2 && r.1 < r.3)
+            .collect();
+        if area_of(&clipped) == (x1 - x0) * (y1 - y0) {
+            return false;
+        }
+        if dx > 0 && dy > 0 {
+            // Corner to corner: measured only where both corners stand
+            // out of the net's metal. With metal of the net on the
+            // inside of one, the outline steps there and has no corner
+            // to measure from.
+            let rising = (a.2 <= b.0) == (a.3 <= b.1);
+            let corners = if rising {
+                [(x0, y0, x0 + 1, y0 + 1), (x1 - 1, y1 - 1, x1, y1)]
+            } else {
+                [(x0, y1 - 1, x0 + 1, y1), (x1 - 1, y0, x1, y0 + 1)]
+            };
+            return corners.iter().all(|c| {
+                !clipped
+                    .iter()
+                    .any(|r| r.0 <= c.0 && r.1 <= c.1 && r.2 >= c.2 && r.3 >= c.3)
+            });
+        }
+        true
+    }
+
+    /// A net's metal on a slot that reaches into a neighbourhood
+    fn metal_of(&self, slot: usize, around: Box, net: u32) -> Vec<Box> {
+        let mut ids: Vec<u32> = Vec::new();
+        for key in self.bins_of(around) {
+            for &id in &self.bins[slot][key] {
+                if self.all[id as usize].net == net && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids.iter().map(|id| self.all[*id as usize].rect).collect()
+    }
+
+    /// What a shape of `net` at `rect` would be too near to: `Err` when
+    /// that is metal that never moves, else the nets, each once, added
+    /// to `nets` (its own among them where a cut would be too near a
+    /// cut of its own)
+    fn probe(
+        &self,
+        slot: usize,
+        rect: Box,
+        net: u32,
+        nets: &mut Vec<u32>,
+    ) -> std::result::Result<(), ()> {
+        let r = self.rules[slot].reach;
+        let around = (rect.0 - r, rect.1 - r, rect.2 + r, rect.3 + r);
+        for key in self.bins_of(around) {
+            for &id in &self.bins[slot][key] {
+                let other = &self.all[id as usize];
+                if self
+                    .clash(slot, rect, other.rect, other.net == net)
+                    .is_none()
+                {
+                    continue;
+                }
+                if other.net == NONE || id < self.permanent {
+                    return Err(());
+                }
+                if !nets.contains(&other.net) {
+                    nets.push(other.net);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A piece of wire along a track: the grid it is on, from where, to
+/// where
+type Piece = (usize, (i64, i64), (i64, i64));
+
+/// A way onto the tracks from a pin: the place it leads to and the
+/// metal between the pin and that place
+#[derive(Clone)]
+struct Stub {
+    place: u32,
+    vias: Vec<(usize, (i64, i64))>,
+    wire: Option<Piece>,
+    cost: i64,
+}
+
+/// Where a search step came from
+const FROM_TREE: u32 = u32::MAX;
+const FROM_STUB: u32 = 1 << 31;
+
+struct Router<'a> {
+    design: &'a Design,
+    lef: &'a Lef,
+    options: WiringOptions,
+    lowest: usize,
+    grids: Vec<Grid>,
+    vias: Vec<ViaKind>,
+    /// The via from each grid to the next above
+    up: Vec<Option<usize>>,
+    /// The via from the layer below the lowest grid, where pins are
+    pin_via: Option<usize>,
+    shapes: Shapes,
+    /// Per net: its shapes
+    owned: Vec<Vec<u32>>,
+    /// Per net: how often it was taken up
+    taken_up: Vec<u32>,
+    /// Per place: how often nets fought over it
+    history: Vec<u16>,
+    /// The global route's grid
+    origin: (i64, i64),
+    side: i64,
+    columns: usize,
+    rows: usize,
+    grain: i64,
+    pitch: i64,
+    via_cost: i64,
+    /// Other nets' wires block like fixed metal
+    hard: bool,
+    // Search state, kept between searches
+    best: Vec<i64>,
+    from: Vec<u32>,
+    stamp: Vec<u32>,
+    now: u32,
+}
+
+/// A cell's shape as placed
+fn placed(design: &Design, component: usize, rect: &Rect) -> Box {
+    let c = &design.components[component];
+    let (mut a, mut b) = (design.to_dbu(rect.x0), design.to_dbu(rect.x1));
+    let (mut lo, mut hi) = (design.to_dbu(rect.y0), design.to_dbu(rect.y1));
+    if c.orient.is_mirrored() {
+        (a, b) = (c.width - b, c.width - a);
+    }
+    if c.orient.is_upside_down() {
+        (lo, hi) = (c.height - hi, c.height - lo);
+    }
+    (c.x + a, c.y + lo, c.x + b, c.y + hi)
+}
+
+fn is_rail(pin: &MacroPin, width: f64) -> bool {
+    matches!(pin.pin_use, PinUse::Power | PinUse::Ground)
+        && pin
+            .shapes
+            .iter()
+            .any(|(_, rect)| rect.x0 <= 0.0 && rect.x1 >= width)
+}
+
+impl<'a> Router<'a> {
+    fn new(
+        design: &'a Design,
+        lef: &'a Lef,
+        routed: &Routed,
+        options: WiringOptions,
+    ) -> Result<Self> {
+        let used = design
+            .components
+            .iter()
+            .filter(|c| !c.physical_only)
+            .map(|c| c.cell.as_str());
+        let Some((h, v)) = lef.route_layers(used) else {
+            return Err(AsicError::Design(
+                "the LEF files have no horizontal and vertical routing layer above the cells' \
+                 pins to route on"
+                    .into(),
+            ));
+        };
+        let lowest = h.min(v);
+        let dbu = |um: f64| design.to_dbu(um);
+        let layers = lef.layers.len();
+
+        // The vias between neighbouring layers: of those the LEF defines
+        // for signal wires, the one whose metal reaches least across
+        // each layer's tracks
+        let mut vias: Vec<ViaKind> = Vec::new();
+        let mut via_between = |lower: usize| -> Option<usize> {
+            let below = &lef.layers[lower];
+            let above = lef.layers.get(lower + 1)?;
+            let cut = below.cut_above.as_ref()?;
+            let across = |layer: &super::lef::Layer, r: Box| {
+                if layer.direction == Direction::Horizontal {
+                    r.3 - r.1
+                } else {
+                    r.2 - r.0
+                }
+            };
+            let mut found: Option<(i64, &str, [Box; 3])> = None;
+            for via in lef.vias.values().filter(|via| via.default) {
+                let on = |name: &str| -> Option<Box> {
+                    let mut all = via.shapes.iter().filter(|(layer, _)| layer == name);
+                    let (_, r) = all.next()?;
+                    // One shape a layer: an array of cuts is no via for
+                    // a signal wire's single track
+                    all.next()
+                        .is_none()
+                        .then(|| (dbu(r.x0), dbu(r.y0), dbu(r.x1), dbu(r.y1)))
+                };
+                if via.shapes.len() != 3 {
+                    continue;
+                }
+                let (Some(b), Some(c), Some(a)) = (on(&below.name), on(&cut.name), on(&above.name))
+                else {
+                    continue;
+                };
+                let reach = across(below, b) + across(above, a);
+                if found
+                    .as_ref()
+                    .is_none_or(|(other, name, _)| (reach, via.name.as_str()) < (*other, *name))
+                {
+                    found = Some((reach, via.name.as_str(), [b, c, a]));
+                }
+            }
+            let (_, name, shapes) = found?;
+            vias.push(ViaKind {
+                name: name.to_string(),
+                slots: [lower, layers + lower, lower + 1],
+                shapes,
+            });
+            Some(vias.len() - 1)
+        };
+
+        // The layers with tracks, from the lowest up while each crosses
+        // the one before and a via joins them
+        let tracks_of = |index: usize| -> Option<Vec<i64>> {
+            let layer = &lef.layers[index];
+            let at_x = layer.direction == Direction::Vertical;
+            let t = design
+                .tracks
+                .iter()
+                .find(|t| t.layer == layer.name && t.at_x == at_x)?;
+            Some((0..t.count).map(|i| t.start + i * t.step).collect())
+        };
+        let mut stack: Vec<(usize, Vec<i64>)> = Vec::new();
+        let mut up: Vec<Option<usize>> = Vec::new();
+        for index in lowest..layers {
+            let Some(tracks) = tracks_of(index) else {
+                break;
+            };
+            if tracks.is_empty() {
+                break;
+            }
+            if let Some((before, _)) = stack.last() {
+                if lef.layers[*before].direction == lef.layers[index].direction {
+                    break;
+                }
+                let Some(via) = via_between(*before) else {
+                    break;
+                };
+                up.push(Some(via));
+            }
+            stack.push((index, tracks));
+        }
+        up.push(None);
+        if stack.len() < 2 {
+            return Err(AsicError::Design(
+                "detailed routing needs two routing layers above the cells' pins that cross, \
+                 with tracks, and a via the LEF defines between them"
+                    .into(),
+            ));
+        }
+        let pin_via = lowest.checked_sub(1).and_then(&mut via_between);
+
+        let mut grids: Vec<Grid> = Vec::new();
+        let mut base = 0u32;
+        for (g, (index, tracks)) in stack.iter().enumerate() {
+            let layer = &lef.layers[*index];
+            let mut stops: Vec<i64> = Vec::new();
+            if g > 0 {
+                stops.extend(&stack[g - 1].1);
+            }
+            if let Some((_, above)) = stack.get(g + 1) {
+                stops.extend(above);
+            }
+            stops.sort_unstable();
+            stops.dedup();
+            let find = |list: &[i64], value: i64| {
+                list.binary_search(&value).map_or(u32::MAX, |i| i as u32)
+            };
+            let none: &[i64] = &[];
+            let below = if g > 0 { &stack[g - 1].1[..] } else { none };
+            let above = stack.get(g + 1).map_or(none, |(_, t)| &t[..]);
+            let grid = Grid {
+                layer: *index,
+                horizontal: layer.direction == Direction::Horizontal,
+                stop_up: stops.iter().map(|s| find(above, *s)).collect(),
+                stop_down: stops.iter().map(|s| find(below, *s)).collect(),
+                track_up: Vec::new(),
+                track_down: Vec::new(),
+                tracks: tracks.clone(),
+                base,
+                half: dbu(layer.width) / 2,
+                stops,
+            };
+            base += (grid.tracks.len() * grid.stops.len()) as u32;
+            grids.push(grid);
+        }
+        for g in 0..grids.len() {
+            let find = |other: Option<&Grid>, value: i64| {
+                other.map_or(u32::MAX, |o| {
+                    o.stops.binary_search(&value).map_or(u32::MAX, |i| i as u32)
+                })
+            };
+            let track_up: Vec<u32> = grids[g]
+                .tracks
+                .iter()
+                .map(|t| find(grids.get(g + 1), *t))
+                .collect();
+            let track_down: Vec<u32> = grids[g]
+                .tracks
+                .iter()
+                .map(|t| find(g.checked_sub(1).map(|b| &grids[b]), *t))
+                .collect();
+            grids[g].track_up = track_up;
+            grids[g].track_down = track_down;
+        }
+
+        // The rules, and the metal that is there before any wire
+        let mut rules: Vec<Rule> = Vec::new();
+        for layer in &lef.layers {
+            let rows: Vec<(i64, Vec<i64>)> = layer
+                .spacing
+                .rows
+                .iter()
+                .map(|(width, row)| (dbu(*width), row.iter().map(|s| dbu(*s)).collect()))
+                .collect();
+            rules.push(Rule {
+                lengths: layer.spacing.lengths.iter().map(|l| dbu(*l)).collect(),
+                reach: rows
+                    .iter()
+                    .flat_map(|(_, row)| row.iter().copied())
+                    .max()
+                    .unwrap_or(0),
+                rows,
+                cut: false,
+            });
+        }
+        for layer in &lef.layers {
+            let spacing = layer.cut_above.as_ref().map_or(0, |cut| dbu(cut.spacing));
+            rules.push(Rule {
+                lengths: vec![0],
+                rows: vec![(0, vec![spacing])],
+                reach: spacing,
+                cut: true,
+            });
+        }
+        let pitch_of = |index: usize| {
+            let layer = &lef.layers[index];
+            dbu(if layer.direction == Direction::Horizontal {
+                layer.pitch.1
+            } else {
+                layer.pitch.0
+            })
+        };
+        let pitch = pitch_of(lowest).max(1);
+        let mut shapes = Shapes {
+            bin: 4 * pitch,
+            rules,
+            bins: Vec::new(),
+            corner: (design.die.0, design.die.1),
+            across: (((design.die.2 - design.die.0) / (4 * pitch)).max(0) + 1) as usize,
+            up: (((design.die.3 - design.die.1) / (4 * pitch)).max(0) + 1) as usize,
+            all: Vec::new(),
+            permanent: 0,
+        };
+        shapes.bins = vec![vec![Vec::new(); shapes.across * shapes.up]; 2 * layers];
+        let slot_of: HashMap<&str, usize> = lef
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, layer)| (layer.name.as_str(), i))
+            .collect();
+        for (layer, rect) in power_metal(design, lef) {
+            if let Some(&slot) = slot_of.get(layer) {
+                shapes.add(slot, rect, NONE);
+            }
+        }
+        let mut net_of: HashMap<(usize, &str), u32> = HashMap::default();
+        for (n, net) in design.nets.iter().enumerate() {
+            for pin in &net.pins {
+                if let NetPin::Cell { component, pin } = pin {
+                    net_of.insert((*component, pin.as_str()), n as u32);
+                }
+            }
+        }
+        let in_a_row = |y: i64| design.rows.iter().any(|row| row.y == y);
+        for (index, c) in design.components.iter().enumerate() {
+            let Some(cell) = lef.macros.get(&c.cell) else {
+                continue;
+            };
+            for pin in cell.pins.values() {
+                // The rows' rails are in the power grid's metal
+                if is_rail(pin, cell.width) && in_a_row(c.y) {
+                    continue;
+                }
+                let net = net_of
+                    .get(&(index, pin.name.as_str()))
+                    .copied()
+                    .unwrap_or(NONE);
+                for (layer, rect) in &pin.shapes {
+                    if let Some(&slot) = slot_of.get(layer.as_str()) {
+                        shapes.add(slot, placed(design, index, rect), net);
+                    }
+                }
+            }
+            for (layer, rect) in &cell.obstructions {
+                if let Some(&slot) = slot_of.get(layer.as_str()) {
+                    shapes.add(slot, placed(design, index, rect), NONE);
+                }
+            }
+        }
+        for port in &design.pins {
+            if let Some(&slot) = slot_of.get(port.layer.as_str()) {
+                let (a, b, c, d) = port.shape;
+                shapes.add(
+                    slot,
+                    (port.x + a, port.y + b, port.x + c, port.y + d),
+                    port.net as u32,
+                );
+            }
+        }
+
+        let places = base as usize;
+        Ok(Router {
+            design,
+            lef,
+            options,
+            lowest,
+            grids,
+            vias,
+            up,
+            pin_via,
+            shapes,
+            owned: vec![Vec::new(); design.nets.len()],
+            taken_up: vec![0; design.nets.len()],
+            history: vec![0; places],
+            origin: routed.origin,
+            side: routed.side,
+            columns: routed.columns,
+            rows: routed.rows,
+            grain: design.to_dbu(lef.manufacturing_grid.unwrap_or(0.0)).max(1),
+            pitch,
+            via_cost: (options.via * pitch as f64).round() as i64,
+            hard: false,
+            best: vec![0; places],
+            from: vec![0; places],
+            stamp: vec![0; places],
+            now: 0,
+        })
+    }
+
+    /// The grid, track and stop of a place
+    fn at(&self, place: u32) -> (usize, usize, usize) {
+        let g = self
+            .grids
+            .iter()
+            .rposition(|grid| grid.base <= place)
+            .unwrap_or(0);
+        let grid = &self.grids[g];
+        let rest = (place - grid.base) as usize;
+        (g, rest / grid.stops.len(), rest % grid.stops.len())
+    }
+
+    fn point(&self, place: u32) -> (i64, i64) {
+        let (g, t, s) = self.at(place);
+        self.grids[g].point(t, s)
+    }
+
+    /// The grid cell of the global route a point is in
+    fn cell(&self, (x, y): (i64, i64)) -> usize {
+        let column = ((x - self.origin.0).div_euclid(self.side)).clamp(0, self.columns as i64 - 1);
+        let row = ((y - self.origin.1).div_euclid(self.side)).clamp(0, self.rows as i64 - 1);
+        row as usize * self.columns + column as usize
+    }
+
+    /// What laying a shape costs a net: `None` when it may not be laid
+    fn price(&self, slot: usize, rect: Box, net: u32, scratch: &mut Vec<u32>) -> Option<i64> {
+        scratch.clear();
+        self.shapes.probe(slot, rect, net, scratch).ok()?;
+        // Too near a cut of its own, or other nets' wires when those
+        // block
+        if scratch.contains(&net) || (self.hard && !scratch.is_empty()) {
+            return None;
+        }
+        Some(
+            scratch
+                .iter()
+                .map(|other| 8 * self.pitch * (1 + self.taken_up[*other as usize] as i64))
+                .sum(),
+        )
+    }
+
+    fn via_shapes(&self, via: usize, (x, y): (i64, i64)) -> [(usize, Box); 3] {
+        let kind = &self.vias[via];
+        let at = |i: usize| {
+            let (a, b, c, d) = kind.shapes[i];
+            (kind.slots[i], (x + a, y + b, x + c, y + d))
+        };
+        [at(0), at(1), at(2)]
+    }
+
+    /// The shapes of a via that are measured: not the metal below the
+    /// lowest routing layer, which lies inside a pin
+    fn via_price(
+        &self,
+        via: usize,
+        at: (i64, i64),
+        net: u32,
+        scratch: &mut Vec<u32>,
+    ) -> Option<i64> {
+        let mut total = 0;
+        for (slot, rect) in self.via_shapes(via, at) {
+            if slot < self.lowest {
+                continue;
+            }
+            total += self.price(slot, rect, net, scratch)?;
+        }
+        Some(total)
+    }
+
+    fn stub_shapes(&self, stub: &Stub) -> Vec<(usize, Box)> {
+        let mut shapes = Vec::new();
+        for &(via, at) in &stub.vias {
+            shapes.extend(
+                self.via_shapes(via, at)
+                    .into_iter()
+                    .filter(|(slot, _)| *slot >= self.lowest),
+            );
+        }
+        if let Some((g, from, to)) = stub.wire {
+            let grid = &self.grids[g];
+            let (across, a) = grid.split(from);
+            let (_, b) = grid.split(to);
+            shapes.push((grid.layer, grid.wire(across, a, b)));
+        }
+        shapes
+    }
+
+    fn stub_price(&self, stub: &Stub, net: u32, scratch: &mut Vec<u32>) -> Option<i64> {
+        let mut total = stub.cost;
+        for (slot, rect) in self.stub_shapes(stub) {
+            total += self.price(slot, rect, net, scratch)?;
+        }
+        Some(total)
+    }
+
+    /// The ways onto the tracks from one end of a net
+    fn access(&self, pin: &NetPin) -> Vec<Stub> {
+        let mut shapes: Vec<(usize, Box)> = Vec::new();
+        match pin {
+            NetPin::Port(index) => {
+                let port = &self.design.pins[*index];
+                if let Some(layer) = self.lef.layers.iter().position(|l| l.name == port.layer) {
+                    let (a, b, c, d) = port.shape;
+                    shapes.push((layer, (port.x + a, port.y + b, port.x + c, port.y + d)));
+                }
+            }
+            NetPin::Cell { component, pin } => {
+                let cell = self
+                    .lef
+                    .macros
+                    .get(&self.design.components[*component].cell);
+                if let Some(pin) = cell.and_then(|cell| cell.pins.get(pin)) {
+                    for (layer, rect) in &pin.shapes {
+                        if let Some(layer) = self.lef.layers.iter().position(|l| l.name == *layer) {
+                            shapes.push((layer, placed(self.design, *component, rect)));
+                        }
+                    }
+                }
+            }
+        }
+        let mut stubs: Vec<Stub> = Vec::new();
+        let within = |list: &[i64], lo: i64, hi: i64| {
+            let first = list.partition_point(|v| *v < lo);
+            let end = list.partition_point(|v| *v <= hi);
+            first..end.max(first)
+        };
+        for (layer, rect) in shapes {
+            if layer >= self.lowest {
+                // A wire on a track through the pin's metal
+                let Some(g) = self.grids.iter().position(|grid| grid.layer == layer) else {
+                    continue;
+                };
+                let grid = &self.grids[g];
+                let (lo, a) = grid.split((rect.0, rect.1));
+                let (hi, b) = grid.split((rect.2, rect.3));
+                let mut tracks = within(&grid.tracks, lo + grid.half, hi - grid.half);
+                if tracks.is_empty() {
+                    tracks = within(&grid.tracks, lo, hi);
+                }
+                let mut stops = within(&grid.stops, a + grid.half, b - grid.half);
+                if stops.is_empty() {
+                    stops = within(&grid.stops, a, b);
+                }
+                for t in tracks {
+                    for s in stops.clone() {
+                        stubs.push(Stub {
+                            place: grid.place(t, s),
+                            vias: Vec::new(),
+                            wire: None,
+                            cost: 0,
+                        });
+                    }
+                }
+                continue;
+            }
+            let Some(via) = self.pin_via.filter(|_| layer + 1 == self.lowest) else {
+                continue;
+            };
+            // Where the via's middle may be for its lower metal to lie
+            // inside the pin
+            let (bx0, by0, bx1, by1) = self.vias[via].shapes[0];
+            let (wx0, wy0, wx1, wy1) = (rect.0 - bx0, rect.1 - by0, rect.2 - bx1, rect.3 - by1);
+            if wx0 > wx1 || wy0 > wy1 {
+                continue;
+            }
+            let grid = &self.grids[0];
+            let (lo, a) = grid.split((wx0, wy0));
+            let (hi, b) = grid.split((wx1, wy1));
+            let snap = |v: i64, lo: i64, hi: i64| {
+                let s = (v + self.grain / 2).div_euclid(self.grain) * self.grain;
+                if s < lo {
+                    s + self.grain
+                } else if s > hi {
+                    s - self.grain
+                } else {
+                    s
+                }
+            };
+            let join = |across: i64, along: i64| {
+                if grid.horizontal {
+                    (along, across)
+                } else {
+                    (across, along)
+                }
+            };
+            // On a track of the lowest layer that passes over the pin
+            let tracks = within(&grid.tracks, lo, hi);
+            for t in tracks.clone() {
+                let across = grid.tracks[t];
+                let stops = within(&grid.stops, a, b);
+                if !stops.is_empty() {
+                    for s in stops {
+                        stubs.push(Stub {
+                            place: grid.place(t, s),
+                            vias: vec![(via, join(across, grid.stops[s]))],
+                            wire: None,
+                            cost: self.via_cost,
+                        });
+                    }
+                    continue;
+                }
+                // Between two stops: a piece of wire to either
+                let along = snap((a + b) / 2, a, b);
+                if along < a || along > b {
+                    continue;
+                }
+                let next = grid.stops.partition_point(|v| *v < along);
+                for s in [
+                    next.checked_sub(1),
+                    (next < grid.stops.len()).then_some(next),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    stubs.push(Stub {
+                        place: grid.place(t, s),
+                        vias: vec![(via, join(across, along))],
+                        wire: Some((0, join(across, along), join(across, grid.stops[s]))),
+                        cost: self.via_cost + (grid.stops[s] - along).abs(),
+                    });
+                }
+            }
+            // No track of the lowest layer passes over it: straight up
+            // through a second via to a track of the next layer that
+            // does
+            let (Some(second), true) = (self.up[0], tracks.is_empty()) else {
+                continue;
+            };
+            let upper = &self.grids[1];
+            let across = snap((lo + hi) / 2, lo, hi);
+            if across < lo || across > hi {
+                continue;
+            }
+            for t in within(&upper.tracks, a, b) {
+                let along = upper.tracks[t];
+                let at = join(across, along);
+                let next = upper.stops.partition_point(|v| *v < across);
+                for s in [
+                    next.checked_sub(1),
+                    (next < upper.stops.len()).then_some(next),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    stubs.push(Stub {
+                        place: upper.place(t, s),
+                        vias: vec![(via, at), (second, at)],
+                        wire: Some((1, at, upper.point(t, s))),
+                        cost: 2 * self.via_cost + (upper.stops[s] - across).abs(),
+                    });
+                }
+            }
+        }
+        stubs
+    }
+
+    /// Keep for every pin that can be reached through one via only
+    /// the room that via takes: whatever its net's wires do, that via
+    /// will stand there, and metal of another net laid too near it
+    /// would have to go again
+    fn claim(&mut self) {
+        for (net, wires) in self.design.nets.iter().enumerate() {
+            if wires.pins.len() < 2 {
+                continue;
+            }
+            for pin in &wires.pins {
+                let stubs = self.access(pin);
+                let Some(first) = stubs.first().and_then(|stub| stub.vias.first()).copied() else {
+                    continue;
+                };
+                if stubs.iter().any(|stub| stub.vias.first() != Some(&first)) {
+                    continue;
+                }
+                for (slot, rect) in self.via_shapes(first.0, first.1) {
+                    if slot >= self.lowest {
+                        self.shapes.add(slot, rect, net as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Take a net's wires up
+    fn take_up(&mut self, net: usize) {
+        for id in std::mem::take(&mut self.owned[net]) {
+            self.shapes.remove(id);
+        }
+    }
+
+    fn lay(&mut self, net: usize, slot: usize, rect: Box) {
+        let id = self.shapes.add(slot, rect, net as u32);
+        self.owned[net].push(id);
+    }
+}
+
+/// More pieces of metal than this to close the gaps one shape leaves:
+/// the shape may not lie there
+const MOST_FILLS: usize = 8;
+
+/// A way found for one connection: the places from where it starts to
+/// where it ends, and the stubs at its ends
+struct Way {
+    places: Vec<u32>,
+    source: Option<usize>,
+    target: usize,
+}
+
+const FINISH: u32 = 0xC000_0000;
+
+impl Router<'_> {
+    /// The cheapest way for `net` from its tree (or, with none yet,
+    /// from one of `sources`) to one of `targets`, through the grid
+    /// cells `allowed` and no higher than grid `top`
+    fn search(
+        &mut self,
+        net: u32,
+        tree: &[u32],
+        sources: &[Stub],
+        targets: &[Stub],
+        allowed: &[bool],
+        top: usize,
+    ) -> Option<Way> {
+        self.now += 1;
+        let now = self.now;
+        let mut best = std::mem::take(&mut self.best);
+        let mut from = std::mem::take(&mut self.from);
+        let mut stamp = std::mem::take(&mut self.stamp);
+        let mut scratch: Vec<u32> = Vec::new();
+        let mut heap: BinaryHeap<Reverse<(i64, i64, u32)>> = BinaryHeap::new();
+
+        // How far a place is from the target at least
+        let mut bounds: Option<Box> = None;
+        let mut target_at: HashMap<u32, Vec<usize>> = HashMap::default();
+        for (i, stub) in targets.iter().enumerate() {
+            let (x, y) = self.point(stub.place);
+            bounds = Some(match bounds {
+                None => (x, y, x, y),
+                Some(b) => (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y)),
+            });
+            target_at.entry(stub.place).or_default().push(i);
+        }
+        let bounds = bounds?;
+        let ahead = |(x, y): (i64, i64)| {
+            (bounds.0 - x).max(x - bounds.2).max(0) + (bounds.1 - y).max(y - bounds.3).max(0)
+        };
+
+        {
+            let mut seed = |place: u32, cost: i64, origin: u32, this: &Self| {
+                let p = place as usize;
+                if stamp[p] != now || cost < best[p] {
+                    stamp[p] = now;
+                    best[p] = cost;
+                    from[p] = origin;
+                    heap.push(Reverse((cost + ahead(this.point(place)), cost, place)));
+                }
+            };
+            for &place in tree {
+                seed(place, 0, FROM_TREE, self);
+            }
+            if tree.is_empty() {
+                for (i, stub) in sources.iter().enumerate() {
+                    if let Some(cost) = self.stub_price(stub, net, &mut scratch) {
+                        seed(stub.place, cost, FROM_STUB | i as u32, self);
+                    }
+                }
+            }
+        }
+
+        let mut finish: Vec<(i64, u32)> = vec![(i64::MAX, 0); targets.len()];
+        let mut found: Option<usize> = None;
+        while let Some(Reverse((_, cost, id))) = heap.pop() {
+            if id >= FINISH {
+                found = Some((id - FINISH) as usize);
+                break;
+            }
+            let p = id as usize;
+            if stamp[p] != now || best[p] < cost {
+                continue;
+            }
+            // The cuts of the way that led here, as far back as matters:
+            // a via laid next must keep its distance from them too
+            let behind = self.shapes_behind(id, &from, sources);
+            let mut filling: Vec<u32> = Vec::new();
+            let mut apart = |this: &Self, slot: usize, rect: Box| {
+                this.own_price(slot, rect, net, &behind, &mut filling)
+            };
+            if let Some(stubs) = target_at.get(&id) {
+                for &i in stubs {
+                    let Some(fill) = self
+                        .stub_shapes(&targets[i])
+                        .into_iter()
+                        .map(|(slot, rect)| apart(self, slot, rect))
+                        .sum::<Option<i64>>()
+                    else {
+                        continue;
+                    };
+                    if let Some(price) = self
+                        .stub_price(&targets[i], net, &mut scratch)
+                        .map(|price| price + fill)
+                    {
+                        if cost + price < finish[i].0 {
+                            finish[i] = (cost + price, id);
+                            heap.push(Reverse((cost + price, cost + price, FINISH + i as u32)));
+                        }
+                    }
+                }
+            }
+            let (g, t, s) = self.at(id);
+            let grid = &self.grids[g];
+            let mut moves: Vec<(u32, i64)> = Vec::new();
+            // Along the track
+            for s2 in [
+                s.checked_sub(1),
+                (s + 1 < grid.stops.len()).then_some(s + 1),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let rect = grid.wire(grid.tracks[t], grid.stops[s], grid.stops[s2]);
+                let Some(fill) = apart(self, grid.layer, rect) else {
+                    continue;
+                };
+                if let Some(price) = self.price(grid.layer, rect, net, &mut scratch) {
+                    let length = (grid.stops[s2] - grid.stops[s]).abs();
+                    moves.push((grid.place(t, s2), length + price + fill));
+                }
+            }
+            // Through a via, up and down
+            let at = grid.point(t, s);
+            let mut through = |via: Option<usize>, next: u32| {
+                let Some(via) = via else {
+                    return;
+                };
+                let Some(fill) = self
+                    .via_shapes(via, at)
+                    .into_iter()
+                    .filter(|(slot, _)| *slot >= self.lowest)
+                    .map(|(slot, rect)| apart(self, slot, rect))
+                    .sum::<Option<i64>>()
+                else {
+                    return;
+                };
+                if let Some(price) = self.via_price(via, at, net, &mut scratch) {
+                    moves.push((next, self.via_cost + price + fill));
+                }
+            };
+            if g < top && grid.stop_up[s] != u32::MAX && grid.track_up[t] != u32::MAX {
+                through(
+                    self.up[g],
+                    self.grids[g + 1].place(grid.stop_up[s] as usize, grid.track_up[t] as usize),
+                );
+            }
+            if g > 0 && grid.stop_down[s] != u32::MAX && grid.track_down[t] != u32::MAX {
+                through(
+                    self.up[g - 1],
+                    self.grids[g - 1]
+                        .place(grid.stop_down[s] as usize, grid.track_down[t] as usize),
+                );
+            }
+            for (next, step) in moves {
+                let n = next as usize;
+                let point = self.point(next);
+                if !allowed[self.cell(point)] {
+                    continue;
+                }
+                let total = cost + step + self.history[n] as i64 * self.pitch;
+                if stamp[n] != now || total < best[n] {
+                    stamp[n] = now;
+                    best[n] = total;
+                    from[n] = id;
+                    heap.push(Reverse((total + ahead(point), total, next)));
+                }
+            }
+        }
+
+        let way = found.map(|target| {
+            let mut places = vec![finish[target].1];
+            let source = loop {
+                let origin = from[*places.last().expect("a place") as usize];
+                if origin == FROM_TREE {
+                    break None;
+                }
+                if origin & FROM_STUB != 0 {
+                    break Some((origin & !FROM_STUB) as usize);
+                }
+                places.push(origin);
+            };
+            places.reverse();
+            Way {
+                places,
+                source,
+                target,
+            }
+        });
+        self.best = best;
+        self.from = from;
+        self.stamp = stamp;
+        way
+    }
+
+    /// The metal and cuts of the way that led to a place in a search,
+    /// some steps back (slot and rectangle): the wires and vias between
+    /// its places and the stub it began with. They are not laid yet,
+    /// and what is laid next must be joined to them or keep its
+    /// distance as from any metal.
+    fn shapes_behind(&self, place: u32, from: &[u32], sources: &[Stub]) -> Vec<(usize, Box)> {
+        let mut shapes = Vec::new();
+        let mut at = place;
+        for _ in 0..8 {
+            let origin = from[at as usize];
+            if origin == FROM_TREE {
+                break;
+            }
+            if origin & FROM_STUB != 0 {
+                shapes.extend(self.stub_shapes(&sources[(origin & !FROM_STUB) as usize]));
+                break;
+            }
+            let (ga, ta, sa) = self.at(origin);
+            let (gb, _, sb) = self.at(at);
+            if ga == gb {
+                let grid = &self.grids[ga];
+                shapes.push((
+                    grid.layer,
+                    grid.wire(grid.tracks[ta], grid.stops[sa], grid.stops[sb]),
+                ));
+            } else if let Some(via) = self.up[ga.min(gb)] {
+                shapes.extend(self.via_shapes(via, self.point(at)));
+            }
+            at = origin;
+        }
+        shapes
+    }
+
+    /// What a shape of a net needs to lie where it would beside the
+    /// net's own metal and cuts (what is laid already, and `behind`,
+    /// the way being searched that leads to it): `None` when it may
+    /// not lie there, else the pieces of metal that close the gaps it
+    /// would leave open to the net's metal across from it. A gap too
+    /// narrow for the layer's rule is filled, as the rule asks of any
+    /// one shape; only across a corner there is nothing to fill that
+    /// would join the two.
+    fn own_gaps(
+        &self,
+        slot: usize,
+        rect: Box,
+        net: u32,
+        behind: &[(usize, Box)],
+    ) -> Option<Vec<Box>> {
+        let mut own: Vec<Box> = behind
+            .iter()
+            .filter(|(other, _)| *other == slot)
+            .map(|(_, shape)| *shape)
+            .collect();
+        if self.shapes.rules[slot].cut {
+            // Laid cuts are measured where shapes are priced
+            return own
+                .iter()
+                .all(|cut| self.shapes.clash(slot, rect, *cut, true).is_none())
+                .then(Vec::new);
+        }
+        let r = 2 * self.shapes.rules[slot].reach;
+        own.extend(self.shapes.metal_of(
+            slot,
+            (rect.0 - r, rect.1 - r, rect.2 + r, rect.3 + r),
+            net,
+        ));
+        // The metal that closes a gap can leave one itself
+        let mut fills: Vec<Box> = Vec::new();
+        let mut open = vec![rect];
+        while let Some(shape) = open.pop() {
+            own.push(shape);
+            for at in 0..own.len() - 1 {
+                let other = own[at];
+                if !self.shapes.open_between(slot, shape, other, &own) {
+                    continue;
+                }
+                let (dx, dy) = gaps(shape, other);
+                let fill = if dx > 0 && dy > 0 {
+                    self.bar(slot, shape, other)
+                } else {
+                    between(shape, other)
+                };
+                if fills.len() == MOST_FILLS {
+                    return None;
+                }
+                fills.push(fill);
+                open.push(fill);
+            }
+        }
+        Some(fills)
+    }
+
+    /// The metal that joins two shapes lying corner to corner: a bar
+    /// through the corner's gap as wide as the layer's least width,
+    /// reaching into both, as long as the two together. Of the bar
+    /// across and the bar along, the smaller.
+    fn bar(&self, slot: usize, a: Box, b: Box) -> Box {
+        let least = self.design.to_dbu(self.lef.layers[slot].width);
+        let (x0, y0, x1, y1) = between(a, b);
+        let widened = |lo: i64, hi: i64| {
+            let more = (least - (hi - lo)).max(0);
+            let half = (more / 2 + self.grain - 1) / self.grain * self.grain;
+            (lo - half, hi + half)
+        };
+        let (wx0, wx1) = widened(x0, x1);
+        let (wy0, wy1) = widened(y0, y1);
+        let upright = (wx0, a.1.min(b.1), wx1, a.3.max(b.3));
+        let level = (a.0.min(b.0), wy0, a.2.max(b.2), wy1);
+        let area = |r: Box| (r.2 - r.0) * (r.3 - r.1);
+        if area(upright) <= area(level) {
+            upright
+        } else {
+            level
+        }
+    }
+
+    /// What a shape costs a net beside its own metal: the price of the
+    /// metal that closes the gaps it would leave
+    fn own_price(
+        &self,
+        slot: usize,
+        rect: Box,
+        net: u32,
+        behind: &[(usize, Box)],
+        scratch: &mut Vec<u32>,
+    ) -> Option<i64> {
+        let mut total = 0;
+        for fill in self.own_gaps(slot, rect, net, behind)? {
+            total += self.price(slot, fill, net, scratch)?;
+        }
+        Some(total)
+    }
+
+    /// Lay a shape of a net with the metal that closes the gaps it
+    /// leaves to the net's own, noting the nets they are too near to
+    fn lay_joined(
+        &mut self,
+        net: usize,
+        slot: usize,
+        rect: Box,
+        wiring: &mut NetWiring,
+        victims: &mut Vec<u32>,
+    ) {
+        if slot < self.lef.layers.len() {
+            for fill in self
+                .own_gaps(slot, rect, net as u32, &[])
+                .unwrap_or_default()
+            {
+                self.lay_noting(net, slot, fill, victims);
+                wiring.patches.push((slot, fill));
+            }
+        }
+        self.lay_noting(net, slot, rect, victims);
+    }
+
+    /// Lay a shape of a net, noting the nets it is too near to
+    fn lay_noting(&mut self, net: usize, slot: usize, rect: Box, victims: &mut Vec<u32>) {
+        let _ = self.shapes.probe(slot, rect, net as u32, victims);
+        victims.retain(|other| *other != net as u32);
+        self.lay(net, slot, rect);
+    }
+
+    fn lay_stub(
+        &mut self,
+        net: usize,
+        stub: &Stub,
+        wiring: &mut NetWiring,
+        victims: &mut Vec<u32>,
+    ) {
+        for (slot, rect) in self.stub_shapes(stub) {
+            self.lay_joined(net, slot, rect, wiring, victims);
+        }
+        for &(via, at) in &stub.vias {
+            wiring.vias.push(ViaAt { via, at });
+        }
+        if let Some((g, from, to)) = stub.wire {
+            if from != to {
+                wiring.segments.push(Segment {
+                    layer: self.grids[g].layer,
+                    from,
+                    to,
+                });
+            }
+        }
+    }
+
+    /// Route one net. `Some` with its wires and the nets they crowd, or
+    /// `None` when a pin cannot be reached or no way is left.
+    /// With `wide` the net may use the whole chip and every layer, not
+    /// only what is near its global route.
+    fn route_net(
+        &mut self,
+        net: usize,
+        routed: &Routed,
+        wide: bool,
+    ) -> Option<(NetWiring, Vec<u32>)> {
+        let pins = &self.design.nets[net].pins;
+        let stubs: Vec<Vec<Stub>> = pins.iter().map(|pin| self.access(pin)).collect();
+        if stubs.iter().any(|s| s.is_empty()) {
+            return None;
+        }
+        // The grid cells the net may use, and how high
+        let mut cells = vec![false; self.columns * self.rows];
+        let mut top = 1usize;
+        if let Some(route) = routed.nets.get(net).and_then(|r| r.as_ref()) {
+            for &(a, b) in &route.steps {
+                for (layer, column, row) in [a, b] {
+                    cells[row * self.columns + column] = true;
+                    top = top.max(layer.saturating_sub(self.lowest));
+                }
+            }
+        }
+        for stub in stubs.iter().flatten() {
+            cells[self.cell(self.point(stub.place))] = true;
+        }
+        let top = if wide {
+            self.grids.len() - 1
+        } else {
+            top.min(self.grids.len() - 1)
+        };
+        let mut allowed = if wide {
+            vec![true; cells.len()]
+        } else {
+            cells.clone()
+        };
+        for _ in 0..self.options.margin {
+            let before = allowed.clone();
+            for row in 0..self.rows {
+                for column in 0..self.columns {
+                    if !before[row * self.columns + column] {
+                        continue;
+                    }
+                    for (dc, dr) in [
+                        (-1i64, 0i64),
+                        (1, 0),
+                        (0, -1),
+                        (0, 1),
+                        (-1, -1),
+                        (1, 1),
+                        (-1, 1),
+                        (1, -1),
+                    ] {
+                        let (c, r) = (column as i64 + dc, row as i64 + dr);
+                        if c >= 0
+                            && r >= 0
+                            && (c as usize) < self.columns
+                            && (r as usize) < self.rows
+                        {
+                            allowed[r as usize * self.columns + c as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // The pins in the order they are joined: each the nearest to
+        // one joined before
+        let middle: Vec<(i64, i64)> = stubs.iter().map(|s| self.point(s[0].place)).collect();
+        let mut order = vec![0usize];
+        let mut left: Vec<usize> = (1..pins.len()).collect();
+        while !left.is_empty() {
+            let far = |k: usize| {
+                order
+                    .iter()
+                    .map(|&j| (middle[k].0 - middle[j].0).abs() + (middle[k].1 - middle[j].1).abs())
+                    .min()
+                    .unwrap_or(0)
+            };
+            let (at, _) = left
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, &k)| (far(k), k))
+                .expect("a pin is left");
+            order.push(left.swap_remove(at));
+        }
+
+        let mut wiring = NetWiring::default();
+        let mut victims: Vec<u32> = Vec::new();
+        let mut tree: Vec<u32> = Vec::new();
+        for &k in &order[1..] {
+            let Some(way) = self.search(
+                net as u32,
+                &tree,
+                &stubs[order[0]],
+                &stubs[k],
+                &allowed,
+                top,
+            ) else {
+                self.take_up(net);
+                return None;
+            };
+            if let Some(source) = way.source {
+                self.lay_stub(net, &stubs[order[0]][source], &mut wiring, &mut victims);
+            }
+            // The way itself: wires along tracks, vias between layers
+            let mut run: Option<(usize, u32, u32)> = None;
+            let close = |run: &mut Option<(usize, u32, u32)>,
+                         this: &mut Self,
+                         wiring: &mut NetWiring,
+                         victims: &mut Vec<u32>| {
+                if let Some((g, a, b)) = run.take() {
+                    if a != b {
+                        let (from, to) = (this.point(a), this.point(b));
+                        let grid = &this.grids[g];
+                        let (across, start) = grid.split(from);
+                        let (_, end) = grid.split(to);
+                        let (slot, rect) = (grid.layer, grid.wire(across, start, end));
+                        this.lay_joined(net, slot, rect, wiring, victims);
+                        wiring.segments.push(Segment {
+                            layer: slot,
+                            from,
+                            to,
+                        });
+                    }
+                }
+            };
+            for pair in way.places.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let (ga, ta, sa) = self.at(a);
+                let (gb, _, sb) = self.at(b);
+                let before = victims.len();
+                if ga == gb {
+                    let grid = &self.grids[ga];
+                    let rect = grid.wire(grid.tracks[ta], grid.stops[sa], grid.stops[sb]);
+                    let _ = self
+                        .shapes
+                        .probe(grid.layer, rect, net as u32, &mut victims);
+                    victims.retain(|other| *other != net as u32);
+                    run = match run {
+                        Some((g, start, _)) if g == ga => Some((g, start, b)),
+                        _ => Some((ga, a, b)),
+                    };
+                } else {
+                    close(&mut run, self, &mut wiring, &mut victims);
+                    let via = self.up[ga.min(gb)].expect("a via between the layers");
+                    let at = self.point(a);
+                    for (slot, rect) in self.via_shapes(via, at) {
+                        self.lay_joined(net, slot, rect, &mut wiring, &mut victims);
+                    }
+                    wiring.vias.push(ViaAt { via, at });
+                }
+                if victims.len() > before {
+                    let h = &mut self.history[b as usize];
+                    *h = h.saturating_add(1);
+                }
+            }
+            close(&mut run, self, &mut wiring, &mut victims);
+            self.lay_stub(net, &stubs[k][way.target], &mut wiring, &mut victims);
+            tree.extend(&way.places);
+        }
+        Some((wiring, victims))
+    }
+}
+
+/// Sets of things joined together
+struct Joined(Vec<usize>);
+
+impl Joined {
+    fn new(count: usize) -> Self {
+        Joined((0..count).collect())
+    }
+
+    fn find(&mut self, mut a: usize) -> usize {
+        while self.0[a] != a {
+            self.0[a] = self.0[self.0[a]];
+            a = self.0[a];
+        }
+        a
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.find(a), self.find(b));
+        self.0[a] = b;
+    }
+}
+
+/// The area rectangles cover together
+fn area_of(rects: &[Box]) -> i64 {
+    let mut xs: Vec<i64> = rects.iter().flat_map(|r| [r.0, r.2]).collect();
+    xs.sort_unstable();
+    xs.dedup();
+    let mut area = 0;
+    for pair in xs.windows(2) {
+        let mut spans: Vec<(i64, i64)> = rects
+            .iter()
+            .filter(|r| r.0 <= pair[0] && r.2 >= pair[1])
+            .map(|r| (r.1, r.3))
+            .collect();
+        spans.sort_unstable();
+        let mut covered = 0;
+        let mut end = i64::MIN;
+        for (lo, hi) in spans {
+            if hi > end {
+                covered += hi - lo.max(end);
+                end = hi;
+            }
+        }
+        area += covered * (pair[1] - pair[0]);
+    }
+    area
+}
+
+/// Whether two rectangles share more than a corner
+fn joined(a: Box, b: Box) -> bool {
+    let (dx, dy) = gaps(a, b);
+    dx <= 0 && dy <= 0 && (dx < 0 || dy < 0)
+}
+
+impl Router<'_> {
+    /// Lengthen the shapes of a net that stand alone and are smaller
+    /// than their layer allows; what cannot be lengthened is reported
+    fn fill_out(
+        &mut self,
+        net: usize,
+        fixed: &[u32],
+        wiring: &mut NetWiring,
+        violations: &mut Vec<Violation>,
+    ) {
+        let dbu = self.design.dbu as f64;
+        for grid in 0..self.grids.len() {
+            let slot = self.grids[grid].layer;
+            let layer = &self.lef.layers[slot];
+            let Some(least) = layer.min_area.map(|a| (a * dbu * dbu).ceil() as i64) else {
+                continue;
+            };
+            let horizontal = self.grids[grid].horizontal;
+            let on_slot = |ids: &[u32], shapes: &Shapes| -> Vec<Box> {
+                ids.iter()
+                    .map(|id| &shapes.all[*id as usize])
+                    .filter(|shape| shape.slot as usize == slot && shape.net == net as u32)
+                    .map(|shape| shape.rect)
+                    .collect()
+            };
+            let own = on_slot(&self.owned[net], &self.shapes);
+            let pins = on_slot(fixed, &self.shapes);
+            let all: Vec<Box> = own.iter().chain(&pins).copied().collect();
+            let mut sets = Joined::new(all.len());
+            for a in 0..all.len() {
+                for b in a + 1..all.len() {
+                    if joined(all[a], all[b]) {
+                        sets.join(a, b);
+                    }
+                }
+            }
+            let mut islands: HashMap<usize, Vec<usize>> = HashMap::default();
+            for i in 0..all.len() {
+                islands.entry(sets.find(i)).or_default().push(i);
+            }
+            let mut islands: Vec<Vec<usize>> = islands.into_values().collect();
+            islands.sort();
+            for island in islands {
+                // A pin's own metal is the library's
+                if island.iter().any(|i| *i >= own.len()) {
+                    continue;
+                }
+                let rects: Vec<Box> = island.iter().map(|i| all[*i]).collect();
+                if area_of(&rects) >= least {
+                    continue;
+                }
+                // The largest piece, made long enough by itself
+                let seed = *rects
+                    .iter()
+                    .max_by_key(|r| ((r.2 - r.0) * (r.3 - r.1), std::cmp::Reverse(**r)))
+                    .expect("an island has a shape");
+                let (lo, hi, across) = if horizontal {
+                    (seed.0, seed.2, seed.3 - seed.1)
+                } else {
+                    (seed.1, seed.3, seed.2 - seed.0)
+                };
+                let grain = self.grain;
+                let length = ((least + across - 1) / across.max(1) + grain - 1) / grain * grain;
+                let more = (length - (hi - lo)).max(0);
+                let half = (more / 2 + grain - 1) / grain * grain;
+                let mut scratch = Vec::new();
+                let laid = [(half, more - half.min(more)), (more, 0), (0, more)]
+                    .into_iter()
+                    .map(|(before, after)| {
+                        if horizontal {
+                            (lo - before, seed.1, hi + after.max(0), seed.3)
+                        } else {
+                            (seed.0, lo - before, seed.2, hi + after.max(0))
+                        }
+                    })
+                    .find(|rect| {
+                        scratch.clear();
+                        self.shapes
+                            .probe(slot, *rect, net as u32, &mut scratch)
+                            .is_ok()
+                            && scratch.is_empty()
+                            && self
+                                .own_gaps(slot, *rect, net as u32, &[])
+                                .is_some_and(|fills| fills.is_empty())
+                    });
+                match laid {
+                    Some(rect) => {
+                        self.lay(net, slot, rect);
+                        wiring.patches.push((slot, rect));
+                    }
+                    None => violations.push(Violation {
+                        kind: ViolationKind::Area,
+                        layer: layer.name.clone(),
+                        at: seed,
+                        nets: vec![self.design.nets[net].name.clone()],
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Measure everything laid once more: nets too near each other, and
+    /// nets in pieces
+    fn check(&self, fixed: usize, fixed_of: &[Vec<u32>], violations: &mut Vec<Violation>) {
+        let layers = self.lef.layers.len();
+        let name_of = |slot: usize| {
+            if slot < layers {
+                self.lef.layers[slot].name.clone()
+            } else {
+                self.lef.layers[slot - layers]
+                    .cut_above
+                    .as_ref()
+                    .map_or(String::new(), |cut| cut.name.clone())
+            }
+        };
+        let net_name = |net: u32| {
+            if net == NONE {
+                "fixed metal".to_string()
+            } else {
+                self.design.nets[net as usize].name.clone()
+            }
+        };
+        for (id, shape) in self.shapes.all.iter().enumerate().skip(fixed) {
+            if shape.net == GONE {
+                continue;
+            }
+            let slot = shape.slot as usize;
+            let rule = &self.shapes.rules[slot];
+            let r = rule.reach;
+            let (a, b, c, d) = shape.rect;
+            let mut seen: Vec<u32> = Vec::new();
+            for key in self.shapes.bins_of((a - r, b - r, c + r, d + r)) {
+                for &other_id in &self.shapes.bins[slot][key] {
+                    // Each pair once; fixed metal against the wires only
+                    if (other_id as usize >= fixed && other_id as usize >= id)
+                        || seen.contains(&other_id)
+                    {
+                        continue;
+                    }
+                    seen.push(other_id);
+                    let other = &self.shapes.all[other_id as usize];
+                    if let Some(touch) =
+                        self.shapes
+                            .clash(slot, shape.rect, other.rect, other.net == shape.net)
+                    {
+                        violations.push(Violation {
+                            kind: if touch && other.net != shape.net {
+                                ViolationKind::Short
+                            } else {
+                                ViolationKind::Spacing
+                            },
+                            layer: name_of(slot),
+                            at: (
+                                a.min(other.rect.0),
+                                b.min(other.rect.1),
+                                c.max(other.rect.2),
+                                d.max(other.rect.3),
+                            ),
+                            nets: vec![net_name(shape.net), net_name(other.net)],
+                        });
+                    }
+                }
+            }
+        }
+        // A net's own metal: no gap in it narrower than the layer's rule
+        for (net, ids) in self.owned.iter().enumerate() {
+            let mut by_slot: HashMap<usize, Vec<Box>> = HashMap::default();
+            for id in ids.iter().chain(&fixed_of[net]) {
+                let shape = &self.shapes.all[*id as usize];
+                if (shape.slot as usize) < layers && shape.net == net as u32 {
+                    by_slot
+                        .entry(shape.slot as usize)
+                        .or_default()
+                        .push(shape.rect);
+                }
+            }
+            let mut slots: Vec<usize> = by_slot.keys().copied().collect();
+            slots.sort_unstable();
+            for slot in slots {
+                let own = &by_slot[&slot];
+                // The wires' own shapes come first: a pin's metal
+                // against the same pin's is the library's
+                let wires = ids
+                    .iter()
+                    .filter(|id| self.shapes.all[**id as usize].slot as usize == slot)
+                    .count();
+                for (i, a) in own.iter().enumerate().take(wires) {
+                    for b in &own[i + 1..] {
+                        if self.shapes.open_between(slot, *a, *b, own) {
+                            violations.push(Violation {
+                                kind: ViolationKind::Spacing,
+                                layer: name_of(slot),
+                                at: (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)),
+                                nets: vec![net_name(net as u32), net_name(net as u32)],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // Each net's wires in one piece: metal joins metal it overlaps
+        // on its layer, a cut the metal over and under it
+        for (net, ids) in self.owned.iter().enumerate() {
+            if ids.is_empty() {
+                continue;
+            }
+            let mut sets = Joined::new(ids.len());
+            for (i, a) in ids.iter().enumerate() {
+                let a = &self.shapes.all[*a as usize];
+                for (j, b) in ids.iter().enumerate().skip(i + 1) {
+                    let b = &self.shapes.all[*b as usize];
+                    let (sa, sb) = (a.slot as usize, b.slot as usize);
+                    let through = |cut: usize, metal: usize| {
+                        cut >= layers && (metal == cut - layers || metal == cut - layers + 1)
+                    };
+                    let (dx, dy) = gaps(a.rect, b.rect);
+                    let touch = dx <= 0 && dy <= 0;
+                    if touch && (sa == sb || through(sa, sb) || through(sb, sa)) {
+                        sets.join(i, j);
+                    }
+                }
+            }
+            let first = sets.find(0);
+            if let Some(apart) = (1..ids.len()).find(|i| sets.find(*i) != first) {
+                let shape = &self.shapes.all[ids[apart] as usize];
+                violations.push(Violation {
+                    kind: ViolationKind::Open,
+                    layer: name_of(shape.slot as usize),
+                    at: shape.rect,
+                    nets: vec![self.design.nets[net].name.clone()],
+                });
+            }
+        }
+    }
+}
+
+/// Draw the wires of a design whose nets have their global routes
+pub fn wire(design: &Design, lef: &Lef, routed: &Routed, options: &WiringOptions) -> Result<Wired> {
+    let mut router = Router::new(design, lef, routed, *options)?;
+    let mut fixed_of: Vec<Vec<u32>> = vec![Vec::new(); design.nets.len()];
+    for (id, shape) in router.shapes.all.iter().enumerate() {
+        if shape.net != NONE {
+            fixed_of[shape.net as usize].push(id as u32);
+        }
+    }
+    router.claim();
+    let fixed = router.shapes.all.len();
+    router.shapes.permanent = fixed as u32;
+
+    // Short nets first: they have the fewest ways to go
+    let reach = |net: usize| -> i64 {
+        let mut bounds: Option<Box> = None;
+        for pin in &design.nets[net].pins {
+            let (x, y) = match pin {
+                NetPin::Port(index) => (design.pins[*index].x, design.pins[*index].y),
+                NetPin::Cell { component, .. } => {
+                    let c = &design.components[*component];
+                    (c.x + c.width / 2, c.y + c.height / 2)
+                }
+            };
+            bounds = Some(match bounds {
+                None => (x, y, x, y),
+                Some(b) => (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y)),
+            });
+        }
+        bounds.map_or(0, |b| b.2 - b.0 + b.3 - b.1)
+    };
+    let mut order: Vec<usize> = (0..design.nets.len())
+        .filter(|net| design.nets[*net].pins.len() >= 2)
+        .collect();
+    order.sort_by_key(|net| (reach(*net), *net));
+    let budget = options.rounds * order.len();
+    let mut queue: VecDeque<usize> = order.into();
+    let mut nets: Vec<Option<NetWiring>> = vec![None; design.nets.len()];
+    let mut unrouted: Vec<usize> = Vec::new();
+    let mut reroutes = 0usize;
+    while let Some(net) = queue.pop_front() {
+        router.hard = reroutes >= budget;
+        // A net with no way near its global route may go anywhere
+        let way = router
+            .route_net(net, routed, false)
+            .or_else(|| router.route_net(net, routed, true));
+        match way {
+            Some((wiring, victims)) => {
+                nets[net] = Some(wiring);
+                for victim in victims {
+                    let victim = victim as usize;
+                    router.take_up(victim);
+                    router.taken_up[victim] += 1;
+                    nets[victim] = None;
+                    reroutes += 1;
+                    if !queue.contains(&victim) {
+                        queue.push_back(victim);
+                    }
+                }
+            }
+            None => unrouted.push(net),
+        }
+    }
+    unrouted.sort_unstable();
+    unrouted.dedup();
+
+    let mut violations = Vec::new();
+    for net in 0..design.nets.len() {
+        if let Some(mut wiring) = nets[net].take() {
+            router.fill_out(net, &fixed_of[net], &mut wiring, &mut violations);
+            nets[net] = Some(wiring);
+        }
+    }
+    router.check(fixed, &fixed_of, &mut violations);
+    Ok(Wired {
+        vias: router.vias.iter().map(|via| via.name.clone()).collect(),
+        nets,
+        unrouted,
+        violations,
+        reroutes,
+        dbu: design.dbu,
+        layers: lef.layers.iter().map(|layer| layer.name.clone()).collect(),
+        via_layers: router.vias.iter().map(|via| via.slots[0]).collect(),
+    })
+}
