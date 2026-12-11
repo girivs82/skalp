@@ -359,7 +359,7 @@ fn repair_placed(
             &design,
             lef,
             slew_ps,
-            repair_options.rules.as_ref(),
+            repair_options,
         )?;
         if round_number == 0 {
             repaired.overloaded = round.overloaded.len();

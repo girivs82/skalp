@@ -75,6 +75,23 @@ fn sdc_of(source: &str, fallback_mhz: Option<f64>) -> Result<Option<String>, Str
     write_sdc(&netlist, &library, &constraints.with_made_clocks(&made))
 }
 
+/// As [`sdc_of`], with `cell` named as what drives the inputs
+fn sdc_driven_by(source: &str, cell: &str) -> Result<Option<String>, String> {
+    let liberty = parse_liberty(LIBERTY).expect("the fixture library parses");
+    let (library, _) = import_liberty(&liberty, &[]).expect("the fixture library imports");
+    let hir = parse_and_build_hir(source).expect("the design parses");
+    let mir = MirCompiler::new()
+        .compile(&hir)
+        .expect("the design compiles");
+    let module = mir.modules.first().expect("the design has a module");
+    let constraints =
+        TimingConstraints::from_module(module, None).with_driving_cell(Some(cell.to_string()));
+    let lir = lower_mir_module_to_lir(module).lir;
+    let mut netlist = synthesize(&lir, &library, SynthPreset::Balanced).netlist;
+    fit_to_library(&mut netlist, &library).expect("the netlist fits the library");
+    write_sdc(&netlist, &library, &constraints)
+}
+
 /// The message `source` is refused with
 fn refusal(source: &str) -> String {
     match parse_and_build_hir(source) {
@@ -494,6 +511,138 @@ fn a_negative_delay_is_kept() {
         sdc.contains("set_input_delay -min -0.25 -clock {clk} [get_ports {d}]\n"),
         "{sdc}"
     );
+}
+
+/// Inputs that say how sharp their edges are, one that leaves it to the
+/// entity, and one that never changes
+const DRIVEN: &str = r#"
+entity Driven<'clk: 100MHz> {
+    in clk: clock<'clk>
+    in a: bit[2] @ { input_transition: 0.35ns }
+    in b: bit @ { input_delay: 1ns }
+    in mode: bit @ { static }
+    out q: bit[2]
+
+    constraint timing { input_transition: 120ps }
+}
+
+impl Driven {
+    signal r: bit[2] = 0
+
+    on(clk.rise) {
+        r = mode ? a : {b, b}
+    }
+    q = r
+}
+"#;
+
+#[test]
+fn an_input_says_how_sharp_its_edge_is_or_takes_the_entitys_word() {
+    let sdc = sdc_of(DRIVEN, None).unwrap().unwrap();
+    let transitions: Vec<&str> = sdc
+        .lines()
+        .filter(|line| line.starts_with("set_input_transition"))
+        .collect();
+    // Each port its own, the rest the entity's; nothing on the port that
+    // never changes, on the clock or on an output
+    assert_eq!(
+        transitions,
+        [
+            "set_input_transition 0.35 [get_ports {a[0] a[1]}]",
+            "set_input_transition 0.12 [get_ports {b}]",
+        ],
+        "{sdc}"
+    );
+    assert!(!sdc.contains("set_driving_cell"), "{sdc}");
+
+    // The entity's two settings stand together
+    let both = DRIVEN.replace(
+        "{ input_transition: 120ps }",
+        "{ io_delay: 25%, input_transition: 120ps }",
+    );
+    let sdc = sdc_of(&both, None).unwrap().unwrap();
+    assert!(
+        sdc.contains("set_input_transition 0.12 [get_ports {b}]\n")
+            && sdc.contains("set_output_delay 2.5 -clock {clk} [get_ports {q[0] q[1]}]\n"),
+        "{sdc}"
+    );
+}
+
+#[test]
+fn a_driving_cell_stands_for_what_drives_the_inputs_that_do_not_say() {
+    let plain = one_clock(
+        "<'clk: 100MHz>",
+        "    in d: bit
+    out q: bit",
+    );
+    // Nothing said: no word of it in the constraints
+    let sdc = sdc_of(&plain, None).unwrap().unwrap();
+    assert!(
+        !sdc.contains("set_driving_cell") && !sdc.contains("set_input_transition"),
+        "{sdc}"
+    );
+    let sdc = sdc_driven_by(&plain, "demo_sc__buf_1").unwrap().unwrap();
+    assert!(
+        sdc.contains("set_driving_cell -lib_cell demo_sc__buf_1 -pin X [get_ports {d}]\n"),
+        "{sdc}"
+    );
+    // An input that says how sharp its edge is keeps its own word
+    let sdc = sdc_driven_by(DRIVEN, "demo_sc__buf_1").unwrap().unwrap();
+    assert!(
+        !sdc.contains("set_driving_cell") && sdc.contains("set_input_transition 0.12"),
+        "{sdc}"
+    );
+    // A cell with more than one input cannot say which pin is meant
+    let message = sdc_driven_by(&plain, "demo_sc__nand2_1").unwrap_err();
+    assert!(
+        message.contains("has 2 inputs and 1 outputs")
+            && message.contains("a buffer or an inverter"),
+        "{message}"
+    );
+    let message = sdc_driven_by(&plain, "no_such_cell").unwrap_err();
+    assert!(
+        message.contains("the library has no cell `no_such_cell`"),
+        "{message}"
+    );
+}
+
+#[test]
+fn an_input_transition_must_be_a_time_on_an_input() {
+    let cases = [
+        (
+            "    in d: bit\n    out q: bit @ { input_transition: 0.2ns }",
+            "`q` is an output: `input_transition` is how sharp an input's edge is",
+        ),
+        (
+            "    in d: bit @ { input_transition: 10% }\n    out q: bit",
+            "input_transition: give a time, as `0.2ns`, not a share of the clock period",
+        ),
+        (
+            "    in d: bit @ { input_transition: 0.1ns..0.2ns }\n    out q: bit",
+            "input_transition: give one time, as `0.2ns`, not a range",
+        ),
+        (
+            "    in d: bit @ { input_transition: 0ns }\n    out q: bit",
+            "input_transition: an edge takes some time",
+        ),
+        (
+            "    in d: bit @ { input_transition: 0.1ns, input_transition: 0.2ns }\n    out q: bit",
+            "`input_transition` is given twice",
+        ),
+        (
+            "    in d: bit\n    out q: bit\n    constraint timing { input_transition: 5% }",
+            "input_transition: give a time",
+        ),
+        (
+            "    in d: bit\n    out q: bit\n    constraint timing { drive: 1ns }",
+            "`drive` is not a timing setting of an entity: it has `io_delay` and \
+             `input_transition`",
+        ),
+    ];
+    for (ports, expected) in cases {
+        let message = refusal(&one_clock("<'clk: 100MHz>", ports));
+        assert!(message.contains(expected), "{ports}\n{message}");
+    }
 }
 
 #[test]

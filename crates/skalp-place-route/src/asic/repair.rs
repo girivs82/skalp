@@ -50,6 +50,11 @@ pub struct RepairOptions {
     /// their neighbours. Without them a wire is weighed as if alone, from
     /// the LEF's figures.
     pub rules: Option<ExtractionRules>,
+    /// The library cell taken to drive the input ports: a port's net may
+    /// load it as much as it could a cell of that kind in the design.
+    /// Without one a port is taken to drive what the library's strongest
+    /// buffer does.
+    pub driving_cell: Option<String>,
 }
 
 /// What repair did, over all its rounds
@@ -216,9 +221,11 @@ enum Change {
 }
 
 /// One round of repair on a placed design. `view` is the netlist as the
-/// design was built from it; `rules` are the PDK's extraction rules, if
-/// there are any to weigh wires with. The netlist is changed; the design
-/// is not (see [`Round::hints`]).
+/// design was built from it; `slew_ps` the transition time the loads are
+/// held to (see [`slew_target_ps`]); of `options` the round reads the
+/// extraction rules to weigh wires with and the cell that drives the
+/// input ports. The netlist is changed; the design is not (see
+/// [`Round::hints`]).
 pub fn repair_round(
     netlist: &mut GateNetlist,
     library: &TechLibrary,
@@ -226,10 +233,17 @@ pub fn repair_round(
     design: &Design,
     lef: &Lef,
     slew_ps: f64,
-    rules: Option<&ExtractionRules>,
+    options: &RepairOptions,
 ) -> Result<Round> {
     let terminals = Terminals::of(design, lef);
-    let wires = WireModel::new(design, lef, &terminals, rules)?;
+    let wires = WireModel::new(design, lef, &terminals, options.rules.as_ref())?;
+    // What a port's net may load whatever drives the port
+    let port_limit = options
+        .driving_cell
+        .as_deref()
+        .and_then(|name| library.get_cell(name))
+        .and_then(|entry| entry.drive.as_ref())
+        .map(|drive| drive.load_limit_ff(slew_ps));
 
     let mut repairer = Repairer {
         lef,
@@ -317,7 +331,8 @@ pub fn repair_round(
             .collect();
         let own = repairer.wires.footprint(&all);
         let load = repairer.load(Some(driver_at), &readers, &ports, &own);
-        // A port is taken to drive what the library's strongest buffer does
+        // A port drives what its driving cell does; with none named, what
+        // the library's strongest buffer does
         let driver_entry = driver.and_then(entry_of);
         let limit = match (driver, driver_entry) {
             (Some(_), Some(entry)) => match repairer.limit(entry) {
@@ -325,7 +340,7 @@ pub fn repair_round(
                 None => continue,
             },
             (Some(_), None) => continue,
-            (None, _) => strongest_buffer,
+            (None, _) => port_limit.unwrap_or(strongest_buffer),
         };
         if load <= limit || limit <= 0.0 {
             continue;

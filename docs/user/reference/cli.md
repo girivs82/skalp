@@ -302,6 +302,7 @@ skalp build design.sk -t gates -o build/gates \
 | `--tap-cell <cell>` and `--tap-distance <microns>` | The well tap cell to put in the rows, and the largest distance the process allows from any point of a row to a tap. Without them no taps are placed |
 | `--max-slew <ns>` | The slowest transition a cell's output may have once the design is placed (default: half the library's `default_max_transition`). See "Repairing the loads" below |
 | `--extraction-rules <file>` | The PDK's parasitic extraction rules in OpenRCX's format (sky130: `libs.tech/openlane/rules.openrcx.sky130A.nom.calibre`), from which each net's wire is weighed. See "What a wire weighs" below |
+| `--driving-cell <cell>` | The library cell taken to drive every input port that states no `input_transition` in the source: a buffer or an inverter of the `--library`. Works with `--library` alone too (it is then only written to `design.sdc`). See "What drives the inputs" below |
 | `--no-repair` | Place the netlist as synthesized: no drivers sized up, no buffers added |
 | `--no-timing-driven` | Place for the least wire alone: do not place again with the nets weighed by their timing slack. See "Placing for timing" below |
 | `--clock-buffer <cell>` | Cells of the library to build clock trees from; `*` matches any text (sky130: `'sky130_fd_sc_hd__clkbuf_*'`). Repeatable. They are read for clocks alone, even when a `--library-exclude` list names them. Without it the trees take the library's ordinary buffers. See "Clock trees" below |
@@ -579,6 +580,37 @@ the clocks through the same trees. A flow that builds its own clock tree
 should be given the output of `--no-clock-tree` instead. A library
 without a transition limit gets no trees unless `--max-clock-slew` is
 given.
+
+**What drives the inputs.** Unless told otherwise, an input port is a
+perfect source: its edge is a clean step at the port however long its
+wire and however many pins read it. That flatters every path from a
+port, and it hides overloaded input nets from the load repair. Two
+things say otherwise:
+
+- `input_transition: <time>` in the source, on a port or as the
+  entity's default (language specification, section 17.2): the edge
+  takes that long at the port, whatever the port drives;
+- `--driving-cell <cell>`: every other input is the output of that
+  library cell, placed outside the design and itself driven by a clean
+  step. The port's edge is then what the cell's tables give with the
+  port's net for its load, and it comes later than the port's input
+  delay by what that load adds to the cell's delay (its delay with
+  nothing to drive counts as part of the input delay). The load repair
+  holds the port's net to what a cell of that kind may drive, and
+  buffers it where it is more; without the option a port is taken to
+  drive what the library's strongest buffer does.
+
+Clock ports and `static` ports are not affected. The timing report
+counts the inputs by what drives them, and `design.sdc` carries
+`set_input_transition` and `set_driving_cell -lib_cell <cell> -pin
+<output>` so that another timing tool takes the same view:
+
+```
+skalp build alu.sk -t gates --library sky130_fd_sc_hd__tt_025C_1v80.lib \
+    --lef $PDK/libs.ref/sky130_fd_sc_hd/techlef/sky130_fd_sc_hd__nom.tlef \
+    --lef $PDK/libs.ref/sky130_fd_sc_hd/lef/sky130_fd_sc_hd.lef \
+    --driving-cell sky130_fd_sc_hd__buf_2
+```
 
 **Hold repair.** A flip-flop needs its input steady for a while after
 the clock edge that reads it. Data the same edge launches at another

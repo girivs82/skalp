@@ -151,6 +151,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
+- **Input ports with a real drive** — an input was a perfect source: a
+  clean step at the port, whatever it drove. `input_transition: <time>`
+  on a port (or as the entity's default in `constraint timing { }`) says
+  how long its edge takes, and `skalp build --driving-cell <cell>` names
+  the library buffer or inverter taken to drive every other input: the
+  port's edge and its extra delay then come from that cell's tables at
+  the load of the port's net, the load repair holds the net to what
+  such a cell may drive, and `design.sdc` carries `set_input_transition`
+  and `set_driving_cell`. With neither, nothing changes
 - **Detailed routing keeps to the planned layers** — a net is drawn in
   each grid cell no higher than its global route is there, instead of
   anywhere up to its route's highest layer: wire that global routing

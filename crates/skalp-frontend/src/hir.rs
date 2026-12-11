@@ -3629,6 +3629,12 @@ pub struct PortTiming {
     /// path through it is timed
     #[serde(default)]
     pub is_static: bool,
+    /// How long an input's edge takes at the port, in picoseconds
+    /// (`input_transition: 0.2ns`): whatever drives the port from
+    /// outside is no perfect source. Without it, and with no driving
+    /// cell named to the backend, the edge is a clean step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_transition_ps: Option<f64>,
 }
 
 /// Parse an on-die termination value: a whole number of ohms with its

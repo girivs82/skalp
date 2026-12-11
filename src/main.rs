@@ -181,6 +181,15 @@ enum Commands {
         #[arg(long, value_name = "MHZ")]
         library_frequency: Option<f64>,
 
+        /// The library cell taken to drive every input port that does
+        /// not say how sharp its edge is (`input_transition` in the
+        /// source): a buffer or an inverter of the --library. Timing then
+        /// has that cell work against each input's wire and readers, and
+        /// the SDC says so (`set_driving_cell`). Without it such inputs
+        /// are perfect sources: clean steps, whatever they drive
+        #[arg(long, value_name = "CELL")]
+        driving_cell: Option<String>,
+
         // === Placement on a PDK's cells ===
         /// A LEF file of the PDK: its technology LEF (sites, layers) and
         /// its cell LEF (cell outlines and pins); give the option once per
@@ -1245,6 +1254,7 @@ fn main() -> Result<()> {
             library,
             library_exclude,
             library_frequency,
+            driving_cell,
             lef,
             utilization,
             tap_cell,
@@ -1341,6 +1351,7 @@ fn main() -> Result<()> {
                 &library_exclude,
                 library_frequency,
                 &PlacementBuildOptions {
+                    driving_cell,
                     lef,
                     utilization_percent: utilization,
                     tap: tap_cell.zip(tap_distance),
@@ -2384,7 +2395,12 @@ fn build_design(
                         ..Default::default()
                     },
                 }
+                .with_driving_cell(placement.driving_cell.clone())
             };
+            if let Some(cell) = &placement.driving_cell {
+                skalp_lir::pdk_netlist::driving_pins(&library, cell)
+                    .map_err(|message| anyhow::anyhow!("--driving-cell: {message}"))?;
+            }
             if timing_constraints.fallback_is_unused() {
                 eprintln!(
                     "⚠️  --library-frequency is not used: every clock of the top entity \
@@ -2779,6 +2795,9 @@ fn build_design(
 
 /// What `skalp build` was told about placing the design on a PDK's cells
 struct PlacementBuildOptions {
+    /// The library cell taken to drive the input ports that do not say
+    /// how sharp their edges are
+    driving_cell: Option<String>,
     /// The PDK's LEF files; the design is placed when any are given
     lef: Vec<PathBuf>,
     /// Share of the row area the cells fill, in percent
@@ -2858,6 +2877,7 @@ fn place_on_pdk(
     let repair = (placement.repair && has_limit).then(|| asic::RepairOptions {
         max_slew_ps: placement.max_slew_ns.map(|ns| ns * 1000.0),
         rules: rules.clone(),
+        driving_cell: placement.driving_cell.clone(),
     });
     let timing_options = asic::TimingOptions {
         rules: rules.as_ref(),
@@ -2895,6 +2915,7 @@ fn place_on_pdk(
             &asic::RepairOptions {
                 max_slew_ps: placement.max_slew_ns.map(|ns| ns * 1000.0),
                 rules: rules.clone(),
+                driving_cell: placement.driving_cell.clone(),
             },
             placement.max_clock_slew_ns.map(|ns| ns * 1000.0),
             constraints,

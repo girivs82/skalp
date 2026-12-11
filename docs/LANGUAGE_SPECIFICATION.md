@@ -1529,6 +1529,7 @@ the same `@ { ... }` block as their pins:
 |---------|----|---------|
 | `input_delay: <delay>` | `in`, `inout` | The value arrives this long after the clock edge |
 | `output_delay: <delay>` | `out`, `inout` | Whatever reads the value needs it this long before the clock edge |
+| `input_transition: <time>` | `in`, `inout` | The value's edge takes this long at the port (from 20% to 80% of the swing, or whatever thresholds the cell library measures transitions between), however much the port has to drive |
 | `static` | `in`, `out` | The port does not change while the design runs (a mode strap, a configuration value): no path through it is timed (it is written as a false path, with a delay of zero so that no port is left unconstrained) |
 
 A delay is a time (`2ns`, `500ps`; units `ps`, `ns`, `us`, `ms`) or a
@@ -1547,8 +1548,21 @@ input delay or its output delay, by direction). Without it, such ports get
 a fifth of their clock's period, the default of the open ASIC flows: a
 port with no delay at all is a path no tool checks.
 
+**How sharp an input is.** Without `input_transition` an input is a
+perfect source: a clean step at the port, whatever wire and pins hang on
+it. Real inputs come from a pad or another block's cell, and their edges
+are slower the more they drive. `input_transition` states the edge of one
+port; `constraint timing { input_transition: <time> }` states it for
+every input that does not (the two settings of the entity can stand
+together: `{ io_delay: 25%, input_transition: 200ps }`). It is a time
+above zero, not a share of the period and not a range. The alternative
+belongs to the cell library and so to the command line, not the source:
+`skalp build --driving-cell <cell>` names the library cell taken to drive
+every input that states no transition (see the CLI reference).
+
 What cannot be honoured is refused when the design is compiled, rather
-than dropped: an `input_delay` on an output (or the reverse), a delay on a
+than dropped: an `input_delay` on an output (or the reverse), an
+`input_transition` on an output, a delay on a
 clock port or beside `static`, a delay whose port names a domain the
 entity has no clock port of, a delay on a port of no domain when the
 entity has several clocks, a range that runs backwards, a number without

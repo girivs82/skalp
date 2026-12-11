@@ -727,6 +727,22 @@ pub struct TimedPort {
     pub is_static: bool,
     /// Its delay outside the design against each clock it is timed with
     pub delays: Vec<ClockDelay>,
+    /// What drives an input from outside
+    pub drive: PortDrive,
+}
+
+/// What drives an input port from outside the design
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum PortDrive {
+    /// A perfect source: a clean step, whatever the port has to drive
+    #[default]
+    Ideal,
+    /// An edge that takes this many picoseconds at the port, whatever
+    /// the port has to drive (`set_input_transition`)
+    Transition(f64),
+    /// This library cell, with the port's net as its load
+    /// (`set_driving_cell`)
+    Cell(String),
 }
 
 /// The timing constraints of a netlist, settled on its clocks and ports:
@@ -907,6 +923,14 @@ impl TimedDesign {
                     is_input,
                     is_static,
                     delays,
+                    drive: match declared.and_then(|d| d.input_transition_ps) {
+                        _ if !is_input || is_static => PortDrive::Ideal,
+                        Some(picoseconds) => PortDrive::Transition(picoseconds),
+                        None => constraints
+                            .driving_cell
+                            .clone()
+                            .map_or(PortDrive::Ideal, PortDrive::Cell),
+                    },
                 });
             }
         }
@@ -1059,8 +1083,57 @@ pub fn write_sdc(
             );
         }
     }
+    // What drives the inputs: ports with the same drive share a command
+    let mut driven: Vec<(&PortDrive, Vec<&str>)> = Vec::new();
+    for port in timed.ports.iter().filter(|p| p.drive != PortDrive::Ideal) {
+        match driven.iter_mut().find(|(of, _)| **of == port.drive) {
+            Some((_, members)) => members.push(&port.name),
+            None => driven.push((&port.drive, vec![&port.name])),
+        }
+    }
+    for (drive, members) in driven {
+        let members = members.join(" ");
+        match drive {
+            PortDrive::Ideal => {}
+            PortDrive::Transition(picoseconds) => {
+                let _ = writeln!(
+                    out,
+                    "set_input_transition {} [get_ports {{{members}}}]",
+                    ns(*picoseconds)
+                );
+            }
+            PortDrive::Cell(name) => {
+                let (_, output) = driving_pins(library, name)?;
+                let _ = writeln!(
+                    out,
+                    "set_driving_cell -lib_cell {name} -pin {output} [get_ports {{{members}}}]"
+                );
+            }
+        }
+    }
     write_register_exceptions(netlist, library, ns, &mut out)?;
     Ok(Some(out))
+}
+
+/// The input and the output pin of a cell that is to drive input ports:
+/// a cell with one of each (a buffer or an inverter), so that nothing has
+/// to say which of its pins is meant.
+pub fn driving_pins<'a>(
+    library: &'a TechLibrary,
+    name: &str,
+) -> Result<(&'a str, &'a str), String> {
+    let cell = library
+        .get_cell(name)
+        .ok_or_else(|| format!("the library has no cell `{name}` to drive the inputs"))?;
+    match (cell.inputs.as_slice(), cell.outputs.as_slice()) {
+        ([input], [output]) => Ok((input.as_str(), output.as_str())),
+        _ => Err(format!(
+            "`{name}` cannot stand for what drives the inputs: it has {} inputs and {} outputs, \
+             and a driving cell has one of each (a buffer or an inverter)",
+            cell.inputs.len(),
+            cell.outputs.len()
+        )),
+    }
 }
 
 /// The timing exceptions of the netlist's flip-flops, as the SDC commands

@@ -11,11 +11,11 @@ use skalp_frontend::parse_and_build_hir;
 use skalp_lir::gate_netlist::{Cell, CellId, GateNet, GateNetId, GateNetlist};
 use skalp_lir::liberty::{import_liberty, parse_liberty};
 use skalp_lir::pdk_netlist::{fit_to_library, physical_netlist, TimedDesign};
-use skalp_lir::timing_constraints::TimingConstraints;
+use skalp_lir::timing_constraints::{PortConstraint, TimingConstraints};
 use skalp_lir::{lower_mir_module_to_lir, synthesize, SynthPreset, TechLibrary};
 use skalp_mir::MirCompiler;
 use skalp_place_route::asic::route::{route, RouteOptions};
-use skalp_place_route::asic::timing::{analyze, Endpoint, TimingOptions, TimingReport};
+use skalp_place_route::asic::timing::{analyze, Endpoint, Inputs, TimingOptions, TimingReport};
 use skalp_place_route::asic::wires::{net_wires, ExtractionRules, WireModel};
 use skalp_place_route::asic::{self, Design, FloorplanOptions, Lef, Terminals};
 
@@ -448,6 +448,191 @@ fn a_path_is_timed_from_the_tables_and_the_wires() {
         run.report.ends_csv().lines().count(),
         1 + run.report.setup.ends.len() + run.report.hold.ends.len()
     );
+}
+
+/// `d` into one flip-flop, timed with `constraints`: the run, the wire
+/// from the port to the flip-flop (ohms, picofarads) and the name of the
+/// flip-flop's data pin
+fn one_input(constraints: TimingConstraints) -> (Timed, (f64, f64), String) {
+    let library = library();
+    let mut netlist = GateNetlist::new("One".to_string(), library.name.clone());
+    let clk = netlist.add_input("clk".to_string());
+    netlist.clocks.push(clk);
+    netlist.nets[clk.0 as usize].is_clock = true;
+    let d = netlist.add_input("d".to_string());
+    let q = netlist.add_output("q".to_string());
+    let register = netlist.add_cell(Cell::new_seq(
+        CellId(0),
+        "demo_sc__dfxtp_1".to_string(),
+        library.name.clone(),
+        0.0,
+        "one.r".to_string(),
+        vec![d],
+        vec![q],
+        clk,
+        None,
+    ));
+    netlist.rebuild_net_connectivity();
+    fit_to_library(&mut netlist, &library).expect("the netlist fits the library");
+    let run = time(netlist, library, &constraints);
+    let terminals = Terminals::of(&run.design, &run.lef);
+    let rules = rules();
+    let model = WireModel::new(&run.design, &run.lef, &terminals, Some(&rules)).unwrap();
+    let wires = net_wires(&run.design, &run.lef, &terminals, &model);
+    let net = run.design.nets.iter().position(|n| n.name == "d").unwrap();
+    let wire = wires[net].as_ref().expect("the port drives the net");
+    assert_eq!(wire.branches.len(), 1);
+    let wire = (
+        wire.branches[0].resistance_ohm,
+        wire.branches[0].capacitance_ff / 1e3,
+    );
+    assert!(wire.0 > 0.0 && wire.1 > 0.0);
+    (run, wire, format!("U{}/D", register.0))
+}
+
+#[test]
+fn an_input_is_as_sharp_and_as_late_as_what_drives_it() {
+    // What the flip-flop's data pin loads a rising and a falling net
+    // with, and how long before the clock each must be steady, by the
+    // edge's transition time there (the clock's own edge is sharp)
+    const PIN: [f64; 2] = [0.0021, 0.0019];
+    const SETUP: [[[f64; 3]; 3]; 2] = [
+        [[0.06, 0.08, 0.20], [0.05, 0.07, 0.19], [0.02, 0.04, 0.16]],
+        [[0.08, 0.10, 0.24], [0.07, 0.09, 0.23], [0.04, 0.06, 0.20]],
+    ];
+    let edge_of = |end: &Endpoint| if end.rising { 0 } else { 1 };
+    let check = |run: &Timed, pin: &str, at_port: f64, at_pin: f64, slew: f64, what: &str| {
+        let found = end(&run.report.setup.ends, pin);
+        let edge = edge_of(found);
+        assert_eq!(found.path[0].pin, "d", "{what}");
+        close(found.path[0].arrival_ps, at_port * 1e3, what);
+        close(found.arrival_ps, at_pin * 1e3, what);
+        let setup = table(SLEWS, SLEWS, SETUP[edge], 0.0, slew);
+        close(found.required_ps, 10_000.0 - setup * 1e3, what);
+    };
+
+    // Nothing said: the port is a perfect source. Its edge is a clean
+    // step a fifth of the period after the clock, and the wire's time
+    // constant is all that shapes it
+    let (ideal, (ohm, wire), pin) = one_input(TimingConstraints::uniform(10_000.0));
+    let edge = edge_of(end(&ideal.report.setup.ends, &pin));
+    let tau = ohm * (wire / 2.0 + PIN[edge]) * 1e-3;
+    // A step through one time constant: half way after ln 2 of it, and
+    // from a fifth to four fifths in ln 4
+    let (step, step_slew) = (tau * 2.0_f64.ln(), tau * 4.0_f64.ln());
+    check(&ideal, &pin, 2.0, 2.0 + step, step_slew, "ideal");
+    assert_eq!(
+        ideal.report.inputs,
+        Inputs {
+            ideal: 1,
+            ..Default::default()
+        }
+    );
+    assert!(!ideal.report.text().contains("Inputs:"));
+
+    // An edge said to take 0.3 ns: as late at the port, slower at the pin
+    let mut stated = TimingConstraints::uniform(10_000.0);
+    stated.ports.insert(
+        "d".to_string(),
+        PortConstraint {
+            input_transition_ps: Some(300.0),
+            ..Default::default()
+        },
+    );
+    let (stated, same, _) = one_input(stated);
+    assert_eq!(same, (ohm, wire), "the placement is the same");
+    let edge = edge_of(end(&stated.report.setup.ends, &pin));
+    let tau = ohm * (wire / 2.0 + PIN[edge]) * 1e-3;
+    let (through_wire, at_pin) = through(tau, 0.3);
+    assert!(at_pin > 0.3 && through_wire > 0.0);
+    check(&stated, &pin, 2.0, 2.0 + through_wire, at_pin, "stated");
+    assert!(
+        stated
+            .report
+            .text()
+            .contains("Inputs: 1 with the edge they declare.\n"),
+        "{}",
+        stated.report.text()
+    );
+
+    // A buffer of the library outside the design: its edge is the one
+    // its tables give with this net for its load, and it comes later
+    // than the port's delay says by what the net adds to the buffer's
+    // delay with nothing to drive (which is part of the port's delay)
+    const X_DELAY: [[[f64; 3]; 3]; 2] = [
+        [[0.03, 0.07, 0.11], [0.05, 0.10, 0.15], [0.2, 0.3, 0.4]],
+        [[0.03, 0.06, 0.09], [0.04, 0.07, 0.10], [0.2, 0.3, 0.4]],
+    ];
+    const X_SLEW: [[[f64; 3]; 3]; 2] = [
+        [
+            [0.060, 0.360, 0.660],
+            [0.070, 0.370, 0.670],
+            [0.270, 0.570, 0.870],
+        ],
+        [
+            [0.050, 0.350, 0.650],
+            [0.060, 0.360, 0.660],
+            [0.260, 0.560, 0.860],
+        ],
+    ];
+    let driven =
+        TimingConstraints::uniform(10_000.0).with_driving_cell(Some("demo_sc__buf_1".to_string()));
+    let (driven, same, _) = one_input(driven);
+    assert_eq!(same, (ohm, wire), "the placement is the same");
+    let edge = edge_of(end(&driven.report.setup.ends, &pin));
+    let (near, far) = (wire / 2.0, wire / 2.0 + PIN[edge]);
+    let transition = |load: f64| table(SLEWS, LOADS, X_SLEW[edge], 0.0, load);
+    let load = seen(near, far, ohm, transition);
+    let added = table(SLEWS, LOADS, X_DELAY[edge], 0.0, load.0)
+        - table(SLEWS, LOADS, X_DELAY[edge], 0.0, 0.0);
+    let at_port = leaves(near, far, ohm, load.1, transition);
+    let (through_wire, at_pin) = through(ohm * far * 1e-3, at_port);
+    // Tens of picoseconds of edge and several of delay where the perfect
+    // source had next to none
+    assert!(added > 0.005 && at_port > 0.05, "{added} {at_port}");
+    assert!(at_port > 100.0 * step_slew, "{at_port} against {step_slew}");
+    check(
+        &driven,
+        &pin,
+        2.0 + added,
+        2.0 + added + through_wire,
+        at_pin,
+        "driven",
+    );
+
+    assert!(
+        driven
+            .report
+            .text()
+            .contains("Inputs: 1 driven by a demo_sc__buf_1.\n"),
+        "{}",
+        driven.report.text()
+    );
+
+    // A port that says how sharp it is keeps its word beside a driving
+    // cell
+    let mut both =
+        TimingConstraints::uniform(10_000.0).with_driving_cell(Some("demo_sc__buf_1".to_string()));
+    both.ports.insert(
+        "d".to_string(),
+        PortConstraint {
+            input_transition_ps: Some(300.0),
+            ..Default::default()
+        },
+    );
+    let (both, _, _) = one_input(both);
+    let (one, other) = (
+        end(&both.report.setup.ends, &pin),
+        end(&stated.report.setup.ends, &pin),
+    );
+    close(one.arrival_ps, other.arrival_ps, "a stated edge wins");
+    close(one.required_ps, other.required_ps, "a stated edge wins");
+
+    // A cell that is no buffer or inverter cannot stand for the driver
+    let library = library();
+    let refused =
+        skalp_lir::pdk_netlist::driving_pins(&library, "demo_sc__nand2_1").expect_err("two inputs");
+    assert!(refused.contains("one of each"), "{refused}");
 }
 
 /// Three clocks: `clk_div` is made from `clk`, `aux_clk` is unrelated

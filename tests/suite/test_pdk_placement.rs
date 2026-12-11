@@ -299,9 +299,17 @@ fn still_overloaded(
 ) -> Vec<String> {
     let view = physical_netlist(netlist, library).expect("the netlist can be placed");
     let mut scratch = netlist.clone();
-    repair_round(&mut scratch, library, &view, design, lef, slew_ps, None)
-        .expect("the round runs")
-        .overloaded
+    repair_round(
+        &mut scratch,
+        library,
+        &view,
+        design,
+        lef,
+        slew_ps,
+        &RepairOptions::default(),
+    )
+    .expect("the round runs")
+    .overloaded
 }
 
 #[test]
@@ -590,6 +598,85 @@ fn an_input_port_is_buffered_and_a_clock_is_left_for_its_tree() {
 }
 
 #[test]
+fn an_input_port_drives_what_its_driving_cell_can() {
+    let library = demo_library();
+    let lef = demo_lef();
+    // 40 flip-flops read one input: 80 fF and its wire, which the
+    // library's strongest buffer drives and its weakest does not
+    let bank = || {
+        let mut netlist = GateNetlist::new("Bank".to_string(), library.name.clone());
+        let clk = netlist.add_input("clk".to_string());
+        netlist.clocks.push(clk);
+        netlist.nets[clk.0 as usize].is_clock = true;
+        let d = netlist.add_input("d".to_string());
+        for i in 0..40 {
+            let q = netlist.add_output(format!("q{i}"));
+            netlist.add_cell(Cell::new_seq(
+                CellId(0),
+                "demo_sc__dfxtp_1".to_string(),
+                library.name.clone(),
+                0.0,
+                format!("bank.r{i}"),
+                vec![d],
+                vec![q],
+                clk,
+                None,
+            ));
+        }
+        netlist.rebuild_net_connectivity();
+        fit_to_library(&mut netlist, &library).expect("the netlist fits the library");
+        netlist
+    };
+    let readers = |design: &asic::Design| {
+        let data = design.nets.iter().find(|n| n.name == "d").unwrap();
+        data.pins.len()
+    };
+
+    // Nothing said about the port: it is taken to drive what the
+    // strongest buffer does, and its net is left alone
+    let mut netlist = bank();
+    let (design, _, repaired) = asic::place_and_repair(
+        &mut netlist,
+        &library,
+        &lef,
+        &tapped(0.5),
+        &RepairOptions::default(),
+    )
+    .expect("the design places");
+    assert_eq!((repaired.overloaded, repaired.buffers), (0, 0));
+    assert_eq!(readers(&design), 41);
+
+    // Driven by the weakest buffer, the port's net is over what such a
+    // cell drives, and is buffered until it is not
+    let options = RepairOptions {
+        driving_cell: Some("demo_sc__buf_1".to_string()),
+        ..Default::default()
+    };
+    let mut netlist = bank();
+    let (design, _, repaired) =
+        asic::place_and_repair(&mut netlist, &library, &lef, &tapped(0.5), &options)
+            .expect("the design places");
+    assert_eq!(repaired.overloaded, 1, "{repaired:?}");
+    assert!(
+        repaired.buffers >= 1 && repaired.resized == 0,
+        "{repaired:?}"
+    );
+    assert_eq!(repaired.unrepaired, Vec::<String>::new());
+    assert_eq!(asic::check::check(&design, &lef), Vec::<String>::new());
+    assert_placement_is_of(&design, &netlist, &library);
+    assert!(readers(&design) < 41, "{}", readers(&design));
+    // What is left on the port is within the driving cell's limit
+    let slew = slew_target_ps(&library, &options).expect("the library has a limit");
+    let limit = library
+        .get_cell("demo_sc__buf_1")
+        .and_then(|cell| cell.drive.as_ref())
+        .expect("the buffer says what it drives")
+        .load_limit_ff(slew);
+    let on_port: f64 = (readers(&design) - 1) as f64 * 2.0;
+    assert!(on_port < limit, "{on_port} fF against {limit}");
+}
+
+#[test]
 fn a_tighter_limit_repairs_a_synthesized_design_and_the_files_agree() {
     let library = demo_library();
     let lef = demo_lef();
@@ -692,6 +779,7 @@ fn extraction_rules_weigh_the_wires_among_their_neighbours() {
         let options = RepairOptions {
             max_slew_ps: between,
             rules,
+            driving_cell: None,
         };
         let (design, _, repaired) =
             asic::place_and_repair(&mut netlist, &library, &lef, &tapped(0.5), &options)
