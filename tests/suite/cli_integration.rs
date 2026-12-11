@@ -578,7 +578,11 @@ impl Counter {
         "{stdout}"
     );
     assert!(
-        stdout.contains("Timing after placement (clocks through their trees):"),
+        stdout.contains("Timing after global routing (clocks through their trees):"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("With wires as estimated before routing: setup "),
         "{stdout}"
     );
     assert!(
@@ -599,6 +603,14 @@ impl Counter {
         "{sdc}"
     );
     let report = fs::read_to_string(out.join("design_timing.rpt")).unwrap();
+    assert!(
+        report.starts_with("Timing after global routing\n"),
+        "{report}"
+    );
+    assert!(
+        report.contains("wires are as their routes lay them"),
+        "{report}"
+    );
     assert!(
         report.contains("Clocks are followed through their trees"),
         "{report}"
@@ -623,6 +635,16 @@ impl Counter {
     assert!(spef.starts_with("*SPEF "), "{spef}");
     assert!(spef.contains("*DESIGN \"Counter\""), "{spef}");
     assert!(spef.contains("\n*D_NET count[0] "), "{spef}");
+    // as are the routed wires the report is of: the same nets, with the
+    // points where a wire turns, branches or changes layer as nodes
+    let routed = fs::read_to_string(out.join("design_routed.spef")).unwrap();
+    assert!(routed.starts_with("*SPEF "), "{routed}");
+    assert_eq!(
+        routed.matches("\n*D_NET ").count(),
+        spef.matches("\n*D_NET ").count()
+    );
+    assert!(!spef.contains(" count[0]:1 "), "{spef}");
+    assert!(routed.contains(" count[0]:1 "), "{routed}");
 
     let check = run(&[
         "check-placement".as_ref(),
@@ -721,6 +743,7 @@ impl Counter {
     assert!(!stdout.contains("Clock trees"), "{stdout}");
     assert!(!stdout.contains("Global routing"), "{stdout}");
     assert!(!plain.join("design.guide").exists());
+    assert!(!plain.join("design_routed.spef").exists());
     assert!(
         stdout.contains("Timing after placement (ideal clocks):"),
         "{stdout}"
@@ -730,6 +753,7 @@ impl Counter {
     let sdc = fs::read_to_string(plain.join("design.sdc")).unwrap();
     assert!(!sdc.contains("set_propagated_clock"), "{sdc}");
     let report = fs::read_to_string(plain.join("design_timing.rpt")).unwrap();
+    assert!(report.starts_with("Timing after placement\n"), "{report}");
     assert!(
         report.contains("Clock clk: period 20.000 ns, 4 flip-flops\n"),
         "{report}"

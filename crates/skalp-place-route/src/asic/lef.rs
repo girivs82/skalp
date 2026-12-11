@@ -90,6 +90,8 @@ pub struct Cut {
     pub below: (f64, f64),
     /// The same for the metal above
     pub above: (f64, f64),
+    /// Resistance of one cut, in ohms (0 when the LEF gives none)
+    pub resistance_ohm: f64,
 }
 
 /// What a cell is for, from its `CLASS`
@@ -555,6 +557,7 @@ impl<'a> Parser<'a> {
         let mut cut = false;
         let mut spacing = None;
         let (mut below, mut above) = (None, None);
+        let mut cut_resistance = 0.0;
         let mut direction = None;
         let mut pitch = None;
         let mut offset = None;
@@ -578,6 +581,11 @@ impl<'a> Parser<'a> {
                 "CAPACITANCE" if self.peek() == Some("CPERSQDIST") => {
                     self.at += 1;
                     area_capacitance = self.number()?;
+                    self.statement()?;
+                }
+                // A cut layer's resistance is per cut
+                "RESISTANCE" if cut && self.peek() != Some("RPERSQ") => {
+                    cut_resistance = self.number()?;
                     self.statement()?;
                 }
                 "RESISTANCE" if self.peek() == Some("RPERSQ") => {
@@ -660,6 +668,7 @@ impl<'a> Parser<'a> {
                     spacing,
                     below: below.unwrap_or((0.0, 0.0)),
                     above: above.unwrap_or((0.0, 0.0)),
+                    resistance_ohm: cut_resistance,
                 })),
                 _ => None,
             });

@@ -323,8 +323,99 @@ pub struct NetWire {
     /// The net's ends in the tree's order, as indices into the net's
     /// pins: the driver first
     pub ends: Vec<usize>,
-    /// Branches between ends, by their place in `ends`
+    /// Points of the tree that are no pin (where a routed wire turns,
+    /// branches or changes layer): numbered after the ends
+    pub joints: usize,
+    /// Branches between points: an end by its place in `ends`, a joint
+    /// by `ends.len()` and up
     pub branches: Vec<Branch>,
+}
+
+/// One straight piece of wire: its layer, the way it runs, the
+/// coordinate it runs at and its two ends (database units), and how much
+/// of it counts (a connection that may go either way round a corner is
+/// half one way and half the other)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Run {
+    pub layer: usize,
+    pub horizontal: bool,
+    pub at: i64,
+    pub from: i64,
+    pub to: i64,
+    pub weight: f64,
+}
+
+/// One connection of a net's wire as it is laid: the points it joins
+/// (`from` nearer the driver), its straight pieces, and the resistance
+/// of the vias it goes through
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Link {
+    pub from: usize,
+    pub to: usize,
+    pub runs: Vec<Run>,
+    pub via_ohm: f64,
+}
+
+/// A net's wire as it is laid over the chip: the net's ends (as indices
+/// into its pins, the driver first), the number of points that are no
+/// pin, and the connections, each after the one that leads to it
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LaidWire {
+    pub ends: Vec<usize>,
+    pub joints: usize,
+    pub links: Vec<Link>,
+}
+
+/// The net's pin that drives it: a cell's output or an input port
+pub(super) fn driver_of(design: &Design, lef: &Lef, net: &super::design::Net) -> Option<usize> {
+    net.pins.iter().position(|pin| match pin {
+        NetPin::Port(index) => design.pins[*index].is_input,
+        NetPin::Cell { component, pin } => lef
+            .macros
+            .get(&design.components[*component].cell)
+            .and_then(|m| m.pins.get(pin))
+            .is_some_and(|p| p.direction == PinDirection::Output),
+    })
+}
+
+/// The pieces of a connection between two points whose way is not
+/// known: straight if it can be, else half each of the two ways round
+/// the corner, on the layers given for horizontal and vertical pieces
+pub(super) fn corner_runs(
+    (horizontal, vertical): (usize, usize),
+    a: (i64, i64),
+    b: (i64, i64),
+) -> Vec<Run> {
+    let across = |at: i64, weight: f64| Run {
+        layer: horizontal,
+        horizontal: true,
+        at,
+        from: a.0,
+        to: b.0,
+        weight,
+    };
+    let up = |at: i64, weight: f64| Run {
+        layer: vertical,
+        horizontal: false,
+        at,
+        from: a.1,
+        to: b.1,
+        weight,
+    };
+    if a == b {
+        Vec::new()
+    } else if a.1 == b.1 {
+        vec![across(a.1, 1.0)]
+    } else if a.0 == b.0 {
+        vec![up(a.0, 1.0)]
+    } else {
+        vec![
+            across(a.1, 0.5),
+            up(b.0, 0.5),
+            up(a.0, 0.5),
+            across(b.1, 0.5),
+        ]
+    }
 }
 
 impl NetWire {
@@ -348,14 +439,7 @@ pub fn net_wires(
         .iter()
         .enumerate()
         .map(|(n, net)| {
-            let driver = net.pins.iter().position(|pin| match pin {
-                NetPin::Port(index) => design.pins[*index].is_input,
-                NetPin::Cell { component, pin } => lef
-                    .macros
-                    .get(&design.components[*component].cell)
-                    .and_then(|m| m.pins.get(pin))
-                    .is_some_and(|p| p.direction == PinDirection::Output),
-            })?;
+            let driver = driver_of(design, lef, net)?;
             if net.pins.len() < 2 {
                 return None;
             }
@@ -368,6 +452,7 @@ pub fn net_wires(
             let own = model.footprint(&points);
             Some(NetWire {
                 branches: model.branches(&points, Some(&own)),
+                joints: 0,
                 ends,
             })
         })
@@ -711,6 +796,19 @@ impl<'a> WireModel<'a> {
         terminals: &Terminals,
         rules: Option<&'a ExtractionRules>,
     ) -> Result<Self> {
+        Self::with_wires(design, lef, terminals, rules, &[])
+    }
+
+    /// As [`WireModel::new`], with the nets' wires where they are laid:
+    /// a net that `laid` has a wire for takes up the tracks of that
+    /// wire, on the layers it is on; any other the tree over its pins.
+    pub fn with_wires(
+        design: &Design,
+        lef: &Lef,
+        terminals: &Terminals,
+        rules: Option<&'a ExtractionRules>,
+        routed: &[Option<LaidWire>],
+    ) -> Result<Self> {
         let used = design
             .components
             .iter()
@@ -831,6 +929,10 @@ impl<'a> WireModel<'a> {
         // Every net's tree: a wire of the layer's width on one track
         let mut wires = Laid::default();
         for net in 0..design.nets.len() {
+            if let Some(Some(wire)) = routed.get(net) {
+                model.lay_wire(&mut wires, wire);
+                continue;
+            }
             let points: Vec<(i64, i64)> = terminals.nets[net]
                 .iter()
                 .map(|t| terminals.position(design, t))
@@ -1009,7 +1111,7 @@ impl<'a> WireModel<'a> {
     /// The connections of a spanning tree over points (Prim's algorithm,
     /// rectilinear distance), as indices of points: each connection joins
     /// a point to one joined before it, starting from the first point
-    fn tree(points: &[(i64, i64)]) -> Vec<(usize, usize)> {
+    pub(super) fn tree(points: &[(i64, i64)]) -> Vec<(usize, usize)> {
         let mut edges = Vec::with_capacity(points.len().saturating_sub(1));
         if points.len() < 2 {
             return edges;
@@ -1096,6 +1198,67 @@ impl<'a> WireModel<'a> {
                 *laid.entry((layer, square)).or_insert(0.0) += weight * length;
             });
         });
+    }
+
+    fn lay_wire(&self, laid: &mut Laid, wire: &LaidWire) {
+        for run in wire.links.iter().flat_map(|link| &link.runs) {
+            self.along(
+                run.horizontal,
+                run.at,
+                run.from,
+                run.to,
+                |square, length| {
+                    *laid.entry((run.layer, square)).or_insert(0.0) += run.weight * length;
+                },
+            );
+        }
+    }
+
+    /// Wires as they are laid, as resistors and capacitors: a branch for
+    /// every connection, its resistance from its layers' sheet
+    /// resistance and its vias, its capacitance from what lies beside,
+    /// under and over each piece (the net's own wire left out)
+    pub fn laid_wires(&self, laid: &[Option<LaidWire>]) -> Vec<Option<NetWire>> {
+        laid.iter()
+            .map(|wire| {
+                let wire = wire.as_ref()?;
+                let mut own = Laid::default();
+                self.lay_wire(&mut own, wire);
+                let own = Footprint(own);
+                let branches = wire
+                    .links
+                    .iter()
+                    .map(|link| {
+                        let mut branch = Branch {
+                            from: link.from,
+                            to: link.to,
+                            resistance_ohm: link.via_ohm,
+                            capacitance_ff: 0.0,
+                        };
+                        for run in &link.runs {
+                            self.along(
+                                run.horizontal,
+                                run.at,
+                                run.from,
+                                run.to,
+                                |square, length| {
+                                    let um = run.weight * length / self.dbu;
+                                    branch.resistance_ohm += um * self.layers[run.layer].ohm_per_um;
+                                    branch.capacitance_ff +=
+                                        um * self.ff_per_um(run.layer, square, Some(&own));
+                                },
+                            );
+                        }
+                        branch
+                    })
+                    .collect();
+                Some(NetWire {
+                    ends: wire.ends.clone(),
+                    joints: wire.joints,
+                    branches,
+                })
+            })
+            .collect()
     }
 
     /// What the tree over `points` takes up on the grid: to be left out

@@ -224,6 +224,26 @@ fn view_of(
     })
 }
 
+/// Time a placed and routed netlist against its constraints, with every
+/// net's wire as its route lays it (see [`timing::analyze_routed`]).
+/// `None` when the design has nothing to time against (no clock).
+pub fn time_routed(
+    netlist: &skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    design: &Design,
+    routed: &route::Routed,
+    constraints: &skalp_lir::timing_constraints::TimingConstraints,
+    options: &TimingOptions,
+) -> Result<Option<TimingReport>> {
+    match skalp_lir::pdk_netlist::TimedDesign::of(netlist, constraints) {
+        Ok(Some(timed)) => {
+            timing::analyze_routed(netlist, library, design, lef, &timed, options, routed).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// A placement report's figures that repair changes
 fn finish_report(report: &mut PlacementReport, design: &Design, lef: &Lef) {
     report.cells = design

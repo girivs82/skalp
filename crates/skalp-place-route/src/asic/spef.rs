@@ -8,7 +8,7 @@
 //! end.
 
 use super::design::{Design, NetPin, Terminals};
-use super::wires::{net_wires, WireModel};
+use super::wires::{net_wires, NetWire, WireModel};
 use super::Lef;
 use std::fmt::Write as _;
 
@@ -17,6 +17,12 @@ use std::fmt::Write as _;
 /// beside which is not known before routing.
 pub fn write_spef(design: &Design, lef: &Lef, model: &WireModel) -> String {
     let terminals = Terminals::of(design, lef);
+    let mut out = header(design);
+    write_wires(&mut out, design, &net_wires(design, lef, &terminals, model));
+    out
+}
+
+fn header(design: &Design) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "*SPEF \"IEEE 1481-1998\"");
     let _ = writeln!(out, "*DESIGN \"{}\"", design.name);
@@ -32,17 +38,26 @@ pub fn write_spef(design: &Design, lef: &Lef, model: &WireModel) -> String {
     let _ = writeln!(out, "*C_UNIT 1 FF");
     let _ = writeln!(out, "*R_UNIT 1 OHM");
     let _ = writeln!(out, "*L_UNIT 1 HENRY");
+    out
+}
 
-    for (net, wire) in design
-        .nets
-        .iter()
-        .zip(net_wires(design, lef, &terminals, model))
-    {
+/// As [`write_spef`], with the nets' wires as their routes lay them:
+/// `wires` is what [`WireModel::laid_wires`] makes of
+/// [`super::route::Routed::wires`]. A point of a wire that is no pin is
+/// named after its net (`net:3`).
+pub fn write_routed_spef(design: &Design, wires: &[Option<NetWire>]) -> String {
+    let mut out = header(design);
+    write_wires(&mut out, design, wires);
+    out
+}
+
+fn write_wires(out: &mut String, design: &Design, wires: &[Option<NetWire>]) {
+    for (net, wire) in design.nets.iter().zip(wires) {
         let Some(wire) = wire else {
             continue;
         };
         // Each end as SPEF names it, and whether it drives the net
-        let ends: Vec<(String, bool)> = wire
+        let mut ends: Vec<(String, bool)> = wire
             .ends
             .iter()
             .enumerate()
@@ -54,6 +69,8 @@ pub fn write_spef(design: &Design, lef: &Lef, model: &WireModel) -> String {
                 ),
             })
             .collect();
+        // The wire's own points, after the pins
+        ends.extend((1..=wire.joints).map(|joint| (format!("{}:{joint}", net.name), false)));
         let _ = writeln!(out, "\n*D_NET {} {:.6}", net.name, wire.capacitance_ff());
         let _ = writeln!(out, "*CONN");
         for ((name, drives), &index) in ends.iter().zip(&wire.ends) {
@@ -93,5 +110,4 @@ pub fn write_spef(design: &Design, lef: &Lef, model: &WireModel) -> String {
         }
         let _ = writeln!(out, "*END");
     }
-    out
 }

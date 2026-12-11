@@ -48,13 +48,17 @@
 //! the route guides a detailed router follows), how full each layer is,
 //! and where it is over.
 //!
+//! It also says what each wire is made of ([`Routed::wires`]): the
+//! stretches on each layer and the vias between a net's driver and each
+//! of its pins, from which its resistance and capacitance are weighed
+//! and the design is timed again ([`super::timing::analyze_routed`]).
+//!
 //! Not done: timing as a cost (every net takes its cheapest
-//! way by length and room), and estimating each net's resistance and
-//! capacitance from its route instead of from a tree over its pins.
+//! way by length and room).
 
 use super::design::{Design, NetPin, Terminals};
 use super::lef::{Direction, Lef};
-use super::wires::fixed_metal;
+use super::wires::{corner_runs, driver_of, fixed_metal, LaidWire, Link, Run, WireModel};
 use super::{AsicError, Result};
 use crate::collections::HashMap;
 use std::cmp::Reverse;
@@ -347,6 +351,271 @@ impl Routed {
             let _ = writeln!(out, ")");
         }
         out
+    }
+}
+
+impl Routed {
+    /// The nets' wires as their routes lay them, for weighing and
+    /// timing: each net that has a route and a driver as a tree from its
+    /// driver, through the grid cells and layers of its route.
+    ///
+    /// A route says which grid cells a wire passes, not where in them.
+    /// The pins say: a straight stretch along a row of grid cells runs
+    /// at the height of the net's pins in those cells (the middle one of
+    /// them; the middle of the row if it passes no pin), a stretch up a
+    /// column likewise, and wires turn where such stretches meet. In its
+    /// own grid cell a pin is joined to that point, or to another pin of
+    /// the net there if that is nearer, on the lowest layers; a pin
+    /// below the routed layers goes up to them through its vias first.
+    /// A net whose pins all share one grid cell and layer is the tree
+    /// over its pins.
+    pub fn wires(
+        &self,
+        design: &Design,
+        lef: &Lef,
+        terminals: &Terminals,
+    ) -> Vec<Option<LaidWire>> {
+        let used = design
+            .components
+            .iter()
+            .filter(|c| !c.physical_only)
+            .map(|c| c.cell.as_str());
+        let Some(lowest) = lef.route_layers(used) else {
+            return vec![None; design.nets.len()];
+        };
+        // Through the cut layers from one layer up to another: one cut
+        // of each
+        let climb = |from: usize, to: usize| -> f64 {
+            (from.min(to)..from.max(to))
+                .map(|layer| {
+                    lef.layers[layer]
+                        .cut_above
+                        .as_ref()
+                        .map_or(0.0, |cut| cut.resistance_ohm)
+                })
+                .sum()
+        };
+        let middle = |values: &mut Vec<i64>| -> Option<i64> {
+            values.sort_unstable();
+            values.get(values.len().saturating_sub(1) / 2).copied()
+        };
+        let mut wires = Vec::with_capacity(design.nets.len());
+        for (n, (net, route)) in design.nets.iter().zip(&self.nets).enumerate() {
+            let (Some(route), Some(driver)) = (route, driver_of(design, lef, net)) else {
+                wires.push(None);
+                continue;
+            };
+            let mut ends: Vec<usize> = vec![driver];
+            ends.extend((0..net.pins.len()).filter(|&i| i != driver));
+            let at: Vec<(i64, i64)> = ends
+                .iter()
+                .map(|&i| terminals.position(design, &terminals.nets[n][i]))
+                .collect();
+            // Points: the pins, then joints as they come
+            let mut points: Vec<(i64, i64)> = at.clone();
+            let mut edges: Vec<(usize, usize, Vec<Run>, f64)> = Vec::new();
+            // A pin below its route's layer has a joint over it, at the
+            // top of its vias
+            let tops: Vec<usize> = ends
+                .iter()
+                .enumerate()
+                .map(|(point, &pin)| {
+                    let (pin_layer, place) = route.ends[pin];
+                    let ohm = climb(pin_layer, place.0);
+                    if ohm > 0.0 {
+                        points.push(at[point]);
+                        edges.push((points.len() - 1, point, Vec::new(), ohm));
+                        points.len() - 1
+                    } else {
+                        point
+                    }
+                })
+                .collect();
+
+            let one_place = route.ends.iter().all(|end| end.1 == route.ends[0].1);
+            if route.steps.is_empty() && one_place {
+                // All in one grid cell: the tree over the pins
+                for (from, to) in WireModel::tree(&at) {
+                    edges.push((
+                        tops[from],
+                        tops[to],
+                        corner_runs(lowest, at[from], at[to]),
+                        0.0,
+                    ));
+                }
+            } else {
+                // Stretches along rows and up columns: grid cells that
+                // steps along a row join share a height, those that
+                // steps up a column join share an x
+                let cell = |place: Place| place.2 * self.columns + place.1;
+                let mut along: Vec<usize> = (0..self.columns * self.rows).collect();
+                let mut up = along.clone();
+                fn find(sets: &mut [usize], mut i: usize) -> usize {
+                    while sets[i] != i {
+                        sets[i] = sets[sets[i]];
+                        i = sets[i];
+                    }
+                    i
+                }
+                for (a, b) in &route.steps {
+                    if a.0 != b.0 {
+                        continue;
+                    }
+                    let sets = if a.2 == b.2 { &mut along } else { &mut up };
+                    let (x, y) = (find(sets, cell(*a)), find(sets, cell(*b)));
+                    sets[x] = y;
+                }
+                let mut pins_in: HashMap<usize, Vec<usize>> = HashMap::default();
+                for (point, &pin) in ends.iter().enumerate() {
+                    pins_in
+                        .entry(cell(route.ends[pin].1))
+                        .or_default()
+                        .push(point);
+                }
+                // Per stretch: the heights (or xs) of the pins it passes
+                let mut heights: HashMap<usize, Vec<i64>> = HashMap::default();
+                let mut xs: HashMap<usize, Vec<i64>> = HashMap::default();
+                for (&cell, pins) in &pins_in {
+                    let (row, column) = (find(&mut along, cell), find(&mut up, cell));
+                    for &point in pins {
+                        heights.entry(row).or_default().push(at[point].1);
+                        xs.entry(column).or_default().push(at[point].0);
+                    }
+                }
+                let mut where_is = |place: Place| -> (i64, i64) {
+                    let index = cell(place);
+                    let x = xs
+                        .get_mut(&find(&mut up, index))
+                        .and_then(middle)
+                        .unwrap_or(self.origin.0 + place.1 as i64 * self.side + self.side / 2);
+                    let y = heights
+                        .get_mut(&find(&mut along, index))
+                        .and_then(middle)
+                        .unwrap_or(self.origin.1 + place.2 as i64 * self.side + self.side / 2);
+                    (x, y)
+                };
+                // A joint for every place on the route
+                let mut joint_of: HashMap<Place, usize> = HashMap::default();
+                let mut joint = |place: Place, points: &mut Vec<(i64, i64)>| -> usize {
+                    *joint_of.entry(place).or_insert_with(|| {
+                        points.push(where_is(place));
+                        points.len() - 1
+                    })
+                };
+                for (a, b) in &route.steps {
+                    let (from, to) = (joint(*a, &mut points), joint(*b, &mut points));
+                    if a.0 != b.0 {
+                        edges.push((from, to, Vec::new(), climb(a.0, b.0)));
+                        continue;
+                    }
+                    let horizontal = self.layers[a.0].horizontal;
+                    let (p, q) = (points[from], points[to]);
+                    let run = if horizontal {
+                        Run {
+                            layer: a.0,
+                            horizontal,
+                            at: p.1,
+                            from: p.0,
+                            to: q.0,
+                            weight: 1.0,
+                        }
+                    } else {
+                        Run {
+                            layer: a.0,
+                            horizontal,
+                            at: p.0,
+                            from: p.1,
+                            to: q.1,
+                            weight: 1.0,
+                        }
+                    };
+                    edges.push((from, to, vec![run], 0.0));
+                }
+                // The pins of each place: a tree over them and the
+                // place's joint
+                let mut by_place: Vec<(Place, Vec<usize>)> = Vec::new();
+                for (point, &pin) in ends.iter().enumerate() {
+                    let place = route.ends[pin].1;
+                    match by_place.iter_mut().find(|(p, _)| *p == place) {
+                        Some((_, pins)) => pins.push(point),
+                        None => by_place.push((place, vec![point])),
+                    }
+                }
+                for (place, pins) in by_place {
+                    let hub = joint(place, &mut points);
+                    let mut group: Vec<usize> = vec![hub];
+                    group.extend(pins.iter().map(|&point| tops[point]));
+                    let places: Vec<(i64, i64)> = group.iter().map(|&p| points[p]).collect();
+                    for (from, to) in WireModel::tree(&places) {
+                        edges.push((
+                            group[from],
+                            group[to],
+                            corner_runs(lowest, places[from], places[to]),
+                            0.0,
+                        ));
+                    }
+                }
+            }
+
+            // From the driver outwards: each connection after the one
+            // that leads to it, joints numbered as they are reached
+            let mut next: Vec<Vec<usize>> = vec![Vec::new(); points.len()];
+            for (index, edge) in edges.iter().enumerate() {
+                next[edge.0].push(index);
+                next[edge.1].push(index);
+            }
+            let mut number: Vec<Option<usize>> = vec![None; points.len()];
+            for (point, slot) in number.iter_mut().enumerate().take(ends.len()) {
+                *slot = Some(point);
+            }
+            let mut joints = 0;
+            let mut reached = vec![false; points.len()];
+            let mut taken = vec![false; edges.len()];
+            let mut queue = std::collections::VecDeque::from([0usize]);
+            reached[0] = true;
+            let mut links = Vec::with_capacity(edges.len());
+            while let Some(point) = queue.pop_front() {
+                for &index in &next[point] {
+                    if taken[index] {
+                        continue;
+                    }
+                    taken[index] = true;
+                    let edge = &edges[index];
+                    let other = if edge.0 == point { edge.1 } else { edge.0 };
+                    if reached[other] {
+                        continue;
+                    }
+                    reached[other] = true;
+                    let mut name = |point: usize| {
+                        *number[point].get_or_insert_with(|| {
+                            joints += 1;
+                            ends.len() + joints - 1
+                        })
+                    };
+                    // Its pieces the way it is followed: from the driver
+                    let mut runs = edge.2.clone();
+                    if edge.0 != point {
+                        runs.reverse();
+                        for run in &mut runs {
+                            std::mem::swap(&mut run.from, &mut run.to);
+                        }
+                    }
+                    links.push(Link {
+                        from: name(point),
+                        to: name(other),
+                        runs,
+                        via_ohm: edge.3,
+                    });
+                    queue.push_back(other);
+                }
+            }
+            wires.push(Some(LaidWire {
+                ends,
+                joints,
+                links,
+            }));
+        }
+        wires
     }
 }
 
@@ -1522,5 +1791,132 @@ mod tests {
                     && y1 <= design.die.3.max(y0 + routed.side)
             );
         }
+    }
+
+    #[test]
+    fn a_routes_wire_is_a_tree_from_the_driver_that_reaches_every_pin() {
+        let lef = demo_lef();
+        let (design, _) = place(&mesh(8), &lef, &with_taps()).expect("the mesh places");
+        let routed = route(&design, &lef, &RouteOptions::default()).expect("the mesh routes");
+        let terminals = Terminals::of(&design, &lef);
+        let wires = routed.wires(&design, &lef, &terminals);
+        assert_eq!(wires.len(), design.nets.len());
+        let mcon = lef.layers[0]
+            .cut_above
+            .as_ref()
+            .expect("the fixture has cut rules")
+            .resistance_ohm;
+        assert_eq!(mcon, 9.3);
+
+        let (mut seen, mut over_cells) = (0, 0);
+        for (n, (net, wire)) in design.nets.iter().zip(&wires).enumerate() {
+            let route = routed.nets[n].as_ref().expect("every net is routed");
+            let wire = wire
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} has no wire", net.name));
+            seen += 1;
+            // The driver first, then every other pin once
+            let driver = driver_of(&design, &lef, net).expect("every net is driven");
+            assert_eq!(wire.ends[0], driver, "{}", net.name);
+            let mut pins = wire.ends.clone();
+            pins.sort_unstable();
+            assert_eq!(pins, (0..net.pins.len()).collect::<Vec<_>>());
+
+            // A tree: one connection fewer than points, each from a
+            // point already reached, to one not reached before
+            let points = wire.ends.len() + wire.joints;
+            assert_eq!(wire.links.len(), points - 1, "{}", net.name);
+            let position =
+                |end: usize| terminals.position(&design, &terminals.nets[n][wire.ends[end]]);
+            let mut at: Vec<Option<(f64, f64)>> = vec![None; points];
+            let start = position(0);
+            at[0] = Some((start.0 as f64, start.1 as f64));
+            let mut length = 0.0;
+            for link in &wire.links {
+                let from = at[link.from]
+                    .unwrap_or_else(|| panic!("{}: {link:?} before what leads to it", net.name));
+                assert!(
+                    at[link.to].is_none(),
+                    "{}: {link:?} closes a ring",
+                    net.name
+                );
+                // Where its pieces lead: a connection round a corner is
+                // half each way, so the halves add up to the whole
+                let mut to = from;
+                for run in &link.runs {
+                    assert_eq!(
+                        run.horizontal, routed.layers[run.layer].horizontal,
+                        "{}: {run:?} runs across its layer",
+                        net.name
+                    );
+                    assert!(routed.layers[run.layer].routed, "{}: {run:?}", net.name);
+                    let step = run.weight * (run.to - run.from) as f64;
+                    if run.horizontal {
+                        to.0 += step;
+                    } else {
+                        to.1 += step;
+                    }
+                    length += step.abs();
+                }
+                assert!(
+                    link.via_ohm == 0.0 || link.runs.is_empty(),
+                    "{}: {link:?}",
+                    net.name
+                );
+                at[link.to] = Some(to);
+            }
+            // Followed from the driver, the pieces end on every pin
+            for (end, reached) in at.iter().enumerate().take(wire.ends.len()) {
+                let (x, y) = position(end);
+                assert_eq!(
+                    *reached,
+                    Some((x as f64, y as f64)),
+                    "{}: end {end} of {wire:?}",
+                    net.name
+                );
+            }
+            // No shorter than the box around the pins asks, no longer
+            // than its grid cells allow (a stretch between neighbouring
+            // cells or from a pin to its cell's joint is under two
+            // sides)
+            let along = route.steps.iter().filter(|(a, b)| a.0 == b.0).count();
+            assert!(
+                length >= terminals.net_hpwl(&design, n) as f64,
+                "{}",
+                net.name
+            );
+            assert!(
+                length <= (2 * routed.side) as f64 * (along + net.pins.len()) as f64,
+                "{}",
+                net.name
+            );
+            // A cell's pin is on li1 and its route starts on met1 or
+            // above: a contact of its own at least
+            for (end, &pin) in wire.ends.iter().enumerate() {
+                let (layer, place) = route.ends[pin];
+                if layer >= place.0 {
+                    continue;
+                }
+                let up: Vec<&Link> = wire
+                    .links
+                    .iter()
+                    .filter(|l| l.from == end || l.to == end)
+                    .collect();
+                assert_eq!(up.len(), 1, "{}: {up:?}", net.name);
+                assert!(up[0].runs.is_empty() && up[0].via_ohm >= mcon);
+            }
+            // A change of layer along the way is a via with its ohms
+            let vias = route.steps.iter().filter(|(a, b)| a.0 != b.0).count();
+            let with_ohms = wire.links.iter().filter(|l| l.via_ohm > 0.0).count();
+            assert!(with_ohms >= vias, "{}", net.name);
+            if !route.steps.is_empty() {
+                over_cells += 1;
+            }
+        }
+        assert_eq!(seen, design.nets.len());
+        assert!(
+            over_cells > 10,
+            "only {over_cells} nets leave their grid cell"
+        );
     }
 }

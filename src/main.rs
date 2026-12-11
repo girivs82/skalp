@@ -248,7 +248,8 @@ enum Commands {
         max_clock_slew: Option<f64>,
 
         /// Do not route the placed nets over the routing grid (with
-        /// --lef): no congestion report and no route guides
+        /// --lef): no congestion report, no route guides, and timing
+        /// stays that of the wires as estimated from the placement
         #[arg(long)]
         no_global_route: bool,
 
@@ -2957,8 +2958,35 @@ fn place_on_pdk(
         }
     }
     // Whether the wires fit: every net's way over the routing grid
+    let mut routed_timing: Option<asic::TimingReport> = None;
     if placement.global_route {
         let routed = asic::route::route(&design, &lef, &asic::route::RouteOptions::default())?;
+        // The routes say more of each wire than the placement did: time
+        // the design again with them, and write them for other tools
+        if let Some(placed_timing) = &placed.timing {
+            routed_timing = asic::time_routed(
+                netlist,
+                library,
+                &lef,
+                &design,
+                &routed,
+                constraints,
+                &asic::TimingOptions {
+                    propagated: placed_timing.propagated,
+                    ..timing_options
+                },
+            )?;
+        }
+        {
+            let terminals = asic::Terminals::of(&design, &lef);
+            let laid = routed.wires(&design, &lef, &terminals);
+            let model =
+                asic::WireModel::with_wires(&design, &lef, &terminals, rules.as_ref(), &laid)?;
+            fs::write(
+                output_dir.join("design_routed.spef"),
+                asic::spef::write_routed_spef(&design, &model.laid_wires(&laid)),
+            )?;
+        }
         let guides = output_dir.join("design.guide");
         fs::write(&guides, routed.guides(&design))?;
         fs::write(output_dir.join("design_route.rpt"), routed.text())?;
@@ -2994,10 +3022,25 @@ fn place_on_pdk(
             ),
         }
         println!("   Guides written to {guides:?}");
+        println!(
+            "   Routed wires written to {:?}",
+            output_dir.join("design_routed.spef")
+        );
     }
 
-    let Some(timing) = placed.timing else {
+    let Some(placed_timing) = placed.timing else {
         return Ok(clock_trees.is_some());
+    };
+    // With routes the report is of the routed wires; the figures with
+    // the wires as placement estimated them are given beside it
+    let estimated = routed_timing
+        .is_some()
+        .then_some((placed_timing.setup.worst_ps, placed_timing.hold.worst_ps));
+    let timing = routed_timing.unwrap_or(placed_timing);
+    let after = if estimated.is_some() {
+        "global routing"
+    } else {
+        "placement"
     };
     if let (Some(before), Some(after)) = (placed.for_timing.before_ps, placed.for_timing.after_ps) {
         if placed.for_timing.rounds > 0 {
@@ -3016,7 +3059,7 @@ fn place_on_pdk(
     fs::write(&report_path, timing.text())?;
     fs::write(output_dir.join("design_timing.csv"), timing.ends_csv())?;
     if timing.propagated {
-        println!("⏱️  Timing after placement (clocks through their trees):");
+        println!("⏱️  Timing after {after} (clocks through their trees):");
         for clock in &timing.clocks {
             if let Some((least, most)) = clock.latency_ps {
                 println!(
@@ -3047,7 +3090,7 @@ fn place_on_pdk(
             }
         }
     } else {
-        println!("⏱️  Timing after placement (ideal clocks):");
+        println!("⏱️  Timing after {after} (ideal clocks):");
     }
     for (name, slacks) in [("Setup", &timing.setup), ("Hold", &timing.hold)] {
         match slacks.worst_ps {
@@ -3059,6 +3102,13 @@ fn place_on_pdk(
             ),
             None => println!("   {name}: nothing to check"),
         }
+    }
+    if let Some((Some(setup), Some(hold))) = estimated {
+        println!(
+            "   With wires as estimated before routing: setup {:.3} ns, hold {:.3} ns",
+            setup / 1e3,
+            hold / 1e3
+        );
     }
     if let Some(ideal) = clock_trees.as_ref().and_then(|trees| trees.ideal.as_ref()) {
         if let (Some(setup), Some(hold)) = (ideal.setup.worst_ps, ideal.hold.worst_ps) {

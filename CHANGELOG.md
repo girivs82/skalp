@@ -114,6 +114,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the clocks' own transition limit, `--no-clock-tree` keeps ideal clocks.
   Trees are as light as the limit allows, and are built again tighter
   only when a setup or hold check fails with them
+- **Timing from the routes on a PDK** — once the nets are routed, the
+  design is timed again with every net's wire as its route lays it: the
+  stretches on each layer from the driver to each pin, the resistance of
+  the vias (the technology LEF's cut `RESISTANCE`), and capacitance to
+  the wires that the other routes put beside, under and over it. The
+  timing report is then of the routed wires, with the figures from
+  before routing beside it, and `design_routed.spef` holds them
 - **A power grid on a PDK** — the floorplan lays supply and ground over
   the rows: the cells' rails, straps across them on the upper layers
   (sky130: met4 and met5), and vias wherever a strap crosses a rail or a

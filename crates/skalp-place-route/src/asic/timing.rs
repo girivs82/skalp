@@ -49,10 +49,16 @@
 //! be for setup, the earliest data against the latest for hold. Ports
 //! stay timed against their clock at its source.
 //!
+//! Once the nets are routed ([`super::route`]) their wires are no longer
+//! guessed from the pins ([`analyze_routed`]): each net's wire is the
+//! tree its route makes of it, on the layers the route takes, through
+//! its vias, beside the wires that the other routes put there.
+//!
 //! Not looked at: the pulse a clock must have, clocks gated by logic that
 //! data reaches, and paths that start at a clock used as data.
 
 use super::design::{Design, NetPin, Terminals};
+use super::route::Routed;
 use super::wires::{
     elmore_ps, net_wires, pi_load, ramp_through, ExtractionRules, NetWire, PiLoad, Source,
     WireModel,
@@ -162,6 +168,8 @@ pub struct TimingReport {
     pub looped: usize,
     /// Whether wires were weighed with extraction rules
     pub with_rules: bool,
+    /// The wires are as the nets' routes lay them, not trees over pins
+    pub routed: bool,
     /// Whether clocks were followed through the netlist
     /// ([`TimingOptions::propagated`])
     pub propagated: bool,
@@ -742,6 +750,7 @@ impl<'a> Analysis<'a> {
         lef: &Lef,
         timed: &'a TimedDesign,
         options: &TimingOptions,
+        routed: Option<&Routed>,
     ) -> Result<(Self, bool)> {
         // Component `i` is the netlist's cell `i`
         let logic = design.components.iter().filter(|c| !c.physical_only);
@@ -791,8 +800,21 @@ impl<'a> Analysis<'a> {
 
         // The wires, and from them each net's driver, load and delays
         let terminals = Terminals::of(design, lef);
-        let model = WireModel::new(design, lef, &terminals, options.rules)?;
-        let wires: Vec<Option<NetWire>> = net_wires(design, lef, &terminals, &model);
+        // Wires as their routes lay them where the nets are routed, else
+        // as trees over their pins
+        let (model, wires) = match routed {
+            Some(routed) => {
+                let laid = routed.wires(design, lef, &terminals);
+                let model = WireModel::with_wires(design, lef, &terminals, options.rules, &laid)?;
+                let wires = model.laid_wires(&laid);
+                (model, wires)
+            }
+            None => {
+                let model = WireModel::new(design, lef, &terminals, options.rules)?;
+                let wires: Vec<Option<NetWire>> = net_wires(design, lef, &terminals, &model);
+                (model, wires)
+            }
+        };
         let pin_load = |pin: &PinNode| -> [f64; 2] {
             let On::Cell(component) = pin.on else {
                 return [0.0; 2];
@@ -825,7 +847,8 @@ impl<'a> Analysis<'a> {
             let ids: Vec<usize> = wire.ends.iter().map(|&i| net_pins[n].start + i).collect();
             driver[n] = Some(ids[0]);
             for edge in [RISE, FALL] {
-                // The driver's own pin is no load on it
+                // The driver's own pin is no load on it, and a joint of
+                // the wire is no pin
                 let at_ends: Vec<f64> = ids
                     .iter()
                     .enumerate()
@@ -836,6 +859,7 @@ impl<'a> Analysis<'a> {
                             pin_load(&pins[id])[edge]
                         }
                     })
+                    .chain(std::iter::repeat_n(0.0, wire.joints))
                     .collect();
                 load[n][edge] = pi_load(&wire.branches, &at_ends);
                 for (id, delay) in ids.iter().zip(elmore_ps(&wire.branches, &at_ends)) {
@@ -1337,13 +1361,41 @@ pub fn analyze(
     timed: &TimedDesign,
     options: &TimingOptions,
 ) -> Result<TimingReport> {
+    analyze_with(netlist, library, design, lef, timed, options, None)
+}
+
+/// As [`analyze`], with every routed net's wire taken from its route
+/// (see [`Routed::wires`]): the layers it is on, the way it takes from
+/// its driver to each pin, its vias, and the nets it runs beside.
+pub fn analyze_routed(
+    netlist: &GateNetlist,
+    library: &TechLibrary,
+    design: &Design,
+    lef: &Lef,
+    timed: &TimedDesign,
+    options: &TimingOptions,
+    routed: &Routed,
+) -> Result<TimingReport> {
+    analyze_with(netlist, library, design, lef, timed, options, Some(routed))
+}
+
+fn analyze_with(
+    netlist: &GateNetlist,
+    library: &TechLibrary,
+    design: &Design,
+    lef: &Lef,
+    timed: &TimedDesign,
+    options: &TimingOptions,
+    routed: Option<&Routed>,
+) -> Result<TimingReport> {
     if let Some(clock) = timed.clocks.iter().find(|c| c.period_ps < 1.0) {
         return Err(AsicError::Design(format!(
             "clock `{}` has a period of {} ps, which is no period to time against",
             clock.name, clock.period_ps
         )));
     }
-    let (analysis, with_rules) = Analysis::build(netlist, library, design, lef, timed, options)?;
+    let (analysis, with_rules) =
+        Analysis::build(netlist, library, design, lef, timed, options, routed)?;
     let mut passes: Vec<Pass> = analysis
         .tags()
         .into_iter()
@@ -1413,6 +1465,7 @@ pub fn analyze(
         unreached,
         looped: analysis.pins.len() - analysis.order.len(),
         with_rules,
+        routed: routed.is_some(),
         propagated: options.propagated,
         net_slack_ps: analysis.net_slacks(&passes),
         longest_path_ps,
@@ -1424,14 +1477,23 @@ impl TimingReport {
     /// paths of each kind
     pub fn text(&self) -> String {
         let ns = |ps: f64| ps / 1e3;
-        let mut out = String::from("Timing after placement\n");
+        let mut out = String::from(if self.routed {
+            "Timing after global routing\n"
+        } else {
+            "Timing after placement\n"
+        });
         let _ = writeln!(
             out,
-            "Clocks are {}; wires are estimated from the placement{}.\n",
+            "Clocks are {}; wires are {}{}.\n",
             if self.propagated {
                 "followed through their trees"
             } else {
                 "ideal"
+            },
+            if self.routed {
+                "as their routes lay them, weighed from the layers they are on"
+            } else {
+                "estimated from the placement"
             },
             if self.with_rules {
                 " and the PDK's extraction rules"
