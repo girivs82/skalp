@@ -213,33 +213,63 @@ fn every_net_is_one_piece_of_metal_from_pin_to_pin() {
 fn wires_lie_on_their_layers_tracks() {
     let (built, wired) = wired();
     let design = &built.placed.design;
-    let mut segments = 0;
+    let lowest = wired
+        .nets
+        .iter()
+        .flatten()
+        .flat_map(|wiring| &wiring.segments)
+        .map(|segment| segment.layer)
+        .min()
+        .expect("wires are drawn");
+    let tracks_of = |layer: usize| {
+        let layer = &built.lef.layers[layer];
+        let vertical = layer.direction == Direction::Vertical;
+        design
+            .tracks
+            .iter()
+            .find(|t| t.layer == layer.name && t.at_x == vertical)
+            .expect("the layer has tracks")
+    };
+    let on_track = |layer: usize, at: i64| {
+        let tracks = tracks_of(layer);
+        let steps = (at - tracks.start) / tracks.step;
+        (at - tracks.start) % tracks.step == 0 && steps >= 0 && steps < tracks.count
+    };
+    let (mut along, mut across) = (0, 0);
     for wiring in wired.nets.iter().flatten() {
         for s in &wiring.segments {
             let layer = &built.lef.layers[s.layer];
             let vertical = layer.direction == Direction::Vertical;
-            let tracks = design
-                .tracks
-                .iter()
-                .find(|t| t.layer == layer.name && t.at_x == vertical)
-                .expect("the layer has tracks");
-            let across = if vertical {
-                assert_eq!(s.from.0, s.to.0, "a wire on {} runs up", layer.name);
-                s.from.0
-            } else {
-                assert_eq!(s.from.1, s.to.1, "a wire on {} runs along", layer.name);
-                s.from.1
-            };
-            let steps = (across - tracks.start) / tracks.step;
-            assert!(
-                (across - tracks.start) % tracks.step == 0 && steps >= 0 && steps < tracks.count,
-                "{} at {across} is on no track",
-                layer.name
+            let split = |(x, y): (i64, i64)| if vertical { (x, y) } else { (y, x) };
+            let ((at, a), (to, b)) = (split(s.from), split(s.to));
+            if at == to {
+                assert!(
+                    on_track(s.layer, at),
+                    "{} at {at} is on no track",
+                    layer.name
+                );
+                along += 1;
+                continue;
+            }
+            // Across its layer's way a wire only steps from a track to
+            // the one beside it, on the lowest layer, where a track of
+            // the layer above passes
+            assert_eq!(s.layer, lowest, "a wire on {} runs across", layer.name);
+            assert_eq!(a, b, "{:?} to {:?} on {}", s.from, s.to, layer.name);
+            assert!(on_track(s.layer, at) && on_track(s.layer, to));
+            assert_eq!(
+                (at - to).abs(),
+                tracks_of(s.layer).step,
+                "{:?} to {:?}",
+                s.from,
+                s.to
             );
-            segments += 1;
+            assert!(on_track(s.layer + 1, a), "{:?} to {:?}", s.from, s.to);
+            across += 1;
         }
     }
-    assert!(segments > 200, "{segments} segments");
+    assert!(along > 200, "{along} pieces along their tracks");
+    assert!(across > 0, "no wire steps to the track beside it");
 }
 
 #[test]

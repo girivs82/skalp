@@ -1300,6 +1300,12 @@ impl<'a> WireModel<'a> {
     }
 
     /// The track of a layer nearest a coordinate across it
+    /// Whether a piece runs across its layer's tracks (a step from one
+    /// track to the next, as detailed routing draws them)
+    fn crosses(&self, run: &Run) -> bool {
+        run.horizontal != self.layers[run.layer].horizontal
+    }
+
     fn track(&self, layer: usize, at: i64) -> usize {
         let this = &self.layers[layer];
         let tracks = self.tracks.as_ref().map_or(1, |t| t.size[layer].0);
@@ -1495,6 +1501,10 @@ impl<'a> WireModel<'a> {
         for (net, wire) in routed.iter().enumerate() {
             let runs = wire.iter().flat_map(|w| &w.links).flat_map(|l| &l.runs);
             for (index, run) in runs.enumerate() {
+                // A piece across its layer's tracks lies on none
+                if self.crosses(run) {
+                    continue;
+                }
                 if run.within.is_some() {
                     open.push(((run.to - run.from).abs(), net, index, *run));
                     continue;
@@ -1585,6 +1595,9 @@ impl<'a> WireModel<'a> {
                 let mut own_tracks = Laid::default();
                 let pieces = wire.links.iter().flat_map(|link| &link.runs);
                 for (run, &track) in pieces.zip(&taken) {
+                    if self.crosses(run) {
+                        continue;
+                    }
                     self.on_track(run.layer, run.at, run.from, run.to, |slot, length| {
                         let slot = track * stretches_of(self, run.layer)
                             + slot % stretches_of(self, run.layer);
@@ -1607,7 +1620,10 @@ impl<'a> WireModel<'a> {
                             piece += 1;
                             let um = run.weight * (run.to - run.from).abs() as f64 / self.dbu;
                             branch.resistance_ohm += um * self.layers[run.layer].ohm_per_um;
-                            if self.tracks.is_none() {
+                            // Without tracks, and for a piece that
+                            // lies across them, by what its square of
+                            // the chip holds
+                            if self.tracks.is_none() || self.crosses(run) {
                                 self.along(
                                     run.horizontal,
                                     run.at,

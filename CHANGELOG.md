@@ -156,7 +156,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   anywhere up to its route's highest layer: wire that global routing
   put on the lower layers no longer takes tracks of the upper ones that
   were counted free. Nets that find no way inside their global route
-  are listed in `design_wiring.rpt`
+  are listed in `design_wiring.rpt`. On the lowest routing layer a wire
+  steps to the track beside it directly, without two vias and a piece
+  of the layer above
 - **Timing from the drawn wires** — with detailed routing the design is
   timed once more with the wires as drawn: each piece on its track with
   its neighbours there, every via, the vias' pads and the patches as

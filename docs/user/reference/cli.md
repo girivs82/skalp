@@ -859,8 +859,8 @@ more than one piece. The rules known are width, spacing by width and
 by length side by side, cut spacing and least area. End-of-line
 spacing, minimum step, enclosed area and antenna rules are not, so a
 sign-off check of the PDK's own may still find what this one does not.
-No wire runs across its layer's direction except the short pieces at
-pins.
+Across its layer's direction a wire only steps from a track of the
+lowest routing layer to the one beside it.
 
 With the wires drawn, the design is timed with them
 (`Timing after detailed routing`), and `design_timing.rpt`,

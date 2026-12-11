@@ -67,7 +67,13 @@
 //! shapes of different nets too near each other, gaps in one net's
 //! metal, shapes too small, nets in more than one piece.
 //!
-//! Not done: wires across a layer's direction other than at pins,
+//! On the lowest routing layer a wire may also step across from a
+//! track to the one beside it, where a track of the layer above
+//! passes: one track, no further, since a longer piece across would
+//! lie in the way of every track it crosses. Without it such a step
+//! takes two vias and a piece of the layer above.
+//!
+//! Not done: longer wires across a layer's direction,
 //! rules beyond width, spacing, cut spacing and least area (end-of-line
 //! spacing, minimum step, enclosed area, antenna), timing as a cost.
 
@@ -1270,6 +1276,22 @@ impl<'a> Router<'a> {
         row as usize * self.columns + column as usize
     }
 
+    /// The piece of wire between two places of one layer: along a
+    /// track, or across from a track to the next
+    fn piece(&self, a: u32, b: u32) -> (usize, Box) {
+        let grid = &self.grids[self.at(a).0];
+        let ((ax, ay), (bx, by)) = (self.point(a), self.point(b));
+        (
+            grid.layer,
+            (
+                ax.min(bx) - grid.half,
+                ay.min(by) - grid.half,
+                ax.max(bx) + grid.half,
+                ay.max(by) + grid.half,
+            ),
+        )
+    }
+
     /// What laying a shape costs a net: `None` when it may not be laid
     fn price(&self, slot: usize, rect: Box, net: u32, scratch: &mut Vec<u32>) -> Option<i64> {
         scratch.clear();
@@ -1673,6 +1695,37 @@ impl Router<'_> {
                     moves.push((grid.place(t, s2), length + price + fill));
                 }
             }
+            // Across to the next track, on the lowest layer: there the
+            // pins are, and a step to the track beside would otherwise
+            // take two vias and a piece of the layer above
+            // One track only: a longer piece across would lie in the way
+            // of every track it crosses
+            let came_across = {
+                let origin = from[p];
+                origin != FROM_TREE && origin & FROM_STUB == 0 && {
+                    let (g0, t0, _) = self.at(origin);
+                    g0 == g && t0 != t
+                }
+            };
+            if g == 0 && !came_across {
+                for t2 in [
+                    t.checked_sub(1),
+                    (t + 1 < grid.tracks.len()).then_some(t + 1),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let next = grid.place(t2, s);
+                    let (slot, rect) = self.piece(id, next);
+                    let Some(fill) = apart(self, slot, rect) else {
+                        continue;
+                    };
+                    if let Some(price) = self.price(slot, rect, net, &mut scratch) {
+                        let length = (grid.tracks[t2] - grid.tracks[t]).abs();
+                        moves.push((next, length + price + fill));
+                    }
+                }
+            }
             // Through a via, up and down
             let at = grid.point(t, s);
             let mut through = |via: Option<usize>, next: u32| {
@@ -1763,14 +1816,9 @@ impl Router<'_> {
                 shapes.extend(self.stub_shapes(&sources[(origin & !FROM_STUB) as usize]));
                 break;
             }
-            let (ga, ta, sa) = self.at(origin);
-            let (gb, _, sb) = self.at(at);
+            let (ga, gb) = (self.at(origin).0, self.at(at).0);
             if ga == gb {
-                let grid = &self.grids[ga];
-                shapes.push((
-                    grid.layer,
-                    grid.wire(grid.tracks[ta], grid.stops[sa], grid.stops[sb]),
-                ));
+                shapes.push(self.piece(origin, at));
             } else if let Some(via) = self.up[ga.min(gb)] {
                 shapes.extend(self.via_shapes(via, self.point(at)));
             }
@@ -2072,10 +2120,8 @@ impl Router<'_> {
                 if let Some((g, a, b)) = run.take() {
                     if a != b {
                         let (from, to) = (this.point(a), this.point(b));
-                        let grid = &this.grids[g];
-                        let (across, start) = grid.split(from);
-                        let (_, end) = grid.split(to);
-                        let (slot, rect) = (grid.layer, grid.wire(across, start, end));
+                        let (slot, rect) = this.piece(a, b);
+                        debug_assert_eq!(this.grids[g].layer, slot);
                         this.lay_joined(net, slot, rect, wiring, victims);
                         wiring.segments.push(Segment {
                             layer: slot,
@@ -2087,20 +2133,27 @@ impl Router<'_> {
             };
             for pair in way.places.windows(2) {
                 let (a, b) = (pair[0], pair[1]);
-                let (ga, ta, sa) = self.at(a);
-                let (gb, _, sb) = self.at(b);
+                let (ga, ta, _) = self.at(a);
+                let (gb, tb, _) = self.at(b);
                 let before = victims.len();
                 if ga == gb {
-                    let grid = &self.grids[ga];
-                    let rect = grid.wire(grid.tracks[ta], grid.stops[sa], grid.stops[sb]);
-                    let _ = self
-                        .shapes
-                        .probe(grid.layer, rect, net as u32, &mut victims);
+                    let (slot, rect) = self.piece(a, b);
+                    let _ = self.shapes.probe(slot, rect, net as u32, &mut victims);
                     victims.retain(|other| *other != net as u32);
-                    run = match run {
-                        Some((g, start, _)) if g == ga => Some((g, start, b)),
-                        _ => Some((ga, a, b)),
-                    };
+                    // A run goes on while it keeps its way: along the
+                    // track or across the tracks
+                    let along = ta == tb;
+                    match run {
+                        Some((g, start, end))
+                            if g == ga && (self.at(start).1 == self.at(end).1) == along =>
+                        {
+                            run = Some((g, start, b));
+                        }
+                        _ => {
+                            close(&mut run, self, &mut wiring, &mut victims);
+                            run = Some((ga, a, b));
+                        }
+                    }
                 } else {
                     close(&mut run, self, &mut wiring, &mut victims);
                     let via = self.up[ga.min(gb)].expect("a via between the layers");
