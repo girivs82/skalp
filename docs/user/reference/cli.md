@@ -675,11 +675,12 @@ net's wire as its route lays it:
 
 - a route gives the grid cells a wire passes, not where in them. The
   pins say where: a stretch along a row of grid cells runs at the height
-  of the net's pins in those cells (the middle one; the middle of the row
-  if it passes none), a stretch up a column at their x, and the wire
-  turns or changes layer where stretches meet. In its grid cell a pin is
-  joined to that point, or to a nearer pin of its net, on the lowest
-  routed layers;
+  of the net's pins in those cells (the middle one), a stretch up a
+  column at their x, and the wire turns or changes layer where stretches
+  meet. A stretch that passes no pin lies as near as its grid cells let
+  it to the stretches it joins. In its grid cell a pin joins the wire
+  where it is nearest: on a stretch passing through, where stretches
+  meet, or at a nearer pin of its net, on the lowest routed layers;
 - each stretch has the resistance of its layer (sheet resistance over
   the wire's width) and each via that of its cut layer in the technology
   LEF (`RESISTANCE`, one cut), also the vias from a cell's pin up to the
