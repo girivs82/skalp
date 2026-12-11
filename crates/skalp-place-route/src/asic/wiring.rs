@@ -68,12 +68,12 @@
 //! rules beyond width, spacing, cut spacing and least area (end-of-line
 //! spacing, minimum step, enclosed area, antenna), timing as a cost.
 
-use super::design::{Design, NetPin};
+use super::design::{Design, NetPin, Terminals};
 use super::lef::{Direction, Lef, MacroPin, PinUse, Rect};
 use super::route::Routed;
-use super::wires::power_metal;
+use super::wires::{driver_of, power_metal, LaidWire, Link, Run};
 use super::{AsicError, Result};
-use crate::collections::HashMap;
+use crate::collections::{HashMap, HashSet};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::fmt::Write as _;
@@ -128,11 +128,25 @@ pub struct ViaAt {
     pub at: (i64, i64),
 }
 
+/// Where a net's wires meet one of its pins
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinAt {
+    /// Index into the net's pins
+    pub pin: usize,
+    /// Index of the pin's layer in [`Lef::layers`]
+    pub layer: usize,
+    pub at: (i64, i64),
+}
+
 /// One net's wires
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NetWiring {
     pub segments: Vec<Segment>,
     pub vias: Vec<ViaAt>,
+    /// Where the wires meet each pin: under the first via of the way up
+    /// from a pin below the routing layers, else on the wire's track
+    /// inside the pin
+    pub pins: Vec<PinAt>,
     /// Metal added to bring a shape to the layer's least area: layer
     /// and rectangle
     pub patches: Vec<(usize, Box)>,
@@ -180,9 +194,286 @@ pub struct Wired {
     layers: Vec<String>,
     /// Per via: the layer of its lower metal
     via_layers: Vec<usize>,
+    /// Per via: its lower and its upper metal about its middle
+    via_pads: Vec<[Box; 2]>,
 }
 
 impl Wired {
+    /// The nets' wires as drawn, for weighing ([`WireModel::laid_wires`]):
+    /// the driver's pin first, every place where the wire ends, turns,
+    /// branches or changes layer a point, every piece of wire between
+    /// two points on its own track, every via its cut's resistance.
+    /// `None` for a net that has no wires or no driver.
+    ///
+    /// [`WireModel::laid_wires`]: super::wires::WireModel::laid_wires
+    pub fn wires(&self, design: &Design, lef: &Lef) -> Vec<Option<LaidWire>> {
+        design
+            .nets
+            .iter()
+            .zip(&self.nets)
+            .map(|(net, wiring)| {
+                let wiring = wiring.as_ref()?;
+                let driver = driver_of(design, lef, net)?;
+                self.wire_of(lef, wiring, driver, net.pins.len())
+            })
+            .collect()
+    }
+
+    fn wire_of(
+        &self,
+        lef: &Lef,
+        wiring: &NetWiring,
+        driver: usize,
+        pins: usize,
+    ) -> Option<LaidWire> {
+        type Point = (usize, i64, i64);
+        let mut ends: Vec<usize> = vec![driver];
+        ends.extend((0..pins).filter(|&pin| pin != driver));
+        // The points: the pins in the order of `ends`, then whatever
+        // else the wires meet at
+        let mut index: HashMap<Point, usize> = HashMap::default();
+        let mut points: Vec<Point> = Vec::new();
+        // Two pins met at one point are joined by nothing
+        let mut same: Vec<(usize, usize)> = Vec::new();
+        for (place, &pin) in ends.iter().enumerate() {
+            let met = wiring.pins.iter().find(|met| met.pin == pin)?;
+            let point = (met.layer, met.at.0, met.at.1);
+            if let Some(&first) = index.get(&point) {
+                same.push((first, place));
+            } else {
+                index.insert(point, place);
+            }
+            points.push(point);
+        }
+        let mut node = |point: Point, points: &mut Vec<Point>| -> usize {
+            *index.entry(point).or_insert_with(|| {
+                points.push(point);
+                points.len() - 1
+            })
+        };
+        // Where anything meets a layer: the ends of its pieces of wire,
+        // the vias, the pins
+        let mut meets: Vec<Point> = points.clone();
+        for segment in &wiring.segments {
+            meets.push((segment.layer, segment.from.0, segment.from.1));
+            meets.push((segment.layer, segment.to.0, segment.to.1));
+        }
+        // What joins two points: a piece of wire, or a via's ohms
+        let mut joins: Vec<(usize, usize, Option<Run>, f64)> = Vec::new();
+        for via in &wiring.vias {
+            let lower = self.via_layers[via.via];
+            let ohm = lef.layers[lower]
+                .cut_above
+                .as_ref()
+                .map_or(0.0, |cut| cut.resistance_ohm);
+            meets.push((lower, via.at.0, via.at.1));
+            meets.push((lower + 1, via.at.0, via.at.1));
+            let a = node((lower, via.at.0, via.at.1), &mut points);
+            let b = node((lower + 1, via.at.0, via.at.1), &mut points);
+            joins.push((a, b, None, ohm));
+        }
+        let mut seen: HashSet<(usize, usize)> = HashSet::default();
+        for segment in &wiring.segments {
+            let horizontal = segment.from.1 == segment.to.1;
+            let split = |(x, y): (i64, i64)| if horizontal { (y, x) } else { (x, y) };
+            let (at, a) = split(segment.from);
+            let (_, b) = split(segment.to);
+            let (lo, hi) = (a.min(b), a.max(b));
+            // The piece is cut wherever something meets it
+            let mut cuts: Vec<i64> = meets
+                .iter()
+                .filter(|(layer, _, _)| *layer == segment.layer)
+                .map(|&(_, x, y)| split((x, y)))
+                .filter(|&(across, along)| across == at && along >= lo && along <= hi)
+                .map(|(_, along)| along)
+                .collect();
+            cuts.sort_unstable();
+            cuts.dedup();
+            for pair in cuts.windows(2) {
+                let place = |along: i64| {
+                    if horizontal {
+                        (segment.layer, along, at)
+                    } else {
+                        (segment.layer, at, along)
+                    }
+                };
+                let a = node(place(pair[0]), &mut points);
+                let b = node(place(pair[1]), &mut points);
+                // Pieces laid over each other are one piece of metal
+                if !seen.insert((a.min(b), a.max(b))) {
+                    continue;
+                }
+                let run = Run {
+                    layer: segment.layer,
+                    horizontal,
+                    at,
+                    from: pair[0],
+                    to: pair[1],
+                    weight: 1.0,
+                    within: None,
+                };
+                joins.push((a, b, Some(run), 0.0));
+            }
+        }
+        for &(a, b) in &same {
+            joins.push((a, b, None, 0.0));
+        }
+        // From the driver outward: each connection after the one that
+        // leads to it
+        let mut beside: Vec<Vec<usize>> = vec![Vec::new(); points.len()];
+        for (j, &(a, b, _, _)) in joins.iter().enumerate() {
+            beside[a].push(j);
+            beside[b].push(j);
+        }
+        let mut reached = vec![false; points.len()];
+        reached[0] = true;
+        let mut queue = VecDeque::from([0usize]);
+        let mut links = Vec::with_capacity(joins.len());
+        while let Some(from) = queue.pop_front() {
+            for &j in &beside[from] {
+                let (a, b, run, ohm) = joins[j];
+                let to = if a == from { b } else { a };
+                if reached[to] {
+                    continue;
+                }
+                reached[to] = true;
+                queue.push_back(to);
+                // A piece runs from the point nearer the driver
+                let runs = run
+                    .map(|run| {
+                        let along = |point: Point| if run.horizontal { point.1 } else { point.2 };
+                        Run {
+                            from: along(points[from]),
+                            to: along(points[to]),
+                            ..run
+                        }
+                    })
+                    .into_iter()
+                    .collect();
+                links.push(Link {
+                    from,
+                    to,
+                    runs,
+                    via_ohm: ohm,
+                });
+            }
+        }
+        // Wires that do not reach a pin are no wire to weigh
+        if reached[..ends.len()].iter().any(|r| !r) {
+            return None;
+        }
+        // Metal the driver does not reach is not the net's wire; the
+        // points are numbered without it
+        let mut number = vec![usize::MAX; points.len()];
+        let mut count = 0;
+        for (point, &is_reached) in reached.iter().enumerate() {
+            if is_reached {
+                number[point] = count;
+                count += 1;
+            }
+        }
+        for link in &mut links {
+            link.from = number[link.from];
+            link.to = number[link.to];
+        }
+        // The vias' pads and the patches are metal too. What of them
+        // lies along their layer's track beyond the wire there hangs on
+        // the wire as a piece of its own (their greater width is not
+        // weighed). A pad inside a pin is the pin's metal.
+        let horizontal = |layer: usize| lef.layers[layer].direction == Direction::Horizontal;
+        let mut covered: HashMap<(usize, i64), Vec<(i64, i64)>> = HashMap::default();
+        for link in &links {
+            for run in &link.runs {
+                covered
+                    .entry((run.layer, run.at))
+                    .or_default()
+                    .push((run.from.min(run.to), run.from.max(run.to)));
+            }
+        }
+        let mut extra: Vec<(usize, usize, i64, i64, i64)> = Vec::new();
+        for via in &wiring.vias {
+            for (side, layer) in [self.via_layers[via.via], self.via_layers[via.via] + 1]
+                .into_iter()
+                .enumerate()
+            {
+                let point = (layer, via.at.0, via.at.1);
+                let Some(&at_point) = index.get(&point) else {
+                    continue;
+                };
+                let in_pin = wiring
+                    .pins
+                    .iter()
+                    .any(|met| (met.layer, met.at.0, met.at.1) == point);
+                if in_pin || !reached[at_point] {
+                    continue;
+                }
+                let pad = self.via_pads[via.via][side];
+                let (at, lo, hi) = if horizontal(layer) {
+                    (via.at.1, via.at.0 + pad.0, via.at.0 + pad.2)
+                } else {
+                    (via.at.0, via.at.1 + pad.1, via.at.1 + pad.3)
+                };
+                extra.push((number[at_point], layer, at, lo, hi));
+            }
+        }
+        for &(layer, rect) in &wiring.patches {
+            let (lo, hi, across) = if horizontal(layer) {
+                (rect.0, rect.2, (rect.1, rect.3))
+            } else {
+                (rect.1, rect.3, (rect.0, rect.2))
+            };
+            // On the track of a point of the wire it touches
+            let on = points.iter().enumerate().find(|(point, &(l, x, y))| {
+                let (at, along) = if horizontal(layer) { (y, x) } else { (x, y) };
+                l == layer
+                    && reached[*point]
+                    && at >= across.0
+                    && at <= across.1
+                    && along >= lo
+                    && along <= hi
+            });
+            if let Some((point, &(_, x, y))) = on {
+                let at = if horizontal(layer) { y } else { x };
+                extra.push((number[point], layer, at, lo, hi));
+            }
+        }
+        for (from, layer, at, lo, hi) in extra {
+            let taken = covered.entry((layer, at)).or_default();
+            // What is left of it beside the metal already there
+            let mut left = vec![(lo, hi)];
+            for &(a, b) in taken.iter() {
+                left = left
+                    .into_iter()
+                    .flat_map(|(lo, hi)| [(lo, hi.min(a)), (lo.max(b), hi)])
+                    .filter(|(lo, hi)| lo < hi)
+                    .collect();
+            }
+            for (lo, hi) in left {
+                taken.push((lo, hi));
+                links.push(Link {
+                    from,
+                    to: count,
+                    runs: vec![Run {
+                        layer,
+                        horizontal: horizontal(layer),
+                        at,
+                        from: lo,
+                        to: hi,
+                        weight: 1.0,
+                        within: None,
+                    }],
+                    via_ohm: 0.0,
+                });
+                count += 1;
+            }
+        }
+        Some(LaidWire {
+            joints: count - ends.len(),
+            ends,
+            links,
+        })
+    }
+
     /// The name of the layer a via's lower metal is on
     pub fn via_layer(&self, via: usize) -> &str {
         &self.layers[self.via_layers[via]]
@@ -1607,10 +1898,23 @@ impl Router<'_> {
     fn lay_stub(
         &mut self,
         net: usize,
+        pin: usize,
         stub: &Stub,
         wiring: &mut NetWiring,
         victims: &mut Vec<u32>,
     ) {
+        let met = match stub.vias.first() {
+            Some(&(via, at)) => (self.vias[via].slots[0], at),
+            None => (
+                self.grids[self.at(stub.place).0].layer,
+                self.point(stub.place),
+            ),
+        };
+        wiring.pins.push(PinAt {
+            pin,
+            layer: met.0,
+            at: met.1,
+        });
         for (slot, rect) in self.stub_shapes(stub) {
             self.lay_joined(net, slot, rect, wiring, victims);
         }
@@ -1734,7 +2038,13 @@ impl Router<'_> {
                 return None;
             };
             if let Some(source) = way.source {
-                self.lay_stub(net, &stubs[order[0]][source], &mut wiring, &mut victims);
+                self.lay_stub(
+                    net,
+                    order[0],
+                    &stubs[order[0]][source],
+                    &mut wiring,
+                    &mut victims,
+                );
             }
             // The way itself: wires along tracks, vias between layers
             let mut run: Option<(usize, u32, u32)> = None;
@@ -1789,7 +2099,7 @@ impl Router<'_> {
                 }
             }
             close(&mut run, self, &mut wiring, &mut victims);
-            self.lay_stub(net, &stubs[k][way.target], &mut wiring, &mut victims);
+            self.lay_stub(net, k, &stubs[k][way.target], &mut wiring, &mut victims);
             tree.extend(&way.places);
         }
         Some((wiring, victims))
@@ -2086,6 +2396,26 @@ impl Router<'_> {
     }
 }
 
+/// Every net's wire for weighing: as drawn where `wired` has it, else as
+/// its global route lays it
+pub fn laid_wires(
+    design: &Design,
+    lef: &Lef,
+    terminals: &Terminals,
+    routed: &Routed,
+    wired: Option<&Wired>,
+) -> Vec<Option<LaidWire>> {
+    let mut laid = routed.wires(design, lef, terminals);
+    if let Some(wired) = wired {
+        for (net, wire) in wired.wires(design, lef).into_iter().enumerate() {
+            if wire.is_some() {
+                laid[net] = wire;
+            }
+        }
+    }
+    laid
+}
+
 /// Draw the wires of a design whose nets have their global routes
 pub fn wire(design: &Design, lef: &Lef, routed: &Routed, options: &WiringOptions) -> Result<Wired> {
     let mut router = Router::new(design, lef, routed, *options)?;
@@ -2169,5 +2499,10 @@ pub fn wire(design: &Design, lef: &Lef, routed: &Routed, options: &WiringOptions
         dbu: design.dbu,
         layers: lef.layers.iter().map(|layer| layer.name.clone()).collect(),
         via_layers: router.vias.iter().map(|via| via.slots[0]).collect(),
+        via_pads: router
+            .vias
+            .iter()
+            .map(|via| [via.shapes[0], via.shapes[2]])
+            .collect(),
     })
 }

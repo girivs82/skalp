@@ -813,6 +813,151 @@ fn the_estimated_wires_are_written_for_other_tools() {
 }
 
 #[test]
+fn a_design_with_drawn_wires_is_timed_with_them() {
+    use skalp_place_route::asic::wiring::{wire, WiringOptions};
+    let run = time_source(LINK);
+    let routed = route(&run.design, &run.lef, &RouteOptions::default()).expect("the design routes");
+    let wired = wire(&run.design, &run.lef, &routed, &WiringOptions::default())
+        .expect("the wires are drawn");
+    assert!(wired.unrouted.is_empty() && wired.violations.is_empty());
+    let rules = rules();
+    let options = TimingOptions {
+        rules: Some(&rules),
+        paths: usize::MAX,
+        propagated: false,
+        hold_short_of_ps: None,
+    };
+    let time = |wired| {
+        match wired {
+            Some(wired) => asic::time_wired(
+                &run.netlist,
+                &run.library,
+                &run.lef,
+                &run.design,
+                &routed,
+                wired,
+                &run.constraints,
+                &options,
+            ),
+            None => asic::time_routed(
+                &run.netlist,
+                &run.library,
+                &run.lef,
+                &run.design,
+                &routed,
+                &run.constraints,
+                &options,
+            ),
+        }
+        .expect("the design is timed")
+        .expect("the design has a clock")
+    };
+    let (report, global) = (time(Some(&wired)), time(None));
+    assert!(report.drawn && report.routed && global.routed && !global.drawn);
+    assert!(report.text().starts_with("Timing after detailed routing\n"));
+    assert!(report.text().contains("wires are as they are drawn"));
+    assert_eq!(report.unreached, 0);
+    assert_eq!(report.setup.ends.len(), global.setup.ends.len());
+    // Other wires, other figures
+    assert_ne!(report.setup.worst_ps, global.setup.worst_ps);
+
+    // Every net's drawn wire, measured from what was drawn
+    let laid = wired.wires(&run.design, &run.lef);
+    let dbu = run.design.dbu as f64;
+    let layer_of = |name: &str| run.lef.layers.iter().position(|l| l.name == name).unwrap();
+    let mut nets = 0;
+    for ((net, wiring), laid) in run.design.nets.iter().zip(&wired.nets).zip(&laid) {
+        let Some(wiring) = wiring else {
+            assert!(laid.is_none(), "{}", net.name);
+            continue;
+        };
+        let laid = laid
+            .as_ref()
+            .unwrap_or_else(|| panic!("{} is weighed", net.name));
+        nets += 1;
+        // Its pins, the driver first, each once
+        let mut ends = laid.ends.clone();
+        ends.sort_unstable();
+        assert_eq!(
+            ends,
+            (0..net.pins.len()).collect::<Vec<_>>(),
+            "{}",
+            net.name
+        );
+        // A tree from the driver: every other point is led to once, from
+        // a point led to before
+        let points = laid.ends.len() + laid.joints;
+        assert_eq!(laid.links.len(), points - 1, "{}", net.name);
+        let mut reached = vec![false; points];
+        reached[0] = true;
+        for link in &laid.links {
+            assert!(reached[link.from] && !reached[link.to], "{}", net.name);
+            reached[link.to] = true;
+        }
+        // Each via's cut once at most, and one at least below every pin
+        // of a cell
+        let cut = |via: usize| {
+            run.lef.layers[layer_of(wired.via_layer(via))]
+                .cut_above
+                .as_ref()
+                .unwrap()
+                .resistance_ohm
+        };
+        let all_cuts: f64 = wiring.vias.iter().map(|via| cut(via.via)).sum();
+        let on_the_way: f64 = laid.links.iter().map(|link| link.via_ohm).sum();
+        assert!(on_the_way <= all_cuts + 1e-9, "{}", net.name);
+        assert!(on_the_way > 0.0, "{}", net.name);
+        // No less wire than the pieces drawn cover on their tracks, and
+        // no more than those with every via's pads and every patch
+        let mut tracks: std::collections::BTreeMap<(usize, i64), Vec<(i64, i64)>> =
+            Default::default();
+        for segment in &wiring.segments {
+            let (at, a, b) = if segment.from.1 == segment.to.1 {
+                (segment.from.1, segment.from.0, segment.to.0)
+            } else {
+                (segment.from.0, segment.from.1, segment.to.1)
+            };
+            tracks
+                .entry((segment.layer, at))
+                .or_default()
+                .push((a.min(b), a.max(b)));
+        }
+        let mut drawn = 0i64;
+        for spans in tracks.values_mut() {
+            spans.sort_unstable();
+            let mut end = i64::MIN;
+            for &(lo, hi) in spans.iter() {
+                if hi > end {
+                    drawn += hi - lo.max(end);
+                    end = hi;
+                }
+            }
+        }
+        let weighed: i64 = laid
+            .links
+            .iter()
+            .flat_map(|link| &link.runs)
+            .map(|piece| (piece.to - piece.from).abs())
+            .sum();
+        let most = drawn
+            + wiring.vias.len() as i64 * 2 * run.design.to_dbu(1.0)
+            + wiring
+                .patches
+                .iter()
+                .map(|(_, r)| (r.2 - r.0).max(r.3 - r.1))
+                .sum::<i64>();
+        assert!(
+            weighed >= drawn && weighed <= most,
+            "{}: {} um weighed, {} um drawn",
+            net.name,
+            weighed as f64 / dbu,
+            drawn as f64 / dbu
+        );
+    }
+    assert!(nets > 20);
+}
+
+#[test]
 fn a_routed_design_is_timed_with_the_wires_its_routes_lay() {
     let run = time_source(LINK);
     let routed = route(&run.design, &run.lef, &RouteOptions::default()).expect("the design routes");

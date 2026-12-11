@@ -252,6 +252,28 @@ pub fn time_routed(
     }
 }
 
+/// As [`time_routed`], with the wires as detailed routing drew them
+/// (see [`timing::analyze_wired`]).
+#[allow(clippy::too_many_arguments)]
+pub fn time_wired(
+    netlist: &skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    design: &Design,
+    routed: &route::Routed,
+    wired: &wiring::Wired,
+    constraints: &skalp_lir::timing_constraints::TimingConstraints,
+    options: &TimingOptions,
+) -> Result<Option<TimingReport>> {
+    match skalp_lir::pdk_netlist::TimedDesign::of(netlist, constraints) {
+        Ok(Some(timed)) => timing::analyze_wired(
+            netlist, library, design, lef, &timed, options, routed, wired,
+        )
+        .map(Some),
+        _ => Ok(None),
+    }
+}
+
 /// A placement report's figures that repair changes
 fn finish_report(report: &mut PlacementReport, design: &Design, lef: &Lef) {
     report.cells = design

@@ -151,6 +151,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
+- **Timing from the drawn wires** — with detailed routing the design is
+  timed once more with the wires as drawn: each piece on its track with
+  its neighbours there, every via, the vias' pads and the patches as
+  metal. The timing report, `design_routed.spef` and
+  `design_routed_wires.csv` are then of the drawn wires, and the worst
+  slacks from the global routes are printed beside
 - **Detailed routing on a PDK** — after global routing the wires
   themselves are drawn and written to `design_routed.def` (`+ ROUTED`
   nets): pieces of wire on the layers' tracks joined by the vias the

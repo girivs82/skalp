@@ -3077,6 +3077,9 @@ fn place_on_pdk(
     }
     // Whether the wires fit: every net's way over the routing grid
     let mut routed_timing: Option<asic::TimingReport> = None;
+    // Worst setup and hold slack with the global routes' wires, where
+    // the report is of the wires as drawn
+    let mut global_timing: Option<(Option<f64>, Option<f64>)> = None;
     if placement.global_route {
         let routed = asic::route::route(&design, &lef, &asic::route::RouteOptions::default())?;
         // The routes say more of each wire than the placement did: time
@@ -3093,21 +3096,6 @@ fn place_on_pdk(
                     propagated: placed_timing.propagated,
                     ..timing_options
                 },
-            )?;
-        }
-        {
-            let terminals = asic::Terminals::of(&design, &lef);
-            let laid = routed.wires(&design, &lef, &terminals);
-            let model =
-                asic::WireModel::with_wires(&design, &lef, &terminals, rules.as_ref(), &laid)?;
-            let wires = model.laid_wires(&laid);
-            fs::write(
-                output_dir.join("design_routed.spef"),
-                asic::spef::write_routed_spef(&design, &wires),
-            )?;
-            fs::write(
-                output_dir.join("design_routed_wires.csv"),
-                asic::spef::routed_wires_csv(&design, &lef, &laid, &wires),
             )?;
         }
         let guides = output_dir.join("design.guide");
@@ -3145,11 +3133,8 @@ fn place_on_pdk(
             ),
         }
         println!("   Guides written to {guides:?}");
-        println!(
-            "   Routed wires written to {:?}",
-            output_dir.join("design_routed.spef")
-        );
         // The wires themselves, on the tracks
+        let mut drawn: Option<asic::wiring::Wired> = None;
         if placement.detailed_route {
             let started = std::time::Instant::now();
             let wired = asic::wiring::wire(
@@ -3181,7 +3166,48 @@ fn place_on_pdk(
                 count => println!("⚠️  {count} violations (see design_wiring.rpt)"),
             }
             println!("   Wires written to {routed_def:?}");
+            drawn = Some(wired);
         }
+        // The wires as drawn say more again than the routes: where they
+        // are, the design is timed with them
+        if let (Some(wired), Some(placed_timing)) = (&drawn, &placed.timing) {
+            global_timing = routed_timing
+                .as_ref()
+                .map(|timing| (timing.setup.worst_ps, timing.hold.worst_ps));
+            routed_timing = asic::time_wired(
+                netlist,
+                library,
+                &lef,
+                &design,
+                &routed,
+                wired,
+                constraints,
+                &asic::TimingOptions {
+                    propagated: placed_timing.propagated,
+                    ..timing_options
+                },
+            )?;
+        }
+        // The wires for other tools: as drawn where they are, else as
+        // the routes lay them
+        let terminals = asic::Terminals::of(&design, &lef);
+        let laid = asic::wiring::laid_wires(&design, &lef, &terminals, &routed, drawn.as_ref());
+        let model = asic::WireModel::with_wires(&design, &lef, &terminals, rules.as_ref(), &laid)?;
+        let wires = model.laid_wires(&laid);
+        let spef = output_dir.join("design_routed.spef");
+        fs::write(&spef, asic::spef::write_routed_spef(&design, &wires))?;
+        fs::write(
+            output_dir.join("design_routed_wires.csv"),
+            asic::spef::routed_wires_csv(&design, &lef, &laid, &wires),
+        )?;
+        println!(
+            "   Routed wires ({}) written to {spef:?}",
+            if drawn.is_some() {
+                "as drawn"
+            } else {
+                "as their global routes lay them"
+            }
+        );
     }
 
     let Some(placed_timing) = placed.timing else {
@@ -3193,7 +3219,9 @@ fn place_on_pdk(
         .is_some()
         .then_some((placed_timing.setup.worst_ps, placed_timing.hold.worst_ps));
     let timing = routed_timing.unwrap_or(placed_timing);
-    let after = if estimated.is_some() {
+    let after = if timing.drawn {
+        "detailed routing"
+    } else if estimated.is_some() {
         "global routing"
     } else {
         "placement"
@@ -3258,6 +3286,13 @@ fn place_on_pdk(
             ),
             None => println!("   {name}: nothing to check"),
         }
+    }
+    if let Some((Some(setup), Some(hold))) = global_timing {
+        println!(
+            "   With wires as their global routes laid them: setup {:.3} ns, hold {:.3} ns",
+            setup / 1e3,
+            hold / 1e3
+        );
     }
     if let Some((Some(setup), Some(hold))) = estimated {
         println!(
