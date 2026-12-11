@@ -2982,9 +2982,14 @@ fn place_on_pdk(
             let laid = routed.wires(&design, &lef, &terminals);
             let model =
                 asic::WireModel::with_wires(&design, &lef, &terminals, rules.as_ref(), &laid)?;
+            let wires = model.laid_wires(&laid);
             fs::write(
                 output_dir.join("design_routed.spef"),
-                asic::spef::write_routed_spef(&design, &model.laid_wires(&laid)),
+                asic::spef::write_routed_spef(&design, &wires),
+            )?;
+            fs::write(
+                output_dir.join("design_routed_wires.csv"),
+                asic::spef::routed_wires_csv(&design, &lef, &laid, &wires),
             )?;
         }
         let guides = output_dir.join("design.guide");

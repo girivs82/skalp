@@ -120,7 +120,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the vias (the technology LEF's cut `RESISTANCE`), and capacitance to
   the wires that the other routes put beside, under and over it. The
   timing report is then of the routed wires, with the figures from
-  before routing beside it, and `design_routed.spef` holds them
+  before routing beside it; `design_routed.spef` holds the wires and
+  `design_routed_wires.csv` what each comes to
 - **A power grid on a PDK** — the floorplan lays supply and ground over
   the rows: the cells' rails, straps across them on the upper layers
   (sky130: met4 and met5), and vias wherever a strap crosses a rail or a

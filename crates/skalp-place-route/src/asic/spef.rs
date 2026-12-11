@@ -8,7 +8,7 @@
 //! end.
 
 use super::design::{Design, NetPin, Terminals};
-use super::wires::{net_wires, NetWire, WireModel};
+use super::wires::{net_wires, LaidWire, NetWire, WireModel};
 use super::Lef;
 use std::fmt::Write as _;
 
@@ -48,6 +48,58 @@ fn header(design: &Design) -> String {
 pub fn write_routed_spef(design: &Design, wires: &[Option<NetWire>]) -> String {
     let mut out = header(design);
     write_wires(&mut out, design, wires);
+    out
+}
+
+/// What each routed net's wire comes to, as CSV, to compare with a
+/// detailed route and its extraction: the net, its pins, the microns of
+/// wire on each layer that any net has wire on, its vias and their
+/// resistance, and the whole wire's resistance and capacitance. `laid`
+/// is [`super::route::Routed::wires`], `wires` what
+/// [`WireModel::laid_wires`] makes of it.
+pub fn routed_wires_csv(
+    design: &Design,
+    lef: &Lef,
+    laid: &[Option<LaidWire>],
+    wires: &[Option<NetWire>],
+) -> String {
+    let mut on_layer = vec![false; lef.layers.len()];
+    for run in laid
+        .iter()
+        .flatten()
+        .flat_map(|wire| &wire.links)
+        .flat_map(|link| &link.runs)
+    {
+        on_layer[run.layer] = true;
+    }
+    let layers: Vec<usize> = (0..lef.layers.len()).filter(|&l| on_layer[l]).collect();
+    let mut out = String::from("net,pins");
+    for &layer in &layers {
+        let _ = write!(out, ",{}_um", lef.layers[layer].name);
+    }
+    out.push_str(",vias,via_ohm,resistance_ohm,capacitance_ff\n");
+    for ((net, laid), wire) in design.nets.iter().zip(laid).zip(wires) {
+        let (Some(laid), Some(wire)) = (laid, wire) else {
+            continue;
+        };
+        let mut length = vec![0.0; lef.layers.len()];
+        for run in laid.links.iter().flat_map(|link| &link.runs) {
+            length[run.layer] += run.weight * (run.to - run.from).abs() as f64 / design.dbu as f64;
+        }
+        let _ = write!(out, "{},{}", net.name, net.pins.len());
+        for &layer in &layers {
+            let _ = write!(out, ",{:.3}", length[layer]);
+        }
+        let vias = laid.links.iter().filter(|link| link.via_ohm > 0.0);
+        let _ = writeln!(
+            out,
+            ",{},{:.3},{:.3},{:.4}",
+            vias.clone().count(),
+            vias.map(|link| link.via_ohm).sum::<f64>(),
+            wire.branches.iter().map(|b| b.resistance_ohm).sum::<f64>(),
+            wire.capacitance_ff()
+        );
+    }
     out
 }
 

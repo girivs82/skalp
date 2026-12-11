@@ -645,6 +645,31 @@ impl Counter {
     );
     assert!(!spef.contains(" count[0]:1 "), "{spef}");
     assert!(routed.contains(" count[0]:1 "), "{routed}");
+    // and what each comes to, net by net
+    let per_net = fs::read_to_string(out.join("design_routed_wires.csv")).unwrap();
+    assert_eq!(
+        per_net.lines().next(),
+        Some("net,pins,met1_um,met2_um,vias,via_ohm,resistance_ohm,capacitance_ff"),
+        "{per_net}"
+    );
+    assert_eq!(
+        per_net.lines().count(),
+        1 + routed.matches("\n*D_NET ").count()
+    );
+    let clock: Vec<&str> = per_net
+        .lines()
+        .find(|line| line.starts_with("clk_tree0,"))
+        .expect("the clock tree's net is in it")
+        .split(',')
+        .collect();
+    // Four flip-flops behind a buffer: a contact at each pin at least
+    assert_eq!(clock[1], "5");
+    assert!(clock[4].parse::<usize>().unwrap() >= 5, "{clock:?}");
+    assert!(clock[5].parse::<f64>().unwrap() >= 5.0 * 9.3, "{clock:?}");
+    assert!(
+        clock[6].parse::<f64>().unwrap() > clock[5].parse::<f64>().unwrap(),
+        "{clock:?}"
+    );
 
     let check = run(&[
         "check-placement".as_ref(),
@@ -744,6 +769,7 @@ impl Counter {
     assert!(!stdout.contains("Global routing"), "{stdout}");
     assert!(!plain.join("design.guide").exists());
     assert!(!plain.join("design_routed.spef").exists());
+    assert!(!plain.join("design_routed_wires.csv").exists());
     assert!(
         stdout.contains("Timing after placement (ideal clocks):"),
         "{stdout}"

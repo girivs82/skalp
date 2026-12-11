@@ -702,6 +702,10 @@ net's wire as its route lays it:
 wires, and `design_routed.spef` holds them (the points where a wire
 turns, branches or changes layer are nodes named `net:1`, `net:2`, ...),
 beside `design_placed.spef` with the estimate from before routing.
+`design_routed_wires.csv` gives what each wire comes to, net by net
+(pins, microns on each layer, vias and their resistance, the wire's
+resistance and capacitance), to compare with a detailed route and its
+extraction.
 Placement, load repair and the clock trees are still decided on the
 estimate: a clock may come out slower at its flip-flops on the routed
 wires than the limit its tree was built to, which the build warns of.
