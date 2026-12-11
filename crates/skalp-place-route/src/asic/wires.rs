@@ -1780,15 +1780,19 @@ impl<'a> WireModel<'a> {
     /// [`WireModel::ff_per_um_beside`] leaves out.
     ///
     /// As the extractor the rules are written for applies them: a wire
-    /// has this capacitance to one wire on each layer up to
-    /// [`LAYERS_ACROSS`] above it, the first met going outward track by
-    /// track from the one over it, up to [`TRACKS_ACROSS`] tracks of
-    /// that layer to either side. Its size is the table's value at the
-    /// sideways distance between the two wires' edges. Metal crossing
-    /// on a layer between the two screens them from each other, for the
-    /// share of the length the crossing layer's tracks are taken. The
-    /// capacitance is there for both wires: seen from the upper one, it
-    /// is to every wire below that meets this one first.
+    /// is paired with one wire on each layer up to [`LAYERS_ACROSS`]
+    /// above it, the first met going outward track by track from the
+    /// one over it, up to [`TRACKS_ACROSS`] tracks of that layer to
+    /// either side. The size is the table's value at the sideways
+    /// distance between the two wires' edges. Metal crossing on a layer
+    /// between the two screens them from each other, for the share of
+    /// the length the crossing layer's tracks are taken.
+    ///
+    /// It is the upper wire that weighs more for it, by every wire
+    /// below that meets it first. The lower wire does not: the field
+    /// that ends on the wire above is field its own tables already
+    /// count, as ending on whatever lies around it. With little else
+    /// near it, the upper wire has no such field to give up.
     fn ff_per_um_across(
         &self,
         layer: usize,
@@ -1818,14 +1822,13 @@ impl<'a> WireModel<'a> {
         };
         let mut total = 0.0;
         let low = layer.saturating_sub(LAYERS_ACROSS);
-        let high = (layer + LAYERS_ACROSS).min(self.layers.len() - 1);
-        for other in low..=high {
+        for other in low..layer {
             let that = &self.layers[other];
-            if other == layer || that.horizontal != this.horizontal || that.track_step <= 0 {
+            if that.horizontal != this.horizontal || that.track_step <= 0 {
                 continue;
             }
             // Crossing metal between the two
-            let open: f64 = (layer.min(other) + 1..layer.max(other))
+            let open: f64 = (other + 1..layer)
                 .filter(|&between| self.layers[between].horizontal != this.horizontal)
                 .map(|between| 1.0 - self.occupancy(between, square, None))
                 .product();
@@ -1835,38 +1838,26 @@ impl<'a> WireModel<'a> {
             let gap = |a: i64, b: i64| {
                 ((a - b).abs() as f64 / self.dbu - (this.width + that.width) / 2.0).max(0.0)
             };
+            // Every wire below that meets this one first
             let mut term = 0.0;
-            if other > layer {
-                // The first wire met above
-                let mut free = 1.0;
-                for k in outward(that, at) {
-                    let wire = self.wire_on_slot(other, k, stretch, own);
-                    term += free * wire * rules.diagonal(layer, other, gap(centre(that, k), at));
-                    free *= 1.0 - wire;
+            let reach = (TRACKS_ACROSS + 1) * this.track_step;
+            for j in nearest(that, at - reach)..=nearest(that, at + reach) {
+                let wire = self.wire_on_slot(other, j, stretch, own);
+                if wire <= 0.0 {
+                    continue;
                 }
-            } else {
-                // Every wire below that meets this one first
-                let reach = (TRACKS_ACROSS + 1) * this.track_step;
-                let first = nearest(that, at - reach);
-                let last = nearest(that, at + reach);
-                for j in first..=last {
-                    let wire = self.wire_on_slot(other, j, stretch, own);
-                    if wire <= 0.0 {
-                        continue;
+                let below = centre(that, j);
+                let mut free = 1.0;
+                let mut met = false;
+                for k in outward(this, below) {
+                    if k == track {
+                        met = true;
+                        break;
                     }
-                    let below = centre(that, j);
-                    let mut free = 1.0;
-                    let mut met = false;
-                    for k in outward(this, below) {
-                        if k == track {
-                            met = true;
-                            break;
-                        }
-                        free *= 1.0 - self.wire_on_slot(layer, k, stretch, own);
-                    }
-                    if met {
-                        term += wire * free * rules.diagonal(other, layer, gap(below, at));
-                    }
+                    free *= 1.0 - self.wire_on_slot(layer, k, stretch, own);
+                }
+                if met {
+                    term += wire * free * rules.diagonal(other, layer, gap(below, at));
                 }
             }
             total += open * term;
@@ -2493,30 +2484,10 @@ mod tests {
         // what met2, crossing between them, leaves open:
         let open = 1.0 - model.occupancy(2, square, None);
         assert!(open > 0.0);
-        let um = stretch as f64 / dbu;
-        // The lower wire has it to the first wire it meets above: the
-        // near one where that runs, the far one beyond its end
-        let expected = open * um * (rules.diagonal(1, 3, near) + rules.diagonal(1, 3, far));
-        assert!(expected > 0.0);
-        let gained = |net: usize| {
-            let weigh = |model: &WireModel| {
-                model.laid_wires(&laid)[net]
-                    .as_ref()
-                    .unwrap()
-                    .capacitance_ff()
-            };
-            weigh(&model) - weigh(&without)
-        };
-        assert!(
-            close(gained(1), expected),
-            "{} against {expected}",
-            gained(1)
-        );
-
-        // Seen from above, track by track: the near wire has the lower
-        // one's share and the far wire none where the near one is in
-        // between, the far wire has it where the near one has ended.
-        // (What else they have is to the rails, the same either way.)
+        // A lower wire is paired with the first wire it meets above:
+        // the near one where that runs, the far one beyond its end.
+        // Track by track, what the upper wires have from it (what else
+        // they have is from the rails, the same wherever it is):
         let first = ((from - model.origin.0) / stretch) as usize;
         let own = |net: usize| {
             let mut own = Laid::default();
@@ -2531,27 +2502,44 @@ mod tests {
         let mut apart = laid.clone();
         apart[1] = run(1, y1_of(lower), from + 40 * stretch, to + 40 * stretch);
         let other = WireModel::with_wires(&design, &lef, &terminals, Some(&rules), &apart).unwrap();
+        let other_without =
+            WireModel::with_wires(&design, &lef, &terminals, Some(&plain), &apart).unwrap();
         let from_below = |net: usize, track: i64, at: usize| {
             model.ff_per_um_across(3, track, at, square, &own(net))
                 - other.ff_per_um_across(3, track, at, square, &own(net))
         };
-        assert!(close(
-            from_below(0, upper, first),
-            open * rules.diagonal(1, 3, near)
-        ));
+        let (to_near, to_far) = (
+            open * rules.diagonal(1, 3, near),
+            open * rules.diagonal(1, 3, far),
+        );
+        assert!(to_near > to_far && to_far > 0.0);
+        assert!(close(from_below(0, upper, first), to_near));
         assert!(close(from_below(2, upper + 1, first), 0.0));
-        assert!(close(
-            from_below(2, upper + 1, first + 1),
-            open * rules.diagonal(1, 3, far)
-        ));
-        // and from below the same two figures
-        assert!(close(
-            model.ff_per_um_across(1, lower, first, square, &own(1)),
-            open * rules.diagonal(1, 3, near)
-        ));
-        assert!(close(
-            model.ff_per_um_across(1, lower, first + 1, square, &own(1)),
-            open * rules.diagonal(1, 3, far)
+        assert!(close(from_below(2, upper + 1, first + 1), to_far));
+        // The lower wire weighs no more for them
+        for at in [first, first + 1] {
+            assert_eq!(model.ff_per_um_across(1, lower, at, square, &own(1)), 0.0);
+        }
+
+        // And so the wires weigh: with the table and without, with the
+        // lower wire under them and elsewhere
+        let weigh = |model: &WireModel, laid: &[Option<LaidWire>], net: usize| {
+            model.laid_wires(laid)[net]
+                .as_ref()
+                .unwrap()
+                .capacitance_ff()
+        };
+        let gained = |net: usize| {
+            (weigh(&model, &laid, net) - weigh(&without, &laid, net))
+                - (weigh(&other, &apart, net) - weigh(&other_without, &apart, net))
+        };
+        let um = stretch as f64 / dbu;
+        let within = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(within(gained(0), um * to_near), "{}", gained(0));
+        assert!(within(gained(2), um * to_far), "{}", gained(2));
+        assert!(within(
+            weigh(&model, &laid, 1) - weigh(&without, &laid, 1),
+            0.0
         ));
     }
 

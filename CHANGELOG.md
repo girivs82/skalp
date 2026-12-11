@@ -125,9 +125,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   routed wire is laid as short as its route allows: pins join the
   nearest stretch passing by, and a stretch that passes no pin hugs the
   side of its grid cells nearest what it joins. A routed wire also has
-  the capacitance the extraction rules give it to wires running the
-  same way on other layers (their `DIAGUNDER` tables), which is much of
-  what a wire on the upper layers weighs. The
+  the capacitance the extraction rules give it to the wires running the
+  same way on the layers under it (their `DIAGUNDER` tables), which is
+  much of what a wire on the upper layers weighs. The
   timing report is then of the routed wires, with the figures from
   before routing beside it; `design_routed.spef` holds the wires and
   `design_routed_wires.csv` what each comes to
