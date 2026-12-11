@@ -698,13 +698,25 @@ net's wire as its route lays it:
   between flip-flops and a stub among a gate's pins are in the same part
   of the chip with quite different company, which only the tracks tell.)
   What covers it from the layers under and over it is taken as before;
+- a wire also has capacitance to the wires that run the same way on
+  the layers under it, as a met4 wire has to the met2 wires below: the
+  rules' tables of diagonal coupling (`DIAGUNDER`), read at the sideways
+  distance between the two wires. As the extractor the rules are written
+  for applies them, a lower wire is paired with one wire on each layer
+  up to three above it, the first met going outward track by track up to
+  three tracks to either side, where no metal crosses between the two.
+  The upper wire weighs more for it; the lower one does not, since its
+  own tables already count that field. Wires of the power grid count as
+  lower wires, a cell's own metal does not. On the upper layers, where a
+  wire has few neighbours beside it, this can be a third of what it
+  weighs;
 - the delay to each pin is then worked out over that tree as before, the
   clocks through their trees included.
 
 ```
 ⏱️  Timing after global routing (clocks through their trees):
-   Setup: worst slack 0.871 ns, 0 of 68 ends fail
-   Hold: worst slack 1.611 ns, 0 of 68 ends fail
+   Setup: worst slack 0.866 ns, 0 of 68 ends fail
+   Hold: worst slack 1.616 ns, 0 of 68 ends fail
    With wires as estimated before routing: setup 0.836 ns, hold 1.620 ns
    With ideal clocks, before the trees: setup 0.327 ns, hold 2.143 ns
 ```
