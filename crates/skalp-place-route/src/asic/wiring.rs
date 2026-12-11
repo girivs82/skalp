@@ -140,6 +140,73 @@ pub struct Segment {
     pub to: (i64, i64),
 }
 
+impl NetWiring {
+    /// Note a via, unless the net has that very via already: a way may
+    /// lead over what is drawn of its net
+    fn add_via(&mut self, via: ViaAt) {
+        if !self.vias.contains(&via) {
+            self.vias.push(via);
+        }
+    }
+
+    /// Note a piece of wire, less what the net's wire covers of it
+    /// already on the same line
+    fn add_segment(&mut self, segment: Segment) {
+        let along_x = segment.from.1 == segment.to.1;
+        let span = |s: &Segment| {
+            if along_x {
+                (s.from.0.min(s.to.0), s.from.0.max(s.to.0))
+            } else {
+                (s.from.1.min(s.to.1), s.from.1.max(s.to.1))
+            }
+        };
+        let line = |s: &Segment| if along_x { s.from.1 } else { s.from.0 };
+        let (lo, hi) = span(&segment);
+        if lo == hi {
+            if !self.segments.contains(&segment) {
+                self.segments.push(segment);
+            }
+            return;
+        }
+        let mut covered: Vec<(i64, i64)> = self
+            .segments
+            .iter()
+            .filter(|s| {
+                s.layer == segment.layer
+                    && s.from != s.to
+                    && (s.from.1 == s.to.1) == along_x
+                    && line(s) == line(&segment)
+            })
+            .map(span)
+            .filter(|&(a, b)| a < hi && b > lo)
+            .collect();
+        covered.sort_unstable();
+        let mut at = lo;
+        let mut pieces: Vec<(i64, i64)> = Vec::new();
+        for (a, b) in covered {
+            if a > at {
+                pieces.push((at, a));
+            }
+            at = at.max(b);
+        }
+        if at < hi {
+            pieces.push((at, hi));
+        }
+        for (a, b) in pieces {
+            let (from, to) = if along_x {
+                ((a, segment.from.1), (b, segment.from.1))
+            } else {
+                ((segment.from.0, a), (segment.from.0, b))
+            };
+            self.segments.push(Segment {
+                layer: segment.layer,
+                from,
+                to,
+            });
+        }
+    }
+}
+
 /// A via and where its middle is
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViaAt {
@@ -2000,11 +2067,11 @@ impl Router<'_> {
             self.lay_joined(net, slot, rect, wiring, victims);
         }
         for &(via, at) in &stub.vias {
-            wiring.vias.push(ViaAt { via, at });
+            wiring.add_via(ViaAt { via, at });
         }
         if let Some((g, from, to)) = stub.wire {
             if from != to {
-                wiring.segments.push(Segment {
+                wiring.add_segment(Segment {
                     layer: self.grids[g].layer,
                     from,
                     to,
@@ -2215,7 +2282,7 @@ impl Router<'_> {
                         let (slot, rect) = this.piece(a, b);
                         debug_assert_eq!(this.grids[g].layer, slot);
                         this.lay_joined(net, slot, rect, wiring, victims);
-                        wiring.segments.push(Segment {
+                        wiring.add_segment(Segment {
                             layer: slot,
                             from,
                             to,
@@ -2253,7 +2320,7 @@ impl Router<'_> {
                     for (slot, rect) in self.via_shapes(via, at) {
                         self.lay_joined(net, slot, rect, &mut wiring, &mut victims);
                     }
-                    wiring.vias.push(ViaAt { via, at });
+                    wiring.add_via(ViaAt { via, at });
                 }
                 if victims.len() > before {
                     let h = &mut self.history[b as usize];

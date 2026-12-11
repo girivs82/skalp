@@ -539,6 +539,37 @@ fn along(wire: &skalp_place_route::asic::wires::LaidWire) -> Vec<f64> {
     far
 }
 
+/// How much of a design's wire is drawn twice: vias of one net that
+/// are the same via at the same point, and the length of wire of one
+/// net that lies on other wire of the net along the same line
+fn drawn_twice(wired: &Wired) -> (usize, i64) {
+    let (mut vias, mut length) = (0, 0);
+    for wiring in wired.nets.iter().flatten() {
+        for (i, a) in wiring.vias.iter().enumerate() {
+            vias += wiring.vias[i + 1..].iter().filter(|b| *b == a).count();
+        }
+        for (i, a) in wiring.segments.iter().enumerate() {
+            for b in &wiring.segments[i + 1..] {
+                if a.layer != b.layer {
+                    continue;
+                }
+                let flat = |s: &skalp_place_route::asic::wiring::Segment| s.from.1 == s.to.1;
+                let upright = |s: &skalp_place_route::asic::wiring::Segment| s.from.0 == s.to.0;
+                if flat(a) && flat(b) && a.from.1 == b.from.1 {
+                    let lo = a.from.0.min(a.to.0).max(b.from.0.min(b.to.0));
+                    let hi = a.from.0.max(a.to.0).min(b.from.0.max(b.to.0));
+                    length += (hi - lo).max(0);
+                } else if upright(a) && upright(b) && a.from.0 == b.from.0 {
+                    let lo = a.from.1.min(a.to.1).max(b.from.1.min(b.to.1));
+                    let hi = a.from.1.max(a.to.1).min(b.from.1.max(b.to.1));
+                    length += (hi - lo).max(0);
+                }
+            }
+        }
+    }
+    (vias, length)
+}
+
 #[test]
 fn a_pin_is_as_far_from_its_driver_along_the_wire_as_its_global_route_has_it() {
     let (built, wired) = wired_of(CHOICE);
@@ -575,6 +606,9 @@ fn a_pin_is_as_far_from_its_driver_along_the_wire_as_its_global_route_has_it() {
         }
     }
     assert!(pins > 100, "{pins} pins");
+    // A way that leads over what is drawn of its net already draws
+    // nothing there again
+    assert_eq!(drawn_twice(&wired), (0, 0));
     // And all together no further than planned, within a hundredth
     assert!(sum.1 <= 1.01 * sum.0, "{} drawn, {} planned", sum.1, sum.0);
 }
