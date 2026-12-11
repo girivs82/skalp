@@ -15293,6 +15293,21 @@ impl HirBuilderContext {
                         span: self.make_span(&pair),
                     }),
                 },
+                "input_transition" => match Self::parse_transition(&pair) {
+                    Ok(picoseconds) => {
+                        let timing = constraints.timing.get_or_insert_with(PortTiming::default);
+                        if timing.input_transition_ps.replace(picoseconds).is_some() {
+                            self.errors.push(HirError {
+                                message: "`input_transition` is given twice".to_string(),
+                                span: self.make_span(&pair),
+                            });
+                        }
+                    }
+                    Err(message) => self.errors.push(HirError {
+                        message: format!("input_transition: {message}"),
+                        span: self.make_span(&pair),
+                    }),
+                },
                 "static" => {
                     if value_kind.is_some() {
                         self.errors.push(HirError {
@@ -15317,6 +15332,26 @@ impl HirBuilderContext {
         }
 
         Some(constraints)
+    }
+
+    /// The time an edge takes that a constraint pair gives: `key: 0.2ns`.
+    /// One time, more than nothing, and not a share of a clock's period:
+    /// how sharp an edge is has nothing to do with how often it comes.
+    fn parse_transition(pair: &SyntaxNode) -> Result<f64, String> {
+        let delay = Self::parse_io_delay(pair)?;
+        match (delay.min, delay.max) {
+            (DelayAmount::Picoseconds(min), DelayAmount::Picoseconds(max)) if min == max => {
+                if min > 0.0 {
+                    Ok(min)
+                } else {
+                    Err("an edge takes some time: give one above zero, as `0.2ns`".to_string())
+                }
+            }
+            (DelayAmount::Picoseconds(_), DelayAmount::Picoseconds(_)) => {
+                Err("give one time, as `0.2ns`, not a range".to_string())
+            }
+            _ => Err("give a time, as `0.2ns`, not a share of the clock period".to_string()),
+        }
     }
 
     /// The delay a constraint pair gives: `key: 2ns`, `key: 20%`, or a
@@ -15412,6 +15447,12 @@ impl HirBuilderContext {
                     "`{name}` is an input: it takes `input_delay`, not `output_delay`"
                 ));
             }
+            if timing.input_transition_ps.is_some() && matches!(direction, HirPortDirection::Output)
+            {
+                problems.push(format!(
+                    "`{name}` is an output: `input_transition` is how sharp an input's edge is"
+                ));
+            }
             if timing.is_static && (timing.input_delay.is_some() || timing.output_delay.is_some()) {
                 problems.push(format!(
                     "`{name}` is `static`, so no path through it is timed: it takes no delay"
@@ -15426,10 +15467,15 @@ impl HirBuilderContext {
         }
     }
 
-    /// An entity's `constraint timing { io_delay: ... }`: the delay of its
-    /// ports that give none.
-    fn extract_entity_io_delay(&mut self, port_list: &SyntaxNode) -> Option<IoDelay> {
+    /// An entity's `constraint timing { io_delay: ..., input_transition:
+    /// ... }`: the delay of its ports that give none, and how sharp the
+    /// edges of its inputs are that do not say.
+    fn extract_entity_io_delay(
+        &mut self,
+        port_list: &SyntaxNode,
+    ) -> (Option<IoDelay>, Option<f64>) {
         let mut io_delay = None;
+        let mut input_transition = None;
         let blocks: Vec<_> = port_list
             .children()
             .filter(|c| c.kind() == SyntaxKind::TimingConstraintBlock)
@@ -15440,7 +15486,9 @@ impl HirBuilderContext {
                 span: self.make_span(block),
             });
         }
-        let block = blocks.first()?;
+        let Some(block) = blocks.first() else {
+            return (None, None);
+        };
         for pair in block
             .children()
             .filter(|c| c.kind() == SyntaxKind::ConstraintPair)
@@ -15451,10 +15499,27 @@ impl HirBuilderContext {
                 .find(|t| !t.kind().is_trivia())
                 .map(|t| t.text().to_string())
                 .unwrap_or_default();
+            if key == "input_transition" {
+                match Self::parse_transition(&pair) {
+                    Ok(picoseconds) if input_transition.is_none() => {
+                        input_transition = Some(picoseconds)
+                    }
+                    Ok(_) => self.errors.push(HirError {
+                        message: "`input_transition` is given twice".to_string(),
+                        span: self.make_span(&pair),
+                    }),
+                    Err(message) => self.errors.push(HirError {
+                        message: format!("input_transition: {message}"),
+                        span: self.make_span(&pair),
+                    }),
+                }
+                continue;
+            }
             if key != "io_delay" {
                 self.errors.push(HirError {
                     message: format!(
-                        "`{key}` is not a timing setting of an entity: it has `io_delay`"
+                        "`{key}` is not a timing setting of an entity: it has `io_delay` and \
+                         `input_transition`"
                     ),
                     span: self.make_span(&pair),
                 });
@@ -15472,7 +15537,7 @@ impl HirBuilderContext {
                 }),
             }
         }
-        io_delay
+        (io_delay, input_transition)
     }
 
     /// Settle the timing of an entity's ports: every port with a delay must
@@ -15482,7 +15547,7 @@ impl HirBuilderContext {
         &mut self,
         ports: &mut [HirPort],
         spans: &[Option<SourceSpan>],
-        io_delay: Option<IoDelay>,
+        (io_delay, input_transition): (Option<IoDelay>, Option<f64>),
     ) {
         let clock_domains: Vec<Option<String>> = ports
             .iter()
@@ -15492,6 +15557,20 @@ impl HirBuilderContext {
         for (index, port) in ports.iter_mut().enumerate() {
             if matches!(port.port_type, HirType::Clock(_)) {
                 continue;
+            }
+            // An input that does not say how sharp its edge is takes the
+            // entity's word
+            if let (Some(picoseconds), HirPortDirection::Input | HirPortDirection::Bidirectional) =
+                (input_transition, &port.direction)
+            {
+                let timing = port
+                    .physical_constraints
+                    .get_or_insert_with(PhysicalConstraints::empty)
+                    .timing
+                    .get_or_insert_with(PortTiming::default);
+                if !timing.is_static && timing.input_transition_ps.is_none() {
+                    timing.input_transition_ps = Some(picoseconds);
+                }
             }
             let timing = port
                 .physical_constraints

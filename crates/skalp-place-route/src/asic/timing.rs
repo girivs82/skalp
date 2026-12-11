@@ -70,7 +70,7 @@ use super::wiring::{laid_wires, Wired};
 use super::{AsicError, Lef, Result};
 use crate::collections::HashMap;
 use skalp_lir::gate_netlist::{ff_timing_exception, GateNetlist, TimingException};
-use skalp_lir::pdk_netlist::{instance_name, ClockSource, TimedDesign};
+use skalp_lir::pdk_netlist::{driving_pins, instance_name, ClockSource, PortDrive, TimedDesign};
 use skalp_lir::tech_library::{ArcSense, CheckArc, DelayArc, LookupTable, TechLibrary};
 use std::fmt::Write as _;
 
@@ -226,6 +226,21 @@ pub struct TimingReport {
     /// With [`TimingOptions::hold_short_of_ps`]: the ends short of their
     /// hold check by that measure, the worst first
     pub hold_short: Vec<HoldShort>,
+    /// What the timed input ports are driven by
+    pub inputs: Inputs,
+}
+
+/// How many of a design's timed input ports are driven by what
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Inputs {
+    /// By a cell of the library outside the design: its name
+    pub cell: Option<String>,
+    /// How many that cell drives
+    pub driven: usize,
+    /// How many say how long their own edge takes
+    pub stated: usize,
+    /// How many are perfect sources: a clean step, whatever they drive
+    pub ideal: usize,
 }
 
 /// What a pin is on
@@ -311,6 +326,8 @@ struct Analysis<'a> {
     /// Per design port: its entry in the constraints' ports, unless it
     /// never changes
     port_timing: HashMap<usize, usize>,
+    /// Per design port that something real drives from outside: what
+    port_drive: HashMap<usize, Drive<'a>>,
     /// Per pin: the exception of the register whose data pin it is
     excepted: Vec<Option<TimingException>>,
     /// Per clock: the net it starts on
@@ -339,6 +356,16 @@ fn out_edges(sense: ArcSense, edge: usize) -> &'static [usize] {
         (ArcSense::Same, _) | (ArcSense::Inverted, _) => &[FALL],
         (ArcSense::Either, _) => &[RISE, FALL],
     }
+}
+
+/// What drives an input port from outside the design
+#[derive(Clone, Copy)]
+enum Drive<'a> {
+    /// An edge that takes this long at the port, whatever it drives
+    Transition(f64),
+    /// A library cell with the port's net for its load: its arc from
+    /// its input to its output
+    Cell(&'a DelayArc),
 }
 
 fn delay_table(arc: &DelayArc, edge: usize) -> Option<&LookupTable> {
@@ -407,6 +434,26 @@ fn relation(launch: (f64, f64), capture: (f64, f64)) -> (f64, f64) {
 }
 
 impl<'a> Analysis<'a> {
+    /// What the timed input ports are driven by, counted
+    fn inputs(&self) -> Inputs {
+        let mut inputs = Inputs::default();
+        for (port, &index) in &self.port_timing {
+            let timing = &self.timed.ports[index];
+            if !timing.is_input {
+                continue;
+            }
+            match (&timing.drive, self.port_drive.get(port)) {
+                (PortDrive::Cell(name), Some(_)) => {
+                    inputs.cell = Some(name.clone());
+                    inputs.driven += 1;
+                }
+                (_, Some(_)) => inputs.stated += 1,
+                (_, None) => inputs.ideal += 1,
+            }
+        }
+        inputs
+    }
+
     fn pin_name(&self, pin: usize) -> String {
         let node = &self.pins[pin];
         match node.on {
@@ -663,10 +710,24 @@ impl<'a> Analysis<'a> {
                 }
                 continue;
             }
-            if matches!(self.pins[pin].on, On::Port(_)) {
-                // Nothing says how sharp an input is: a clean step
-                self.slew[LATE][pin] = [0.0; 2];
-                self.slew[EARLY][pin] = [0.0; 2];
+            if let On::Port(port) = self.pins[pin].on {
+                // Where nothing says how sharp an input is: a clean step
+                let mut slew = [0.0; 2];
+                match self.port_drive.get(&port) {
+                    None => {}
+                    Some(Drive::Transition(picoseconds)) => slew = [*picoseconds; 2],
+                    // The cell outside the design is itself driven by a
+                    // clean step, and has this net for its load
+                    Some(Drive::Cell(arc)) => {
+                        for edge in [RISE, FALL] {
+                            if let Some(table) = slew_table(arc, edge) {
+                                slew[edge] = self.leaves(net, arc, edge, 0.0, table);
+                            }
+                        }
+                    }
+                }
+                self.slew[LATE][pin] = slew;
+                self.slew[EARLY][pin] = slew;
                 continue;
             }
             for which in [LATE, EARLY] {
@@ -733,8 +794,24 @@ impl<'a> Analysis<'a> {
                     .iter()
                     .find(|(clock, _, _)| *clock == tag.clock && tag.rising)
                 {
-                    pass.arrival[LATE][pin] = [latest as f64; 2];
-                    pass.arrival[EARLY][pin] = [earliest as f64; 2];
+                    // A driving cell's own delay is part of the delay
+                    // the port declares; what this net adds to it by
+                    // loading the cell is not
+                    let mut loaded = [0.0; 2];
+                    if let Some(Drive::Cell(arc)) = self.port_drive.get(&port) {
+                        for edge in [RISE, FALL] {
+                            if let Some(table) = delay_table(arc, edge) {
+                                loaded[edge] = table.at(0.0, self.seen(net, arc, edge, 0.0).0)
+                                    - table.at(0.0, 0.0);
+                            }
+                        }
+                    }
+                    pass.arrival[LATE][pin] =
+                        [latest as f64 + loaded[RISE], latest as f64 + loaded[FALL]];
+                    pass.arrival[EARLY][pin] = [
+                        earliest as f64 + loaded[RISE],
+                        earliest as f64 + loaded[FALL],
+                    ];
                 }
                 continue;
             }
@@ -1079,6 +1156,34 @@ impl<'a> Analysis<'a> {
             }
         }
 
+        // What drives the inputs from outside
+        let mut port_drive = HashMap::default();
+        for (&design_port, &index) in &port_timing {
+            let drive = match &timed.ports[index].drive {
+                PortDrive::Ideal => continue,
+                PortDrive::Transition(picoseconds) => Drive::Transition(*picoseconds),
+                PortDrive::Cell(name) => {
+                    let (input, output) = driving_pins(library, name).map_err(AsicError::Design)?;
+                    let arc = library
+                        .get_cell(name)
+                        .and_then(|cell| cell.tables.as_ref())
+                        .and_then(|tables| {
+                            tables.delays.iter().find(|arc| {
+                                arc.from == input && arc.to == output && arc.clock_rising.is_none()
+                            })
+                        })
+                        .ok_or_else(|| {
+                            AsicError::Design(format!(
+                                "the library gives `{name}` no delay from {input} to {output}, so \
+                                 it cannot stand for what drives the inputs"
+                            ))
+                        })?;
+                    Drive::Cell(arc)
+                }
+            };
+            port_drive.insert(design_port, drive);
+        }
+
         let (lower, upper) = library.slew_thresholds.unwrap_or((0.2, 0.8));
         let mut analysis = Self {
             design,
@@ -1100,6 +1205,7 @@ impl<'a> Analysis<'a> {
             thresholds: (lower, upper),
             source: Source::new(lower, upper),
             port_timing,
+            port_drive,
             excepted,
             clock_start,
             propagated: options.propagated,
@@ -1639,6 +1745,7 @@ fn analyze_with(
         drawn: routed.is_some_and(|(_, wired)| wired.is_some()),
         propagated: options.propagated,
         net_slack_ps: analysis.net_slacks(&passes),
+        inputs: analysis.inputs(),
         longest_path_ps,
         hold_short: options
             .hold_short_of_ps
@@ -1680,6 +1787,20 @@ impl TimingReport {
                 " as if each were alone (no extraction rules given)"
             }
         );
+        let inputs = &self.inputs;
+        if inputs.driven + inputs.stated > 0 {
+            let mut parts = Vec::new();
+            if let Some(cell) = &inputs.cell {
+                parts.push(format!("{} driven by a {cell}", inputs.driven));
+            }
+            if inputs.stated > 0 {
+                parts.push(format!("{} with the edge they declare", inputs.stated));
+            }
+            if inputs.ideal > 0 {
+                parts.push(format!("{} as perfect sources", inputs.ideal));
+            }
+            let _ = writeln!(out, "Inputs: {}.\n", parts.join(", "));
+        }
         for clock in &self.clocks {
             let _ = write!(
                 out,

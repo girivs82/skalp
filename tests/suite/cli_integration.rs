@@ -921,6 +921,53 @@ impl Counter {
     ]);
     assert!(output.status.success(), "{}", text(&output.stderr));
 
+    // With a cell named for what drives the inputs, timing and load
+    // repair take the inputs to be that cell's outputs, and the SDC
+    // tells other tools the same
+    let driven = temp_dir.path().join("driven");
+    let output = run(&[
+        "build".as_ref(),
+        source.as_ref(),
+        "-t".as_ref(),
+        "gates".as_ref(),
+        "--library-frequency".as_ref(),
+        "50".as_ref(),
+        "-o".as_ref(),
+        driven.as_ref(),
+        "--library".as_ref(),
+        library.as_ref(),
+        "--lef".as_ref(),
+        lef.as_ref(),
+        "--utilization".as_ref(),
+        "40".as_ref(),
+        "--tap-cell".as_ref(),
+        "demo_sc__tap_1".as_ref(),
+        "--tap-distance".as_ref(),
+        "13".as_ref(),
+        "--driving-cell".as_ref(),
+        "demo_sc__buf_1".as_ref(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let driven_report = fs::read_to_string(driven.join("design_timing.rpt")).unwrap();
+    assert!(
+        driven_report.contains(" driven by a demo_sc__buf_1.\n"),
+        "{driven_report}"
+    );
+    let plain_report = fs::read_to_string(out.join("design_timing.rpt")).unwrap();
+    assert!(!plain_report.contains("Inputs:"), "{plain_report}");
+    let driven_sdc = fs::read_to_string(driven.join("design.sdc")).unwrap();
+    assert!(
+        driven_sdc.contains("set_driving_cell -lib_cell demo_sc__buf_1 -pin X [get_ports {"),
+        "{driven_sdc}"
+    );
+    let output = run(&[
+        "check-placement".as_ref(),
+        driven.join("design_placed.def").as_ref(),
+        "--lef".as_ref(),
+        lef.as_ref(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+
     // A margin and `--no-hold-repair` contradict
     let output = run(&[
         "build".as_ref(),
@@ -1041,6 +1088,64 @@ impl Stage {
          set_false_path -from [get_ports {bypass}]\n\
          set_output_delay 1.2 -clock {clk} [get_ports {q[0] q[1]}]\n"
     );
+
+    // What drives the inputs: `d` says how sharp its own edge is, and a
+    // cell named on the command line stands for the rest. A port that
+    // never changes has no edge to speak of.
+    let driven = temp_dir.path().join("driven.sk");
+    fs::write(
+        &driven,
+        fs::read_to_string(&source).unwrap().replace(
+            "in bypass: bit @ { static }",
+            "in bypass: bit @ { static }\n    in step: bit[2]<'clk>\n    in hold: bit<'clk> @ { input_transition: 250ps }",
+        ).replace("d + 1", "d + step + (hold as bit[2])"),
+    )
+    .unwrap();
+    let build = |cell: &str, to: &str| {
+        Command::new(skalp_binary())
+            .arg("build")
+            .arg(&driven)
+            .args(["-t", "gates", "-o"])
+            .arg(temp_dir.path().join(to))
+            .arg("--library")
+            .arg(&library)
+            .args(["--driving-cell", cell])
+            .output()
+            .expect("Failed to execute command")
+    };
+    let output = build("demo_sc__buf_1", "driven");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sdc = fs::read_to_string(temp_dir.path().join("driven/design.sdc")).unwrap();
+    assert!(
+        sdc.contains(
+            "set_driving_cell -lib_cell demo_sc__buf_1 -pin X \
+             [get_ports {d[0] d[1] step[0] step[1]}]\n\
+             set_input_transition 0.25 [get_ports {hold}]\n"
+        ),
+        "{sdc}"
+    );
+
+    // A cell with two inputs cannot stand for a driver, nor one the
+    // library does not have
+    for (cell, why) in [
+        ("demo_sc__nand2_1", "a driving cell has one of each"),
+        (
+            "demo_sc__nothing",
+            "the library has no cell `demo_sc__nothing`",
+        ),
+    ] {
+        let output = build(cell, "refused");
+        assert!(!output.status.success(), "{cell}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--driving-cell") && stderr.contains(why),
+            "{stderr}"
+        );
+    }
 }
 
 /// A counter built from the library's adder divides the clock: the

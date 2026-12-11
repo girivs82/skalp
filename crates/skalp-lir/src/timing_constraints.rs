@@ -41,6 +41,8 @@ pub struct PortConstraint {
     pub output_delay: Option<IoDelay>,
     /// The port does not change while the design runs
     pub is_static: bool,
+    /// How long an input's edge takes at the port, in picoseconds
+    pub input_transition_ps: Option<f64>,
 }
 
 /// The timing constraints of a design's top entity.
@@ -58,6 +60,11 @@ pub struct TimingConstraints {
     /// A register found clocking others that has no entry is named after
     /// its net and divides by what its flip-flop says, or two.
     pub made_clocks: IndexMap<String, crate::clock_dividers::MadeClock>,
+    /// The library cell taken to drive every input that does not say how
+    /// sharp its edge is (from the command line: a cell's name belongs to
+    /// a library, not to the design). With neither, an input is a perfect
+    /// source: a clean step, however much it has to drive.
+    pub driving_cell: Option<String>,
 }
 
 impl TimingConstraints {
@@ -67,6 +74,13 @@ impl TimingConstraints {
             fallback_period_ps: Some(period_ps),
             ..Self::default()
         }
+    }
+
+    /// With the library cell that drives the inputs which do not say how
+    /// sharp their edges are.
+    pub fn with_driving_cell(mut self, cell: Option<String>) -> Self {
+        self.driving_cell = cell;
+        self
     }
 
     /// With the clocks the design makes for itself, as settled on its
@@ -172,6 +186,7 @@ impl TimingConstraints {
                     input_delay: timing.and_then(|t| t.input_delay),
                     output_delay: timing.and_then(|t| t.output_delay),
                     is_static: timing.is_some_and(|t| t.is_static),
+                    input_transition_ps: timing.and_then(|t| t.input_transition_ps),
                 },
             );
         }
@@ -181,6 +196,7 @@ impl TimingConstraints {
             ports,
             fallback_period_ps,
             made_clocks: IndexMap::new(),
+            driving_cell: None,
         }
     }
 
