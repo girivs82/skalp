@@ -70,7 +70,13 @@ use std::fmt::Write as _;
 pub struct RouteOptions {
     /// Pitches of the lowest routing layer to a side of a grid cell
     pub tracks: usize,
-    /// What a via costs, in steps from one grid cell to the next
+    /// What a via costs, in steps from one grid cell to the next. By
+    /// default the wire its pads take up: a pitch of track on each of
+    /// its two layers. (A via is not worth more wire than that: it has
+    /// next to no capacitance, and its resistance delays what is beyond
+    /// it by far less than a step of wire loads the driver. Priced at a
+    /// whole step, routes went round to save vias, and many-pin nets
+    /// came out longer than a detailed router lays them.)
     pub via: f64,
     /// Rounds of taking up and routing again the nets through crossings
     /// that are over
@@ -81,7 +87,7 @@ impl Default for RouteOptions {
     fn default() -> Self {
         RouteOptions {
             tracks: 15,
-            via: 1.0,
+            via: 2.0 / 15.0,
             rounds: 40,
         }
     }
@@ -1800,6 +1806,50 @@ mod tests {
                     && y1 <= design.die.3.max(y0 + routed.side)
             );
         }
+    }
+
+    #[test]
+    fn a_via_is_priced_as_the_track_its_pads_take() {
+        // Two pitches of the fifteen to a grid cell
+        let options = RouteOptions::default();
+        assert!((options.via - 2.0 / options.tracks as f64).abs() < 1e-12);
+
+        // Priced like a whole step of wire, routes go round to save
+        // vias: more wire, fewer vias, for the same nets on the same grid
+        let lef = demo_lef();
+        let (design, _) = place(&mesh(12), &lef, &with_taps()).expect("the mesh places");
+        let steps = |routed: &Routed| -> usize {
+            routed
+                .nets
+                .iter()
+                .flatten()
+                .map(|net| net.steps.iter().filter(|(a, b)| a.0 == b.0).count())
+                .sum()
+        };
+        let cheap = route(&design, &lef, &options).expect("the mesh routes");
+        let dear = route(
+            &design,
+            &lef,
+            &RouteOptions {
+                via: 1.0,
+                ..options
+            },
+        )
+        .expect("the mesh routes");
+        assert!(cheap.nets.iter().flatten().all(joined));
+        assert!(
+            steps(&cheap) <= steps(&dear),
+            "{} steps against {}",
+            steps(&cheap),
+            steps(&dear)
+        );
+        assert!(
+            cheap.vias() >= dear.vias(),
+            "{} vias against {}",
+            cheap.vias(),
+            dear.vias()
+        );
+        assert!(steps(&cheap) < steps(&dear) || cheap.vias() == dear.vias());
     }
 
     #[test]

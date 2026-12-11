@@ -641,18 +641,19 @@ every net is given a way over a grid:
   both its layers, and takes half a track of each crossing beside it
   that the net's own wire does not go over;
 - each net's pins are joined one after another by the cheapest way from
-  what is joined already. A step costs its length and a via one step
-  more; a crossing that is full costs more, by how far over it would be
+  what is joined already. A step costs its length and a via the wire its
+  pads take up (a pitch of track on each of its two layers); a crossing that is full costs more, by how far over it would be
   and by how often it has been over. Nets through crossings that are
   over are taken up and routed again against those prices, for up to
   forty rounds, until nothing is over.
 
 ```
 🛣️  Global routing (31 x 30 grid cells of 5.10 um):
-   met1: 12740 um of wire, 17.2% of its tracks, fullest crossing 100%
-   met2: 11858 um of wire, 31.5% of its tracks, fullest crossing 100%
-   met3: 82 um of wire, 0.4% of its tracks, fullest crossing 29%
-   24679 um of wire and 5225 vias in all, after 2 rounds of routing again
+   met1: 11317 um of wire, 14.9% of its tracks, fullest crossing 100%
+   met2: 12067 um of wire, 37.4% of its tracks, fullest crossing 100%
+   met3: 224 um of wire, 2.0% of its tracks, fullest crossing 80%
+   met4: 291 um of wire, 2.1% of its tracks, fullest crossing 100%
+   23899 um of wire and 5539 vias in all, after 4 rounds of routing again
    Every crossing has room for its nets
 ```
 
@@ -701,8 +702,8 @@ net's wire as its route lays it:
 
 ```
 ⏱️  Timing after global routing (clocks through their trees):
-   Setup: worst slack 0.844 ns, 0 of 68 ends fail
-   Hold: worst slack 1.579 ns, 0 of 68 ends fail
+   Setup: worst slack 0.871 ns, 0 of 68 ends fail
+   Hold: worst slack 1.611 ns, 0 of 68 ends fail
    With wires as estimated before routing: setup 0.836 ns, hold 1.620 ns
    With ideal clocks, before the trees: setup 0.327 ns, hold 2.143 ns
 ```
