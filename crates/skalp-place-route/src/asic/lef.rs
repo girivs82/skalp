@@ -55,6 +55,10 @@ pub struct Layer {
     pub width: f64,
     /// The smallest area a shape on the layer may have, in square microns
     pub min_area: Option<f64>,
+    /// The smallest area a space wholly enclosed by one shape on the
+    /// layer may have, in square microns (`MINENCLOSEDAREA`; of several,
+    /// the largest)
+    pub min_enclosed_area: Option<f64>,
     /// Capacitance of a wire to what lies under it, in picofarads per
     /// square micron (`CAPACITANCE CPERSQDIST`)
     pub area_capacitance: f64,
@@ -685,6 +689,7 @@ impl<'a> Parser<'a> {
         let mut offset = None;
         let mut width = 0.0;
         let mut min_area = None;
+        let mut min_enclosed_area: Option<f64> = None;
         let (mut area_capacitance, mut edge_capacitance, mut sheet_resistance) = (0.0, 0.0, 0.0);
         let mut plain_spacing: Option<f64> = None;
         let mut table = Spacing::default();
@@ -696,6 +701,11 @@ impl<'a> Parser<'a> {
                 }
                 "AREA" => {
                     min_area = Some(self.number()?);
+                    self.statement()?;
+                }
+                "MINENCLOSEDAREA" => {
+                    let area = self.number()?;
+                    min_enclosed_area = Some(min_enclosed_area.map_or(area, |a| a.max(area)));
                     self.statement()?;
                 }
                 "EDGECAPACITANCE" => {
@@ -852,6 +862,7 @@ impl<'a> Parser<'a> {
             offset: offset.unwrap_or((pitch.0 / 2.0, pitch.1 / 2.0)),
             width,
             min_area,
+            min_enclosed_area,
             area_capacitance,
             edge_capacitance,
             sheet_resistance,

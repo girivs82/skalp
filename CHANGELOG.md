@@ -151,6 +151,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
+- **Detailed routing keeps to the planned layers** — a net is drawn in
+  each grid cell no higher than its global route is there, instead of
+  anywhere up to its route's highest layer: wire that global routing
+  put on the lower layers no longer takes tracks of the upper ones that
+  were counted free. Nets that find no way inside their global route
+  are listed in `design_wiring.rpt`. On the lowest routing layer a wire
+  steps to the track beside it directly, without two vias and a piece
+  of the layer above. A net's pins are joined going outward from its
+  driver, each through the grid cells its global route leads through
+  to it, so no pin hangs behind the wire of a branch that only passes
+  close by. Spaces a net's metal encloses that are smaller than the
+  layer's `MINENCLOSEDAREA` (now read from the LEF) are filled
 - **Timing from the drawn wires** — with detailed routing the design is
   timed once more with the wires as drawn: each piece on its track with
   its neighbours there, every via, the vias' pads and the patches as

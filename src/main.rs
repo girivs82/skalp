@@ -3158,6 +3158,13 @@ fn place_on_pdk(
             for (via, count) in wired.via_counts() {
                 println!("   {via}: {count}");
             }
+            if !wired.astray.is_empty() {
+                println!(
+                    "   {} nets found no way inside their global route and were routed \
+                     where there was room",
+                    wired.astray.len()
+                );
+            }
             if !wired.unrouted.is_empty() {
                 println!("⚠️  {} nets could not be routed", wired.unrouted.len());
             }

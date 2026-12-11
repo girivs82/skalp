@@ -23,14 +23,41 @@ fn lef() -> Lef {
     lef.finish().expect("the fixture is complete")
 }
 
+/// Two signals that each choose for every bit of a word: nets with
+/// many pins all over the design
+const CHOICE: &str = r#"
+entity Choice<'clk: 100MHz> {
+    in clk: clock<'clk>
+    in s: bit
+    in t: bit
+    in a: bit[48]
+    in b: bit[48]
+    out q: bit[48]
+}
+
+impl Choice {
+    signal r: bit[48] = 0
+
+    on(clk.rise) {
+        r = t ? (s ? (a ^ b) : (a & b)) : (s ? (a | b) : r)
+    }
+    q = r
+}
+"#;
+
 /// The shift register placed with its clock tree, and its wires
 fn wired() -> (Built, Wired) {
+    wired_of(SHIFT)
+}
+
+/// A design placed with its clock tree, and its wires
+fn wired_of(source: &str) -> (Built, Wired) {
     let liberty = parse_liberty(LIBERTY).expect("the library parses");
     let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
     let library = import_liberty_with(&liberty, &[], &clock_buffers, &[])
         .expect("the library imports")
         .0;
-    let built = build_on(library, lef(), SHIFT, None);
+    let built = build_on(library, lef(), source, None);
     let design = &built.placed.design;
     let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
     assert_eq!(routed.overflow(), 0);
@@ -213,33 +240,63 @@ fn every_net_is_one_piece_of_metal_from_pin_to_pin() {
 fn wires_lie_on_their_layers_tracks() {
     let (built, wired) = wired();
     let design = &built.placed.design;
-    let mut segments = 0;
+    let lowest = wired
+        .nets
+        .iter()
+        .flatten()
+        .flat_map(|wiring| &wiring.segments)
+        .map(|segment| segment.layer)
+        .min()
+        .expect("wires are drawn");
+    let tracks_of = |layer: usize| {
+        let layer = &built.lef.layers[layer];
+        let vertical = layer.direction == Direction::Vertical;
+        design
+            .tracks
+            .iter()
+            .find(|t| t.layer == layer.name && t.at_x == vertical)
+            .expect("the layer has tracks")
+    };
+    let on_track = |layer: usize, at: i64| {
+        let tracks = tracks_of(layer);
+        let steps = (at - tracks.start) / tracks.step;
+        (at - tracks.start) % tracks.step == 0 && steps >= 0 && steps < tracks.count
+    };
+    let (mut along, mut across) = (0, 0);
     for wiring in wired.nets.iter().flatten() {
         for s in &wiring.segments {
             let layer = &built.lef.layers[s.layer];
             let vertical = layer.direction == Direction::Vertical;
-            let tracks = design
-                .tracks
-                .iter()
-                .find(|t| t.layer == layer.name && t.at_x == vertical)
-                .expect("the layer has tracks");
-            let across = if vertical {
-                assert_eq!(s.from.0, s.to.0, "a wire on {} runs up", layer.name);
-                s.from.0
-            } else {
-                assert_eq!(s.from.1, s.to.1, "a wire on {} runs along", layer.name);
-                s.from.1
-            };
-            let steps = (across - tracks.start) / tracks.step;
-            assert!(
-                (across - tracks.start) % tracks.step == 0 && steps >= 0 && steps < tracks.count,
-                "{} at {across} is on no track",
-                layer.name
+            let split = |(x, y): (i64, i64)| if vertical { (x, y) } else { (y, x) };
+            let ((at, a), (to, b)) = (split(s.from), split(s.to));
+            if at == to {
+                assert!(
+                    on_track(s.layer, at),
+                    "{} at {at} is on no track",
+                    layer.name
+                );
+                along += 1;
+                continue;
+            }
+            // Across its layer's way a wire only steps from a track to
+            // the one beside it, on the lowest layer, where a track of
+            // the layer above passes
+            assert_eq!(s.layer, lowest, "a wire on {} runs across", layer.name);
+            assert_eq!(a, b, "{:?} to {:?} on {}", s.from, s.to, layer.name);
+            assert!(on_track(s.layer, at) && on_track(s.layer, to));
+            assert_eq!(
+                (at - to).abs(),
+                tracks_of(s.layer).step,
+                "{:?} to {:?}",
+                s.from,
+                s.to
             );
-            segments += 1;
+            assert!(on_track(s.layer + 1, a), "{:?} to {:?}", s.from, s.to);
+            across += 1;
         }
     }
-    assert!(segments > 200, "{segments} segments");
+    assert!(along > 200, "{along} pieces along their tracks");
+    assert!(across > 0, "no wire steps to the track beside it");
 }
 
 #[test]
@@ -358,8 +415,297 @@ fn no_metal_is_nearer_to_other_metal_than_the_layers_rule() {
         }
     }
     assert!(pairs > 1000, "{pairs} pairs measured");
+    // No patch is a sliver: each is as long one way as the layer's wires
+    // are wide at least
+    let mut patches = 0;
+    for wiring in wired.nets.iter().flatten() {
+        for &(layer, r) in &wiring.patches {
+            let least = design.to_dbu(lef.layers[layer].width);
+            assert!(
+                (r.2 - r.0).max(r.3 - r.1) >= least,
+                "a patch of {r:?} on {}",
+                lef.layers[layer].name
+            );
+            patches += 1;
+        }
+    }
+    assert!(patches > 0);
     // The design has places where a net's pads would leave such a gap
     assert!(closed > 0, "no gap in a net's metal had to be closed");
+}
+
+#[test]
+fn wires_keep_to_the_layers_of_their_global_route() {
+    let (built, wired) = wired();
+    let design = &built.placed.design;
+    let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
+    // The shift register has room: every net finds its way where its
+    // global route goes
+    assert!(wired.astray.is_empty(), "{:?}", wired.astray);
+    let layer_of = |name: &str| {
+        built
+            .lef
+            .layers
+            .iter()
+            .position(|l| l.name == name)
+            .unwrap()
+    };
+    let lowest = wired
+        .nets
+        .iter()
+        .flatten()
+        .flat_map(|wiring| &wiring.segments)
+        .map(|segment| segment.layer)
+        .min()
+        .expect("wires are drawn");
+    let cell = |(x, y): (i64, i64)| {
+        let column =
+            ((x - routed.origin.0).div_euclid(routed.side)).clamp(0, routed.columns as i64 - 1);
+        let row = ((y - routed.origin.1).div_euclid(routed.side)).clamp(0, routed.rows as i64 - 1);
+        (column, row)
+    };
+    let mut measured = 0;
+    for (net, wiring) in wired.nets.iter().enumerate() {
+        let (Some(wiring), Some(way)) = (wiring, &routed.nets[net]) else {
+            continue;
+        };
+        // How high the net is planned in each grid cell: the layers of
+        // its route there, and around each pin the second routing layer
+        // (or the pin's own, if higher), which the way onto the pin
+        // needs
+        let mut plan: std::collections::BTreeMap<(i64, i64), usize> = Default::default();
+        let mut raise = |at: (i64, i64), layer: usize| {
+            let high = plan.entry(at).or_insert(0);
+            *high = (*high).max(layer);
+        };
+        for &(a, b) in &way.steps {
+            for (layer, column, row) in [a, b] {
+                raise((column as i64, row as i64), layer.max(lowest + 1));
+            }
+        }
+        for met in &wiring.pins {
+            let (column, row) = cell(met.at);
+            for dc in -1..=1 {
+                for dr in -1..=1 {
+                    raise((column + dc, row + dr), met.layer.max(lowest + 1));
+                }
+            }
+        }
+        // The cells beside those may be used as high as they
+        let planned = plan.clone();
+        let allowed = |at: (i64, i64)| {
+            let (column, row) = cell(at);
+            (-1..=1)
+                .flat_map(|dc| (-1..=1).map(move |dr| (column + dc, row + dr)))
+                .filter_map(|beside| planned.get(&beside).copied())
+                .max()
+        };
+        let mut check = |at: (i64, i64), layer: usize| {
+            let high = allowed(at);
+            assert!(
+                high.is_some_and(|high| layer <= high),
+                "{} is on {} at {at:?}, where its route allows {:?}",
+                design.nets[net].name,
+                built.lef.layers[layer].name,
+                high.map(|high| &built.lef.layers[high].name)
+            );
+            measured += 1;
+        };
+        for segment in &wiring.segments {
+            check(segment.from, segment.layer);
+            check(segment.to, segment.layer);
+        }
+        for via in &wiring.vias {
+            check(via.at, layer_of(wired.via_layer(via.via)) + 1);
+        }
+    }
+    assert!(measured > 500, "{measured} places measured");
+}
+
+/// How far along its wire each pin of a net is from the net's driver
+/// (the first of `ends`), in database units
+fn along(wire: &skalp_place_route::asic::wires::LaidWire) -> Vec<f64> {
+    let mut far = vec![f64::NAN; wire.ends.len() + wire.joints];
+    far[0] = 0.0;
+    for link in &wire.links {
+        let length: f64 = link
+            .runs
+            .iter()
+            .map(|run| run.weight * (run.to - run.from).abs() as f64)
+            .sum();
+        far[link.to] = far[link.from] + length;
+    }
+    far.truncate(wire.ends.len());
+    far
+}
+
+/// How much of a design's wire is drawn twice: vias of one net that
+/// are the same via at the same point, and the length of wire of one
+/// net that lies on other wire of the net along the same line
+fn drawn_twice(wired: &Wired) -> (usize, i64) {
+    let (mut vias, mut length) = (0, 0);
+    for wiring in wired.nets.iter().flatten() {
+        for (i, a) in wiring.vias.iter().enumerate() {
+            vias += wiring.vias[i + 1..].iter().filter(|b| *b == a).count();
+        }
+        for (i, a) in wiring.segments.iter().enumerate() {
+            for b in &wiring.segments[i + 1..] {
+                if a.layer != b.layer {
+                    continue;
+                }
+                let flat = |s: &skalp_place_route::asic::wiring::Segment| s.from.1 == s.to.1;
+                let upright = |s: &skalp_place_route::asic::wiring::Segment| s.from.0 == s.to.0;
+                if flat(a) && flat(b) && a.from.1 == b.from.1 {
+                    let lo = a.from.0.min(a.to.0).max(b.from.0.min(b.to.0));
+                    let hi = a.from.0.max(a.to.0).min(b.from.0.max(b.to.0));
+                    length += (hi - lo).max(0);
+                } else if upright(a) && upright(b) && a.from.0 == b.from.0 {
+                    let lo = a.from.1.min(a.to.1).max(b.from.1.min(b.to.1));
+                    let hi = a.from.1.max(a.to.1).min(b.from.1.max(b.to.1));
+                    length += (hi - lo).max(0);
+                }
+            }
+        }
+    }
+    (vias, length)
+}
+
+#[test]
+fn a_pin_is_as_far_from_its_driver_along_the_wire_as_its_global_route_has_it() {
+    let (built, wired) = wired_of(CHOICE);
+    let design = &built.placed.design;
+    let lef = &built.lef;
+    let routed = route(design, lef, &RouteOptions::default()).expect("the nets route");
+    let terminals = skalp_place_route::asic::Terminals::of(design, lef);
+    let planned = routed.wires(design, lef, &terminals);
+    let drawn = wired.wires(design, lef);
+    let (mut pins, mut sum) = (0, (0.0, 0.0));
+    for n in 0..design.nets.len() {
+        let (Some(planned), Some(drawn)) = (&planned[n], &drawn[n]) else {
+            continue;
+        };
+        assert_eq!(planned.ends, drawn.ends);
+        let (planned, drawn) = (along(planned), along(drawn));
+        for k in 1..planned.len() {
+            pins += 1;
+            sum = (sum.0 + planned[k], sum.1 + drawn[k]);
+            let more = drawn[k] - planned[k];
+            // A drawn wire may leave its route's grid cells by one to
+            // either side and come back, here and there: a few grid
+            // cells' sides. Much more than that, and the pin hangs on
+            // another branch than the one planned for it (joined
+            // nearest first from any pin, pins here are up to twelve
+            // sides further from their driver than planned).
+            assert!(
+                more <= 6.0 * routed.side as f64,
+                "pin {k} of {} is {} from its driver along the wire, {} along its global route",
+                design.nets[n].name,
+                drawn[k],
+                planned[k]
+            );
+        }
+    }
+    assert!(pins > 100, "{pins} pins");
+    // A way that leads over what is drawn of its net already draws
+    // nothing there again
+    assert_eq!(drawn_twice(&wired), (0, 0));
+    // And all together no further than planned, within a hundredth
+    assert!(sum.1 <= 1.01 * sum.0, "{} drawn, {} planned", sum.1, sum.0);
+}
+
+#[test]
+fn no_net_encloses_a_space_smaller_than_its_layer_allows() {
+    let (built, wired) = wired();
+    let design = &built.placed.design;
+    let lef = &built.lef;
+    assert_eq!(
+        lef.layers
+            .iter()
+            .map(|l| (l.name.as_str(), l.min_enclosed_area))
+            .collect::<Vec<_>>(),
+        [
+            ("li1", None),
+            ("met1", Some(0.14)),
+            ("met2", Some(0.14)),
+            ("met3", None)
+        ]
+    );
+    let mut rings = 0;
+    for n in 0..design.nets.len() {
+        if wired.nets[n].is_none() {
+            continue;
+        }
+        let mut by_layer: std::collections::BTreeMap<String, Vec<Box>> = Default::default();
+        for (layer, rect) in metal_of(&built, &wired, n).shapes {
+            by_layer.entry(layer).or_default().push(rect);
+        }
+        for (name, rects) in by_layer {
+            let layer = lef.layers.iter().find(|l| l.name == name).unwrap();
+            let Some(least) = layer.min_enclosed_area else {
+                continue;
+            };
+            // The plane cut at every edge of the net's metal, with a
+            // border beyond it. Free cells side by side are one space;
+            // the space of the border's corner is the outside.
+            let cuts = |edges: Vec<i64>| {
+                let mut at = edges;
+                at.sort_unstable();
+                at.dedup();
+                at.insert(0, at[0] - 10);
+                at.push(at[at.len() - 1] + 10);
+                at
+            };
+            let xs = cuts(rects.iter().flat_map(|r| [r.0, r.2]).collect());
+            let ys = cuts(rects.iter().flat_map(|r| [r.1, r.3]).collect());
+            let (wide, tall) = (xs.len() - 1, ys.len() - 1);
+            let metal = |column: usize, row: usize| {
+                rects.iter().any(|r| {
+                    r.0 <= xs[column]
+                        && r.2 >= xs[column + 1]
+                        && r.1 <= ys[row]
+                        && r.3 >= ys[row + 1]
+                })
+            };
+            let free: Vec<bool> = (0..wide * tall)
+                .map(|cell| !metal(cell % wide, cell / wide))
+                .collect();
+            let mut sets: Vec<usize> = (0..wide * tall).collect();
+            for cell in 0..wide * tall {
+                if !free[cell] {
+                    continue;
+                }
+                if cell % wide + 1 < wide && free[cell + 1] {
+                    let (a, b) = (find(&mut sets, cell), find(&mut sets, cell + 1));
+                    sets[a] = b;
+                }
+                if cell + wide < wide * tall && free[cell + wide] {
+                    let (a, b) = (find(&mut sets, cell), find(&mut sets, cell + wide));
+                    sets[a] = b;
+                }
+            }
+            let outside = find(&mut sets, 0);
+            let mut area: std::collections::BTreeMap<usize, (i64, i64, i64)> = Default::default();
+            for (cell, &is_free) in free.iter().enumerate() {
+                let space = find(&mut sets, cell);
+                if is_free && space != outside {
+                    let (column, row) = (cell % wide, cell / wide);
+                    let entry = area.entry(space).or_insert((0, xs[column], ys[row]));
+                    entry.0 += (xs[column + 1] - xs[column]) * (ys[row + 1] - ys[row]);
+                }
+            }
+            for (um2, x, y) in area.into_values() {
+                rings += 1;
+                let um2 = um2 as f64 / (design.dbu as f64 * design.dbu as f64);
+                assert!(
+                    um2 >= least,
+                    "net {} encloses {um2} um2 of {name} at ({x}, {y}), less than {least}",
+                    design.nets[n].name
+                );
+            }
+        }
+    }
+    // Spaces large enough to stay open may or may not occur
+    let _ = rings;
 }
 
 #[test]

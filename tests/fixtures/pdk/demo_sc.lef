@@ -53,6 +53,7 @@ LAYER met1
      WIDTH 0 0.14
      WIDTH 3 0.28 ;
   AREA 0.083 ;
+  MINENCLOSEDAREA 0.14 ;
 END met1
 
 LAYER via
@@ -78,6 +79,7 @@ LAYER met2
      WIDTH 0 0.14
      WIDTH 3 0.28 ;
   AREA 0.0676 ;
+  MINENCLOSEDAREA 0.14 ;
 END met2
 
 LAYER via2

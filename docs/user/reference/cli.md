@@ -825,7 +825,16 @@ LEF's vias between them):
   a track of the layer above or below crosses. A net goes from pin to
   pin over those crossings, by the cheapest way (length, and a fixed
   length for each via) inside the grid cells its global route passes
-  and those beside them, on the layers of its global route;
+  and those beside them, and in each grid cell no higher than its
+  global route is there (the second routing layer at least). A net
+  that finds no way there is routed where there is room, and
+  `design_wiring.rpt` lists it under `Outside their global route`;
+- a net's wire is the tree its global route is, from the pin that
+  drives it: the pins are joined going outward from the driver, each
+  through the grid cells its global route leads through from the
+  driver to it, to what is drawn of the net there. Joined to whatever
+  of the net lies nearest, a pin could hang at the far end of a branch
+  that only passes close to it, behind all of that branch's wire;
 - a pin below the routing layers is reached through a via whose lower
   metal lies inside the pin: on a track of the lowest routing layer
   that passes over it, or, where none does, through a second via
@@ -846,18 +855,21 @@ LEF's vias between them):
 - where a pin can be reached through one via only, the room of that
   via is kept for it from the start;
 - metal that stands alone and is smaller than the layer's least area
-  (the pads of stacked vias) is lengthened along the layer's direction.
+  (the pads of stacked vias) is lengthened along the layer's direction;
+- a space that a net's metal encloses on all sides and that is smaller
+  than the layer's `MINENCLOSEDAREA` is filled with metal.
 
 The finished wires are measured once more as a whole, and
 `design_wiring.rpt` lists what was found: nets not routed, shapes of
 two nets touching or too near, gaps in one net's metal narrower than
-the rule, shapes below the least area, nets in
-more than one piece. The rules known are width, spacing by width and
-by length side by side, cut spacing and least area. End-of-line
-spacing, minimum step, enclosed area and antenna rules are not, so a
+the rule, shapes below the least area, enclosed spaces below the
+least, nets in more than one piece. The rules known are width, spacing
+by width and by length side by side, cut spacing, least area and least
+enclosed area. End-of-line
+spacing, minimum step and antenna rules are not, so a
 sign-off check of the PDK's own may still find what this one does not.
-No wire runs across its layer's direction except the short pieces at
-pins.
+Across its layer's direction a wire only steps from a track of the
+lowest routing layer to the one beside it.
 
 With the wires drawn, the design is timed with them
 (`Timing after detailed routing`), and `design_timing.rpt`,
