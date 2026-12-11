@@ -214,13 +214,14 @@ impl Wired {
             .map(|(net, wiring)| {
                 let wiring = wiring.as_ref()?;
                 let driver = driver_of(design, lef, net)?;
-                self.wire_of(lef, wiring, driver, net.pins.len())
+                self.wire_of(design, lef, wiring, driver, net.pins.len())
             })
             .collect()
     }
 
     fn wire_of(
         &self,
+        design: &Design,
         lef: &Lef,
         wiring: &NetWiring,
         driver: usize,
@@ -382,12 +383,14 @@ impl Wired {
         // weighed). A pad inside a pin is the pin's metal.
         let horizontal = |layer: usize| lef.layers[layer].direction == Direction::Horizontal;
         let mut covered: HashMap<(usize, i64), Vec<(i64, i64)>> = HashMap::default();
+        // A piece of wire is drawn half its width beyond its ends
         for link in &links {
             for run in &link.runs {
+                let half = design.to_dbu(lef.layers[run.layer].width) / 2;
                 covered
                     .entry((run.layer, run.at))
                     .or_default()
-                    .push((run.from.min(run.to), run.from.max(run.to)));
+                    .push((run.from.min(run.to) - half, run.from.max(run.to) + half));
             }
         }
         let mut extra: Vec<(usize, usize, i64, i64, i64)> = Vec::new();
