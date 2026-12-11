@@ -3081,15 +3081,7 @@ fn place_on_pdk(
     // the report is of the wires as drawn
     let mut global_timing: Option<(Option<f64>, Option<f64>)> = None;
     if placement.global_route {
-        // How much a short way from its driver is worth to each net
-        // beside little wire: by the driver's strength
-        let paths = asic::path_weights(netlist, library, &lef, &design, rules.as_ref())?;
-        let routed = asic::route::route_weighted(
-            &design,
-            &lef,
-            &asic::route::RouteOptions::default(),
-            &paths,
-        )?;
+        let routed = asic::route::route(&design, &lef, &asic::route::RouteOptions::default())?;
         // The routes say more of each wire than the placement did: time
         // the design again with them, and write them for other tools
         if let Some(placed_timing) = &placed.timing {

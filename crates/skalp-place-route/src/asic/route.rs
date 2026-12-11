@@ -99,9 +99,11 @@ pub struct RouteOptions {
     pub rounds: usize,
     /// How much of the way from the net's driver to where a branch
     /// leaves what is routed counts against that branch, beside the
-    /// branch's own length, for a net that is given no weight of its
-    /// own ([`route_weighted`]). Nothing by default: each branch joins
-    /// the nearest routed piece of its net, for the least wire.
+    /// branch's own length. Nothing by default: each branch joins the
+    /// nearest routed piece of its net, for the least wire. (One weight
+    /// for every net does not serve: a shorter way back helps behind a
+    /// strong driver and the extra wire it takes hurts behind a weak
+    /// one.)
     pub path: f64,
 }
 
@@ -826,10 +828,6 @@ fn crossing(horizontal: bool, columns: usize, a: (usize, usize), b: (usize, usiz
     }
 }
 
-/// Costs no further apart than this are the same: sums of the same
-/// steps in another order
-const SAME: f64 = 1e-9;
-
 /// A cost ordered for the search heap; costs are never NaN
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Cost(f64);
@@ -851,8 +849,6 @@ impl Ord for Cost {
 /// The search for nets' ways over the grid
 struct Router<'a> {
     options: &'a RouteOptions,
-    /// Per net, what [`RouteOptions::path`] is for all
-    paths: &'a [f64],
     columns: usize,
     rows: usize,
     layers: Vec<GridLayer>,
@@ -863,9 +859,6 @@ struct Router<'a> {
     /// Search state, kept between searches: cost so far, where from, and
     /// the search that last wrote them
     cost: Vec<f64>,
-    /// Of the cost so far, what is new wire (the rest is the way from
-    /// the driver to where the way left what was routed)
-    fresh: Vec<f64>,
     from: Vec<u32>,
     stamp: Vec<u32>,
     search: u32,
@@ -1010,7 +1003,7 @@ impl Router<'_> {
         let mut tree: Vec<usize> = vec![self.node(ends[0])];
         let mut far: HashMap<usize, f64> = HashMap::default();
         far.insert(tree[0], 0.0);
-        let path = self.paths.get(net).copied().unwrap_or(self.options.path);
+        let path = self.options.path;
         let mut wanted: Vec<usize> = ends[1..].iter().map(|end| self.node(*end)).collect();
         wanted.retain(|node| *node != tree[0]);
         wanted.sort_unstable();
@@ -1019,25 +1012,17 @@ impl Router<'_> {
         while !wanted.is_empty() {
             self.search += 1;
             let search = self.search;
-            // Of ways that cost the same, the one with the least new
-            // wire: where the way back to the driver counts in full,
-            // leaving the tree far out and leaving it near the driver
-            // cost the same, and only the first shares its wire
-            let mut heap: BinaryHeap<(Reverse<Cost>, Reverse<Cost>, Reverse<usize>)> =
-                BinaryHeap::new();
+            let mut heap: BinaryHeap<(Reverse<Cost>, Reverse<usize>)> = BinaryHeap::new();
             for &node in &tree {
                 let seed = path * far[&node];
                 self.cost[node] = seed;
-                self.fresh[node] = 0.0;
                 self.from[node] = u32::MAX;
                 self.stamp[node] = search;
-                heap.push((Reverse(Cost(seed)), Reverse(Cost(0.0)), Reverse(node)));
+                heap.push((Reverse(Cost(seed)), Reverse(node)));
             }
             let mut reached = None;
-            while let Some((Reverse(Cost(cost)), Reverse(Cost(fresh)), Reverse(node))) = heap.pop()
-            {
-                // Not what the node was last reached with: found better since
-                if cost != self.cost[node] || fresh != self.fresh[node] {
+            while let Some((Reverse(Cost(cost)), Reverse(node))) = heap.pop() {
+                if cost > self.cost[node] {
                     continue;
                 }
                 if wanted.binary_search(&node).is_ok() {
@@ -1087,17 +1072,12 @@ impl Router<'_> {
                     if !self.layers[to.0].routed && wanted.binary_search(&to_node).is_err() {
                         continue;
                     }
-                    let (total, new) = (cost + price, fresh + price);
-                    let better = self.stamp[to_node] != search || {
-                        let known = self.cost[to_node];
-                        total < known - SAME || (total <= known + SAME && new < self.fresh[to_node])
-                    };
-                    if better {
+                    let total = cost + price;
+                    if self.stamp[to_node] != search || total < self.cost[to_node] {
                         self.stamp[to_node] = search;
                         self.cost[to_node] = total;
-                        self.fresh[to_node] = new;
                         self.from[to_node] = node as u32;
-                        heap.push((Reverse(Cost(total)), Reverse(Cost(new)), Reverse(to_node)));
+                        heap.push((Reverse(Cost(total)), Reverse(to_node)));
                     }
                 }
             }
@@ -1185,19 +1165,6 @@ type Landing = (usize, (i64, i64, i64, i64), bool);
 
 /// Route every net of a placed design over the grid
 pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Routed> {
-    route_weighted(design, lef, options, &[])
-}
-
-/// As [`route`], with for each net how much the way back to its driver
-/// counts against a branch beside the branch's own length (see
-/// [`RouteOptions::path`], which stands for a net `paths` has nothing
-/// for)
-pub fn route_weighted(
-    design: &Design,
-    lef: &Lef,
-    options: &RouteOptions,
-    paths: &[f64],
-) -> Result<Routed> {
     let used = design
         .components
         .iter()
@@ -1612,14 +1579,12 @@ pub fn route_weighted(
     let nodes = layers.len() * rows * columns;
     let mut router = Router {
         options,
-        paths,
         columns,
         rows,
         history: layers.iter().map(|l| vec![0.0; l.capacity.len()]).collect(),
         layers,
         pressure: 0.5,
         cost: vec![0.0; nodes],
-        fresh: vec![0.0; nodes],
         from: vec![u32::MAX; nodes],
         stamp: vec![0; nodes],
         search: 0,
