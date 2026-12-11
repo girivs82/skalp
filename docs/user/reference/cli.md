@@ -307,6 +307,9 @@ skalp build design.sk -t gates -o build/gates \
 | `--clock-buffer <cell>` | Cells of the library to build clock trees from; `*` matches any text (sky130: `'sky130_fd_sc_hd__clkbuf_*'`). Repeatable. They are read for clocks alone, even when a `--library-exclude` list names them. Without it the trees take the library's ordinary buffers. See "Clock trees" below |
 | `--max-clock-slew <ns>` | The slowest transition a clock net may have: the trees are built to it (default: the target of `--max-slew`) |
 | `--no-clock-tree` | Leave each clock as one net, and time the design with ideal clocks |
+| `--hold-buffer <cell>` | Cells of the library to add delay with where data comes too early for a hold check; `*` matches any text (sky130: `'sky130_fd_sc_hd__dlygate4sd*'`). Repeatable. They are read for that alone, even when a `--library-exclude` list names them, and are used beside the library's ordinary buffers. See "Hold repair" below |
+| `--hold-margin <ns>` | How much later than its hold check asks the earliest data must come (default 0): delay is added to that, as room for what routing changes |
+| `--no-hold-repair` | Add no delay where data comes too early: hold violations are reported only |
 | `--no-global-route` | Do not route the nets over the routing grid: no congestion report, no `design.guide`, and timing stays that of the placement's estimated wires. See "Global routing" below |
 | `--power-strap-pitch <microns>` | The most from one power strap to the next of the same net (default: ten row heights): as many straps as keep within it are spread evenly over the core. See "The power grid" below |
 | `--power-strap-width <microns>` | The least width of a power strap (default: what the layer and the vias need) |
@@ -576,6 +579,54 @@ should be given the output of `--no-clock-tree` instead. A library
 without a transition limit gets no trees unless `--max-clock-slew` is
 given.
 
+**Hold repair.** A flip-flop needs its input steady for a while after
+the clock edge that reads it. Data the same edge launches at another
+flip-flop must not be there sooner, and it is where the path between the
+two is short and the clock reaches the reading flip-flop later than the
+launching one: what the trees leave of skew, or a tree's whole delay on
+the path from an input port. Such a path fails at any clock period, so
+once the clocks are in their trees, delay is added to it:
+
+- the timing analysis lists every end whose earliest data is short of
+  its hold check (by `--hold-margin` more, if given), with the cell
+  inputs that data passes on its way and what each has to spare against
+  the setup checks beyond it;
+- delay goes in front of one of those inputs. An input that many short
+  ends share is taken first, so that one row of cells serves them all;
+  among equals the one nearest the end, which slows the fewest other
+  paths. An input with less to spare against setup than its ends are
+  short is used only when no other will do, and then for no more delay
+  than it has to spare;
+- the delay is a row of one kind of cell: of the cells `--hold-buffer`
+  names and the library's buffers, the kind whose row takes the least
+  area for the delay wanted, each cell's delay read from its tables at
+  the load it drives there;
+- the new cells are legalized into the rows beside the cell they are in
+  front of, and the design is timed again. What is still short gets
+  more the same way, for up to twelve rounds.
+
+A setup check is never failed to meet a hold check: a round after which
+a setup check fails that did not before (the delays of a row are
+estimates until its cells have places) is taken back and tried again
+with half of what the inputs have to spare. Delay cells also take room:
+a round adds no more than the rows have free, and one whose cells push
+the others so far aside that the hold checks are no better for it is
+taken back and tried with half the cells. Ends that stay short are
+counted and named, with how many of them have nothing on their path
+that could wait; a lower `--utilization` is the remedy for want of room.
+
+```
+⏳ Hold repair (to a margin of 0.700 ns): 150 ends had their data too early (worst slack 0.466 ns), 191 delay cells added in 3 rounds: 83 sky130_fd_sc_hd__dlygate4sd2_1, 55 sky130_fd_sc_hd__dlygate4sd1_1, 49 sky130_fd_sc_hd__buf_1, 4 sky130_fd_sc_hd__dlygate4sd3_1
+```
+
+The cells are in `design_gates.v` and `design_placed.def` (nets
+`<net>_hold<n>`). Like the steps before it, the repair is decided on the
+wires as estimated before routing: the timing after global routing is
+printed after it, and where the routed wires differ a hold check can
+come out a few tens of picoseconds off. `--hold-margin` is the room for
+that. Clock nets get no delay cells, and a design that meets its hold
+checks is not touched.
+
 **The power grid.** A cell takes its supply from two rails it draws
 along its top and bottom edge; in a row the cells' rails join, and
 neighbouring rows share one. Rails alone are long and thin, so the
@@ -742,8 +793,8 @@ beside `design_placed.spef` with the estimate from before routing.
 (pins, microns on each layer, vias and their resistance, the wire's
 resistance and capacitance), to compare with a detailed route and its
 extraction.
-Placement, load repair and the clock trees are still decided on the
-estimate: a clock may come out slower at its flip-flops on the routed
+Placement, load repair, the clock trees and hold repair are still
+decided on the estimate: a clock may come out slower at its flip-flops on the routed
 wires than the limit its tree was built to, which the build warns of.
 With `--no-global-route` the timing stays that of the placement.
 
@@ -753,7 +804,8 @@ is the remedy today (placement does not yet move cells for room). The
 wires themselves (detailed routing) are still the work of the PDK's own
 flow, so the timing from the routes is of the ways the nets were given,
 not of final metal. The clock trees are not balanced by wire length or
-by added delay, and hold violations are reported but not repaired.
+by added delay, and hold repair does not look at the routed wires (see
+`--hold-margin`).
 
 Two commands work on DEF files directly, with the same `--lef` options:
 

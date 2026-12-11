@@ -78,6 +78,7 @@ fn time(mut netlist: GateNetlist, library: TechLibrary, constraints: &TimingCons
             rules: Some(&rules),
             paths: usize::MAX,
             propagated: false,
+            hold_short_of_ps: None,
         },
     )
     .expect("the design is timed");
@@ -820,6 +821,7 @@ fn a_routed_design_is_timed_with_the_wires_its_routes_lay() {
         rules: Some(&rules),
         paths: usize::MAX,
         propagated: false,
+        hold_short_of_ps: None,
     };
     let report = asic::time_routed(
         &run.netlist,
@@ -1077,6 +1079,7 @@ fn placing_for_timing_keeps_the_best_placement_it_measures() {
         rules: Some(&rules),
         paths: 0,
         propagated: false,
+        hold_short_of_ps: None,
     };
     let repair = asic::RepairOptions {
         rules: Some(rules.clone()),

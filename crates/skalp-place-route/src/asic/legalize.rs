@@ -214,7 +214,7 @@ pub fn legalize(design: &mut Design) -> Result<i64> {
             }
         }
         let Some((_, s)) = best else {
-            return Err(AsicError::Design(format!(
+            return Err(AsicError::Full(format!(
                 "the rows have no room left for `{}`",
                 design.components[component].name
             )));

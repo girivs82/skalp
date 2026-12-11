@@ -785,6 +785,87 @@ impl Counter {
         "{report}"
     );
 
+    // The counter meets its hold checks, so nothing was added for them;
+    // asked for a margin it does not have, its data is delayed to it by
+    // buffers in front of the flip-flops, which are in the netlist and
+    // the placement
+    assert!(!stdout.contains("Hold repair"), "{stdout}");
+    let held = temp_dir.path().join("held");
+    let output = run(&[
+        "build".as_ref(),
+        source.as_ref(),
+        "-t".as_ref(),
+        "gates".as_ref(),
+        "--library-frequency".as_ref(),
+        "50".as_ref(),
+        "-o".as_ref(),
+        held.as_ref(),
+        "--library".as_ref(),
+        library.as_ref(),
+        "--lef".as_ref(),
+        lef.as_ref(),
+        "--utilization".as_ref(),
+        "40".as_ref(),
+        "--tap-cell".as_ref(),
+        "demo_sc__tap_1".as_ref(),
+        "--tap-distance".as_ref(),
+        "13".as_ref(),
+        "--hold-margin".as_ref(),
+        "0.6".as_ref(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let held_stdout = text(&output.stdout);
+    assert!(
+        held_stdout.contains(
+            "Hold repair (to a margin of 0.600 ns): 4 ends had their data too early (worst \
+             slack 0.4"
+        ),
+        "{held_stdout}"
+    );
+    assert!(held_stdout.contains(" demo_sc__buf_1"), "{held_stdout}");
+    assert!(
+        !held_stdout.contains("still have their data"),
+        "{held_stdout}"
+    );
+    assert!(
+        held_stdout.contains("Hold: worst slack 0.6"),
+        "{held_stdout}"
+    );
+    let held_verilog = fs::read_to_string(held.join("design_gates.v")).unwrap();
+    assert!(held_verilog.contains("_hold0"), "{held_verilog}");
+    let held_def = fs::read_to_string(held.join("design_placed.def")).unwrap();
+    assert!(held_def.contains("_hold0 "), "{held_def}");
+    let output = run(&[
+        "check-placement".as_ref(),
+        held.join("design_placed.def").as_ref(),
+        "--lef".as_ref(),
+        lef.as_ref(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+
+    // A margin and `--no-hold-repair` contradict
+    let output = run(&[
+        "build".as_ref(),
+        source.as_ref(),
+        "-t".as_ref(),
+        "gates".as_ref(),
+        "-o".as_ref(),
+        plain.as_ref(),
+        "--library".as_ref(),
+        library.as_ref(),
+        "--lef".as_ref(),
+        lef.as_ref(),
+        "--no-hold-repair".as_ref(),
+        "--hold-margin".as_ref(),
+        "0.2".as_ref(),
+    ]);
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("cannot be used with"),
+        "{}",
+        text(&output.stderr)
+    );
+
     // A clock's own transition limit and `--no-clock-tree` contradict
     let output = run(&[
         "build".as_ref(),

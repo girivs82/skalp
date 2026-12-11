@@ -1146,6 +1146,9 @@ pub enum CellFunction {
     // Clock infrastructure
     /// Global clock buffer (SB_GB on iCE40, DCCA on ECP5)
     ClkBuf,
+    /// A buffer a PDK keeps for adding delay (hold repair): logic is never
+    /// mapped onto it
+    DelayBuf,
     /// Phase-locked loop (SB_PLL40_CORE on iCE40, EHXPLLL on ECP5)
     Pll,
     /// Clock divider (CLKDIVF on ECP5)
@@ -1270,6 +1273,7 @@ impl CellFunction {
         match self {
             // Physical/technology cells — panic in AigBuilder
             CellFunction::ClkBuf
+            | CellFunction::DelayBuf
             | CellFunction::Pll
             | CellFunction::ClkDiv
             | CellFunction::Ram
@@ -1488,6 +1492,7 @@ impl CellFunction {
                 )
             }
             CellFunction::ClkBuf => (vec!["clk_in".into()], vec!["clk_out".into()]),
+            CellFunction::DelayBuf => (vec!["a".into()], vec!["y".into()]),
             CellFunction::Pll => (
                 vec!["ref_clk".into(), "reset".into()],
                 vec!["out_clk".into(), "lock".into()],
@@ -3680,6 +3685,7 @@ fn parse_cell_function(s: &str) -> Result<CellFunction, LibraryLoadError> {
         "dpr16x4" | "dist_ram16x4" => Ok(CellFunction::DistRam16x4),
         "dsp" | "multiplier" | "mult" => Ok(CellFunction::Dsp),
         "clk_buf" | "clkbuf" | "global_buffer" | "gb" => Ok(CellFunction::ClkBuf),
+        "delay_buf" | "delaybuf" => Ok(CellFunction::DelayBuf),
         "pll" | "phase_locked_loop" => Ok(CellFunction::Pll),
         "clk_div" | "clkdiv" | "clock_divider" => Ok(CellFunction::ClkDiv),
         "tristate" | "tri" => Ok(CellFunction::Tristate),
@@ -3778,6 +3784,7 @@ fn format_cell_function(f: &CellFunction) -> String {
         CellFunction::DistRam16x4 => "dpr16x4".to_string(),
         CellFunction::Dsp => "dsp".to_string(),
         CellFunction::ClkBuf => "clk_buf".to_string(),
+        CellFunction::DelayBuf => "delay_buf".to_string(),
         CellFunction::Pll => "pll".to_string(),
         CellFunction::ClkDiv => "clk_div".to_string(),
         CellFunction::Tristate => "tristate".to_string(),

@@ -247,6 +247,30 @@ enum Commands {
         #[arg(long, value_name = "NS", conflicts_with = "no_clock_tree")]
         max_clock_slew: Option<f64>,
 
+        /// Cells of the Liberty library to add delay with where data
+        /// comes too early for a hold check (with --lef), by name; `*`
+        /// matches any text, and the option may be given more than once.
+        /// They are read as delay cells even when a --library-exclude
+        /// list names them, and logic is never mapped onto them. The
+        /// library's ordinary buffers are used beside them
+        #[arg(long, value_name = "CELL")]
+        hold_buffer: Vec<String>,
+
+        /// How much later than its hold check asks the earliest data
+        /// must come, in nanoseconds (with --lef): delay is added to
+        /// that, as room for what routing changes
+        #[arg(
+            long,
+            value_name = "NS",
+            default_value = "0",
+            conflicts_with = "no_hold_repair"
+        )]
+        hold_margin: f64,
+
+        /// Add no delay where data comes too early (with --lef)
+        #[arg(long)]
+        no_hold_repair: bool,
+
         /// Do not route the placed nets over the routing grid (with
         /// --lef): no congestion report, no route guides, and timing
         /// stays that of the wires as estimated from the placement
@@ -1225,6 +1249,9 @@ fn main() -> Result<()> {
             no_repair,
             no_timing_driven,
             clock_buffer,
+            hold_buffer,
+            hold_margin,
+            no_hold_repair,
             no_clock_tree,
             max_clock_slew,
             no_global_route,
@@ -1318,6 +1345,9 @@ fn main() -> Result<()> {
                     clock_tree: !no_clock_tree,
                     clock_buffers: clock_buffer,
                     max_clock_slew_ns: max_clock_slew,
+                    hold_repair: !no_hold_repair,
+                    hold_buffers: hold_buffer,
+                    hold_margin_ns: hold_margin,
                     global_route: !no_global_route,
                     power: (!no_power_grid).then_some(skalp_place_route::asic::PowerOptions {
                         pitch_um: power_strap_pitch,
@@ -2310,6 +2340,7 @@ fn build_design(
                     path,
                     &exclude,
                     &placement.clock_buffers,
+                    &placement.hold_buffers,
                 )
                 .with_context(|| format!("Failed to read Liberty library {path:?}"))?;
                 println!("📚 Liberty library {}: {}", library.name, report.summary());
@@ -2761,6 +2792,13 @@ struct PlacementBuildOptions {
     clock_buffers: Vec<String>,
     /// The slowest transition a clock net may have, in nanoseconds
     max_clock_slew_ns: Option<f64>,
+    /// Add delay where data comes too early for a hold check
+    hold_repair: bool,
+    /// Cell-name patterns of the cells kept for adding delay
+    hold_buffers: Vec<String>,
+    /// How much later than a hold check asks data must come, in
+    /// nanoseconds
+    hold_margin_ns: f64,
     /// Route the nets over the routing grid
     global_route: bool,
     /// Lay a power grid over the rows, and how
@@ -2817,6 +2855,7 @@ fn place_on_pdk(
         rules: rules.as_ref(),
         paths: 5,
         propagated: false,
+        hold_short_of_ps: None,
     };
     let mut placed = asic::place_for_timing(
         netlist,
@@ -2854,7 +2893,32 @@ fn place_on_pdk(
             &timing_options,
         )?;
     }
+    // Delay where data comes too early, now that the clocks are as late
+    // at each flip-flop as their trees make them
+    if placement.hold_repair {
+        if placement.hold_margin_ns < 0.0 {
+            anyhow::bail!(
+                "--hold-margin {} is negative: it is how much later than needed data must come",
+                placement.hold_margin_ns
+            );
+        }
+        placed = asic::repair_hold(
+            netlist,
+            library,
+            &lef,
+            placed,
+            &asic::HoldOptions {
+                margin_ps: placement.hold_margin_ns * 1000.0,
+                max_slew_ps: repair
+                    .as_ref()
+                    .and_then(|repair| asic::repair::slew_target_ps(library, repair).ok()),
+            },
+            constraints,
+            &timing_options,
+        )?;
+    }
     let clock_trees = placed.clock_trees;
+    let held = placed.hold;
     let design = placed.design;
     fs::write(&path, asic::def::write_def(&design))?;
     print_placement(&placed.placement, &path);
@@ -2955,6 +3019,52 @@ fn place_on_pdk(
                     tree.net
                 );
             }
+        }
+    }
+    if let Some(held) = held.as_ref().filter(|held| held.short > 0) {
+        let kinds: Vec<String> = held
+            .cells
+            .iter()
+            .map(|(cell, count)| format!("{count} {cell}"))
+            .collect();
+        println!(
+            "⏳ Hold repair{}: {} ends had their data too early (worst slack {:.3} ns), {} \
+             delay cells added in {} rounds{}",
+            if held.margin_ps > 0.0 {
+                format!(" (to a margin of {:.3} ns)", held.margin_ps / 1000.0)
+            } else {
+                String::new()
+            },
+            held.short,
+            held.worst_before_ps.unwrap_or(0.0) / 1000.0,
+            held.added(),
+            held.rounds,
+            if kinds.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", kinds.join(", "))
+            }
+        );
+        if !held.unrepaired.is_empty() {
+            let shown: Vec<&str> = held.unrepaired.iter().take(5).map(String::as_str).collect();
+            eprintln!(
+                "⚠️  {} ends still have their data too early ({}{}): {} of them have nowhere \
+                 on their path that could wait without failing a setup check{}",
+                held.unrepaired.len(),
+                shown.join(", "),
+                if held.unrepaired.len() > shown.len() {
+                    ", ..."
+                } else {
+                    ""
+                },
+                held.held_by_setup,
+                if held.no_room {
+                    "; the rows have no room for more delay cells (a lower --utilization \
+                     leaves some)"
+                } else {
+                    ""
+                }
+            );
         }
     }
     // Whether the wires fit: every net's way over the routing grid

@@ -150,6 +150,7 @@ mod test_parametric_types_parsing;
 mod test_paren_index_operand;
 mod test_partitionable_adder;
 mod test_pdk_clock_tree;
+mod test_pdk_hold;
 mod test_pdk_liberty_flow;
 mod test_pdk_placement;
 mod test_pdk_timing;
