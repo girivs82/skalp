@@ -604,7 +604,10 @@ once the clocks are in their trees, delay is added to it:
 - the delay is a row of one kind of cell: of the cells `--hold-buffer`
   names and the library's buffers, the kind whose row takes the least
   area for the delay wanted, each cell's delay read from its tables at
-  the load it drives there;
+  the load it drives there. A row several inputs share ends in a cell
+  chosen for the net it drives: one that hands those inputs an edge no
+  slower than the one they had, so the delay comes from the row's cells
+  and not from a small cell slowed by a long wire and many inputs;
 - the new cells are legalized into the rows beside the cell they are in
   front of, and the design is timed again. What is still short gets
   more the same way, for up to twelve rounds.
