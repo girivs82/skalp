@@ -307,7 +307,7 @@ skalp build design.sk -t gates -o build/gates \
 | `--clock-buffer <cell>` | Cells of the library to build clock trees from; `*` matches any text (sky130: `'sky130_fd_sc_hd__clkbuf_*'`). Repeatable. They are read for clocks alone, even when a `--library-exclude` list names them. Without it the trees take the library's ordinary buffers. See "Clock trees" below |
 | `--max-clock-slew <ns>` | The slowest transition a clock net may have: the trees are built to it (default: the target of `--max-slew`) |
 | `--no-clock-tree` | Leave each clock as one net, and time the design with ideal clocks |
-| `--no-global-route` | Do not route the nets over the routing grid: no congestion report and no `design.guide`. See "Global routing" below |
+| `--no-global-route` | Do not route the nets over the routing grid: no congestion report, no `design.guide`, and timing stays that of the placement's estimated wires. See "Global routing" below |
 | `--power-strap-pitch <microns>` | The most from one power strap to the next of the same net (default: ten row heights): as many straps as keep within it are spread evenly over the core. See "The power grid" below |
 | `--power-strap-width <microns>` | The least width of a power strap (default: what the layer and the vias need) |
 | `--no-power-grid` | Lay no power grid: the DEF has no power nets, straps or vias |
@@ -410,7 +410,9 @@ period, the placed netlist is timed, and the build writes
 worst paths pin by pin), `design_timing.csv` (every end checked: pin,
 check, edge, launching and reading clock, arrival, required time and
 slack in nanoseconds) and `design_placed.spef` (the wires it was timed
-with). Like the wire estimate, nothing in it is fitted:
+with). Once the nets are routed the timing reported and written is that
+of the routed wires (see "Timing from the routes" below). Like the wire
+estimate, nothing in it is fitted:
 
 - *Cells.* A cell's delay and its output's transition time are read from
   the library's tables at the transition on its input and the load on its
@@ -552,7 +554,7 @@ register beyond the limit.
 🌳 Clock trees (transitions within 0.75 ns): 2 buffers added
    rd_clk: 37 pins behind 1 sky130_fd_sc_hd__clkbuf_1
    wr_clk: 148 pins behind 1 sky130_fd_sc_hd__clkbuf_16
-⏱️  Timing after placement (clocks through their trees):
+⏱️  Timing after global routing (clocks through their trees):
    Clock wr_clk: reaches 148 flip-flops 0.365 to 0.454 ns after its source (skew 0.089 ns)
       its transition at the flip-flops: at most 0.539 ns
 ```
@@ -639,18 +641,19 @@ every net is given a way over a grid:
   both its layers, and takes half a track of each crossing beside it
   that the net's own wire does not go over;
 - each net's pins are joined one after another by the cheapest way from
-  what is joined already. A step costs its length and a via one step
-  more; a crossing that is full costs more, by how far over it would be
+  what is joined already. A step costs its length and a via the wire its
+  pads take up (a pitch of track on each of its two layers); a crossing that is full costs more, by how far over it would be
   and by how often it has been over. Nets through crossings that are
   over are taken up and routed again against those prices, for up to
   forty rounds, until nothing is over.
 
 ```
 🛣️  Global routing (31 x 30 grid cells of 5.10 um):
-   met1: 12740 um of wire, 17.2% of its tracks, fullest crossing 100%
-   met2: 11858 um of wire, 31.5% of its tracks, fullest crossing 100%
-   met3: 82 um of wire, 0.4% of its tracks, fullest crossing 29%
-   24679 um of wire and 5225 vias in all, after 2 rounds of routing again
+   met1: 11317 um of wire, 14.9% of its tracks, fullest crossing 100%
+   met2: 12067 um of wire, 37.4% of its tracks, fullest crossing 100%
+   met3: 224 um of wire, 2.0% of its tracks, fullest crossing 80%
+   met4: 291 um of wire, 2.1% of its tracks, fullest crossing 100%
+   23899 um of wire and 5539 vias in all, after 4 rounds of routing again
    Every crossing has room for its nets
 ```
 
@@ -664,15 +667,67 @@ read_guides build/gates/design.guide
 detailed_route
 ```
 
+**Timing from the routes.** A route says more of a wire than the
+placement did: which layers it is on, which way it goes from its driver
+to each pin, how many vias it passes, and which other wires run beside
+it. So once the nets are routed the design is timed again with every
+net's wire as its route lays it:
+
+- a route gives the grid cells a wire passes, not where in them. The
+  pins say where: a stretch along a row of grid cells runs at the height
+  of the net's pins in those cells (the middle one; the middle of the row
+  if it passes none), a stretch up a column at their x, and the wire
+  turns or changes layer where stretches meet. In its grid cell a pin is
+  joined to that point, or to a nearer pin of its net, on the lowest
+  routed layers;
+- each stretch has the resistance of its layer (sheet resistance over
+  the wire's width) and each via that of its cut layer in the technology
+  LEF (`RESISTANCE`, one cut), also the vias from a cell's pin up to the
+  layer its route starts on;
+- each stretch has the capacitance the extraction rules give a wire of
+  its layer with what lies beside it, track by track. A piece that ends
+  on pins lies on the track over them. A stretch from one grid cell to
+  the next is free to lie on any track of its grid cells, and they are
+  given their tracks as a router assigns them: the longest first, each
+  on the track with the least metal in its way, the nearest to its pins
+  among equals. What is then on the tracks next to a wire, a few tracks'
+  width at a time along it, is its neighbours; wires still left on one
+  track are taken to lie side by side. (Before routing a wire is weighed
+  by how full its part of the chip is on average. A clock's trunk
+  between flip-flops and a stub among a gate's pins are in the same part
+  of the chip with quite different company, which only the tracks tell.)
+  What covers it from the layers under and over it is taken as before;
+- the delay to each pin is then worked out over that tree as before, the
+  clocks through their trees included.
+
+```
+⏱️  Timing after global routing (clocks through their trees):
+   Setup: worst slack 0.871 ns, 0 of 68 ends fail
+   Hold: worst slack 1.611 ns, 0 of 68 ends fail
+   With wires as estimated before routing: setup 0.836 ns, hold 1.620 ns
+   With ideal clocks, before the trees: setup 0.327 ns, hold 2.143 ns
+```
+
+`design_timing.rpt` and `design_timing.csv` are then of the routed
+wires, and `design_routed.spef` holds them (the points where a wire
+turns, branches or changes layer are nodes named `net:1`, `net:2`, ...),
+beside `design_placed.spef` with the estimate from before routing.
+`design_routed_wires.csv` gives what each wire comes to, net by net
+(pins, microns on each layer, vias and their resistance, the wire's
+resistance and capacitance), to compare with a detailed route and its
+extraction.
+Placement, load repair and the clock trees are still decided on the
+estimate: a clock may come out slower at its flip-flops on the routed
+wires than the limit its tree was built to, which the build warns of.
+With `--no-global-route` the timing stays that of the placement.
+
 Nets that are still over after the last round are counted and warned of:
 the placement does not fit its wires there, and a lower `--utilization`
 is the remedy today (placement does not yet move cells for room). The
-routes do not yet feed the timing analysis, which still estimates each
-net's wire from a tree over its pins; no power grid above the rails is
-taken into account; and the wires themselves (detailed routing) are
-still the work of the PDK's own flow. The clock trees are not balanced
-by wire length or by added delay, and hold violations are reported but
-not repaired.
+wires themselves (detailed routing) are still the work of the PDK's own
+flow, so the timing from the routes is of the ways the nets were given,
+not of final metal. The clock trees are not balanced by wire length or
+by added delay, and hold violations are reported but not repaired.
 
 Two commands work on DEF files directly, with the same `--lef` options:
 

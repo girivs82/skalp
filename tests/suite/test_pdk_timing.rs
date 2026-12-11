@@ -14,6 +14,7 @@ use skalp_lir::pdk_netlist::{fit_to_library, physical_netlist, TimedDesign};
 use skalp_lir::timing_constraints::TimingConstraints;
 use skalp_lir::{lower_mir_module_to_lir, synthesize, SynthPreset, TechLibrary};
 use skalp_mir::MirCompiler;
+use skalp_place_route::asic::route::{route, RouteOptions};
 use skalp_place_route::asic::timing::{analyze, Endpoint, TimingOptions, TimingReport};
 use skalp_place_route::asic::wires::{net_wires, ExtractionRules, WireModel};
 use skalp_place_route::asic::{self, Design, FloorplanOptions, Lef, Terminals};
@@ -51,6 +52,8 @@ fn floorplan() -> FloorplanOptions {
 /// A design placed and timed
 struct Timed {
     netlist: GateNetlist,
+    library: TechLibrary,
+    constraints: TimingConstraints,
     lef: Lef,
     design: Design,
     report: TimingReport,
@@ -91,6 +94,8 @@ fn time(mut netlist: GateNetlist, library: TechLibrary, constraints: &TimingCons
     assert_eq!(report.net_slack_ps.len(), design.nets.len());
     Timed {
         netlist,
+        library,
+        constraints: constraints.clone(),
         lef,
         design,
         report,
@@ -804,6 +809,154 @@ fn the_estimated_wires_are_written_for_other_tools() {
     }
     assert_eq!(nets, wires.iter().flatten().count());
     assert!(nets > 20);
+}
+
+#[test]
+fn a_routed_design_is_timed_with_the_wires_its_routes_lay() {
+    let run = time_source(LINK);
+    let routed = route(&run.design, &run.lef, &RouteOptions::default()).expect("the design routes");
+    let rules = rules();
+    let options = TimingOptions {
+        rules: Some(&rules),
+        paths: usize::MAX,
+        propagated: false,
+    };
+    let report = asic::time_routed(
+        &run.netlist,
+        &run.library,
+        &run.lef,
+        &run.design,
+        &routed,
+        &run.constraints,
+        &options,
+    )
+    .expect("the routed design is timed")
+    .expect("the design has a clock");
+
+    // The same checks at the same ends as before routing, now on the
+    // routed wires
+    assert!(report.routed && !run.report.routed);
+    assert!(report.text().starts_with("Timing after global routing\n"));
+    assert!(run.report.text().starts_with("Timing after placement\n"));
+    assert_eq!(report.unreached, 0);
+    let sorted = |ends: &[Endpoint]| {
+        let mut names: Vec<String> = names(ends).into_iter().map(String::from).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(sorted(&report.setup.ends), sorted(&run.report.setup.ends));
+    assert_eq!(sorted(&report.hold.ends), sorted(&run.report.hold.ends));
+
+    // Each wire's resistance is that of its pieces, by their layers'
+    // sheet resistance and width, and of its vias
+    let terminals = Terminals::of(&run.design, &run.lef);
+    let laid = routed.wires(&run.design, &run.lef, &terminals);
+    let model =
+        WireModel::with_wires(&run.design, &run.lef, &terminals, Some(&rules), &laid).unwrap();
+    let wires = model.laid_wires(&laid);
+    let dbu = run.design.dbu as f64;
+    let (mut with_vias, mut with_joints) = (0, 0);
+    for ((net, laid), wire) in run.design.nets.iter().zip(&laid).zip(&wires) {
+        let (Some(laid), Some(wire)) = (laid, wire) else {
+            assert!(laid.is_none() && wire.is_none(), "{}", net.name);
+            continue;
+        };
+        assert_eq!(wire.ends, laid.ends, "{}", net.name);
+        assert_eq!(wire.joints, laid.joints, "{}", net.name);
+        assert_eq!(wire.branches.len(), laid.links.len(), "{}", net.name);
+        for (branch, link) in wire.branches.iter().zip(&laid.links) {
+            assert_eq!((branch.from, branch.to), (link.from, link.to));
+            let ohm: f64 = link.via_ohm
+                + link
+                    .runs
+                    .iter()
+                    .map(|piece| {
+                        let layer = &run.lef.layers[piece.layer];
+                        piece.weight * (piece.to - piece.from).abs() as f64 / dbu
+                            * layer.sheet_resistance
+                            / layer.width
+                    })
+                    .sum::<f64>();
+            close(branch.resistance_ohm, ohm, &net.name);
+            // Wire has capacitance, a via is taken to have none
+            assert_eq!(
+                branch.capacitance_ff > 0.0,
+                link.runs.iter().any(|piece| piece.from != piece.to),
+                "{}: {link:?}",
+                net.name
+            );
+        }
+        with_vias += usize::from(laid.links.iter().any(|link| link.via_ohm > 0.0));
+        with_joints += usize::from(laid.joints > 0);
+    }
+    // The cells' pins are on li1 and routes start on met1: every net
+    // goes through contacts, and has points that are no pin
+    assert!(with_vias > 20 && with_joints > 20);
+
+    // Written for other tools: every point of a wire a node of its net,
+    // the capacitance at the nodes adding up to the net's, a resistor
+    // for every connection
+    let spef = asic::spef::write_routed_spef(&run.design, &wires);
+    let mut nets = 0;
+    for section in spef.split("\n*D_NET ").skip(1) {
+        nets += 1;
+        let mut first = section.lines().next().unwrap().split_whitespace();
+        let (name, total): (&str, f64) = (
+            first.next().unwrap(),
+            first.next().unwrap().parse().unwrap(),
+        );
+        let index = run
+            .design
+            .nets
+            .iter()
+            .position(|net| net.name == name)
+            .unwrap_or_else(|| panic!("net `{name}`"));
+        let wire = wires[index].as_ref().expect("a net written has a wire");
+        let part = |from: &str, to: &str| -> Vec<&str> {
+            let body = section.split_once(from).unwrap().1;
+            body.split_once(to).unwrap().0.lines().skip(1).collect()
+        };
+        assert_eq!(part("*CONN", "*CAP").len(), wire.ends.len(), "{name}");
+        let nodes = part("*CAP", "*RES");
+        assert_eq!(nodes.len(), wire.ends.len() + wire.joints, "{name}");
+        for joint in 1..=wire.joints {
+            assert!(
+                nodes
+                    .iter()
+                    .any(|line| line.split(' ').nth(1) == Some(&format!("{name}:{joint}"))),
+                "{name}:{joint} in {nodes:?}"
+            );
+        }
+        let at_nodes: f64 = nodes
+            .iter()
+            .map(|line| line.rsplit(' ').next().unwrap().parse::<f64>().unwrap())
+            .sum();
+        assert!((at_nodes - total).abs() < 1e-4, "{name}");
+        assert!((total - wire.capacitance_ff()).abs() < 1e-5, "{name}");
+        assert_eq!(part("*RES", "*END").len(), wire.branches.len(), "{name}");
+    }
+    assert_eq!(nets, wires.iter().flatten().count());
+
+    // The contacts and vias are resistance that the estimate before
+    // routing does not have: more of it on the routed wires in all
+    let before: f64 = net_wires(
+        &run.design,
+        &run.lef,
+        &terminals,
+        &WireModel::new(&run.design, &run.lef, &terminals, Some(&rules)).unwrap(),
+    )
+    .iter()
+    .flatten()
+    .flat_map(|wire| &wire.branches)
+    .map(|branch| branch.resistance_ohm)
+    .sum();
+    let after: f64 = wires
+        .iter()
+        .flatten()
+        .flat_map(|wire| &wire.branches)
+        .map(|branch| branch.resistance_ohm)
+        .sum();
+    assert!(after > before, "{after} against {before}");
 }
 
 #[test]
