@@ -363,6 +363,94 @@ fn no_metal_is_nearer_to_other_metal_than_the_layers_rule() {
 }
 
 #[test]
+fn wires_keep_to_the_layers_of_their_global_route() {
+    let (built, wired) = wired();
+    let design = &built.placed.design;
+    let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
+    // The shift register has room: every net finds its way where its
+    // global route goes
+    assert!(wired.astray.is_empty(), "{:?}", wired.astray);
+    let layer_of = |name: &str| {
+        built
+            .lef
+            .layers
+            .iter()
+            .position(|l| l.name == name)
+            .unwrap()
+    };
+    let lowest = wired
+        .nets
+        .iter()
+        .flatten()
+        .flat_map(|wiring| &wiring.segments)
+        .map(|segment| segment.layer)
+        .min()
+        .expect("wires are drawn");
+    let cell = |(x, y): (i64, i64)| {
+        let column =
+            ((x - routed.origin.0).div_euclid(routed.side)).clamp(0, routed.columns as i64 - 1);
+        let row = ((y - routed.origin.1).div_euclid(routed.side)).clamp(0, routed.rows as i64 - 1);
+        (column, row)
+    };
+    let mut measured = 0;
+    for (net, wiring) in wired.nets.iter().enumerate() {
+        let (Some(wiring), Some(way)) = (wiring, &routed.nets[net]) else {
+            continue;
+        };
+        // How high the net is planned in each grid cell: the layers of
+        // its route there, and around each pin the second routing layer
+        // (or the pin's own, if higher), which the way onto the pin
+        // needs
+        let mut plan: std::collections::BTreeMap<(i64, i64), usize> = Default::default();
+        let mut raise = |at: (i64, i64), layer: usize| {
+            let high = plan.entry(at).or_insert(0);
+            *high = (*high).max(layer);
+        };
+        for &(a, b) in &way.steps {
+            for (layer, column, row) in [a, b] {
+                raise((column as i64, row as i64), layer.max(lowest + 1));
+            }
+        }
+        for met in &wiring.pins {
+            let (column, row) = cell(met.at);
+            for dc in -1..=1 {
+                for dr in -1..=1 {
+                    raise((column + dc, row + dr), met.layer.max(lowest + 1));
+                }
+            }
+        }
+        // The cells beside those may be used as high as they
+        let planned = plan.clone();
+        let allowed = |at: (i64, i64)| {
+            let (column, row) = cell(at);
+            (-1..=1)
+                .flat_map(|dc| (-1..=1).map(move |dr| (column + dc, row + dr)))
+                .filter_map(|beside| planned.get(&beside).copied())
+                .max()
+        };
+        let mut check = |at: (i64, i64), layer: usize| {
+            let high = allowed(at);
+            assert!(
+                high.is_some_and(|high| layer <= high),
+                "{} is on {} at {at:?}, where its route allows {:?}",
+                design.nets[net].name,
+                built.lef.layers[layer].name,
+                high.map(|high| &built.lef.layers[high].name)
+            );
+            measured += 1;
+        };
+        for segment in &wiring.segments {
+            check(segment.from, segment.layer);
+            check(segment.to, segment.layer);
+        }
+        for via in &wiring.vias {
+            check(via.at, layer_of(wired.via_layer(via.via)) + 1);
+        }
+    }
+    assert!(measured > 500, "{measured} places measured");
+}
+
+#[test]
 fn the_lef_gives_spacing_rules_and_vias() {
     let lef = lef();
     let met1 = lef.layers.iter().find(|l| l.name == "met1").unwrap();

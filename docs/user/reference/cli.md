@@ -825,7 +825,10 @@ LEF's vias between them):
   a track of the layer above or below crosses. A net goes from pin to
   pin over those crossings, by the cheapest way (length, and a fixed
   length for each via) inside the grid cells its global route passes
-  and those beside them, on the layers of its global route;
+  and those beside them, and in each grid cell no higher than its
+  global route is there (the second routing layer at least). A net
+  that finds no way there is routed where there is room, and
+  `design_wiring.rpt` lists it under `Outside their global route`;
 - a pin below the routing layers is reached through a via whose lower
   metal lies inside the pin: on a track of the lowest routing layer
   that passes over it, or, where none does, through a second via

@@ -44,10 +44,13 @@
 //! - **Ways.** A net's pins are joined one after another, each by the
 //!   cheapest way from what is joined already (A* over the crossings),
 //!   inside the grid cells its global route passes and those beside
-//!   them, no higher than the highest layer of its global route (but
-//!   on the second routing layer at least). A net with no way there
-//!   may go anywhere. A step costs its length and a via a fixed
-//!   length. Metal that
+//!   them, in each grid cell no higher than its global route is
+//!   there (but on the second routing layer at least, and around a pin
+//!   as high as the way onto it ends): the global route counted the
+//!   room on every layer, and a wire lifted where it was not planned
+//!   takes room that was given to others. A net with no way there may
+//!   go anywhere ([`Wired::astray`]). A step costs its length and a
+//!   via a fixed length. Metal that
 //!   never moves blocks a step. Another net's wire does not: stepping
 //!   too near it costs a price, and a net that does so takes the other
 //!   up, which is then routed again; each time a net is taken up the
@@ -186,6 +189,9 @@ pub struct Wired {
     /// Nets with two ends or more that have no wires: no way was left
     /// for them, or a pin of theirs cannot be reached
     pub unrouted: Vec<usize>,
+    /// Nets that found no way in the grid cells and on the layers of
+    /// their global route and were routed wherever there was room
+    pub astray: Vec<usize>,
     /// What the check of the finished wires found
     pub violations: Vec<Violation>,
     /// How often a net was taken up and routed again
@@ -535,6 +541,10 @@ impl Wired {
         }
         for (via, count) in self.via_counts() {
             let _ = writeln!(out, "  {via:<12} {count:>8}");
+        }
+        let _ = writeln!(out, "Outside their global route: {}", self.astray.len());
+        for &net in &self.astray {
+            let _ = writeln!(out, "  {}", design.nets[net].name);
         }
         let _ = writeln!(out, "Not routed: {}", self.unrouted.len());
         for &net in &self.unrouted {
@@ -1548,15 +1558,15 @@ const FINISH: u32 = 0xC000_0000;
 impl Router<'_> {
     /// The cheapest way for `net` from its tree (or, with none yet,
     /// from one of `sources`) to one of `targets`, through the grid
-    /// cells `allowed` and no higher than grid `top`
+    /// cells and layers `high` allows (per grid cell the highest grid;
+    /// below zero for a cell it may not use)
     fn search(
         &mut self,
         net: u32,
         tree: &[u32],
         sources: &[Stub],
         targets: &[Stub],
-        allowed: &[bool],
-        top: usize,
+        high: &[i8],
     ) -> Option<Way> {
         self.now += 1;
         let now = self.now;
@@ -1682,7 +1692,7 @@ impl Router<'_> {
                     moves.push((next, self.via_cost + price + fill));
                 }
             };
-            if g < top && grid.stop_up[s] != u32::MAX && grid.track_up[t] != u32::MAX {
+            if grid.stop_up[s] != u32::MAX && grid.track_up[t] != u32::MAX {
                 through(
                     self.up[g],
                     self.grids[g + 1].place(grid.stop_up[s] as usize, grid.track_up[t] as usize),
@@ -1698,7 +1708,7 @@ impl Router<'_> {
             for (next, step) in moves {
                 let n = next as usize;
                 let point = self.point(next);
-                if !allowed[self.cell(point)] {
+                if (high[self.cell(point)] as i64) < self.at(next).0 as i64 {
                     continue;
                 }
                 let total = cost + step + self.history[n] as i64 * self.pitch;
@@ -1950,54 +1960,58 @@ impl Router<'_> {
         if stubs.iter().any(|s| s.is_empty()) {
             return None;
         }
-        // The grid cells the net may use, and how high
-        let mut cells = vec![false; self.columns * self.rows];
-        let mut top = 1usize;
-        if let Some(route) = routed.nets.get(net).and_then(|r| r.as_ref()) {
-            for &(a, b) in &route.steps {
-                for (layer, column, row) in [a, b] {
-                    cells[row * self.columns + column] = true;
-                    top = top.max(layer.saturating_sub(self.lowest));
+        // The grid cells the net may use, and how high in each: the
+        // layers its global route is on there, the layer its way onto a
+        // pin ends on, and the second routing layer at least, which
+        // every way between two tracks of the first needs. The cells
+        // beside them may be used as high as they are.
+        let cells = self.columns * self.rows;
+        let highest = (self.grids.len() - 1) as i8;
+        let mut high: Vec<i8> = vec![if wide { highest } else { -1 }; cells];
+        if !wide {
+            let mut raise = |cell: usize, grid: usize| {
+                high[cell] = high[cell].max((grid.max(1) as i8).min(highest));
+            };
+            if let Some(route) = routed.nets.get(net).and_then(|r| r.as_ref()) {
+                for &(a, b) in &route.steps {
+                    for (layer, column, row) in [a, b] {
+                        raise(
+                            row * self.columns + column,
+                            layer.saturating_sub(self.lowest),
+                        );
+                    }
                 }
             }
-        }
-        for stub in stubs.iter().flatten() {
-            cells[self.cell(self.point(stub.place))] = true;
-        }
-        let top = if wide {
-            self.grids.len() - 1
-        } else {
-            top.min(self.grids.len() - 1)
-        };
-        let mut allowed = if wide {
-            vec![true; cells.len()]
-        } else {
-            cells.clone()
-        };
-        for _ in 0..self.options.margin {
-            let before = allowed.clone();
-            for row in 0..self.rows {
-                for column in 0..self.columns {
-                    if !before[row * self.columns + column] {
-                        continue;
-                    }
-                    for (dc, dr) in [
-                        (-1i64, 0i64),
-                        (1, 0),
-                        (0, -1),
-                        (0, 1),
-                        (-1, -1),
-                        (1, 1),
-                        (-1, 1),
-                        (1, -1),
-                    ] {
-                        let (c, r) = (column as i64 + dc, row as i64 + dr);
-                        if c >= 0
-                            && r >= 0
-                            && (c as usize) < self.columns
-                            && (r as usize) < self.rows
-                        {
-                            allowed[r as usize * self.columns + c as usize] = true;
+            for stub in stubs.iter().flatten() {
+                raise(self.cell(self.point(stub.place)), self.at(stub.place).0);
+            }
+            for _ in 0..self.options.margin {
+                let before = high.clone();
+                for row in 0..self.rows {
+                    for column in 0..self.columns {
+                        let here = before[row * self.columns + column];
+                        if here < 0 {
+                            continue;
+                        }
+                        for (dc, dr) in [
+                            (-1i64, 0i64),
+                            (1, 0),
+                            (0, -1),
+                            (0, 1),
+                            (-1, -1),
+                            (1, 1),
+                            (-1, 1),
+                            (1, -1),
+                        ] {
+                            let (c, r) = (column as i64 + dc, row as i64 + dr);
+                            if c >= 0
+                                && r >= 0
+                                && (c as usize) < self.columns
+                                && (r as usize) < self.rows
+                            {
+                                let beside = &mut high[r as usize * self.columns + c as usize];
+                                *beside = (*beside).max(here);
+                            }
                         }
                     }
                 }
@@ -2029,14 +2043,8 @@ impl Router<'_> {
         let mut victims: Vec<u32> = Vec::new();
         let mut tree: Vec<u32> = Vec::new();
         for &k in &order[1..] {
-            let Some(way) = self.search(
-                net as u32,
-                &tree,
-                &stubs[order[0]],
-                &stubs[k],
-                &allowed,
-                top,
-            ) else {
+            let Some(way) = self.search(net as u32, &tree, &stubs[order[0]], &stubs[k], &high)
+            else {
                 self.take_up(net);
                 return None;
             };
@@ -2458,16 +2466,18 @@ pub fn wire(design: &Design, lef: &Lef, routed: &Routed, options: &WiringOptions
     let mut queue: VecDeque<usize> = order.into();
     let mut nets: Vec<Option<NetWiring>> = vec![None; design.nets.len()];
     let mut unrouted: Vec<usize> = Vec::new();
+    let mut astray = vec![false; design.nets.len()];
     let mut reroutes = 0usize;
     while let Some(net) = queue.pop_front() {
         router.hard = reroutes >= budget;
         // A net with no way near its global route may go anywhere
-        let way = router
-            .route_net(net, routed, false)
-            .or_else(|| router.route_net(net, routed, true));
+        let planned = router.route_net(net, routed, false);
+        let within = planned.is_some();
+        let way = planned.or_else(|| router.route_net(net, routed, true));
         match way {
             Some((wiring, victims)) => {
                 nets[net] = Some(wiring);
+                astray[net] = !within;
                 for victim in victims {
                     let victim = victim as usize;
                     router.take_up(victim);
@@ -2495,6 +2505,9 @@ pub fn wire(design: &Design, lef: &Lef, routed: &Routed, options: &WiringOptions
     router.check(fixed, &fixed_of, &mut violations);
     Ok(Wired {
         vias: router.vias.iter().map(|via| via.name.clone()).collect(),
+        astray: (0..design.nets.len())
+            .filter(|&net| astray[net] && nets[net].is_some())
+            .collect(),
         nets,
         unrouted,
         violations,
