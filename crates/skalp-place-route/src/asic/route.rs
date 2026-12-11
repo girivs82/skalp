@@ -37,6 +37,18 @@
 //!   neighbour or the half towards the other, so it takes half a track,
 //!   as an expectation, of each of the two crossings beside it, except
 //!   of one the net's own wire goes over (the pad is that wire's end).
+//! - **Wire inside a grid cell.** Pins of one net in the same grid cell
+//!   are joined there, whatever way the net then takes, and what joins
+//!   them is in the way of other nets. Along the lowest routed layer
+//!   the piece runs on from one pin's landing on its track; across that
+//!   layer's tracks it is a jog on the same layer where the pins are at
+//!   most two tracks apart, and a piece on the layer above where they
+//!   are farther (the choice that is in the way on fewer tracks, the
+//!   jog among equals since it needs no vias). A wire that comes over a
+//!   crossing ends somewhere before the middle of the next grid cell,
+//!   anywhere with equal chance; a piece counts against the crossing
+//!   with the chance that such a wire comes as far as it lies, for
+//!   every track it is on there.
 //! - **Ways.** A net's ends are joined one after another, each by the
 //!   cheapest way from what is joined already (Dijkstra's search over
 //!   grid cells and layers). A step costs its length, a via costs
@@ -110,6 +122,10 @@ pub struct GridLayer {
     /// Per crossing: the half tracks that the pads of other nets' vias
     /// are expected to take there (see the module's text on vias)
     pub pads: Vec<u32>,
+    /// Per crossing: the half tracks taken by wire that stays inside
+    /// the grid cells beside it, joining pins of one net there (see the
+    /// module's text), at most all the crossing has
+    pub local: Vec<u32>,
 }
 
 /// A place on the grid: layer, column, row
@@ -170,9 +186,10 @@ pub struct LayerUse {
 
 impl GridLayer {
     /// What is taken of a crossing, in half tracks: a wire takes a
-    /// track, a via's pad beside the crossing half of one
+    /// track, a via's pad beside the crossing half of one, and wire
+    /// inside the grid cells beside it what it comes to there
     fn halves(&self, index: usize) -> u32 {
-        2 * self.usage[index] + self.pads[index]
+        2 * self.usage[index] + self.pads[index] + self.local[index]
     }
 
     /// Crossings along a row (horizontal layer) or up a column
@@ -1172,10 +1189,14 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
     // layer, the net, the landing's box, and whether it is put on the
     // nearest track (a via's pad) or lies where it is drawn (a port)
     let mut landings: Vec<Vec<Landing>> = vec![Vec::new(); lef.layers.len()];
+    // Where each net's pins are
+    let mut spots: Vec<Vec<(i64, i64)>> = Vec::with_capacity(design.nets.len());
     for (n, (net, its)) in design.nets.iter().zip(&terminals.nets).enumerate() {
         let mut found = Vec::with_capacity(its.len());
+        let mut at = Vec::with_capacity(its.len());
         for (pin, terminal) in net.pins.iter().zip(its) {
             let (x, y) = terminals.position(design, terminal);
+            at.push((x, y));
             let pin_layer = match pin {
                 NetPin::Port(port) => index_of.get(design.pins[*port].layer.as_str()).copied(),
                 NetPin::Cell { component, pin } => lef
@@ -1211,6 +1232,7 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
             found.push((pin_layer, (pin_layer.max(lowest), column_of(x), row_of(y))));
         }
         ends.push(found);
+        spots.push(at);
     }
 
     // Per net: the crossings its own landings are on
@@ -1227,6 +1249,7 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
             capacity: vec![0; count],
             usage: vec![0; count],
             pads: vec![0; count],
+            local: vec![0; count],
         };
         if this.routed {
             // The layer's tracks: as the floorplan has them, else as the
@@ -1412,6 +1435,119 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
             }
         }
         layers.push(this);
+    }
+
+    // Wire that stays inside a grid cell: pins of one net there are
+    // joined there, whatever way the net then takes, and what joins
+    // them is in the way of wires over the crossings beside. How much,
+    // each piece by where it lies (see the module's text).
+    let above = horizontal.max(vertical);
+    let step_of_lowest = (pitch_of(lowest) * dbu).max(1.0);
+    let runs_along: Vec<bool> = layers.iter().map(|layer| layer.horizontal).collect();
+    let mut in_the_way: Vec<Vec<f64>> = layers
+        .iter()
+        .map(|layer| vec![0.0; layer.capacity.len()])
+        .collect();
+    for (net, at) in spots.iter().enumerate() {
+        if design.nets[net].pins.len() < 2 {
+            continue;
+        }
+        let mut by_cell: HashMap<(usize, usize), Vec<(i64, i64)>> = HashMap::default();
+        for &(x, y) in at {
+            by_cell
+                .entry((column_of(x), row_of(y)))
+                .or_default()
+                .push((x, y));
+        }
+        for ((column, row), points) in by_cell {
+            // The crossing of a layer whose stretch a spot in this grid
+            // cell lies in (towards the cell before or the cell after),
+            // and the chance that a wire over that crossing comes as
+            // far as the spot: it ends anywhere between the boundary
+            // and the middle of the cell with equal chance
+            let over = |layer: usize, (x, y): (i64, i64)| -> Option<(usize, f64)> {
+                let is_horizontal = runs_along[layer];
+                let (cell, cells, along, origin) = if is_horizontal {
+                    (column, columns, x, x0)
+                } else {
+                    (row, rows, y, y0)
+                };
+                let low = origin + cell as i64 * side;
+                let after = along >= low + side / 2;
+                let first = if after { cell } else { cell.checked_sub(1)? };
+                if first + 1 >= cells {
+                    return None;
+                }
+                let boundary = if after { low + side } else { low };
+                let reached = 1.0 - (2.0 * (boundary - along).abs() as f64 / side as f64).min(1.0);
+                let (a, b) = if is_horizontal {
+                    ((first, row), (first + 1, row))
+                } else {
+                    ((column, first), (column, first + 1))
+                };
+                Some((crossing(is_horizontal, columns, a, b), reached))
+            };
+            for (a, b) in WireModel::tree(&points) {
+                let (a, b) = (points[a], points[b]);
+                let mut take = |layer: usize, spot: Option<(usize, f64)>, tracks: f64| {
+                    if let Some((index, reached)) = spot {
+                        in_the_way[layer][index] += tracks * reached;
+                    }
+                };
+                // How far apart the pins are along the lowest layer
+                // and across it
+                let (along, across) = if runs_along[lowest] {
+                    ((a.0 - b.0).abs(), (a.1 - b.1).abs())
+                } else {
+                    ((a.1 - b.1).abs(), (a.0 - b.0).abs())
+                };
+                let (first, second) = (over(lowest, a), over(lowest, b));
+                let apart = first.map(|f| f.0) != second.map(|s| s.0);
+                // Along the lowest layer the piece runs on from one
+                // pin's landing on its track, to where the other pin
+                // is: in the other pin's stretch (if that is another)
+                // it takes that track up to there. It may start from
+                // either pin.
+                if along > 0 && apart {
+                    take(lowest, first, 0.5);
+                    take(lowest, second, 0.5);
+                }
+                if across == 0 {
+                    continue;
+                }
+                // Across the lowest layer's tracks: a jog on that layer
+                // is in the way on every track between the two pins'
+                // own, where it lies (at either pin); a piece on the
+                // layer above on one track there. The one in the way
+                // of fewer is laid, the jog among equals (it needs no
+                // vias).
+                let between = ((across as f64 / step_of_lowest).round() - 1.0).max(0.0);
+                if between <= 1.0 {
+                    take(lowest, first, between / 2.0);
+                    take(lowest, second, between / 2.0);
+                } else {
+                    // From one pin to the other: in each stretch it
+                    // lies in, as far as its end nearest that boundary
+                    let (first, second) = (over(above, a), over(above, b));
+                    match (first, second) {
+                        (Some(f), Some(s)) if f.0 == s.0 => {
+                            take(above, Some((f.0, f.1.max(s.1))), 1.0);
+                        }
+                        _ => {
+                            // Over the middle of the cell: in each
+                            // stretch from the middle on
+                            take(above, first, 1.0);
+                            take(above, second, 1.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (layer, tracks) in layers.iter_mut().zip(in_the_way) {
+        for (index, tracks) in tracks.into_iter().enumerate() {
+            layer.local[index] = ((2.0 * tracks).round() as u32).min(2 * layer.capacity[index]);
+        }
     }
 
     let nodes = layers.len() * rows * columns;
@@ -1802,6 +1938,64 @@ mod tests {
             free_rides += route.own.len();
         }
         assert!(free_rides > 0);
+    }
+
+    #[test]
+    fn wire_inside_a_grid_cell_is_in_the_way_of_what_crosses_beside_it() {
+        let lef = demo_lef();
+        // Three nets, each with both its pins in one grid cell of the
+        // middle row (cells of 6.9 um). With no cells in the design the
+        // lowest routed layer is li1, up the columns with a track every
+        // 0.46 um; met1 above it runs along the rows.
+        let mut design = across(3, 3);
+        let side = 6900;
+        let low = side + 345;
+        for (net, column, (ax, ay), (bx, by)) in [
+            // on one track, one pin near the cell's lower edge and one
+            // near its upper
+            (0, 5, (345, low), (345, low + 6210)),
+            // two tracks apart, both in the lower half
+            (1, 9, (345, low), (1265, low + 690)),
+            // five tracks apart at one height, both in the left half
+            (2, 13, (345, low), (2645, low)),
+        ] {
+            for (pin, (x, y)) in [(2 * net, (ax, ay)), (2 * net + 1, (bx, by))] {
+                design.pins[pin].x = column as i64 * side + x;
+                design.pins[pin].y = y;
+            }
+        }
+        let routed = route(&design, &lef, &RouteOptions::default()).expect("the nets route");
+        let layer = |name: &str| routed.layers.iter().find(|l| l.name == name).unwrap();
+        let (li1, met1) = (layer("li1"), layer("met1"));
+        assert!(li1.routed && !li1.horizontal && met1.horizontal);
+        let along = |column: usize| crossing(true, 20, (column, 1), (column + 1, 1));
+        let up = |column: usize, row: usize| crossing(false, 20, (column, row), (column, row + 1));
+        // A wire over a crossing comes as far as a spot 0.345 um from
+        // the boundary with a chance of 1 - 0.345 / 3.45 = 0.9, and
+        // 1.035 um from it with 0.7.
+        //
+        // The first net's wire runs along one pin's track into the
+        // other pin's half of the cell: half a track (it may start from
+        // either pin) of the crossing below and of the one above, 0.45
+        // of a track with the chance: one half track each, rounded
+        assert_eq!((li1.local[up(5, 0)], li1.local[up(5, 1)]), (1, 1));
+        // The second net jogs on li1 over the one track between its
+        // pins' own, at either pin: (0.9 + 0.7) / 2 of a track of the
+        // crossing below, two half tracks rounded; nothing above, and
+        // nothing on met1
+        assert_eq!((li1.local[up(9, 0)], li1.local[up(9, 1)]), (2, 0));
+        assert_eq!((met1.local[along(8)], met1.local[along(9)]), (0, 0));
+        // The third net's pins are too far apart to jog: a piece of
+        // met1 from one to the other, in the way of what comes from
+        // the cell to the left as far as its left end (0.9 of a track,
+        // two half tracks rounded), and nothing on li1
+        assert_eq!((met1.local[along(12)], met1.local[along(13)]), (2, 0));
+        assert_eq!((li1.local[up(13, 0)], li1.local[up(13, 1)]), (0, 0));
+        // That is all there is
+        assert_eq!(li1.local.iter().sum::<u32>(), 4);
+        assert_eq!(met1.local.iter().sum::<u32>(), 2);
+        // and it counts as taken where a net wants to cross
+        assert_eq!(met1.halves(along(12)), 2);
     }
 
     #[test]
