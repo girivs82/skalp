@@ -97,6 +97,14 @@ pub struct RouteOptions {
     /// Rounds of taking up and routing again the nets through crossings
     /// that are over
     pub rounds: usize,
+    /// How much of the way from the net's driver to where a branch
+    /// leaves what is routed counts against that branch, beside the
+    /// branch's own length. Nothing by default: each branch joins the
+    /// nearest routed piece of its net, for the least wire. (One weight
+    /// for every net does not serve: a shorter way back helps behind a
+    /// strong driver and the extra wire it takes hurts behind a weak
+    /// one.)
+    pub path: f64,
 }
 
 impl Default for RouteOptions {
@@ -105,6 +113,7 @@ impl Default for RouteOptions {
             tracks: 15,
             via: 2.0 / 15.0,
             rounds: 40,
+            path: 0.0,
         }
     }
 }
@@ -992,6 +1001,9 @@ impl Router<'_> {
     ) -> Vec<(Place, Place)> {
         let mut steps: Vec<(Place, Place)> = Vec::new();
         let mut tree: Vec<usize> = vec![self.node(ends[0])];
+        let mut far: HashMap<usize, f64> = HashMap::default();
+        far.insert(tree[0], 0.0);
+        let path = self.options.path;
         let mut wanted: Vec<usize> = ends[1..].iter().map(|end| self.node(*end)).collect();
         wanted.retain(|node| *node != tree[0]);
         wanted.sort_unstable();
@@ -1002,10 +1014,11 @@ impl Router<'_> {
             let search = self.search;
             let mut heap: BinaryHeap<(Reverse<Cost>, Reverse<usize>)> = BinaryHeap::new();
             for &node in &tree {
-                self.cost[node] = 0.0;
+                let seed = path * far[&node];
+                self.cost[node] = seed;
                 self.from[node] = u32::MAX;
                 self.stamp[node] = search;
-                heap.push((Reverse(Cost(0.0)), Reverse(node)));
+                heap.push((Reverse(Cost(seed)), Reverse(node)));
             }
             let mut reached = None;
             while let Some((Reverse(Cost(cost)), Reverse(node))) = heap.pop() {
@@ -1074,11 +1087,24 @@ impl Router<'_> {
                 return Vec::new();
             };
             wanted.retain(|w| *w != node);
+            let mut way: Vec<usize> = Vec::new();
             while self.from[node] != u32::MAX {
                 let before = self.from[node] as usize;
                 steps.push((self.place(before), self.place(node)));
                 tree.push(node);
+                way.push(node);
                 node = before;
+            }
+            let mut length = far[&node];
+            let mut before = node;
+            for &node in way.iter().rev() {
+                length += if self.place(before).0 == self.place(node).0 {
+                    1.0
+                } else {
+                    self.options.via
+                };
+                far.insert(node, length);
+                before = node;
             }
         }
         steps
@@ -1573,7 +1599,10 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
     order.sort_by_key(|&net| (terminals.net_hpwl(design, net), net));
     let mut routes: Vec<Option<NetRoute>> = vec![None; design.nets.len()];
     let route_net = |router: &mut Router, net: usize, widen: usize| -> Vec<(Place, Place)> {
-        let places: Vec<Place> = ends[net].iter().map(|(_, place)| *place).collect();
+        let mut places: Vec<Place> = ends[net].iter().map(|(_, place)| *place).collect();
+        if let Some(driver) = driver_of(design, lef, &design.nets[net]) {
+            places.swap(0, driver);
+        }
         let (mut c0, mut c1, mut r0, mut r1) = (usize::MAX, 0, usize::MAX, 0);
         for place in &places {
             c0 = c0.min(place.1);
