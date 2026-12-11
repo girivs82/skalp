@@ -811,8 +811,8 @@ With `--no-global-route` the timing stays that of the placement.
 Nets that are still over after the last round are counted and warned of:
 the placement does not fit its wires there, and a lower `--utilization`
 is the remedy today (placement does not yet move cells for room). The
-timing from the routes is of the ways the nets were given, not of the
-wires as drawn (see "Detailed routing"). The clock trees are not
+timing from the routes alone (with `--no-detailed-route`) is of the ways
+the nets were given, not of wires as drawn. The clock trees are not
 balanced by wire length or by added delay, and hold repair does not
 look at the routed wires (see `--hold-margin`).
 
@@ -856,8 +856,19 @@ more than one piece. The rules known are width, spacing by width and
 by length side by side, cut spacing and least area. End-of-line
 spacing, minimum step, enclosed area and antenna rules are not, so a
 sign-off check of the PDK's own may still find what this one does not.
-Timing is still that of the global routes, and no wire runs across its
-layer's direction except the short pieces at pins.
+No wire runs across its layer's direction except the short pieces at
+pins.
+
+With the wires drawn, the design is timed with them
+(`Timing after detailed routing`), and `design_timing.rpt`,
+`design_timing.csv`, `design_routed.spef` and `design_routed_wires.csv`
+are of the drawn wires: every piece on its own track with what lies on
+the tracks beside it, every via with its cut's resistance, and the
+vias' pads and the patches where they reach along the track beyond the
+wire. The greater width of a pad is not weighed. The worst slacks with
+the global routes' wires are printed beside (`With wires as their
+global routes laid them`). A net that could not be drawn keeps the wire
+of its global route.
 
 Two commands work on DEF files directly, with the same `--lef` options:
 

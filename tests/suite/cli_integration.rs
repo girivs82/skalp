@@ -606,6 +606,23 @@ impl Counter {
     ]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert!(!text(&output.stdout).contains("Detailed routing"));
+    // without drawn wires the report is of the global routes' wires
+    assert!(
+        text(&output.stdout).contains("Timing after global routing (clocks through their trees):"),
+        "{}",
+        text(&output.stdout)
+    );
+    assert!(
+        text(&output.stdout).contains("Routed wires (as their global routes lay them) written"),
+        "{}",
+        text(&output.stdout)
+    );
+    let report = fs::read_to_string(unwired.join("design_timing.rpt")).unwrap();
+    assert!(
+        report.starts_with("Timing after global routing\n")
+            && report.contains("wires are as their routes lay them"),
+        "{report}"
+    );
     assert!(unwired.join("design.guide").exists());
     assert!(!unwired.join("design_routed.def").exists());
 
@@ -621,7 +638,15 @@ impl Counter {
         "{stdout}"
     );
     assert!(
-        stdout.contains("Timing after global routing (clocks through their trees):"),
+        stdout.contains("Timing after detailed routing (clocks through their trees):"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Routed wires (as drawn) written"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("With wires as their global routes laid them: setup "),
         "{stdout}"
     );
     assert!(
@@ -647,13 +672,10 @@ impl Counter {
     );
     let report = fs::read_to_string(out.join("design_timing.rpt")).unwrap();
     assert!(
-        report.starts_with("Timing after global routing\n"),
+        report.starts_with("Timing after detailed routing\n"),
         "{report}"
     );
-    assert!(
-        report.contains("wires are as their routes lay them"),
-        "{report}"
-    );
+    assert!(report.contains("wires are as they are drawn"), "{report}");
     assert!(
         report.contains("Clocks are followed through their trees"),
         "{report}"
@@ -692,7 +714,7 @@ impl Counter {
     let per_net = fs::read_to_string(out.join("design_routed_wires.csv")).unwrap();
     assert_eq!(
         per_net.lines().next(),
-        Some("net,pins,met1_um,met2_um,vias,via_ohm,resistance_ohm,capacitance_ff"),
+        Some("net,pins,met1_um,met2_um,met3_um,vias,via_ohm,resistance_ohm,capacitance_ff"),
         "{per_net}"
     );
     assert_eq!(
@@ -706,11 +728,22 @@ impl Counter {
         .split(',')
         .collect();
     // Four flip-flops behind a buffer: a contact at each pin at least
-    assert_eq!(clock[1], "5");
-    assert!(clock[4].parse::<usize>().unwrap() >= 5, "{clock:?}");
-    assert!(clock[5].parse::<f64>().unwrap() >= 5.0 * 9.3, "{clock:?}");
+    let column = |name: &str| {
+        let at = per_net
+            .lines()
+            .next()
+            .unwrap()
+            .split(',')
+            .position(|c| c == name)
+            .unwrap();
+        clock[at]
+    };
+    assert_eq!(column("pins"), "5");
+    assert!(column("vias").parse::<usize>().unwrap() >= 5, "{clock:?}");
+    let via_ohm = column("via_ohm").parse::<f64>().unwrap();
+    assert!(via_ohm >= 5.0 * 9.3, "{clock:?}");
     assert!(
-        clock[6].parse::<f64>().unwrap() > clock[5].parse::<f64>().unwrap(),
+        column("resistance_ohm").parse::<f64>().unwrap() > via_ohm,
         "{clock:?}"
     );
 

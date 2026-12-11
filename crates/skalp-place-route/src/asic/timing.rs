@@ -52,7 +52,10 @@
 //! Once the nets are routed ([`super::route`]) their wires are no longer
 //! guessed from the pins ([`analyze_routed`]): each net's wire is the
 //! tree its route makes of it, on the layers the route takes, through
-//! its vias, beside the wires that the other routes put there.
+//! its vias, beside the wires that the other routes put there. Once
+//! the wires are drawn ([`super::wiring`]) they are taken as drawn
+//! ([`analyze_wired`]): every piece on its own track, every via, the
+//! vias' pads.
 //!
 //! Not looked at: the pulse a clock must have, clocks gated by logic that
 //! data reaches, and paths that start at a clock used as data.
@@ -63,6 +66,7 @@ use super::wires::{
     elmore_ps, net_wires, pi_load, ramp_through, ExtractionRules, NetWire, PiLoad, Source,
     WireModel,
 };
+use super::wiring::{laid_wires, Wired};
 use super::{AsicError, Lef, Result};
 use crate::collections::HashMap;
 use skalp_lir::gate_netlist::{ff_timing_exception, GateNetlist, TimingException};
@@ -208,6 +212,8 @@ pub struct TimingReport {
     pub with_rules: bool,
     /// The wires are as the nets' routes lay them, not trees over pins
     pub routed: bool,
+    /// The wires are as detailed routing drew them
+    pub drawn: bool,
     /// Whether clocks were followed through the netlist
     /// ([`TimingOptions::propagated`])
     pub propagated: bool,
@@ -791,7 +797,7 @@ impl<'a> Analysis<'a> {
         lef: &Lef,
         timed: &'a TimedDesign,
         options: &TimingOptions,
-        routed: Option<&Routed>,
+        routed: Option<(&Routed, Option<&Wired>)>,
     ) -> Result<(Self, bool)> {
         // Component `i` is the netlist's cell `i`
         let logic = design.components.iter().filter(|c| !c.physical_only);
@@ -844,8 +850,8 @@ impl<'a> Analysis<'a> {
         // Wires as their routes lay them where the nets are routed, else
         // as trees over their pins
         let (model, wires) = match routed {
-            Some(routed) => {
-                let laid = routed.wires(design, lef, &terminals);
+            Some((routed, wired)) => {
+                let laid = laid_wires(design, lef, &terminals, routed, wired);
                 let model = WireModel::with_wires(design, lef, &terminals, options.rules, &laid)?;
                 let wires = model.laid_wires(&laid);
                 (model, wires)
@@ -1507,7 +1513,40 @@ pub fn analyze_routed(
     options: &TimingOptions,
     routed: &Routed,
 ) -> Result<TimingReport> {
-    analyze_with(netlist, library, design, lef, timed, options, Some(routed))
+    analyze_with(
+        netlist,
+        library,
+        design,
+        lef,
+        timed,
+        options,
+        Some((routed, None)),
+    )
+}
+
+/// As [`analyze_routed`], with the wires as detailed routing drew them
+/// (see [`Wired::wires`]): each piece on its own track, every via. A
+/// net that has no drawn wires keeps the wire of its global route.
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_wired(
+    netlist: &GateNetlist,
+    library: &TechLibrary,
+    design: &Design,
+    lef: &Lef,
+    timed: &TimedDesign,
+    options: &TimingOptions,
+    routed: &Routed,
+    wired: &Wired,
+) -> Result<TimingReport> {
+    analyze_with(
+        netlist,
+        library,
+        design,
+        lef,
+        timed,
+        options,
+        Some((routed, Some(wired))),
+    )
 }
 
 fn analyze_with(
@@ -1517,7 +1556,7 @@ fn analyze_with(
     lef: &Lef,
     timed: &TimedDesign,
     options: &TimingOptions,
-    routed: Option<&Routed>,
+    routed: Option<(&Routed, Option<&Wired>)>,
 ) -> Result<TimingReport> {
     if let Some(clock) = timed.clocks.iter().find(|c| c.period_ps < 1.0) {
         return Err(AsicError::Design(format!(
@@ -1597,6 +1636,7 @@ fn analyze_with(
         looped: analysis.pins.len() - analysis.order.len(),
         with_rules,
         routed: routed.is_some(),
+        drawn: routed.is_some_and(|(_, wired)| wired.is_some()),
         propagated: options.propagated,
         net_slack_ps: analysis.net_slacks(&passes),
         longest_path_ps,
@@ -1612,7 +1652,9 @@ impl TimingReport {
     /// paths of each kind
     pub fn text(&self) -> String {
         let ns = |ps: f64| ps / 1e3;
-        let mut out = String::from(if self.routed {
+        let mut out = String::from(if self.drawn {
+            "Timing after detailed routing\n"
+        } else if self.routed {
             "Timing after global routing\n"
         } else {
             "Timing after placement\n"
@@ -1625,7 +1667,9 @@ impl TimingReport {
             } else {
                 "ideal"
             },
-            if self.routed {
+            if self.drawn {
+                "as they are drawn, weighed from the tracks they are on"
+            } else if self.routed {
                 "as their routes lay them, weighed from the layers they are on"
             } else {
                 "estimated from the placement"
