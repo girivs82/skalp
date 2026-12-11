@@ -368,11 +368,13 @@ impl Routed {
     /// A route says which grid cells a wire passes, not where in them.
     /// The pins say: a straight stretch along a row of grid cells runs
     /// at the height of the net's pins in those cells (the middle one of
-    /// them; the middle of the row if it passes no pin), a stretch up a
-    /// column likewise, and wires turn where such stretches meet. In its
-    /// own grid cell a pin is joined to that point, or to another pin of
-    /// the net there if that is nearer, on the lowest layers; a pin
-    /// below the routed layers goes up to them through its vias first.
+    /// them), a stretch up a column likewise, and wires turn where such
+    /// stretches meet. A stretch that passes no pin lies as near as its
+    /// grid cells let it to the stretches it joins. In its own grid cell
+    /// a pin joins the wire where it is nearest: a stretch passing
+    /// through the cell, the point where stretches meet, or another pin
+    /// of the net there, on the lowest layers; a pin below the routed
+    /// layers goes up to them through its vias first.
     /// A net whose pins all share one grid cell and layer is the tree
     /// over its pins.
     pub fn wires(
@@ -488,15 +490,73 @@ impl Routed {
                         xs.entry(column).or_default().push(at[point].0);
                     }
                 }
+                // Where each stretch lies: at the middle one of its
+                // pins. One that passes no pin lies as near as its grid
+                // cells let it to what it joins: a stretch up the next
+                // column, taken because the pins' own was full, hugs
+                // that column's near edge and does not go out to its
+                // middle. (Twice over, for a pinless stretch between
+                // pinless stretches.)
+                let mut x_of: HashMap<usize, i64> = HashMap::default();
+                let mut y_of: HashMap<usize, i64> = HashMap::default();
+                for (&set, values) in xs.iter_mut() {
+                    x_of.extend(middle(values).map(|x| (set, x)));
+                }
+                for (&set, values) in heights.iter_mut() {
+                    y_of.extend(middle(values).map(|y| (set, y)));
+                }
+                for _ in 0..2 {
+                    let mut beside_x: HashMap<usize, Vec<i64>> = HashMap::default();
+                    let mut beside_y: HashMap<usize, Vec<i64>> = HashMap::default();
+                    for (a, b) in &route.steps {
+                        if a.0 != b.0 {
+                            continue;
+                        }
+                        for (here, there) in [(a, b), (b, a)] {
+                            if a.2 == b.2 {
+                                // Along a row: its ends are columns
+                                let set = find(&mut up, cell(*here));
+                                let other = find(&mut up, cell(*there));
+                                if !x_of.contains_key(&set) {
+                                    if let Some(&x) = x_of.get(&other) {
+                                        let low = self.origin.0 + here.1 as i64 * self.side;
+                                        beside_x
+                                            .entry(set)
+                                            .or_default()
+                                            .push(x.clamp(low, low + self.side - 1));
+                                    }
+                                }
+                            } else {
+                                let set = find(&mut along, cell(*here));
+                                let other = find(&mut along, cell(*there));
+                                if !y_of.contains_key(&set) {
+                                    if let Some(&y) = y_of.get(&other) {
+                                        let low = self.origin.1 + here.2 as i64 * self.side;
+                                        beside_y
+                                            .entry(set)
+                                            .or_default()
+                                            .push(y.clamp(low, low + self.side - 1));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (set, mut values) in beside_x {
+                        x_of.extend(middle(&mut values).map(|x| (set, x)));
+                    }
+                    for (set, mut values) in beside_y {
+                        y_of.extend(middle(&mut values).map(|y| (set, y)));
+                    }
+                }
                 let mut where_is = |place: Place| -> (i64, i64) {
                     let index = cell(place);
-                    let x = xs
-                        .get_mut(&find(&mut up, index))
-                        .and_then(middle)
+                    let x = x_of
+                        .get(&find(&mut up, index))
+                        .copied()
                         .unwrap_or(self.origin.0 + place.1 as i64 * self.side + self.side / 2);
-                    let y = heights
-                        .get_mut(&find(&mut along, index))
-                        .and_then(middle)
+                    let y = y_of
+                        .get(&find(&mut along, index))
+                        .copied()
                         .unwrap_or(self.origin.1 + place.2 as i64 * self.side + self.side / 2);
                     (x, y)
                 };
@@ -546,8 +606,11 @@ impl Routed {
                     };
                     edges.push((from, to, vec![run], 0.0));
                 }
-                // The pins of each place: a tree over them and the
-                // place's joint
+                // The pins of each place join the wire where it is
+                // nearest, one after another: at the place's joint, on
+                // a stretch that passes through their grid cell (which
+                // gets a joint there), or at a pin of the place that is
+                // joined already
                 let mut by_place: Vec<(Place, Vec<usize>)> = Vec::new();
                 for (point, &pin) in ends.iter().enumerate() {
                     let place = route.ends[pin].1;
@@ -556,18 +619,101 @@ impl Routed {
                         None => by_place.push((place, vec![point])),
                     }
                 }
+                let apart = |a: (i64, i64), b: (i64, i64)| (a.0 - b.0).abs() + (a.1 - b.1).abs();
                 for (place, pins) in by_place {
                     let hub = joint(place, &mut points);
-                    let mut group: Vec<usize> = vec![hub];
-                    group.extend(pins.iter().map(|&point| tops[point]));
-                    let places: Vec<(i64, i64)> = group.iter().map(|&p| points[p]).collect();
-                    for (from, to) in WireModel::tree(&places) {
+                    let low = (
+                        self.origin.0 + place.1 as i64 * self.side,
+                        self.origin.1 + place.2 as i64 * self.side,
+                    );
+                    let high = (low.0 + self.side - 1, low.1 + self.side - 1);
+                    let mut joined: Vec<usize> = vec![hub];
+                    let mut left: Vec<usize> = pins.iter().map(|&point| tops[point]).collect();
+                    while !left.is_empty() {
+                        // The nearest of what is left to what is there:
+                        // distance, which of `left`, the point to join
+                        // and the stretch that point is on, if it is
+                        // no point yet
+                        let mut best: Option<Nearest> = None;
+                        for (which, &pin) in left.iter().enumerate() {
+                            let at = points[pin];
+                            let mut offer = |distance: i64, to: (i64, i64), on: Option<usize>| {
+                                if best.is_none_or(|b| distance < b.0) {
+                                    best = Some((distance, which, to, on));
+                                }
+                            };
+                            for &there in &joined {
+                                offer(apart(at, points[there]), points[there], None);
+                            }
+                            for (index, edge) in edges.iter().enumerate() {
+                                let [run] = edge.2.as_slice() else {
+                                    continue;
+                                };
+                                if run.within.is_none() {
+                                    continue;
+                                }
+                                // The part of the stretch in this cell
+                                let (cell_low, cell_high, across) = if run.horizontal {
+                                    (low.0, high.0, (low.1, high.1))
+                                } else {
+                                    (low.1, high.1, (low.0, high.0))
+                                };
+                                let from = run.from.min(run.to).max(cell_low);
+                                let to = run.from.max(run.to).min(cell_high);
+                                if from > to || run.at < across.0 || run.at > across.1 {
+                                    continue;
+                                }
+                                let nearest = if run.horizontal {
+                                    (at.0.clamp(from, to), run.at)
+                                } else {
+                                    (run.at, at.1.clamp(from, to))
+                                };
+                                offer(apart(at, nearest), nearest, Some(index));
+                            }
+                        }
+                        let Some((_, which, to, on)) = best else {
+                            break;
+                        };
+                        let pin = left.swap_remove(which);
+                        // The point to join: one there is, or a new
+                        // joint that parts the stretch it lies on
+                        let known = joined.iter().copied().find(|&there| points[there] == to);
+                        let target = match (known, on) {
+                            (Some(there), _) => there,
+                            (None, Some(index)) => {
+                                let (first, second, run) =
+                                    (edges[index].0, edges[index].1, edges[index].2[0]);
+                                if points[first] == to {
+                                    first
+                                } else if points[second] == to {
+                                    second
+                                } else {
+                                    let along = if run.horizontal { to.0 } else { to.1 };
+                                    points.push(to);
+                                    let new = points.len() - 1;
+                                    edges[index] =
+                                        (first, new, vec![Run { to: along, ..run }], 0.0);
+                                    edges.push((
+                                        new,
+                                        second,
+                                        vec![Run { from: along, ..run }],
+                                        0.0,
+                                    ));
+                                    new
+                                }
+                            }
+                            (None, None) => hub,
+                        };
+                        if !joined.contains(&target) {
+                            joined.push(target);
+                        }
                         edges.push((
-                            group[from],
-                            group[to],
-                            corner_runs(lowest, places[from], places[to]),
+                            target,
+                            pin,
+                            corner_runs(lowest, points[target], points[pin]),
                             0.0,
                         ));
+                        joined.push(pin);
                     }
                 }
             }
@@ -633,6 +779,11 @@ impl Routed {
         wires
     }
 }
+
+/// Where a pin joins its net's wire: how far it is, which pin of those
+/// left, the point to join, and the connection that point lies on if it
+/// is no joint yet
+type Nearest = (i64, usize, (i64, i64), Option<usize>);
 
 /// The index of the crossing between two neighbouring cells of a layer
 fn crossing(horizontal: bool, columns: usize, a: (usize, usize), b: (usize, usize)) -> usize {
@@ -1809,6 +1960,71 @@ mod tests {
     }
 
     #[test]
+    fn a_stretch_that_passes_no_pin_lies_near_what_it_joins() {
+        let lef = demo_lef();
+        let (design, _) = place(&mesh(8), &lef, &with_taps()).expect("the mesh places");
+        let mut routed = route(&design, &lef, &RouteOptions::default()).expect("the mesh routes");
+        let terminals = Terminals::of(&design, &lef);
+        // A net of two pins in one column of grid cells, rows apart,
+        // with a column to its right
+        let (net, a, b) = routed
+            .nets
+            .iter()
+            .enumerate()
+            .find_map(|(n, route)| {
+                let route = route.as_ref()?;
+                let [a, b] = route.ends.as_slice() else {
+                    return None;
+                };
+                let (a, b) = (a.1, b.1);
+                (a.1 == b.1 && a.2 != b.2 && a.1 + 1 < routed.columns && a.0 == 1 && b.0 == 1)
+                    .then_some((n, a, b))
+            })
+            .expect("the mesh has such a net");
+        // Send it round by the next column: out on met1, up or down
+        // on met2, back on met1
+        let column = a.1 + 1;
+        let mut steps = vec![
+            ((1, a.1, a.2), (1, column, a.2)),
+            ((1, column, a.2), (2, column, a.2)),
+        ];
+        let (first, last) = (a.2.min(b.2), a.2.max(b.2));
+        for row in first..last {
+            steps.push(((2, column, row), (2, column, row + 1)));
+        }
+        steps.push(((2, column, b.2), (1, column, b.2)));
+        steps.push(((1, column, b.2), (1, a.1, b.2)));
+        routed.nets[net].as_mut().unwrap().steps = steps;
+
+        let wire = routed.wires(&design, &lef, &terminals)[net]
+            .clone()
+            .expect("the net has a wire");
+        let runs: Vec<&Run> = wire.links.iter().flat_map(|link| &link.runs).collect();
+        // The stretch up the next column lies at that column's near
+        // edge, not at its middle
+        let edge = routed.origin.0 + column as i64 * routed.side;
+        let up: Vec<&&Run> = runs.iter().filter(|run| !run.horizontal).collect();
+        assert!(!up.is_empty());
+        for run in &up {
+            assert_eq!((run.layer, run.at), (2, edge), "{run:?}");
+            assert_eq!(run.within, Some((edge, edge + routed.side - 1)));
+        }
+        // So the wire is the way between the pins by that edge
+        let position = |pin: usize| terminals.position(&design, &terminals.nets[net][pin]);
+        let (p, q) = (position(0), position(1));
+        assert!(p.0 < edge && q.0 < edge);
+        let length: f64 = runs
+            .iter()
+            .map(|run| run.weight * (run.to - run.from).abs() as f64)
+            .sum();
+        let expected = ((edge - p.0) + (edge - q.0) + (p.1 - q.1).abs()) as f64;
+        assert!(
+            (length - expected).abs() < 1e-6,
+            "{length} against {expected}"
+        );
+    }
+
+    #[test]
     fn a_via_is_priced_as_the_track_its_pads_take() {
         // Two pitches of the fifteen to a grid cell
         let options = RouteOptions::default();
@@ -1933,6 +2149,71 @@ mod tests {
                     "{}: end {end} of {wire:?}",
                     net.name
                 );
+            }
+            // A pin joins the wire where it is nearest: by no longer
+            // a way than to any stretch that passes its grid cell
+            let length_of = |link: &Link| -> f64 {
+                link.runs
+                    .iter()
+                    .map(|run| run.weight * (run.to - run.from).abs() as f64)
+                    .sum()
+            };
+            for (end, &pin) in wire.ends.iter().enumerate() {
+                let (_, place) = route.ends[pin];
+                let low = (
+                    (routed.origin.0 + place.1 as i64 * routed.side) as f64,
+                    (routed.origin.1 + place.2 as i64 * routed.side) as f64,
+                );
+                let high = (
+                    low.0 + (routed.side - 1) as f64,
+                    low.1 + (routed.side - 1) as f64,
+                );
+                // The point the pin's wire starts from: over the pin,
+                // at the top of its vias
+                let of_end = |point: usize| -> Vec<&Link> {
+                    wire.links
+                        .iter()
+                        .filter(|l| l.from == point || l.to == point)
+                        .collect()
+                };
+                let mut point = end;
+                if let [only] = of_end(end).as_slice() {
+                    if only.via_ohm > 0.0 {
+                        point = if only.from == end { only.to } else { only.from };
+                    }
+                }
+                let taken = of_end(point)
+                    .into_iter()
+                    .filter(|l| l.via_ohm == 0.0)
+                    .map(length_of)
+                    .fold(f64::INFINITY, f64::min);
+                let here = at[end].unwrap();
+                for link in &wire.links {
+                    let [run] = link.runs.as_slice() else {
+                        continue;
+                    };
+                    if run.within.is_none() {
+                        continue;
+                    }
+                    let (cell_low, cell_high, across, along) = if run.horizontal {
+                        (low.0, high.0, (low.1, high.1), here.0)
+                    } else {
+                        (low.1, high.1, (low.0, high.0), here.1)
+                    };
+                    let from = (run.from.min(run.to) as f64).max(cell_low);
+                    let to = (run.from.max(run.to) as f64).min(cell_high);
+                    let level = run.at as f64;
+                    if from > to || level < across.0 || level > across.1 {
+                        continue;
+                    }
+                    let off = if run.horizontal { here.1 } else { here.0 };
+                    let to_it = (along - along.clamp(from, to)).abs() + (off - level).abs();
+                    assert!(
+                        taken <= to_it + 1e-6,
+                        "{}: end {end} goes {taken} with {run:?} {to_it} away",
+                        net.name
+                    );
+                }
             }
             // No shorter than the box around the pins asks, no longer
             // than its grid cells allow (a stretch between neighbouring

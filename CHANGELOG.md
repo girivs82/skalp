@@ -121,7 +121,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   what lies on the tracks beside it once the routed stretches are given
   tracks, and to what the routes put under and over it. Global routing
   now prices a via as the track its pads take, not as a whole step of
-  wire: routes no longer go round to save vias. The
+  wire: routes no longer go round to save vias. Within its grid cells a
+  routed wire is laid as short as its route allows: pins join the
+  nearest stretch passing by, and a stretch that passes no pin hugs the
+  side of its grid cells nearest what it joins. The
   timing report is then of the routed wires, with the figures from
   before routing beside it; `design_routed.spef` holds the wires and
   `design_routed_wires.csv` what each comes to
