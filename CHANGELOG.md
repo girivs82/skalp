@@ -116,9 +116,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only when a setup or hold check fails with them
 - **Hold repair on a PDK** — where data comes too early for the
   flip-flop that reads it once the clocks are in their trees, delay is
-  added in front of a cell input on its path: an input many early ends
-  share first, and never more than the input has to spare against its
-  setup checks. The delay is a row of the cells that take the least area
+  added in front of a cell input on its path: where no other way into
+  the end is as early, for several ends at once where their inputs are
+  on one net, and never more than an input has to spare against its
+  setup checks. With a margin, the checks that fail outright come
+  first. The delay is a row of the cells that take the least area
   for it, from the library's buffers and the delay cells `--hold-buffer`
   names; the cells are legalized into the rows and the design timed
   again, round by round. A round that fails a setup check, or crowds the

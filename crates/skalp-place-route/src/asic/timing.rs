@@ -145,6 +145,11 @@ pub struct HoldPin {
     pub setup_slack_ps: f64,
     /// The transition time of the earliest edge here, in picoseconds
     pub slew_ps: f64,
+    /// How much later the end's earliest data can be made by delay here,
+    /// in picoseconds: with more, what comes through another input of a
+    /// cell further on is the earliest (infinite where there is none, as
+    /// at the end itself)
+    pub gain_ps: f64,
 }
 
 /// An end whose earliest data comes too soon
@@ -1378,11 +1383,38 @@ impl<'a> Analysis<'a> {
                 let pass = &passes[w.pass];
                 let mut pins = Vec::new();
                 let (mut pin, mut edge) = (end, w.edge);
+                // What delay before this point of the path can gain
+                let mut gain = f64::INFINITY;
                 for _ in 0..=self.pins.len() {
-                    if !pass.arrival[EARLY][pin][edge].is_finite() {
+                    let arrival = pass.arrival[EARLY][pin][edge];
+                    if !arrival.is_finite() {
                         break;
                     }
                     let node = &self.pins[pin];
+                    let (before, before_edge) = pass.before[EARLY][pin][edge];
+                    if self.driver[node.net] == Some(pin) && before != START {
+                        // A cell's output: the earliest through its
+                        // other inputs is this much later
+                        let other = self.arcs_into[pin]
+                            .iter()
+                            .filter(|(from, _)| *from != before as usize)
+                            .flat_map(|(from, arc)| {
+                                [RISE, FALL].into_iter().filter_map(move |input| {
+                                    let at_input = pass.arrival[EARLY][*from][input];
+                                    let slew = self.slew[EARLY][*from][input];
+                                    let table = out_edges(arc.sense, input)
+                                        .contains(&edge)
+                                        .then(|| delay_table(arc, edge))
+                                        .flatten()?;
+                                    (at_input.is_finite() && slew.is_finite()).then(|| {
+                                        at_input
+                                            + table.at(slew, self.seen(node.net, arc, edge, slew).0)
+                                    })
+                                })
+                            })
+                            .fold(f64::INFINITY, f64::min);
+                        gain = gain.min((other - arrival).max(0.0));
+                    }
                     if let (On::Cell(component), true) =
                         (node.on, self.driver[node.net] != Some(pin))
                     {
@@ -1392,9 +1424,9 @@ impl<'a> Analysis<'a> {
                             net: node.net,
                             setup_slack_ps: spare(pin),
                             slew_ps: self.slew[EARLY][pin][edge],
+                            gain_ps: gain,
                         });
                     }
-                    let (before, before_edge) = pass.before[EARLY][pin][edge];
                     if before == START {
                         break;
                     }

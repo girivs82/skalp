@@ -682,9 +682,9 @@ fn clock_tree_round(
 /// the design before the next looks at what is still short
 const MAX_HOLD_ROUNDS: usize = 12;
 
-/// A round of hold repair is kept when the hold checks are short by at
-/// least this much less in sum, in picoseconds, with the worst of them
-/// and the setup checks short by no more than this much more
+/// A round of hold repair is kept when the hold checks are short of the
+/// margin by less in sum, and neither the hold nor the setup checks fail
+/// by more than this much more in sum, in picoseconds
 const SMALLEST_HOLD_GAIN_PS: f64 = 1.0;
 
 /// Add delay where data comes too early (see [`hold`]): rounds of
@@ -700,10 +700,12 @@ const SMALLEST_HOLD_GAIN_PS: f64 = 1.0;
 /// placed and timed, fails a setup check that was met (or fails one by
 /// more) is taken back and tried again with half of that to spare; one
 /// whose cells make room for themselves at the cost of the hold checks
-/// (the worst gets worse, or they are short by no less in sum) is taken
-/// back too, and tried again with half the cells. Delay cells take room
-/// in the rows: a round adds no more than the rows have free, and half
-/// of that again when its cells still find no place.
+/// (a check that fails does so by more, or the checks are short of the
+/// margin by no less in sum) is taken back too, and tried again with
+/// half the cells. Delay cells take room in the rows: a round adds no
+/// more than the rows have free, and half as many cells again when they
+/// still find no place. With a margin, the checks that fail outright are
+/// repaired first, and the others to the margin only once none fails.
 #[allow(clippy::too_many_arguments)]
 pub fn repair_hold(
     netlist: &mut skalp_lir::GateNetlist,
@@ -715,8 +717,11 @@ pub fn repair_hold(
     timing_options: &TimingOptions,
 ) -> Result<Placed> {
     let propagated = placed.timing.as_ref().is_some_and(|t| t.propagated);
-    let time =
-        |netlist: &skalp_lir::GateNetlist, design: &Design| -> Result<Option<TimingReport>> {
+    let time = |netlist: &skalp_lir::GateNetlist,
+                design: &Design,
+                margin_ps: f64|
+     -> Result<Option<TimingReport>> {
+        {
             match skalp_lir::pdk_netlist::TimedDesign::of(netlist, constraints) {
                 Ok(Some(timed)) => timing::analyze(
                     netlist,
@@ -726,15 +731,16 @@ pub fn repair_hold(
                     &timed,
                     &TimingOptions {
                         propagated,
-                        hold_short_of_ps: Some(options.margin_ps),
+                        hold_short_of_ps: Some(margin_ps),
                         ..*timing_options
                     },
                 )
                 .map(Some),
                 _ => Ok(None),
             }
-        };
-    let Some(mut timed) = time(netlist, &placed.design)? else {
+        }
+    };
+    let Some(mut timed) = time(netlist, &placed.design, options.margin_ps)? else {
         return Ok(placed);
     };
     let short_of =
@@ -748,12 +754,35 @@ pub fn repair_hold(
     let setup_floor_ps = timed.setup.total_negative_ps;
     let mut cells: Vec<(String, usize)> = Vec::new();
     let mut trust = 1.0;
-    // The share of the rows' free area a round may fill
-    let mut fill = 1.0;
-    for _ in 0..MAX_HOLD_ROUNDS {
-        if timed.hold_short.is_empty() {
+    // The most area a round may add, when one that added more was
+    // taken back
+    let mut limit: Option<i64> = None;
+    // A margin is room for later; a check that fails is a failure now.
+    // While any fails, the repair is of those alone, so that where room
+    // or setup is short they are not left for the margin of others.
+    let mut margin_ps = options.margin_ps;
+    if timed.hold.violations > 0 && margin_ps > 0.0 {
+        margin_ps = 0.0;
+        timed.hold_short.retain_mut(|end| {
+            end.short_ps -= options.margin_ps;
+            end.short_ps > 0.0
+        });
+    }
+    let mut tries = 0;
+    loop {
+        if timed.hold_short.is_empty() && margin_ps < options.margin_ps {
+            // The failures are over: now the margin
+            margin_ps = options.margin_ps;
+            (trust, limit) = (1.0, None);
+            match time(netlist, &placed.design, margin_ps)? {
+                Some(then) => timed = then,
+                None => break,
+            }
+        }
+        if timed.hold_short.is_empty() || tries == MAX_HOLD_ROUNDS {
             break;
         }
+        tries += 1;
         let free = {
             let design = &placed.design;
             let rows: i64 = design
@@ -762,7 +791,7 @@ pub fn repair_hold(
                 .map(|r| r.sites * r.step * r.height)
                 .sum();
             let cells: i64 = design.components.iter().map(|c| c.width * c.height).sum();
-            (rows - cells).max(0) as f64 * fill
+            (rows - cells).max(0).min(limit.unwrap_or(i64::MAX))
         };
         let mut candidate = netlist.clone();
         let view = view_of(&candidate, library)?;
@@ -775,10 +804,11 @@ pub fn repair_hold(
             &timed,
             options.max_slew_ps,
             trust,
-            free as i64,
+            free,
+            timing_options.rules,
         )?;
         report.held_by_setup = round.stuck;
-        report.no_room = round.crowded > 0;
+        report.no_room = round.crowded > 0 && limit.is_none();
         if round.added.is_empty() {
             break;
         }
@@ -787,7 +817,7 @@ pub fn repair_hold(
             Ok(design) => design,
             Err(AsicError::Full(_)) => {
                 // Free area in pieces too small for the cells: fewer
-                fill /= 2.0;
+                limit = Some(round.area / 2);
                 report.no_room = true;
                 continue;
             }
@@ -820,7 +850,7 @@ pub fn repair_hold(
                 }
             }
         }
-        let Some(then) = time(&candidate, &design)? else {
+        let Some(then) = time(&candidate, &design, margin_ps)? else {
             break;
         };
         log::debug!(
@@ -837,16 +867,16 @@ pub fn repair_hold(
             trust /= 2.0;
             continue;
         }
-        let worst = |timing: &TimingReport| timing.hold.worst_ps.unwrap_or(f64::INFINITY);
-        if short_of(&then) > short_of(&timed) - SMALLEST_HOLD_GAIN_PS
-            || worst(&then) < worst(&timed) - SMALLEST_HOLD_GAIN_PS
+        if short_of(&then) >= short_of(&timed)
+            || then.hold.total_negative_ps < timed.hold.total_negative_ps - SMALLEST_HOLD_GAIN_PS
         {
             // No better for its cells: what they pushed aside to find
             // room (flip-flops, the clocks' buffers) cost more than they
-            // gained. Again, with fewer
-            fill /= 2.0;
+            // gained. Again, with half as many
+            limit = Some(round.area / 2);
             continue;
         }
+        limit = None;
         *netlist = candidate;
         placed.design = design;
         timed = then;
@@ -856,6 +886,12 @@ pub fn repair_hold(
                 Some((_, count)) => *count += 1,
                 None => cells.push((kind, 1)),
             }
+        }
+    }
+    if margin_ps < options.margin_ps {
+        // Still on the failures: what is short of the margin is more
+        if let Some(then) = time(netlist, &placed.design, options.margin_ps)? {
+            timed = then;
         }
     }
     cells.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));

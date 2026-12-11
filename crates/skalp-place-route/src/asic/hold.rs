@@ -9,17 +9,21 @@
 //! any clock period, so it is repaired by adding delay:
 //!
 //! - timing analysis lists every end whose earliest data is short of its
-//!   hold check, with the cell inputs that data passes on the way, and
-//!   what each has to spare against its setup checks (see
-//!   [`super::timing::HoldShort`]);
-//! - delay is added in front of one of those inputs, where it is in the
-//!   way of that data and of nothing that cannot wait. An input many
-//!   short ends share is taken first, so that one row of cells serves
-//!   them all; among equals the one nearest the end, which slows the
-//!   fewest other paths. An input with less to spare against setup than
-//!   its ends are short is only used when no other will do, and then for
-//!   no more delay than it has to spare: a setup check is never failed
-//!   to meet a hold check.
+//!   hold check, with the cell inputs that data passes on the way, what
+//!   each has to spare against its setup checks, and how much delay
+//!   there can gain before data through another input of a cell further
+//!   on is the earliest (see [`super::timing::HoldShort`]);
+//! - delay is added where it makes up all an end is short by. In front
+//!   of a single input that is the one nearest the end with enough to
+//!   spare against setup: there it is in the way of every path into the
+//!   end. Several such inputs on one net can share a row of cells, put
+//!   at their middle and driving them all: the net of a register or a
+//!   port that many short ends read. Of all these places the one whose
+//!   row costs the least area for each end it serves is taken, again
+//!   and again, until every end is served;
+//! - an end no place can make up for gets what the input with the most
+//!   to spare has, and no more: a setup check is never failed to meet a
+//!   hold check.
 //! - the delay is a row of one kind of cell: of the library's delay
 //!   cells ([`CellFunction::DelayBuf`]) and buffers, the kind whose row
 //!   takes the least area for the delay wanted, each cell's delay read
@@ -31,9 +35,10 @@
 //! row really adds is known once it is placed, and the earliest data
 //! then takes another path where there is one.
 
-use super::design::Design;
+use super::design::{Design, NetPin, Terminals};
 use super::lef::Lef;
 use super::timing::{HoldPin, TimingReport};
+use super::wires::{ExtractionRules, WireModel};
 use super::Result;
 use crate::collections::HashMap;
 use skalp_lir::gate_netlist::{Cell, CellId, GateNet, GateNetId, GateNetlist};
@@ -98,6 +103,8 @@ pub struct Round {
     pub stuck: usize,
     /// Rows of cells cut short or left out for want of room
     pub crowded: usize,
+    /// The area of the cells added, in square database units
+    pub area: i64,
     /// Where each new cell belongs: instance name to the lower left
     /// corner wanted, in database units
     pub hints: HashMap<String, (i64, i64)>,
@@ -185,18 +192,28 @@ impl Delay<'_> {
     }
 }
 
-/// A cell input delay may be added in front of
+/// Where delay may be added: in front of one input, or of several
+/// inputs of one net together
 struct Place<'a> {
-    pin: &'a HoldPin,
-    /// What the input has to spare against setup that this round may
-    /// use, in picoseconds
+    /// The inputs, all on one net
+    pins: Vec<&'a HoldPin>,
+    /// What the inputs have to spare against setup that this round may
+    /// use, in picoseconds: the least of them
     allowed_ps: f64,
-    /// Whether one cell at least fits in that
+    /// What the row's last cell drives: the inputs, and the wire that
+    /// joins several, in femtofarads
+    load_ff: f64,
+    /// The slowest transition the earliest edge has at them
+    slew_ps: f64,
+    /// Where the row goes: at the input, or the middle of several
+    at: (i64, i64),
+    /// Whether one cell at least fits in what there is to spare
     usable: bool,
     /// How many inputs from the end it is, at the nearest of its ends
     from_end: usize,
-    /// The short ends whose earliest data passes it
-    ends: Vec<usize>,
+    /// The short ends whose earliest data passes it, each with how much
+    /// later delay here can make it ([`HoldPin::gain_ps`])
+    ends: Vec<(usize, f64)>,
 }
 
 /// One round of hold repair on a placed design: delay cells in front of
@@ -205,8 +222,9 @@ struct Place<'a> {
 /// was built from it. Of what an input has to spare against setup, the
 /// share `trust` is used (1 for all of it): the caller's, lowered when a
 /// round as placed took more than it had. The new cells take no more
-/// than `room` of the rows' area (in square database units). The netlist
-/// is changed; the design is not (see [`Round::hints`]).
+/// than `room` of the rows' area (in square database units). `rules` are
+/// the PDK's extraction rules, if there are any to weigh wires with. The
+/// netlist is changed; the design is not (see [`Round::hints`]).
 #[allow(clippy::too_many_arguments)]
 pub fn repair_round(
     netlist: &mut GateNetlist,
@@ -218,6 +236,7 @@ pub fn repair_round(
     max_slew_ps: Option<f64>,
     trust: f64,
     room: i64,
+    rules: Option<&ExtractionRules>,
 ) -> Result<Round> {
     let mut round = Round::default();
     let site = design.rows.first().map(|r| r.site.as_str());
@@ -255,7 +274,9 @@ pub fn repair_round(
         .collect();
     delays.sort_by(|a, b| a.entry.name.cmp(&b.entry.name));
 
-    let load_of = |pin: &HoldPin| -> f64 {
+    let terminals = Terminals::of(design, lef);
+    let wires = WireModel::new(design, lef, &terminals, rules)?;
+    let capacitance_of = |pin: &HoldPin| -> f64 {
         netlist
             .cells
             .get(pin.component)
@@ -265,15 +286,28 @@ pub fn repair_round(
             .copied()
             .unwrap_or(0.0)
     };
-    // The best row for an input: the one that makes up the most of what
+    let position_of = |pin: &HoldPin| -> (i64, i64) {
+        terminals.nets[pin.net]
+            .iter()
+            .zip(&design.nets[pin.net].pins)
+            .find(|(_, on)| {
+                matches!(on, NetPin::Cell { component, pin: name }
+                    if *component == pin.component && *name == pin.pin)
+            })
+            .map(|(terminal, _)| terminals.position(design, terminal))
+            .unwrap_or_else(|| {
+                let c = &design.components[pin.component];
+                (c.x, c.y)
+            })
+    };
+    // The best row for a place: the one that makes up the most of what
     // is needed, then the one of the least area
-    let row_for = |pin: &HoldPin, need_ps: f64, allowed_ps: f64| -> Option<(usize, Row)> {
-        let load_ff = load_of(pin);
+    let row_for = |slew_ps: f64, load_ff: f64, need_ps: f64, allowed_ps: f64| {
         delays
             .iter()
             .enumerate()
             .filter_map(|(index, delay)| {
-                Some((index, delay.row(pin.slew_ps, load_ff, need_ps, allowed_ps)?))
+                Some((index, delay.row(slew_ps, load_ff, need_ps, allowed_ps)?))
             })
             .min_by(|a, b| {
                 let made = |row: &Row| row.least_ps.min(need_ps);
@@ -300,11 +334,15 @@ pub fn repair_round(
                 .entry((pin.component, pin.pin.as_str()))
                 .or_insert_with(|| {
                     let allowed_ps = pin.setup_slack_ps * trust;
+                    let load_ff = capacitance_of(pin);
                     places.push(Place {
-                        pin,
+                        pins: vec![pin],
                         allowed_ps,
+                        load_ff,
+                        slew_ps: pin.slew_ps,
+                        at: position_of(pin),
                         // A single cell, however little is needed
-                        usable: row_for(pin, 0.0, allowed_ps).is_some(),
+                        usable: row_for(pin.slew_ps, load_ff, 0.0, allowed_ps).is_some(),
                         from_end,
                         ends: Vec::new(),
                     });
@@ -312,48 +350,187 @@ pub fn repair_round(
                 });
             let place = &mut places[index];
             place.from_end = place.from_end.min(from_end);
-            if !place.ends.contains(&end) {
-                place.ends.push(end);
+            if !place.ends.iter().any(|(other, _)| *other == end) {
+                place.ends.push((end, pin.gain_ps));
             }
         }
     }
-
-    // The inputs to add delay at: again and again the one that serves
-    // the most ends not yet served, with enough to spare for each
-    let short_ps = |end: usize| timing.hold_short[end].short_ps;
-    let mut served = vec![false; timing.hold_short.len()];
-    let mut chosen: Vec<(usize, f64)> = Vec::new();
-    loop {
-        let best = places
+    // Several of those inputs on one net can share a row, which then
+    // drives them all from their middle: the two with the most to spare
+    // against setup, those and the next, and so on (a row may delay no
+    // more than the least of its inputs has to spare)
+    let mut on_net: HashMap<usize, Vec<usize>> = HashMap::default();
+    for (index, place) in places.iter().enumerate() {
+        on_net.entry(place.pins[0].net).or_default().push(index);
+    }
+    let mut shared: Vec<(usize, Vec<usize>)> = on_net
+        .into_iter()
+        .filter(|(_, members)| members.len() > 1)
+        .collect();
+    shared.sort();
+    for (net, mut members) in shared {
+        members.sort_by(|&a, &b| {
+            places[b]
+                .allowed_ps
+                .total_cmp(&places[a].allowed_ps)
+                .then(a.cmp(&b))
+        });
+        // The net's wire as placed: no neighbour of what replaces it
+        let all: Vec<(i64, i64)> = terminals.nets[net]
             .iter()
-            .enumerate()
-            .filter(|(_, place)| place.usable)
-            .map(|(index, place)| {
-                let serves = place
-                    .ends
-                    .iter()
-                    .filter(|&&end| !served[end] && short_ps(end) <= place.allowed_ps)
-                    .count();
-                (index, serves)
-            })
-            .filter(|(_, serves)| *serves > 0)
-            .min_by(|a, b| {
-                let key = |index: usize| {
-                    let place = &places[index];
-                    (place.from_end, place.pin.component, place.pin.pin.as_str())
-                };
-                b.1.cmp(&a.1).then(key(a.0).cmp(&key(b.0)))
+            .map(|t| terminals.position(design, t))
+            .collect();
+        let own = wires.footprint(&all);
+        for count in 2..=members.len() {
+            let group = &members[..count];
+            let pins: Vec<&HoldPin> = group.iter().map(|&m| places[m].pins[0]).collect();
+            let points: Vec<(i64, i64)> = group.iter().map(|&m| places[m].at).collect();
+            let n = points.len() as i64;
+            let at = (
+                points.iter().map(|p| p.0).sum::<i64>() / n,
+                points.iter().map(|p| p.1).sum::<i64>() / n,
+            );
+            let mut joined = vec![at];
+            joined.extend(&points);
+            let load_ff = group.iter().map(|&m| places[m].load_ff).sum::<f64>()
+                + wires.estimate(&joined, Some(&own)).capacitance_ff;
+            let allowed_ps = places[group[count - 1]].allowed_ps;
+            let slew_ps = pins.iter().map(|pin| pin.slew_ps).fold(0.0, f64::max);
+            let mut ends: Vec<(usize, f64)> = Vec::new();
+            for &m in group {
+                for &(end, gain_ps) in &places[m].ends {
+                    if !ends.iter().any(|(other, _)| *other == end) {
+                        ends.push((end, gain_ps));
+                    }
+                }
+            }
+            places.push(Place {
+                pins,
+                allowed_ps,
+                load_ff,
+                slew_ps,
+                at,
+                usable: row_for(slew_ps, load_ff, 0.0, allowed_ps).is_some(),
+                from_end: group.iter().map(|&m| places[m].from_end).min().unwrap_or(0),
+                ends,
             });
-        let Some((index, _)) = best else {
+        }
+    }
+
+    // The places to add delay at. In front of a single input, the one on
+    // an end's path that is nearest the end with enough to spare: there
+    // the delay is in the way of every path into the end, not of the
+    // earliest alone. A row several inputs share competes with those:
+    // again and again the place is taken whose row costs the least area
+    // for each end it serves that is not served yet. An input gets one
+    // row a round.
+    let short_ps = |end: usize| timing.hold_short[end].short_ps;
+    // Whether delay at a place can make up all an end is short by: the
+    // place has that much to spare against setup, and no other way into
+    // the end is earlier than that
+    let reaches = |place: &Place, end: usize| {
+        let gain_ps = place
+            .ends
+            .iter()
+            .find(|(other, _)| *other == end)
+            .map_or(0.0, |(_, gain_ps)| *gain_ps);
+        short_ps(end) <= place.allowed_ps.min(gain_ps)
+    };
+    let within = |place: &Place, end: usize| {
+        place
+            .ends
+            .iter()
+            .find(|(other, _)| *other == end)
+            .map_or(0.0, |(_, gain_ps)| place.allowed_ps.min(*gain_ps))
+    };
+    let singles = place_of.len();
+    let mut served = vec![false; timing.hold_short.len()];
+    let mut taken: std::collections::HashSet<(usize, &str)> = Default::default();
+    let mut chosen: Vec<(usize, f64)> = Vec::new();
+    // Per place: the area of its row for the delay last asked of it
+    let mut priced: Vec<Option<(f64, Option<f64>)>> = vec![None; places.len()];
+    loop {
+        let free = |place: &Place| {
+            place.usable
+                && place
+                    .pins
+                    .iter()
+                    .all(|pin| !taken.contains(&(pin.component, pin.pin.as_str())))
+        };
+        let mut own = vec![false; singles];
+        for (end, short) in timing.hold_short.iter().enumerate() {
+            if served[end] {
+                continue;
+            }
+            let nearest = short
+                .pins
+                .iter()
+                .rev()
+                .filter_map(|pin| place_of.get(&(pin.component, pin.pin.as_str())).copied())
+                .find(|&index| free(&places[index]) && reaches(&places[index], end));
+            if let Some(index) = nearest {
+                own[index] = true;
+            }
+        }
+        let mut best: Option<(usize, usize, f64, f64)> = None;
+        for (index, place) in places.iter().enumerate() {
+            if (index < singles && !own[index]) || !free(place) {
+                continue;
+            }
+            let mut serves = 0;
+            let mut need_ps = 0.0_f64;
+            for &(end, _) in &place.ends {
+                if !served[end] && reaches(place, end) {
+                    serves += 1;
+                    need_ps = need_ps.max(short_ps(end));
+                }
+            }
+            if serves == 0 {
+                continue;
+            }
+            let area = match priced[index] {
+                Some((for_ps, area)) if for_ps == need_ps => area,
+                _ => {
+                    let area = row_for(place.slew_ps, place.load_ff, need_ps, place.allowed_ps)
+                        .map(|(delay, row)| delays[delay].area * row.cells as f64);
+                    priced[index] = Some((need_ps, area));
+                    area
+                }
+            };
+            let Some(area) = area else {
+                continue;
+            };
+            let key = |index: usize| {
+                let place = &places[index];
+                (
+                    place.from_end,
+                    place.pins[0].component,
+                    place.pins[0].pin.as_str(),
+                    place.pins.len(),
+                )
+            };
+            let better = best.is_none_or(|(other, others, _, other_area)| {
+                (area / serves as f64)
+                    .total_cmp(&(other_area / others as f64))
+                    .then(others.cmp(&serves))
+                    .then(key(index).cmp(&key(other)))
+                    .is_lt()
+            });
+            if better {
+                best = Some((index, serves, need_ps, area));
+            }
+        }
+        let Some((index, _, need_ps, _)) = best else {
             break;
         };
         let place = &places[index];
-        let mut need_ps = 0.0_f64;
-        for &end in &place.ends {
-            if !served[end] && short_ps(end) <= place.allowed_ps {
+        for &(end, _) in &place.ends {
+            if !served[end] && reaches(place, end) {
                 served[end] = true;
-                need_ps = need_ps.max(short_ps(end));
             }
+        }
+        for pin in &place.pins {
+            taken.insert((pin.component, pin.pin.as_str()));
         }
         chosen.push((index, need_ps));
     }
@@ -363,64 +540,106 @@ pub fn repair_round(
         if served[end] {
             continue;
         }
-        let most = short
-            .pins
-            .iter()
-            .filter_map(|pin| place_of.get(&(pin.component, pin.pin.as_str())).copied())
-            .filter(|&index| places[index].usable)
+        let on_path = || {
+            short
+                .pins
+                .iter()
+                .filter_map(|pin| place_of.get(&(pin.component, pin.pin.as_str())).copied())
+                .filter(|&index| places[index].usable)
+        };
+        // An input that already gets a row this round waits for the next
+        let most = on_path()
+            .filter(|&index| {
+                let pin = places[index].pins[0];
+                chosen.iter().any(|(at, _)| *at == index)
+                    || !taken.contains(&(pin.component, pin.pin.as_str()))
+            })
             .max_by(|&a, &b| {
-                places[a]
-                    .allowed_ps
-                    .total_cmp(&places[b].allowed_ps)
+                within(&places[a], end)
+                    .total_cmp(&within(&places[b], end))
                     .then(places[b].from_end.cmp(&places[a].from_end))
             });
         match most {
             Some(index) => {
+                // No more than helps this end
+                let need_ps = short.short_ps.min(within(&places[index], end));
                 if let Some(entry) = chosen.iter_mut().find(|(at, _)| *at == index) {
-                    entry.1 = entry.1.max(short.short_ps);
+                    entry.1 = entry.1.max(need_ps);
                 } else {
-                    chosen.push((index, short.short_ps));
+                    let pin = places[index].pins[0];
+                    taken.insert((pin.component, pin.pin.as_str()));
+                    chosen.push((index, need_ps));
                 }
             }
-            None => round.stuck += 1,
+            None if on_path().next().is_none() => round.stuck += 1,
+            None => {}
         }
     }
 
-    // Size the rows, then make them: each from the pin's net through
-    // its cells to the pin
+    // Where room is short the ends that are short by the most come first
+    chosen.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    // Size the rows, then make them: each from the net through its
+    // cells to the inputs it is in front of
     enum Reads {
         Input(usize),
         Reset,
     }
-    let planned: Vec<(usize, usize, Row, Reads)> = chosen
+    /// A row to make: its place, its kind of cell, its size, and the
+    /// inputs it goes in front of
+    struct Planned {
+        place: usize,
+        delay: usize,
+        row: Row,
+        reads: Vec<(usize, Reads)>,
+    }
+    let planned: Vec<Planned> = chosen
         .into_iter()
         .filter_map(|(index, need_ps)| {
             let place = &places[index];
-            let (delay, row) = row_for(place.pin, need_ps, place.allowed_ps)?;
-            let source = view.net_ids[place.pin.net];
-            let cell = netlist.cells.get(place.pin.component)?;
-            let reader = library.get_cell(&cell.cell_type)?;
-            let reads = match reader.inputs.iter().position(|p| *p == place.pin.pin) {
-                Some(slot) if cell.inputs.get(slot) == Some(&source) => Reads::Input(slot),
-                None if reader.pins.as_ref().and_then(|p| p.reset.as_deref())
-                    == Some(place.pin.pin.as_str())
-                    && cell.reset == Some(source) =>
-                {
-                    Reads::Reset
-                }
-                _ => return None,
-            };
-            Some((index, delay, row, reads))
+            let (delay, row) = row_for(place.slew_ps, place.load_ff, need_ps, place.allowed_ps)?;
+            let source = view.net_ids[place.pins[0].net];
+            let reads: Vec<(usize, Reads)> = place
+                .pins
+                .iter()
+                .filter_map(|pin| {
+                    let cell = netlist.cells.get(pin.component)?;
+                    let reader = library.get_cell(&cell.cell_type)?;
+                    let reads = match reader.inputs.iter().position(|p| *p == pin.pin) {
+                        Some(slot) if cell.inputs.get(slot) == Some(&source) => Reads::Input(slot),
+                        None if reader.pins.as_ref().and_then(|p| p.reset.as_deref())
+                            == Some(pin.pin.as_str())
+                            && cell.reset == Some(source) =>
+                        {
+                            Reads::Reset
+                        }
+                        _ => return None,
+                    };
+                    Some((pin.component, reads))
+                })
+                .collect();
+            (!reads.is_empty()).then_some(Planned {
+                place: index,
+                delay,
+                row,
+                reads,
+            })
         })
         .collect();
     let library_name = netlist.library_name.clone();
     let mut names: std::collections::HashSet<String> =
         netlist.nets.iter().map(|n| n.name.clone()).collect();
     let mut room = room;
-    for (index, delay, row, reads) in planned {
+    for Planned {
+        place: index,
+        delay,
+        row,
+        reads,
+    } in planned
+    {
         let place = &places[index];
         let entry = delays[delay].entry;
-        let source = view.net_ids[place.pin.net];
+        let source = view.net_ids[place.pins[0].net];
         let base = netlist.nets[source.0 as usize].name.clone();
         let lef_cell = &lef.macros[entry.physical_name()];
         let (w, h) = (
@@ -436,15 +655,8 @@ pub fn repair_round(
             continue;
         }
         room -= fit as i64 * w * h;
-        // Beside the cell whose input they delay
-        let reader = &design.components[place.pin.component];
-        let reader_size = lef.macros.get(&reader.cell).map_or((0, 0), |m| {
-            (design.to_dbu(m.width), design.to_dbu(m.height))
-        });
-        let at = (
-            reader.x + reader_size.0 / 2 - w / 2,
-            reader.y + reader_size.1 / 2 - h / 2,
-        );
+        round.area += fit as i64 * w * h;
+        let at = (place.at.0 - w / 2, place.at.1 - h / 2);
         let mut net = source;
         let mut k = 0;
         for _ in 0..fit {
@@ -475,10 +687,12 @@ pub fn repair_round(
             round.added.push(entry.name.clone());
             net = output;
         }
-        let cell = &mut netlist.cells[place.pin.component];
-        match reads {
-            Reads::Input(slot) => cell.inputs[slot] = net,
-            Reads::Reset => cell.reset = Some(net),
+        for (component, reads) in reads {
+            let cell = &mut netlist.cells[component];
+            match reads {
+                Reads::Input(slot) => cell.inputs[slot] = net,
+                Reads::Reset => cell.reset = Some(net),
+            }
         }
     }
     if !round.added.is_empty() {

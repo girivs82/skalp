@@ -589,14 +589,18 @@ once the clocks are in their trees, delay is added to it:
 
 - the timing analysis lists every end whose earliest data is short of
   its hold check (by `--hold-margin` more, if given), with the cell
-  inputs that data passes on its way and what each has to spare against
-  the setup checks beyond it;
-- delay goes in front of one of those inputs. An input that many short
-  ends share is taken first, so that one row of cells serves them all;
-  among equals the one nearest the end, which slows the fewest other
-  paths. An input with less to spare against setup than its ends are
-  short is used only when no other will do, and then for no more delay
-  than it has to spare;
+  inputs that data passes on its way, what each has to spare against
+  the setup checks beyond it, and how much delay there can gain before
+  data through another input of a cell further on is the earliest;
+- delay goes where it makes up all an end is short by. In front of a
+  single input that is the one nearest the end with enough to spare:
+  there it is in the way of every path into the end. Inputs of several
+  short ends on one net (a register or a port that many of them read)
+  can share one row of cells, put at their middle and driving them all.
+  Of these places the one whose row costs the least area for each end
+  it serves is taken, again and again, until every end is served. An
+  end that no place can make up for gets what the input with the most
+  to spare has, and no more;
 - the delay is a row of one kind of cell: of the cells `--hold-buffer`
   names and the library's buffers, the kind whose row takes the least
   area for the delay wanted, each cell's delay read from its tables at
@@ -611,12 +615,14 @@ estimates until its cells have places) is taken back and tried again
 with half of what the inputs have to spare. Delay cells also take room:
 a round adds no more than the rows have free, and one whose cells push
 the others so far aside that the hold checks are no better for it is
-taken back and tried with half the cells. Ends that stay short are
+taken back and tried with half the cells. With a margin, the checks
+that fail outright are repaired first, and the rest to the margin only
+once none fails. Ends that stay short are
 counted and named, with how many of them have nothing on their path
 that could wait; a lower `--utilization` is the remedy for want of room.
 
 ```
-⏳ Hold repair (to a margin of 0.700 ns): 150 ends had their data too early (worst slack 0.466 ns), 191 delay cells added in 3 rounds: 83 sky130_fd_sc_hd__dlygate4sd2_1, 55 sky130_fd_sc_hd__dlygate4sd1_1, 49 sky130_fd_sc_hd__buf_1, 4 sky130_fd_sc_hd__dlygate4sd3_1
+⏳ Hold repair (to a margin of 0.700 ns): 150 ends had their data too early (worst slack 0.466 ns), 171 delay cells added in 3 rounds: 83 sky130_fd_sc_hd__dlygate4sd2_1, 55 sky130_fd_sc_hd__dlygate4sd1_1, 29 sky130_fd_sc_hd__buf_1, 4 sky130_fd_sc_hd__dlygate4sd3_1
 ```
 
 The cells are in `design_gates.v` and `design_placed.def` (nets
