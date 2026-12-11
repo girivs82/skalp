@@ -121,7 +121,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on one net, and never more than an input has to spare against its
   setup checks. With a margin, the checks that fail outright come
   first. The delay is a row of the cells that take the least area
-  for it, from the library's buffers and the delay cells `--hold-buffer`
+  for it (a row that several inputs share ends in a cell that drives
+  them with an edge no slower than they had), from the library's buffers and the delay cells `--hold-buffer`
   names; the cells are legalized into the rows and the design timed
   again, round by round. A round that fails a setup check, or crowds the
   rows so that hold is no better, is taken back. `--hold-margin` asks

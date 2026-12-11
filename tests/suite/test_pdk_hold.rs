@@ -538,6 +538,80 @@ fn ends_behind_one_net_share_a_row_of_delay_cells() {
     );
 }
 
+/// The transition of the earliest edge at every cell input on the
+/// earliest paths into the ends that are within `margin_ps` of their
+/// hold checks, by cell and pin
+fn edges(
+    built: &Built,
+    design: &asic::design::Design,
+    margin_ps: f64,
+) -> std::collections::HashMap<(usize, String), (f64, String)> {
+    let timed = skalp_lir::pdk_netlist::TimedDesign::of(&built.netlist, &built.constraints)
+        .expect("the constraints fit")
+        .expect("the design has a clock");
+    let timing = asic::timing::analyze(
+        &built.netlist,
+        &built.library,
+        design,
+        &built.lef,
+        &timed,
+        &TimingOptions {
+            rules: Some(&built.rules),
+            paths: 0,
+            propagated: true,
+            hold_short_of_ps: Some(margin_ps),
+        },
+    )
+    .expect("the design is timed");
+    timing
+        .hold_short
+        .iter()
+        .flat_map(|short| &short.pins)
+        .map(|pin| {
+            (
+                (pin.component, pin.pin.clone()),
+                (pin.slew_ps, design.nets[pin.net].name.clone()),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_shared_row_hands_its_readers_an_edge_no_slower_than_they_had() {
+    // What timing says of the readers, their room against setup and how
+    // much delay helps, holds for the edge they have: the row's last
+    // cell is one that drives them all as sharply, and the delay comes
+    // from the row's cells, not from a small cell slowed by 24 inputs
+    let mut built = build_on(library(false), lef(false), FANOUT, None);
+    let before = built.placed.timing.clone().unwrap();
+    let margin = before.hold.worst_ps.unwrap() + 100.0;
+    let had = edges(&built, &built.placed.design, margin);
+    let placed = repaired(&mut built, margin);
+    assert!(placed.hold.as_ref().unwrap().unrepaired.is_empty());
+    let has = edges(&built, &placed.design, margin + 1000.0);
+    let mut readers = 0;
+    for ((component, pin), (slew_ps, net)) in &has {
+        let shared = placed
+            .design
+            .nets
+            .iter()
+            .find(|n| n.name == *net)
+            .is_some_and(|n| n.name.contains("_hold") && n.pins.len() > 2);
+        if !shared {
+            continue;
+        }
+        let (had_ps, _) = had
+            .get(&(*component, pin.clone()))
+            .expect("the reader was on a short end's path");
+        assert!(
+            *slew_ps <= *had_ps + 1e-6,
+            "{pin} of cell {component}: {slew_ps} ps after {had_ps} ps"
+        );
+        readers += 1;
+    }
+    assert!(readers > 1, "{readers} readers behind a shared row");
+}
+
 /// A register of five bits decoded into 24 flip-flops: each of them
 /// reads several of the same five nets through a gate or two
 const DECODER: &str = r#"

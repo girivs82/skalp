@@ -27,7 +27,11 @@
 //! - the delay is a row of one kind of cell: of the library's delay
 //!   cells ([`CellFunction::DelayBuf`]) and buffers, the kind whose row
 //!   takes the least area for the delay wanted, each cell's delay read
-//!   from its tables at the load it drives there.
+//!   from its tables at the load it drives there. A row several inputs
+//!   share ends in a cell of any kind that hands them an edge no slower
+//!   than they had: its delay is then its cells', not that of a small
+//!   cell slowed by a wire and many inputs, and what timing found at
+//!   those inputs still holds.
 //!
 //! One call makes one round of changes and says where the new cells
 //! belong; the caller places them, times the design again and calls
@@ -121,10 +125,12 @@ struct Delay<'a> {
     limit_ff: f64,
 }
 
-/// A row of delay cells sized for one input
+/// A row of delay cells sized for a place: cells of one kind, each
+/// driving the next, and a last cell that drives the place's inputs
 #[derive(Clone, Copy)]
 struct Row {
-    cells: usize,
+    /// The cells before the last
+    before: usize,
     /// The least and the most the row delays an edge, in picoseconds
     least_ps: f64,
     most_ps: f64,
@@ -159,34 +165,55 @@ impl Delay<'_> {
         Some(((early.0, late.1), (after_early.0, after_late.1)))
     }
 
-    /// The shortest row of this cell in front of a pin of `load_ff` that
-    /// delays the earliest edge by `need_ps`, with no more cells than
-    /// delay the latest by `allowed_ps` at most. `None` when not even one
-    /// cell fits.
-    fn row(&self, slew_ps: f64, load_ff: f64, need_ps: f64, allowed_ps: f64) -> Option<Row> {
-        if load_ff > self.limit_ff || self.input_ff > self.limit_ff {
+    /// The shortest row of this cell in front of inputs of `load_ff`
+    /// together, which `last` drives (a cell of this kind too, or one
+    /// better at that load), that delays the earliest edge by `need_ps`,
+    /// with no more cells than delay the latest by `allowed_ps` at most.
+    /// With `ceiling_ps` the edge `last` hands on is no slower than
+    /// that. `None` when not even the last cell alone fits.
+    fn row(
+        &self,
+        last: &Delay,
+        slew_ps: f64,
+        load_ff: f64,
+        need_ps: f64,
+        allowed_ps: f64,
+        ceiling_ps: Option<f64>,
+    ) -> Option<Row> {
+        if load_ff > last.limit_ff || self.input_ff > self.limit_ff || last.input_ff > self.limit_ff
+        {
             return None;
         }
         let mut best: Option<Row> = None;
-        // The cells before the last each drive the next one's input
-        let (mut before, mut slew) = ((0.0, 0.0), (slew_ps, slew_ps));
-        for cells in 1..=MAX_ROW {
-            let (last, _) = self.stage(slew, load_ff)?;
+        // The cells before the last each drive the next one's input:
+        // `through` is the row up to the one that drives the last cell
+        let mut through = ((0.0, 0.0), (slew_ps, slew_ps));
+        for before in 0..MAX_ROW {
+            let (ahead, slew) = if before == 0 {
+                through
+            } else {
+                let (delay, after) = self.stage(through.1, last.input_ff)?;
+                ((through.0 .0 + delay.0, through.0 .1 + delay.1), after)
+            };
+            let (delay, handed) = last.stage(slew, load_ff)?;
             let row = Row {
-                cells,
-                least_ps: before.0 + last.0,
-                most_ps: before.1 + last.1,
+                before,
+                least_ps: ahead.0 + delay.0,
+                most_ps: ahead.1 + delay.1,
             };
             if row.most_ps > allowed_ps || row.least_ps <= 0.0 {
                 break;
             }
-            best = Some(row);
-            if row.least_ps >= need_ps {
-                break;
+            if ceiling_ps.is_none_or(|ceiling_ps| handed.1 <= ceiling_ps) {
+                best = Some(row);
+                if row.least_ps >= need_ps {
+                    break;
+                }
             }
-            let (delay, after) = self.stage(slew, self.input_ff)?;
-            before = (before.0 + delay.0, before.1 + delay.1);
-            slew = after;
+            if before > 0 {
+                let (delay, after) = self.stage(through.1, self.input_ff)?;
+                through = ((through.0 .0 + delay.0, through.0 .1 + delay.1), after);
+            }
         }
         best
     }
@@ -301,22 +328,49 @@ pub fn repair_round(
             })
     };
     // The best row for a place: the one that makes up the most of what
-    // is needed, then the one of the least area
-    let row_for = |slew_ps: f64, load_ff: f64, need_ps: f64, allowed_ps: f64| {
+    // is needed, then the one of the least area. In front of a single
+    // input the row is of one kind of cell. A row several inputs share
+    // drives a net of its own, so its last cell is chosen for that: any
+    // kind that hands the inputs an edge no slower than the one they
+    // have now (`slew_ps`), or than the sharpest any kind can at that
+    // load. What timing says of those inputs, their room against setup
+    // and how much delay helps their ends, was worked out with that
+    // edge, and the row's delay then comes from its cells and not from
+    // a cell slowed by its load.
+    let area_of = |(kind, last, row): &(usize, usize, Row)| {
+        delays[*kind].area * row.before as f64 + delays[*last].area
+    };
+    let row_for = |slew_ps: f64, load_ff: f64, need_ps: f64, allowed_ps: f64, shared: bool| {
+        let ceiling_ps = shared.then(|| {
+            delays
+                .iter()
+                .filter(|last| load_ff <= last.limit_ff)
+                .filter_map(|last| Some(last.stage((slew_ps, slew_ps), load_ff)?.1 .1))
+                .fold(f64::INFINITY, f64::min)
+                .max(slew_ps)
+        });
         delays
             .iter()
             .enumerate()
-            .filter_map(|(index, delay)| {
-                Some((index, delay.row(slew_ps, load_ff, need_ps, allowed_ps)?))
+            .flat_map(|(kind, delay)| {
+                delays
+                    .iter()
+                    .enumerate()
+                    .filter(move |(last, _)| shared || *last == kind)
+                    .filter_map(move |(last, driver)| {
+                        let row =
+                            delay.row(driver, slew_ps, load_ff, need_ps, allowed_ps, ceiling_ps)?;
+                        // One cell alone is a row of its own kind
+                        (row.before > 0 || last == kind).then_some((kind, last, row))
+                    })
             })
             .min_by(|a, b| {
                 let made = |row: &Row| row.least_ps.min(need_ps);
-                let area = |(index, row): &(usize, Row)| delays[*index].area * row.cells as f64;
-                made(&b.1)
-                    .total_cmp(&made(&a.1))
-                    .then(area(a).total_cmp(&area(b)))
-                    .then(a.1.cells.cmp(&b.1.cells))
-                    .then(a.0.cmp(&b.0))
+                made(&b.2)
+                    .total_cmp(&made(&a.2))
+                    .then(area_of(a).total_cmp(&area_of(b)))
+                    .then(a.2.before.cmp(&b.2.before))
+                    .then((a.0, a.1).cmp(&(b.0, b.1)))
             })
     };
 
@@ -342,7 +396,7 @@ pub fn repair_round(
                         slew_ps: pin.slew_ps,
                         at: position_of(pin),
                         // A single cell, however little is needed
-                        usable: row_for(pin.slew_ps, load_ff, 0.0, allowed_ps).is_some(),
+                        usable: row_for(pin.slew_ps, load_ff, 0.0, allowed_ps, false).is_some(),
                         from_end,
                         ends: Vec::new(),
                     });
@@ -410,7 +464,7 @@ pub fn repair_round(
                 load_ff,
                 slew_ps,
                 at,
-                usable: row_for(slew_ps, load_ff, 0.0, allowed_ps).is_some(),
+                usable: row_for(slew_ps, load_ff, 0.0, allowed_ps, true).is_some(),
                 from_end: group.iter().map(|&m| places[m].from_end).min().unwrap_or(0),
                 ends,
             });
@@ -491,8 +545,15 @@ pub fn repair_round(
             let area = match priced[index] {
                 Some((for_ps, area)) if for_ps == need_ps => area,
                 _ => {
-                    let area = row_for(place.slew_ps, place.load_ff, need_ps, place.allowed_ps)
-                        .map(|(delay, row)| delays[delay].area * row.cells as f64);
+                    let area = row_for(
+                        place.slew_ps,
+                        place.load_ff,
+                        need_ps,
+                        place.allowed_ps,
+                        place.pins.len() > 1,
+                    )
+                    .as_ref()
+                    .map(area_of);
                     priced[index] = Some((need_ps, area));
                     area
                 }
@@ -585,11 +646,12 @@ pub fn repair_round(
         Input(usize),
         Reset,
     }
-    /// A row to make: its place, its kind of cell, its size, and the
-    /// inputs it goes in front of
+    /// A row to make: its place, its kind of cell, the kind of its last
+    /// cell, its size, and the inputs it goes in front of
     struct Planned {
         place: usize,
         delay: usize,
+        last: usize,
         row: Row,
         reads: Vec<(usize, Reads)>,
     }
@@ -597,7 +659,13 @@ pub fn repair_round(
         .into_iter()
         .filter_map(|(index, need_ps)| {
             let place = &places[index];
-            let (delay, row) = row_for(place.slew_ps, place.load_ff, need_ps, place.allowed_ps)?;
+            let (delay, last, row) = row_for(
+                place.slew_ps,
+                place.load_ff,
+                need_ps,
+                place.allowed_ps,
+                place.pins.len() > 1,
+            )?;
             let source = view.net_ids[place.pins[0].net];
             let reads: Vec<(usize, Reads)> = place
                 .pins
@@ -621,6 +689,7 @@ pub fn repair_round(
             (!reads.is_empty()).then_some(Planned {
                 place: index,
                 delay,
+                last,
                 row,
                 reads,
             })
@@ -633,33 +702,43 @@ pub fn repair_round(
     for Planned {
         place: index,
         delay,
+        last,
         row,
         reads,
     } in planned
     {
         let place = &places[index];
-        let entry = delays[delay].entry;
         let source = view.net_ids[place.pins[0].net];
         let base = netlist.nets[source.0 as usize].name.clone();
-        let lef_cell = &lef.macros[entry.physical_name()];
-        let (w, h) = (
-            design.to_dbu(lef_cell.width),
-            design.to_dbu(lef_cell.height),
-        );
-        // As many of the row's cells as there is room for
-        let fit = (room / (w * h).max(1)).clamp(0, row.cells as i64) as usize;
-        if fit < row.cells {
+        let size_of = |kind: usize| {
+            let lef_cell = &lef.macros[delays[kind].entry.physical_name()];
+            (
+                design.to_dbu(lef_cell.width),
+                design.to_dbu(lef_cell.height),
+            )
+        };
+        // The last cell, and before it as many of the row's cells as
+        // there is room for
+        let (w, h) = size_of(delay);
+        let (last_w, last_h) = size_of(last);
+        if room < last_w * last_h {
             round.crowded += 1;
-        }
-        if fit == 0 {
             continue;
+        }
+        room -= last_w * last_h;
+        round.area += last_w * last_h;
+        let fit = (room / (w * h).max(1)).clamp(0, row.before as i64) as usize;
+        if fit < row.before {
+            round.crowded += 1;
         }
         room -= fit as i64 * w * h;
         round.area += fit as i64 * w * h;
-        let at = (place.at.0 - w / 2, place.at.1 - h / 2);
         let mut net = source;
         let mut k = 0;
-        for _ in 0..fit {
+        for kind in std::iter::repeat_n(delay, fit).chain([last]) {
+            let entry = delays[kind].entry;
+            let (w, h) = size_of(kind);
+            let at = (place.at.0 - w / 2, place.at.1 - h / 2);
             let name = loop {
                 let name = format!("{base}_hold{k}");
                 k += 1;
