@@ -232,6 +232,93 @@ fn view_of(
     })
 }
 
+/// For global routing, how much each net's way from its driver counts
+/// against a branch beside the branch's own length
+/// ([`route::route_weighted`]).
+///
+/// A branch may join its net at the nearest piece routed, for the least
+/// wire, or nearer the driver, for a shorter way to its reader. A micron
+/// more of wire is that much more load on the driver, which every reader
+/// waits for: the driver's resistance times the wire's capacitance per
+/// micron. A micron more on the way from the driver is that much more
+/// wire resistance before the reader's own capacitance. The weight is
+/// the second as a share of both: next to nothing behind a cell, whose
+/// resistance is thousands of times a micron of wire's, and all of it
+/// behind a driver with no resistance of its own, as an input port is
+/// taken to be: there only the wire delays, and the shortest way is the
+/// fastest.
+///
+/// The wire's resistance and capacitance are those of the tree over the
+/// net's pins ([`WireModel::branches`]), the driver's resistance is
+/// what its library transition grows by per load, and the reader's
+/// capacitance is the mean over the net's cell pins.
+pub fn path_weights(
+    netlist: &skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    design: &Design,
+    rules: Option<&ExtractionRules>,
+) -> Result<Vec<f64>> {
+    let terminals = Terminals::of(design, lef);
+    let wires = WireModel::new(design, lef, &terminals, rules)?;
+    // A transition between two shares of the swing behind a resistor
+    // takes this many time constants
+    let (lower, upper) = library.slew_thresholds.unwrap_or((0.2, 0.8));
+    let constants = ((1.0 - lower) / (1.0 - upper)).ln();
+    let drive_of = |component: usize| {
+        library
+            .get_cell(&netlist.cells.get(component)?.cell_type)?
+            .drive
+            .as_ref()
+    };
+    let mut weights = vec![0.0; design.nets.len()];
+    for (n, net) in design.nets.iter().enumerate() {
+        let Some(driver) = wires::driver_of(design, lef, net) else {
+            continue;
+        };
+        // Ohms: picoseconds per femtofarad are kilohms
+        let drive_ohm = match &net.pins[driver] {
+            NetPin::Port(_) => 0.0,
+            NetPin::Cell { component, .. } => match drive_of(*component) {
+                Some(drive) => drive.slew_ps_per_ff / constants * 1000.0,
+                None => continue,
+            },
+        };
+        let readers: Vec<f64> = net
+            .pins
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| *k != driver)
+            .filter_map(|(_, pin)| match pin {
+                NetPin::Cell { component, pin } => {
+                    drive_of(*component)?.pin_capacitance_ff.get(pin).copied()
+                }
+                NetPin::Port(_) => None,
+            })
+            .collect();
+        if readers.is_empty() {
+            continue;
+        }
+        let reader_ff = readers.iter().sum::<f64>() / readers.len() as f64;
+        let points: Vec<(i64, i64)> = terminals.nets[n]
+            .iter()
+            .map(|terminal| terminals.position(design, terminal))
+            .collect();
+        let own = wires.footprint(&points);
+        let (wire_ohm, wire_ff) = wires
+            .branches(&points, Some(&own))
+            .iter()
+            .fold((0.0, 0.0), |(ohm, ff), branch| {
+                (ohm + branch.resistance_ohm, ff + branch.capacitance_ff)
+            });
+        let (load, way) = (drive_ohm * wire_ff, wire_ohm * reader_ff);
+        if way > 0.0 {
+            weights[n] = way / (load + way);
+        }
+    }
+    Ok(weights)
+}
+
 /// Time a placed and routed netlist against its constraints, with every
 /// net's wire as its route lays it (see [`timing::analyze_routed`]).
 /// `None` when the design has nothing to time against (no clock).
