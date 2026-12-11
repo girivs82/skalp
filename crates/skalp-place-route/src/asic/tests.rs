@@ -612,7 +612,7 @@ fn legalization_says_when_the_rows_are_full() {
     design.rows.truncate(1);
     assert!(design.rows[0].sites < 48);
     match legalize::legalize(&mut design) {
-        Err(AsicError::Design(message)) => {
+        Err(AsicError::Full(message)) => {
             assert!(
                 message.starts_with("the rows have no room left for `U"),
                 "{message}"

@@ -114,6 +114,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the clocks' own transition limit, `--no-clock-tree` keeps ideal clocks.
   Trees are as light as the limit allows, and are built again tighter
   only when a setup or hold check fails with them
+- **Hold repair on a PDK** — where data comes too early for the
+  flip-flop that reads it once the clocks are in their trees, delay is
+  added in front of a cell input on its path: an input many early ends
+  share first, and never more than the input has to spare against its
+  setup checks. The delay is a row of the cells that take the least area
+  for it, from the library's buffers and the delay cells `--hold-buffer`
+  names; the cells are legalized into the rows and the design timed
+  again, round by round. A round that fails a setup check, or crowds the
+  rows so that hold is no better, is taken back. `--hold-margin` asks
+  for room beyond the check, `--no-hold-repair` turns it off
 - **Timing from the routes on a PDK** — once the nets are routed, the
   design is timed again with every net's wire as its route lays it: the
   stretches on each layer from the driver to each pin, the resistance of

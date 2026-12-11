@@ -18,8 +18,8 @@ use skalp_place_route::asic::timing::TimingOptions;
 use skalp_place_route::asic::wires::ExtractionRules;
 use skalp_place_route::asic::{self, FloorplanOptions, Lef, Placed};
 
-const LIBERTY: &str = include_str!("../fixtures/pdk/demo_sc.lib");
-const LEF: &str = include_str!("../fixtures/pdk/demo_sc.lef");
+pub(crate) const LIBERTY: &str = include_str!("../fixtures/pdk/demo_sc.lib");
+pub(crate) const LEF: &str = include_str!("../fixtures/pdk/demo_sc.lef");
 const RULES: &str = include_str!("../fixtures/pdk/demo_sc.rules");
 
 /// The buffers kept for clock trees
@@ -29,7 +29,7 @@ const CLOCK_BUFFERS: [&str; 2] = ["demo_sc__buf_4", "demo_sc__buf_8"];
 fn library() -> TechLibrary {
     let liberty = parse_liberty(LIBERTY).expect("the fixture library parses");
     let clock_buffers: Vec<String> = CLOCK_BUFFERS.iter().map(|s| s.to_string()).collect();
-    import_liberty_with(&liberty, &[], &clock_buffers)
+    import_liberty_with(&liberty, &[], &clock_buffers, &[])
         .expect("the fixture library imports")
         .0
 }
@@ -64,12 +64,14 @@ impl Pipeline {
 }
 "#;
 
-/// `PIPELINE` placed, with its clock tree built to `clock_slew_ps`
-struct Built {
-    library: TechLibrary,
-    lef: Lef,
-    netlist: GateNetlist,
-    placed: Placed,
+/// A design placed, with its clock tree built to `clock_slew_ps`
+pub(crate) struct Built {
+    pub(crate) library: TechLibrary,
+    pub(crate) lef: Lef,
+    pub(crate) netlist: GateNetlist,
+    pub(crate) placed: Placed,
+    pub(crate) constraints: TimingConstraints,
+    pub(crate) rules: ExtractionRules,
 }
 
 fn build(clock_slew_ps: Option<f64>) -> Built {
@@ -77,8 +79,16 @@ fn build(clock_slew_ps: Option<f64>) -> Built {
 }
 
 fn build_of(source: &str, clock_slew_ps: Option<f64>) -> Built {
-    let library = library();
-    let lef = lef();
+    build_on(library(), lef(), source, clock_slew_ps)
+}
+
+/// `source` placed on a library's cells, with its clock trees
+pub(crate) fn build_on(
+    library: TechLibrary,
+    lef: Lef,
+    source: &str,
+    clock_slew_ps: Option<f64>,
+) -> Built {
     let rules = ExtractionRules::read_text(RULES, "demo_sc.rules").expect("the rules read");
     let hir = parse_and_build_hir(source).expect("the design parses");
     let mir = MirCompiler::new()
@@ -93,6 +103,7 @@ fn build_of(source: &str, clock_slew_ps: Option<f64>) -> Built {
         rules: Some(&rules),
         paths: usize::MAX,
         propagated: false,
+        hold_short_of_ps: None,
     };
     let repair = asic::RepairOptions {
         rules: Some(rules.clone()),
@@ -131,6 +142,8 @@ fn build_of(source: &str, clock_slew_ps: Option<f64>) -> Built {
         lef,
         netlist,
         placed,
+        constraints,
+        rules,
     }
 }
 
@@ -168,7 +181,7 @@ fn clock_buffers_are_read_from_the_library_for_clocks_alone() {
         "demo_sc__buf_8".to_string(),
         "demo_sc__inv_1".to_string(),
     ];
-    let (library, report) = import_liberty_with(&liberty, &exclude, &clock_buffers).unwrap();
+    let (library, report) = import_liberty_with(&liberty, &exclude, &clock_buffers, &[]).unwrap();
     // Named for clocks: read although the exclusion names them, and no
     // cell for logic
     for name in CLOCK_BUFFERS {
@@ -418,7 +431,7 @@ fn a_looser_limit_takes_a_shallower_tree() {
     );
 }
 
-const SHIFT: &str = r#"
+pub(crate) const SHIFT: &str = r#"
 entity Shift<'clk: 400MHz> {
     in clk: clock<'clk>
     in a: bit[64]

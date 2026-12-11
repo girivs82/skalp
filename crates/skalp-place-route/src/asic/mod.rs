@@ -22,6 +22,8 @@
 //!   its driver beyond a clean transition.
 //!
 //! - [`clock_tree`] makes each clock net a tree of buffers.
+//! - [`hold`] adds delay where data comes too early for the flip-flop
+//!   that reads it.
 //! - [`route`] finds every net a way over a grid of routing tracks and
 //!   says where the wires do not fit.
 //! - [`spef`] writes those wires in the format timing tools read.
@@ -38,6 +40,7 @@ pub mod design;
 pub mod detail;
 pub mod floorplan;
 pub mod global;
+pub mod hold;
 pub mod lef;
 pub mod power;
 pub mod repair;
@@ -52,6 +55,7 @@ mod tests;
 
 pub use design::{Component, Design, Net, NetPin, Orient, Pin, Row, Status, Terminals};
 pub use floorplan::FloorplanOptions;
+pub use hold::{HoldOptions, HoldReport};
 pub use lef::Lef;
 pub use power::{PowerGrid, PowerOptions};
 pub use repair::{RepairOptions, RepairReport};
@@ -78,6 +82,9 @@ pub enum AsicError {
     /// A power grid that cannot be laid as asked
     #[error("{0}")]
     Power(String),
+    /// Cells that do not fit the rows
+    #[error("{0}")]
+    Full(String),
 }
 
 pub type Result<T> = std::result::Result<T, AsicError>;
@@ -413,6 +420,8 @@ pub struct Placed {
     pub for_timing: TimingPlacementReport,
     /// When the clock trees were built ([`build_clock_trees`])
     pub clock_trees: Option<ClockTreeReport>,
+    /// When early data was looked for and delayed ([`repair_hold`])
+    pub hold: Option<HoldReport>,
 }
 
 /// What building the clock trees did
@@ -669,6 +678,199 @@ fn clock_tree_round(
     Ok((placed, built.trees, ideal))
 }
 
+/// Rounds of hold repair at most: each places its delay cells and times
+/// the design before the next looks at what is still short
+const MAX_HOLD_ROUNDS: usize = 12;
+
+/// A round of hold repair is kept when the hold checks are short by at
+/// least this much less in sum, in picoseconds, with the worst of them
+/// and the setup checks short by no more than this much more
+const SMALLEST_HOLD_GAIN_PS: f64 = 1.0;
+
+/// Add delay where data comes too early (see [`hold`]): rounds of
+/// [`hold::repair_round`], each followed by placing the cells it added
+/// as near as they legally fit to the inputs they delay, and by timing
+/// the design again. `placed` is the netlist as placed, with its clock
+/// trees when it has them: the clocks are followed through the netlist
+/// when its timing was so. `placed.timing` is then the timing at the
+/// end.
+///
+/// A round is sized on what each input has to spare against setup, and
+/// on delays estimated before the new cells have places. One that, once
+/// placed and timed, fails a setup check that was met (or fails one by
+/// more) is taken back and tried again with half of that to spare; one
+/// whose cells make room for themselves at the cost of the hold checks
+/// (the worst gets worse, or they are short by no less in sum) is taken
+/// back too, and tried again with half the cells. Delay cells take room
+/// in the rows: a round adds no more than the rows have free, and half
+/// of that again when its cells still find no place.
+#[allow(clippy::too_many_arguments)]
+pub fn repair_hold(
+    netlist: &mut skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    mut placed: Placed,
+    options: &HoldOptions,
+    constraints: &skalp_lir::timing_constraints::TimingConstraints,
+    timing_options: &TimingOptions,
+) -> Result<Placed> {
+    let propagated = placed.timing.as_ref().is_some_and(|t| t.propagated);
+    let time =
+        |netlist: &skalp_lir::GateNetlist, design: &Design| -> Result<Option<TimingReport>> {
+            match skalp_lir::pdk_netlist::TimedDesign::of(netlist, constraints) {
+                Ok(Some(timed)) => timing::analyze(
+                    netlist,
+                    library,
+                    design,
+                    lef,
+                    &timed,
+                    &TimingOptions {
+                        propagated,
+                        hold_short_of_ps: Some(options.margin_ps),
+                        ..*timing_options
+                    },
+                )
+                .map(Some),
+                _ => Ok(None),
+            }
+        };
+    let Some(mut timed) = time(netlist, &placed.design)? else {
+        return Ok(placed);
+    };
+    let short_of =
+        |timing: &TimingReport| -> f64 { timing.hold_short.iter().map(|end| end.short_ps).sum() };
+    let mut report = HoldReport {
+        margin_ps: options.margin_ps,
+        short: timed.hold_short.len(),
+        worst_before_ps: timed.hold.worst_ps,
+        ..Default::default()
+    };
+    let setup_floor_ps = timed.setup.total_negative_ps;
+    let mut cells: Vec<(String, usize)> = Vec::new();
+    let mut trust = 1.0;
+    // The share of the rows' free area a round may fill
+    let mut fill = 1.0;
+    for _ in 0..MAX_HOLD_ROUNDS {
+        if timed.hold_short.is_empty() {
+            break;
+        }
+        let free = {
+            let design = &placed.design;
+            let rows: i64 = design
+                .rows
+                .iter()
+                .map(|r| r.sites * r.step * r.height)
+                .sum();
+            let cells: i64 = design.components.iter().map(|c| c.width * c.height).sum();
+            (rows - cells).max(0) as f64 * fill
+        };
+        let mut candidate = netlist.clone();
+        let view = view_of(&candidate, library)?;
+        let round = hold::repair_round(
+            &mut candidate,
+            library,
+            &view,
+            &placed.design,
+            lef,
+            &timed,
+            options.max_slew_ps,
+            trust,
+            free as i64,
+        )?;
+        report.held_by_setup = round.stuck;
+        report.no_room = round.crowded > 0;
+        if round.added.is_empty() {
+            break;
+        }
+        let view = view_of(&candidate, library)?;
+        let mut design = match carry_over(&view, lef, &placed.design, &round.hints) {
+            Ok(design) => design,
+            Err(AsicError::Full(_)) => {
+                // Free area in pieces too small for the cells: fewer
+                fill /= 2.0;
+                report.no_room = true;
+                continue;
+            }
+            Err(other) => return Err(other),
+        };
+        let violations = check::check(&design, lef);
+        if !violations.is_empty() {
+            return Err(AsicError::Design(format!(
+                "the placement is not legal after hold repair (a defect in the placer): {}",
+                violations
+                    .iter()
+                    .take(5)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )));
+        }
+        // The nets of the clock trees stay clock nets
+        {
+            let clock: std::collections::HashSet<&str> = placed
+                .design
+                .nets
+                .iter()
+                .filter(|net| net.is_clock)
+                .map(|net| net.name.as_str())
+                .collect();
+            for net in &mut design.nets {
+                if clock.contains(net.name.as_str()) {
+                    net.is_clock = true;
+                }
+            }
+        }
+        let Some(then) = time(&candidate, &design)? else {
+            break;
+        };
+        log::debug!(
+            "hold repair: {} cells, hold short by {:.1} ps in sum (was {:.1}), setup by {:.1} \
+             (was {:.1})",
+            round.added.len(),
+            short_of(&then),
+            short_of(&timed),
+            -then.setup.total_negative_ps,
+            -setup_floor_ps
+        );
+        if then.setup.total_negative_ps < setup_floor_ps - SMALLEST_HOLD_GAIN_PS {
+            // More delay than there was room for: again, with less
+            trust /= 2.0;
+            continue;
+        }
+        let worst = |timing: &TimingReport| timing.hold.worst_ps.unwrap_or(f64::INFINITY);
+        if short_of(&then) > short_of(&timed) - SMALLEST_HOLD_GAIN_PS
+            || worst(&then) < worst(&timed) - SMALLEST_HOLD_GAIN_PS
+        {
+            // No better for its cells: what they pushed aside to find
+            // room (flip-flops, the clocks' buffers) cost more than they
+            // gained. Again, with fewer
+            fill /= 2.0;
+            continue;
+        }
+        *netlist = candidate;
+        placed.design = design;
+        timed = then;
+        report.rounds += 1;
+        for kind in round.added {
+            match cells.iter_mut().find(|(name, _)| *name == kind) {
+                Some((_, count)) => *count += 1,
+                None => cells.push((kind, 1)),
+            }
+        }
+    }
+    cells.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    report.cells = cells;
+    report.unrepaired = timed.hold_short.iter().map(|end| end.end.clone()).collect();
+    if report.unrepaired.is_empty() {
+        report.held_by_setup = 0;
+        report.no_room = false;
+    }
+    finish_report(&mut placed.placement, &placed.design, lef);
+    placed.timing = Some(timed);
+    placed.hold = Some(report);
+    Ok(placed)
+}
+
 /// [`place_and_repair`] (or [`place`] alone, without `repair_options`),
 /// then, with `timing_driven`, placement again for timing while a setup
 /// check fails (a design that meets its timing keeps the placement for
@@ -818,5 +1020,6 @@ pub fn place_for_timing(
         timing: timed,
         for_timing: outcome,
         clock_trees: None,
+        hold: None,
     })
 }

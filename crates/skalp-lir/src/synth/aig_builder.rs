@@ -973,6 +973,12 @@ impl<'a> AigBuilder<'a> {
                      Clock buffer cells should be preserved in the gate netlist."
                 )
             }
+            CellFunction::DelayBuf => {
+                panic!(
+                    "Cannot convert delay buffer cell to AIG. \
+                     Delay cells are added after placement, as buffers."
+                )
+            }
             CellFunction::Pll => {
                 panic!(
                     "Cannot convert PLL cell to AIG. \

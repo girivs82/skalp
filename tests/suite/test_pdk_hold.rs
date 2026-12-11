@@ -1,0 +1,470 @@
+//! Hold repair on a placed netlist
+//!
+//! A shift register at 1 GHz is placed on the cells of
+//! `tests/fixtures/pdk/demo_sc.lib` with a loose clock limit: even the
+//! tightest tree the flow settles on brings the clock to the first
+//! flip-flops after their inputs have changed again. The tests check
+//! what hold repair promises: the early data delayed until its checks are
+//! met, no setup check failed for it, the new cells placed legally, and
+//! delay cells used where the library is read with some.
+
+use super::test_pdk_clock_tree::{build_on, Built, LEF, LIBERTY, SHIFT};
+use skalp_lir::liberty::{import_liberty_with, parse_liberty};
+use skalp_lir::tech_library::CellFunction;
+use skalp_lir::TechLibrary;
+use skalp_place_route::asic::timing::TimingOptions;
+use skalp_place_route::asic::{self, HoldOptions, Lef, Placed};
+
+/// The buffers kept for clock trees
+const CLOCK_BUFFERS: [&str; 2] = ["demo_sc__buf_4", "demo_sc__buf_8"];
+
+/// A cell made to be slow: a PDK's delay cell
+const DELAY_CELL: &str = "demo_sc__dly_1";
+
+const DELAY_LIBERTY: &str = r#"
+    cell ("demo_sc__dly_1") {
+        area : 5.00;
+        pin ("A") { direction : "input"; capacitance : 0.002; }
+        pin ("X") {
+            direction : "output";
+            function : "A";
+            max_capacitance : 0.050;
+            timing () {
+                related_pin : "A";
+                cell_rise ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.33, 0.37, 0.41", "0.35, 0.40, 0.45", "0.5, 0.6, 0.7");
+                }
+                cell_fall ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.33, 0.36, 0.39", "0.34, 0.37, 0.40", "0.5, 0.6, 0.7");
+                }
+                rise_transition ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.060, 0.360, 0.660", "0.070, 0.370, 0.670", "0.270, 0.570, 0.870");
+                }
+                fall_transition ("del_1_3_3") {
+                    index_1("0.01, 0.1, 1.0");
+                    index_2("0.001, 0.011, 0.021");
+                    values("0.050, 0.350, 0.650", "0.060, 0.360, 0.660", "0.260, 0.560, 0.860");
+                }
+            }
+        }
+    }
+"#;
+
+const DELAY_LEF: &str = r#"
+MACRO demo_sc__dly_1
+  CLASS CORE ;
+  FOREIGN demo_sc__dly_1 ;
+  ORIGIN 0.000 0.000 ;
+  SIZE 1.840 BY 2.720 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 0.145 0.650 0.315 1.330 ;
+    END
+  END A
+  PIN X
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER li1 ;
+        RECT 1.065 0.990 1.235 1.670 ;
+    END
+  END X
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    SHAPE ABUTMENT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.000 -0.240 1.840 0.240 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    SHAPE ABUTMENT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.000 2.480 1.840 2.960 ;
+    END
+  END VPWR
+END demo_sc__dly_1
+"#;
+
+/// The fixture library, with the delay cell in it when `with_delay_cell`:
+/// then read as PDK flows have it, on a list of cells not to build logic
+/// from and named as a cell to add delay with
+fn library(with_delay_cell: bool) -> TechLibrary {
+    let text = if with_delay_cell {
+        let end = LIBERTY.rfind('}').expect("the library group closes");
+        format!("{}{}{}", &LIBERTY[..end], DELAY_LIBERTY, &LIBERTY[end..])
+    } else {
+        LIBERTY.to_string()
+    };
+    let liberty = parse_liberty(&text).expect("the library parses");
+    let clock_buffers: Vec<String> = CLOCK_BUFFERS.iter().map(|s| s.to_string()).collect();
+    let delay: Vec<String> = if with_delay_cell {
+        vec![DELAY_CELL.to_string()]
+    } else {
+        Vec::new()
+    };
+    import_liberty_with(&liberty, &delay, &clock_buffers, &delay)
+        .expect("the library imports")
+        .0
+}
+
+fn lef(with_delay_cell: bool) -> Lef {
+    let text = if with_delay_cell {
+        LEF.replace("END LIBRARY", &format!("{DELAY_LEF}\nEND LIBRARY"))
+    } else {
+        LEF.to_string()
+    };
+    let mut lef = Lef::default();
+    lef.read_text(&text, "demo_sc.lef")
+        .expect("the fixture reads");
+    lef.finish().expect("the fixture is complete")
+}
+
+/// The shift register at 1 GHz, placed, with the clock tree the flow
+/// keeps under a limit of 2 ns: the design before hold repair
+fn early(with_delay_cell: bool) -> Built {
+    build_on(
+        library(with_delay_cell),
+        lef(with_delay_cell),
+        &SHIFT.replace("400MHz", "1000MHz"),
+        Some(2000.0),
+    )
+}
+
+/// `built` with its early data delayed to `margin_ps`
+fn repaired(built: &mut Built, margin_ps: f64) -> Placed {
+    let options = TimingOptions {
+        rules: Some(&built.rules),
+        paths: 3,
+        propagated: false,
+        hold_short_of_ps: None,
+    };
+    asic::repair_hold(
+        &mut built.netlist,
+        &built.library,
+        &built.lef,
+        built.placed.clone(),
+        &HoldOptions {
+            margin_ps,
+            max_slew_ps: None,
+        },
+        &built.constraints,
+        &options,
+    )
+    .expect("hold is repaired")
+}
+
+/// The cells hold repair added: those that drive a net it named
+fn added(built: &Built) -> Vec<&skalp_lir::gate_netlist::Cell> {
+    built
+        .netlist
+        .cells
+        .iter()
+        .filter(|cell| {
+            cell.outputs
+                .first()
+                .is_some_and(|net| built.netlist.nets[net.0 as usize].name.contains("_hold"))
+        })
+        .collect()
+}
+
+#[test]
+fn early_data_is_delayed_until_its_hold_checks_are_met() {
+    let mut built = early(false);
+    let before = built.placed.timing.clone().expect("the design is timed");
+    assert!(before.propagated);
+    assert!(
+        before.hold.worst_ps.unwrap() < 0.0 && before.hold.violations > 0,
+        "the design fails hold before repair: {:?}",
+        before.hold.worst_ps
+    );
+    assert!(before.setup.worst_ps.unwrap() >= 0.0);
+    let cells_before = built.netlist.cells.len();
+    let clock_nets_before: Vec<String> = built
+        .placed
+        .design
+        .nets
+        .iter()
+        .filter(|net| net.is_clock)
+        .map(|net| net.name.clone())
+        .collect();
+
+    let placed = repaired(&mut built, 0.0);
+    let report = placed.hold.as_ref().expect("hold repair reports");
+    let after = placed.timing.as_ref().expect("the design is timed");
+
+    // What was short is met, and no setup check paid for it
+    assert_eq!(report.short, before.hold.violations);
+    assert_eq!(report.worst_before_ps, before.hold.worst_ps);
+    assert!(after.propagated);
+    assert_eq!(after.hold.violations, 0, "{:?}", after.hold.worst_ps);
+    assert!(after.hold.worst_ps.unwrap() >= 0.0);
+    assert_eq!(after.setup.violations, 0, "{:?}", after.setup.worst_ps);
+    assert!(report.unrepaired.is_empty() && report.held_by_setup == 0);
+    assert!(after.hold_short.is_empty());
+
+    // The cells counted are in the netlist: buffers, each driving a net
+    // named for it, and nothing else changed
+    assert!(report.rounds >= 1 && report.added() > 0);
+    let new = added(&built);
+    assert_eq!(new.len(), report.added());
+    assert_eq!(built.netlist.cells.len(), cells_before + report.added());
+    for cell in &new {
+        assert_eq!(cell.function, Some(CellFunction::Buf));
+        assert!(
+            report.cells.iter().any(|(kind, _)| *kind == cell.cell_type),
+            "{}",
+            cell.cell_type
+        );
+        assert!(!CLOCK_BUFFERS.contains(&cell.cell_type.as_str()));
+    }
+
+    // They are placed legally, and the clocks are as they were: the same
+    // nets, with no delay cell on any
+    assert_eq!(
+        asic::check::check(&placed.design, &built.lef),
+        Vec::<String>::new()
+    );
+    let clock_nets: Vec<String> = placed
+        .design
+        .nets
+        .iter()
+        .filter(|net| net.is_clock)
+        .map(|net| net.name.clone())
+        .collect();
+    assert_eq!(clock_nets, clock_nets_before);
+    assert!(clock_nets.iter().all(|name| !name.contains("_hold")));
+    let (before_clock, after_clock) = (&before.clocks[0], &after.clocks[0]);
+    assert_eq!(before_clock.registers, after_clock.registers);
+    let (least, most) = after_clock.latency_ps.unwrap();
+    let (least_before, most_before) = before_clock.latency_ps.unwrap();
+    // Cells moved aside for the new ones shift the clock's wires a little
+    assert!((least - least_before).abs() < 20.0 && (most - most_before).abs() < 20.0);
+
+    // A design that meets its hold checks is left alone
+    let mut met = build_on(library(false), lef(false), SHIFT, Some(2000.0));
+    let cells = met.netlist.cells.len();
+    let placed = repaired(&mut met, 0.0);
+    let report = placed.hold.as_ref().unwrap();
+    assert_eq!((report.short, report.added(), report.rounds), (0, 0, 0));
+    assert_eq!(met.netlist.cells.len(), cells);
+    assert_eq!(
+        asic::def::write_def(&placed.design),
+        asic::def::write_def(&met.placed.design)
+    );
+}
+
+#[test]
+fn timing_lists_the_short_ends_and_where_delay_could_go() {
+    let built = early(false);
+    let timed = skalp_lir::pdk_netlist::TimedDesign::of(&built.netlist, &built.constraints)
+        .expect("the constraints fit")
+        .expect("the design has a clock");
+    let margin = 150.0;
+    let timing = asic::timing::analyze(
+        &built.netlist,
+        &built.library,
+        &built.placed.design,
+        &built.lef,
+        &timed,
+        &TimingOptions {
+            rules: Some(&built.rules),
+            paths: 0,
+            propagated: true,
+            hold_short_of_ps: Some(margin),
+        },
+    )
+    .expect("the design is timed");
+
+    // Every end under the margin, the worst first, short by what it
+    // lacks to the margin
+    let under: Vec<(&str, f64)> = timing
+        .hold
+        .ends
+        .iter()
+        .filter(|end| end.slack_ps < margin)
+        .map(|end| (end.pin.as_str(), margin - end.slack_ps))
+        .collect();
+    assert!(!under.is_empty() && under.len() < timing.hold.ends.len());
+    let listed: Vec<(&str, f64)> = timing
+        .hold_short
+        .iter()
+        .map(|end| (end.end.as_str(), end.short_ps))
+        .collect();
+    assert_eq!(listed, under);
+
+    for short in &timing.hold_short {
+        // The path's last input is the end itself when a cell reads it
+        let last = short.pins.last().expect("a cell input on the path");
+        let component = &built.placed.design.components[last.component];
+        if short.end.contains('/') {
+            assert_eq!(format!("{}/{}", component.name, last.pin), short.end);
+            // What the end has to spare against setup is its setup slack
+            let setup = timing
+                .setup
+                .ends
+                .iter()
+                .find(|end| end.pin == short.end)
+                .expect("the end has a setup check");
+            assert!(
+                (last.setup_slack_ps - setup.slack_ps).abs() < 1e-6,
+                "{} {}",
+                last.setup_slack_ps,
+                setup.slack_ps
+            );
+        }
+        for pin in &short.pins {
+            // Inputs, each on the net the design has it on
+            let net = &built.placed.design.nets[pin.net];
+            assert!(net.pins.iter().any(|on| matches!(
+                on,
+                asic::NetPin::Cell { component, pin: name }
+                    if *component == pin.component && *name == pin.pin
+            )));
+            assert!(pin.slew_ps.is_finite() && pin.slew_ps > 0.0);
+        }
+    }
+
+    // Without the option nothing is listed
+    let plain = asic::timing::analyze(
+        &built.netlist,
+        &built.library,
+        &built.placed.design,
+        &built.lef,
+        &timed,
+        &TimingOptions {
+            rules: Some(&built.rules),
+            paths: 0,
+            propagated: true,
+            hold_short_of_ps: None,
+        },
+    )
+    .unwrap();
+    assert!(plain.hold_short.is_empty());
+    assert_eq!(plain.hold, timing.hold);
+}
+
+#[test]
+fn delay_cells_are_kept_for_hold_repair_and_take_fewer_cells() {
+    // Named as a delay cell, the cell is read although the list of cells
+    // not to use names it too, as a cell logic is never mapped onto
+    let with = library(true);
+    let cell = with.get_cell(DELAY_CELL).expect("the delay cell is read");
+    assert_eq!(cell.function, CellFunction::DelayBuf);
+    assert!(library(false).get_cell(DELAY_CELL).is_none());
+
+    let margin = 150.0;
+    let mut plain = early(false);
+    let by_buffers = repaired(&mut plain, margin);
+    let mut built = early(true);
+    assert!(
+        built
+            .netlist
+            .cells
+            .iter()
+            .all(|cell| cell.cell_type != DELAY_CELL),
+        "no delay cell before hold repair"
+    );
+    let by_delay_cells = repaired(&mut built, margin);
+
+    for placed in [&by_buffers, &by_delay_cells] {
+        let timing = placed.timing.as_ref().unwrap();
+        let report = placed.hold.as_ref().unwrap();
+        assert!(report.unrepaired.is_empty(), "{:?}", report.unrepaired);
+        assert!(timing.hold.worst_ps.unwrap() >= margin);
+        assert_eq!(timing.setup.violations, 0);
+        assert_eq!(report.margin_ps, margin);
+    }
+    let (buffers, delay_cells) = (
+        by_buffers.hold.as_ref().unwrap(),
+        by_delay_cells.hold.as_ref().unwrap(),
+    );
+    assert!(buffers.cells.iter().all(|(kind, _)| kind != DELAY_CELL));
+    let used = delay_cells
+        .cells
+        .iter()
+        .find(|(kind, _)| kind == DELAY_CELL)
+        .map_or(0, |(_, count)| *count);
+    assert!(used > 0, "{:?}", delay_cells.cells);
+    assert!(
+        delay_cells.added() < buffers.added(),
+        "{} with delay cells, {} with buffers",
+        delay_cells.added(),
+        buffers.added()
+    );
+    // The cells are in the netlist as buffers, of the delay cell's kind
+    let in_netlist = added(&built)
+        .iter()
+        .filter(|cell| cell.cell_type == DELAY_CELL)
+        .inspect(|cell| assert_eq!(cell.function, Some(CellFunction::Buf)))
+        .count();
+    assert_eq!(in_netlist, used);
+    assert_eq!(
+        asic::check::check(&by_delay_cells.design, &built.lef),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn no_setup_check_is_failed_to_meet_a_hold_check() {
+    // A margin of more than the clock's period: no path can be that slow
+    // and still be in time
+    let mut built = early(false);
+    let before = built.placed.timing.clone().unwrap();
+    assert_eq!(before.setup.violations, 0);
+    let placed = repaired(&mut built, 1500.0);
+    let report = placed.hold.as_ref().unwrap();
+    let after = placed.timing.as_ref().unwrap();
+    // Delay was added as far as setup allowed, and no further
+    assert!(report.added() > 0);
+    assert!(after.hold.worst_ps.unwrap() > before.hold.worst_ps.unwrap());
+    assert_eq!(after.setup.violations, 0, "{:?}", after.setup.worst_ps);
+    assert!(!report.unrepaired.is_empty());
+    assert!(report.held_by_setup > 0 && report.held_by_setup <= report.unrepaired.len());
+    assert_eq!(report.unrepaired.len(), after.hold_short.len());
+    assert_eq!(
+        asic::check::check(&placed.design, &built.lef),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn delay_cells_take_no_more_room_than_the_rows_have() {
+    // A margin that takes more buffers than the rows have room for: the
+    // repair goes as far as the room does, and no further than helps
+    // (cells pushed aside to make room change the clocks too)
+    let mut built = early(false);
+    let before = built.placed.timing.clone().unwrap();
+    let placed = repaired(&mut built, 300.0);
+    let report = placed.hold.as_ref().unwrap();
+    let after = placed.timing.as_ref().unwrap();
+    assert!(report.added() > 0);
+    assert!(
+        report.no_room && !report.unrepaired.is_empty(),
+        "{report:?}"
+    );
+    assert!(after.hold.worst_ps.unwrap() > before.hold.worst_ps.unwrap());
+    assert_eq!(after.setup.violations, 0);
+    assert_eq!(
+        asic::check::check(&placed.design, &built.lef),
+        Vec::<String>::new()
+    );
+    let utilization = placed.design.utilization();
+    assert!(utilization <= 1.0, "{utilization}");
+    assert_eq!(added(&built).len(), report.added());
+}

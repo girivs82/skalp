@@ -91,6 +91,10 @@ pub struct TimingOptions<'a> {
     /// tree's delay and transition times), not ideal clocks: for a netlist
     /// with its clock trees built
     pub propagated: bool,
+    /// For hold repair: list every end whose hold slack is under this
+    /// many picoseconds, with the places on its earliest path where delay
+    /// could be added ([`TimingReport::hold_short`])
+    pub hold_short_of_ps: Option<f64>,
 }
 
 /// One pin along a path
@@ -123,6 +127,35 @@ pub struct Endpoint {
     pub slack_ps: f64,
     /// The path, for the worst ends ([`TimingOptions::paths`])
     pub path: Vec<PathStep>,
+}
+
+/// A cell's input on the earliest path to an end that is short of its
+/// hold check: a place where delay could be added
+#[derive(Debug, Clone, PartialEq)]
+pub struct HoldPin {
+    /// The cell, as the design's component (and the netlist's cell) of
+    /// this index, and its pin
+    pub component: usize,
+    pub pin: String,
+    /// The design's net the pin is on
+    pub net: usize,
+    /// How much later the latest data could come to this pin with every
+    /// setup check beyond it still met, in picoseconds (infinite when
+    /// none is beyond)
+    pub setup_slack_ps: f64,
+    /// The transition time of the earliest edge here, in picoseconds
+    pub slew_ps: f64,
+}
+
+/// An end whose earliest data comes too soon
+#[derive(Debug, Clone, PartialEq)]
+pub struct HoldShort {
+    /// `U12/D`, or an output port's name
+    pub end: String,
+    /// How much later the earliest data must come, in picoseconds
+    pub short_ps: f64,
+    /// The cell inputs on the earliest path, from its start to the end
+    pub pins: Vec<HoldPin>,
 }
 
 /// The checks of one kind over the design
@@ -179,6 +212,9 @@ pub struct TimingReport {
     pub net_slack_ps: Vec<Option<f64>>,
     /// The longest any checked path takes, in picoseconds
     pub longest_path_ps: f64,
+    /// With [`TimingOptions::hold_short_of_ps`]: the ends short of their
+    /// hold check by that measure, the worst first
+    pub hold_short: Vec<HoldShort>,
 }
 
 /// What a pin is on
@@ -1311,6 +1347,69 @@ impl<'a> Analysis<'a> {
         steps
     }
 
+    /// The ends whose hold slack is under `margin`, the worst first, each
+    /// with the cell inputs its earliest data passes on the way
+    fn hold_short(
+        &self,
+        worst: &HashMap<usize, Worst>,
+        passes: &[Pass],
+        margin: f64,
+    ) -> Vec<HoldShort> {
+        // What a pin has to spare against setup: the least over every
+        // clock edge that launches data through it
+        let spare = |pin: usize| {
+            passes
+                .iter()
+                .flat_map(|pass| {
+                    [RISE, FALL]
+                        .map(|edge| pass.required[pin][edge] - pass.arrival[LATE][pin][edge])
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let mut found: Vec<(usize, &Worst)> = worst
+            .iter()
+            .filter(|(_, w)| w.slack < margin)
+            .map(|(pin, w)| (*pin, w))
+            .collect();
+        found.sort_by(|a, b| a.1.slack.total_cmp(&b.1.slack).then(a.0.cmp(&b.0)));
+        found
+            .into_iter()
+            .map(|(end, w)| {
+                let pass = &passes[w.pass];
+                let mut pins = Vec::new();
+                let (mut pin, mut edge) = (end, w.edge);
+                for _ in 0..=self.pins.len() {
+                    if !pass.arrival[EARLY][pin][edge].is_finite() {
+                        break;
+                    }
+                    let node = &self.pins[pin];
+                    if let (On::Cell(component), true) =
+                        (node.on, self.driver[node.net] != Some(pin))
+                    {
+                        pins.push(HoldPin {
+                            component,
+                            pin: node.name.to_string(),
+                            net: node.net,
+                            setup_slack_ps: spare(pin),
+                            slew_ps: self.slew[EARLY][pin][edge],
+                        });
+                    }
+                    let (before, before_edge) = pass.before[EARLY][pin][edge];
+                    if before == START {
+                        break;
+                    }
+                    (pin, edge) = (before as usize, before_edge as usize);
+                }
+                pins.reverse();
+                HoldShort {
+                    end: self.pin_name(end),
+                    short_ps: margin - w.slack,
+                    pins,
+                }
+            })
+            .collect()
+    }
+
     fn slacks(
         &self,
         which: usize,
@@ -1469,6 +1568,10 @@ fn analyze_with(
         propagated: options.propagated,
         net_slack_ps: analysis.net_slacks(&passes),
         longest_path_ps,
+        hold_short: options
+            .hold_short_of_ps
+            .map(|margin| analysis.hold_short(&worst[EARLY], &passes, margin))
+            .unwrap_or_default(),
     })
 }
 
