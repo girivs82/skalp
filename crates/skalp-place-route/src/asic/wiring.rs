@@ -35,8 +35,13 @@
 //!   metal (the space between the edges that face each other; a bar
 //!   of the layer's least width through the gap where two shapes lie
 //!   corner to corner), which is measured and priced like any shape,
-//!   and so is whatever gap that metal would leave in turn. Two cuts
-//!   of one net keep the cut spacing.
+//!   and so is whatever gap that metal would leave in turn. A gap
+//!   between two edges that face each other counts as closed only
+//!   where one piece lies across all of it: several pieces that cover
+//!   it together are one shape too, but a checker that measures piece
+//!   by piece (OpenROAD's `drt::check_drc`) reports the two edges. The
+//!   metal that fills an enclosed space closes the gaps beside it the
+//!   same way. Two cuts of one net keep the cut spacing.
 //! - **A pin's only way up.** Where a pin can be reached through one
 //!   via only, the room of that via is the pin's from the start, like
 //!   the pin's own metal: another net's wire there would have to go
@@ -913,9 +918,11 @@ impl Shapes {
     /// Whether two pieces of one net's metal are too near each other
     /// with open space between them: they do not touch, the slot's
     /// rule wants them farther apart, and the space between the edges
-    /// that face each other is not all metal of the net (`own`). Metal
-    /// of one net is one shape where it is joined; where a gap is left
-    /// in it, the gap is measured like any other.
+    /// that face each other is not one piece of the net's metal
+    /// (`own`). Metal of one net is one shape where it is joined; where
+    /// a gap is left in it, the gap is measured like any other. Corner
+    /// to corner, the space counts as closed when the net's metal
+    /// covers it, in however many pieces.
     fn open_between(&self, slot: usize, a: Box, b: Box, own: &[Box]) -> bool {
         let (dx, dy) = gaps(a, b);
         if (dx <= 0 && dy <= 0) || self.too_near(slot, a, b).is_none() {
@@ -927,10 +934,10 @@ impl Shapes {
             .map(|r| (r.0.max(x0), r.1.max(y0), r.2.min(x1), r.3.min(y1)))
             .filter(|r| r.0 < r.2 && r.1 < r.3)
             .collect();
-        if area_of(&clipped) == (x1 - x0) * (y1 - y0) {
-            return false;
-        }
         if dx > 0 && dy > 0 {
+            if area_of(&clipped) == (x1 - x0) * (y1 - y0) {
+                return false;
+            }
             // Corner to corner: measured only where both corners stand
             // out of the net's metal. With metal of the net on the
             // inside of one, the outline steps there and has no corner
@@ -947,7 +954,15 @@ impl Shapes {
                     .any(|r| r.0 <= c.0 && r.1 <= c.1 && r.2 >= c.2 && r.3 >= c.3)
             });
         }
-        true
+        if x0 == x1 || y0 == y1 {
+            return false;
+        }
+        // Face to face: closed by one piece of the net's metal from
+        // edge to edge. Several pieces that cover the space between
+        // them only together are one shape as well, but a checker that
+        // measures piece by piece (OpenROAD's) reports the space, so
+        // such a gap counts as open and gets one piece across it.
+        !clipped.contains(&(x0, y0, x1, y1))
     }
 
     /// A net's metal on a slot that reaches into a neighbourhood
@@ -2878,6 +2893,24 @@ impl Router<'_> {
                 match fills {
                     Some(fills) => {
                         for &rect in fills {
+                            // What fills the space lies against the
+                            // metal around it, and across a slot from
+                            // metal beyond: each slot gets one piece
+                            let joins = self
+                                .own_gaps(slot, rect, net as u32, &[])
+                                .unwrap_or_default();
+                            for join in joins {
+                                scratch.clear();
+                                if self
+                                    .shapes
+                                    .probe(slot, join, net as u32, &mut scratch)
+                                    .is_ok()
+                                    && scratch.is_empty()
+                                {
+                                    self.lay(net, slot, join);
+                                    wiring.patches.push((slot, join));
+                                }
+                            }
                             self.lay(net, slot, rect);
                             wiring.patches.push((slot, rect));
                         }
@@ -3503,5 +3536,47 @@ mod tests {
         let mut two = ring.clone();
         two.push((4, 0, 6, 10));
         assert_eq!(holes_of(&two), [vec![(2, 2, 4, 8)], vec![(6, 2, 8, 8)]]);
+    }
+
+    #[test]
+    fn a_gap_in_a_nets_metal_is_closed_by_one_piece_across_it() {
+        let shapes = Shapes {
+            bin: 1000,
+            rules: vec![Rule {
+                lengths: vec![0],
+                rows: vec![(0, vec![140])],
+                reach: 140,
+                cut: false,
+            }],
+            bins: vec![Vec::new()],
+            corner: (0, 0),
+            across: 1,
+            up: 1,
+            all: Vec::new(),
+            permanent: 0,
+        };
+        // A wire, and a patch 45 below it over 230 of its length
+        let wire = (0, 200, 470, 340);
+        let patch = (140, 0, 370, 155);
+        assert!(shapes.open_between(0, wire, patch, &[wire, patch]));
+        // Two pads that cover the space between them only together
+        // leave it open: a checker that measures piece by piece finds
+        // the two 45 apart
+        let pads = [(100, 155, 255, 400), (255, 100, 500, 200)];
+        let mut own = vec![wire, patch];
+        own.extend(pads);
+        assert!(shapes.open_between(0, wire, patch, &own));
+        // One piece from edge to edge closes it, a wider one too
+        own.push((140, 155, 370, 200));
+        assert!(!shapes.open_between(0, wire, patch, &own));
+        assert!(!shapes.open_between(0, wire, patch, &[wire, patch, (0, 100, 470, 250)]));
+        // A piece over part of it does not
+        assert!(shapes.open_between(0, wire, patch, &[wire, patch, (140, 155, 300, 200)]));
+        // Two that only share an edge's line have nothing between them
+        let beside = (470, 60, 700, 200);
+        assert!(!shapes.open_between(0, wire, beside, &[wire, beside]));
+        // Far enough apart, nothing is asked
+        let far = (140, -200, 370, 60);
+        assert!(!shapes.open_between(0, wire, far, &[wire, far]));
     }
 }
