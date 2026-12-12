@@ -3304,8 +3304,8 @@ fn place_on_pdk(
             }
             if !wired.astray.is_empty() {
                 println!(
-                    "   {} nets found no way inside their global route and were routed \
-                     where there was room",
+                    "   {} nets found no way they could keep inside their global route and \
+                     were routed where there was room",
                     wired.astray.len()
                 );
             }

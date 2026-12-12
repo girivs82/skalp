@@ -53,7 +53,11 @@
 //!   as high as the way onto it ends): the global route counted the
 //!   room on every layer, and a wire lifted where it was not planned
 //!   takes room that was given to others. A net with no way there may
-//!   go anywhere ([`Wired::astray`]). A step costs its length and a
+//!   go anywhere, and so may one that has been taken up as often as
+//!   there are rounds: where more nets need a way than fit inside
+//!   their plans, each would go on finding one by taking up another
+//!   ([`Wired::astray`] lists the nets whose wires left their plan).
+//!   A step costs its length and a
 //!   via a fixed length. Metal that
 //!   never moves blocks a step. Another net's wire does not: stepping
 //!   too near it costs a price, and a net that does so takes the other
@@ -110,7 +114,9 @@ const GONE: u32 = u32::MAX - 1;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WiringOptions {
     /// How often, for each net of the design, a net may be taken up and
-    /// routed again before other nets' wires block like fixed metal
+    /// routed again before other nets' wires block like fixed metal;
+    /// and how often one net may be before it is free to leave the grid
+    /// cells and layers of its global route
     pub rounds: usize,
     /// Grid cells of the global route beside a net's own that its wires
     /// may use
@@ -276,8 +282,9 @@ pub struct Wired {
     /// Nets with two ends or more that have no wires: no way was left
     /// for them, or a pin of theirs cannot be reached
     pub unrouted: Vec<usize>,
-    /// Nets that found no way in the grid cells and on the layers of
-    /// their global route and were routed wherever there was room
+    /// Nets with wires outside the grid cells or above the layers of
+    /// their global route: they found no way there, or none that other
+    /// nets let them keep, and were routed wherever there was room
     pub astray: Vec<usize>,
     /// What the check of the finished wires found
     pub violations: Vec<Violation>,
@@ -2091,7 +2098,7 @@ impl Router<'_> {
         net: usize,
         routed: &Routed,
         wide: bool,
-    ) -> Option<(NetWiring, Vec<u32>)> {
+    ) -> Option<(NetWiring, Vec<u32>, bool)> {
         let pins = &self.design.nets[net].pins;
         let stubs: Vec<Vec<Stub>> = pins.iter().map(|pin| self.access(pin)).collect();
         if stubs.iter().any(|s| s.is_empty()) {
@@ -2104,8 +2111,8 @@ impl Router<'_> {
         // beside them may be used as high as they are.
         let cells = self.columns * self.rows;
         let highest = (self.grids.len() - 1) as i8;
-        let mut high: Vec<i8> = vec![if wide { highest } else { -1 }; cells];
-        if !wide {
+        let mut high: Vec<i8> = vec![-1; cells];
+        {
             let mut raise = |cell: usize, grid: usize| {
                 high[cell] = high[cell].max((grid.max(1) as i8).min(highest));
             };
@@ -2154,6 +2161,15 @@ impl Router<'_> {
                 }
             }
         }
+
+        // That is the net's plan; with `wide` it may go beyond it
+        let plan = high;
+        let high = if wide {
+            vec![highest; cells]
+        } else {
+            plan.clone()
+        };
+        let mut outside = false;
 
         // The net's global route is a tree from its driver, and the
         // wire is drawn as that tree: the pins are joined going outward
@@ -2331,9 +2347,12 @@ impl Router<'_> {
             }
             close(&mut run, self, &mut wiring, &mut victims);
             self.lay_stub(net, k, &stubs[k][way.target], &mut wiring, &mut victims);
+            outside |= way.places.iter().any(|&place| {
+                (plan[self.cell(self.point(place))] as i64) < self.at(place).0 as i64
+            });
             tree.extend(&way.places);
         }
-        Some((wiring, victims))
+        Some((wiring, victims, outside))
     }
 }
 
@@ -2995,14 +3014,21 @@ pub fn wire_keeping(
     let mut reroutes = 0usize;
     while let Some(net) = queue.pop_front() {
         router.hard = reroutes >= budget;
-        // A net with no way near its global route may go anywhere
-        let planned = router.route_net(net, routed, false);
-        let within = planned.is_some();
+        // A net with no way near its global route may go anywhere. So
+        // may one that has been taken up as often as there are rounds:
+        // where more nets need a way than fit inside their plans, each
+        // finds one by taking up another, at any price, and none would
+        // ever leave
+        let planned = if (router.taken_up[net] as usize) < options.rounds {
+            router.route_net(net, routed, false)
+        } else {
+            None
+        };
         let way = planned.or_else(|| router.route_net(net, routed, true));
         match way {
-            Some((wiring, victims)) => {
+            Some((wiring, victims, outside)) => {
                 nets[net] = Some(wiring);
-                astray[net] = !within;
+                astray[net] = outside;
                 for victim in victims {
                     let victim = victim as usize;
                     router.take_up(victim);

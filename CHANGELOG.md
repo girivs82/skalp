@@ -151,6 +151,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
+- **Detailed routing lets a net leave its plan** — where more nets
+  needed a way than fit inside the grid cells of their global routes,
+  each found one by taking up another, and none could leave: the ALU
+  with a hold margin spent three minutes taking nets up 5,563 times. A
+  net that has been taken up eight times is now routed where there is
+  room, as a net with no way inside its plan always was (14 s, 578
+  times). The nets reported outside their global route are those whose
+  wires are
 - **Hold repair on routed wires** — hold repair was decided on wires
   estimated before routing, and a repair of the loads after routing
   moved what it had decided on. The hold checks are now made again on

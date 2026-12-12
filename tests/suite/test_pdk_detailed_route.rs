@@ -10,7 +10,7 @@ use super::test_pdk_clock_tree::{build_on, Built, LEF, LIBERTY, SHIFT};
 use skalp_lir::liberty::{import_liberty_with, parse_liberty};
 use skalp_place_route::asic::design::{Design, NetPin};
 use skalp_place_route::asic::lef::Direction;
-use skalp_place_route::asic::route::{route, RouteOptions};
+use skalp_place_route::asic::route::{route, RouteOptions, Routed};
 use skalp_place_route::asic::wiring::{wire, Wired, WiringOptions};
 use skalp_place_route::asic::{def, Lef};
 
@@ -627,14 +627,13 @@ fn wires_kept_through_a_repair_are_as_sound_as_new_ones() {
     assert!(pairs > 1000, "{pairs} pairs measured");
 }
 
-#[test]
-fn wires_keep_to_the_layers_of_their_global_route() {
-    let (built, wired) = wired();
-    let design = &built.placed.design;
-    let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
-    // The shift register has room: every net finds its way where its
-    // global route goes
-    assert!(wired.astray.is_empty(), "{:?}", wired.astray);
+/// The nets with a wire or a via where their global route does not plan
+/// one, and how many places were measured. Measured from the wires as
+/// written: a net is planned in the grid cells its route passes, as
+/// high in each as the route is there (the second routing layer at
+/// least, which the way onto a pin needs, or the pin's own), and it may
+/// use the cells beside those as high as they are.
+fn beyond_their_plan(built: &Built, wired: &Wired, routed: &Routed) -> (Vec<usize>, usize) {
     let layer_of = |name: &str| {
         built
             .lef
@@ -658,14 +657,11 @@ fn wires_keep_to_the_layers_of_their_global_route() {
         (column, row)
     };
     let mut measured = 0;
+    let mut beyond = Vec::new();
     for (net, wiring) in wired.nets.iter().enumerate() {
         let (Some(wiring), Some(way)) = (wiring, &routed.nets[net]) else {
             continue;
         };
-        // How high the net is planned in each grid cell: the layers of
-        // its route there, and around each pin the second routing layer
-        // (or the pin's own, if higher), which the way onto the pin
-        // needs
         let mut plan: std::collections::BTreeMap<(i64, i64), usize> = Default::default();
         let mut raise = |at: (i64, i64), layer: usize| {
             let high = plan.entry(at).or_insert(0);
@@ -684,7 +680,6 @@ fn wires_keep_to_the_layers_of_their_global_route() {
                 }
             }
         }
-        // The cells beside those may be used as high as they
         let planned = plan.clone();
         let allowed = |at: (i64, i64)| {
             let (column, row) = cell(at);
@@ -693,15 +688,9 @@ fn wires_keep_to_the_layers_of_their_global_route() {
                 .filter_map(|beside| planned.get(&beside).copied())
                 .max()
         };
+        let mut within = true;
         let mut check = |at: (i64, i64), layer: usize| {
-            let high = allowed(at);
-            assert!(
-                high.is_some_and(|high| layer <= high),
-                "{} is on {} at {at:?}, where its route allows {:?}",
-                design.nets[net].name,
-                built.lef.layers[layer].name,
-                high.map(|high| &built.lef.layers[high].name)
-            );
+            within &= allowed(at).is_some_and(|high| layer <= high);
             measured += 1;
         };
         for segment in &wiring.segments {
@@ -711,8 +700,72 @@ fn wires_keep_to_the_layers_of_their_global_route() {
         for via in &wiring.vias {
             check(via.at, layer_of(wired.via_layer(via.via)) + 1);
         }
+        if !within {
+            beyond.push(net);
+        }
     }
+    (beyond, measured)
+}
+
+#[test]
+fn wires_keep_to_the_layers_of_their_global_route() {
+    let (built, wired) = wired();
+    let design = &built.placed.design;
+    let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
+    // The shift register has room: every net finds its way where its
+    // global route goes
+    assert!(wired.astray.is_empty(), "{:?}", wired.astray);
+    let (beyond, measured) = beyond_their_plan(&built, &wired, &routed);
+    let names: Vec<&str> = beyond
+        .iter()
+        .map(|&net| design.nets[net].name.as_str())
+        .collect();
+    assert!(beyond.is_empty(), "outside their global route: {names:?}");
     assert!(measured > 500, "{measured} places measured");
+}
+
+#[test]
+fn a_net_taken_up_too_often_may_leave_its_plan() {
+    let (built, patient) = wired_of(CHOICE);
+    let routed =
+        route(&built.placed.design, &built.lef, &RouteOptions::default()).expect("the nets route");
+    // With eight rounds no net of this design is taken up so often
+    // that it is let go: all keep to their plans
+    assert!(patient.reroutes > 0);
+    assert!(patient.astray.is_empty(), "{:?}", patient.astray);
+    assert_eq!(
+        beyond_their_plan(&built, &patient, &routed).0,
+        Vec::<usize>::new()
+    );
+
+    // With one round a net that another took up once is free of its
+    // plan the next time it is routed: some then find their way
+    // outside it, and they are the ones reported
+    let options = WiringOptions {
+        rounds: 1,
+        ..WiringOptions::default()
+    };
+    let wired =
+        wire(&built.placed.design, &built.lef, &routed, &options).expect("the wires are drawn");
+    let (beyond, _) = beyond_their_plan(&built, &wired, &routed);
+    assert!(!beyond.is_empty(), "no net left its plan");
+    for net in &beyond {
+        assert!(
+            wired.astray.contains(net),
+            "{} is outside its global route and not reported",
+            built.placed.design.nets[*net].name
+        );
+    }
+    // Only nets that were routed more than once are let go
+    assert!(wired.astray.len() <= wired.reroutes);
+
+    // Their wires are as sound as any: every net in one piece from pin
+    // to pin, and no metal too near another net's
+    assert_eq!(wired.unrouted, Vec::<usize>::new());
+    assert!(wired.violations.is_empty(), "{:?}", wired.violations);
+    assert!(in_one_piece(&built, &wired) > 100);
+    let (pairs, _, _) = apart(&built, &wired);
+    assert!(pairs > 1000, "{pairs} pairs measured");
 }
 
 /// How far along its wire each pin of a net is from the net's driver

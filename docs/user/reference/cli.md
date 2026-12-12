@@ -906,8 +906,11 @@ LEF's vias between them):
   length for each via) inside the grid cells its global route passes
   and those beside them, and in each grid cell no higher than its
   global route is there (the second routing layer at least). A net
-  that finds no way there is routed where there is room, and
-  `design_wiring.rpt` lists it under `Outside their global route`;
+  that finds no way there is routed where there is room, and so is
+  one that other nets have taken up eight times: where more nets need
+  a way than fit inside their plans, each would go on finding one by
+  taking up another. `design_wiring.rpt` lists the nets whose wires
+  left their plan under `Outside their global route`;
 - a net's wire is the tree its global route is, from the pin that
   drives it: the pins are joined going outward from the driver, each
   through the grid cells its global route leads through from the
