@@ -740,11 +740,56 @@ fn a_net_in_the_way_gives_up_only_the_parts_that_hang_on_what_is_in_the_way() {
 }
 
 #[test]
+fn a_way_onto_every_pin_is_held_free_until_its_net_is_routed() {
+    // A wire laid over every way onto a pin of a net not routed yet
+    // has to go again when that net is. With one way onto each pin
+    // held for its net, others cross it only where going round costs
+    // more than crowding the net, and far fewer nets are taken up
+    for source in [SHIFT, CHOICE] {
+        let liberty = parse_liberty(LIBERTY).expect("the library parses");
+        let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
+        let library = import_liberty_with(&liberty, &[], &clock_buffers, &[])
+            .expect("the library imports")
+            .0;
+        let built = build_on(library, lef(), source, None);
+        let design = &built.placed.design;
+        let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
+        let drawn = |hold: bool| {
+            let options = WiringOptions {
+                hold,
+                ..WiringOptions::default()
+            };
+            wire(design, &built.lef, &routed, &options).expect("the wires are drawn")
+        };
+        let (free, held) = (drawn(false), drawn(true));
+        assert!(free.reroutes > 0);
+        assert!(
+            2 * held.reroutes <= free.reroutes,
+            "{} nets taken up with ways held, {} without",
+            held.reroutes,
+            free.reroutes
+        );
+        // Nothing that was held is left in the wires: they are the
+        // nets' own, whole and apart, and no longer for it
+        sound(&built, &held);
+        let length = |wired: &Wired| wired.wire_um().iter().map(|(_, um)| um).sum::<f64>();
+        assert!(length(&held) < 1.02 * length(&free));
+    }
+}
+
+#[test]
 fn a_kept_net_in_the_way_gives_up_only_a_part_too() {
     use skalp_place_route::asic::wiring::{wire_keeping, Keep};
-    let (built, wired) = wired_of(CHOICE);
+    // Drawn with no way onto the pins held free for their nets, here
+    // and below: held ways keep most nets out of each other's way
+    let crowding = WiringOptions {
+        hold: false,
+        ..WiringOptions::default()
+    };
+    let (built, _) = wired_of(CHOICE);
     let design = &built.placed.design;
     let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
+    let wired = wire(design, &built.lef, &routed, &crowding).expect("the wires are drawn");
     // Every sixth net loses its wires and is drawn again among the
     // wires of the others. Drawn in another order than at first, some
     // take other ways and are in the way of nets that were kept.
@@ -762,14 +807,8 @@ fn a_kept_net_in_the_way_gives_up_only_a_part_too() {
             astray: vec![false; design.nets.len()],
             parts,
         };
-        wire_keeping(
-            design,
-            &built.lef,
-            &routed,
-            &WiringOptions::default(),
-            Some(&keep),
-        )
-        .expect("the wires are drawn")
+        wire_keeping(design, &built.lef, &routed, &crowding, Some(&keep))
+            .expect("the wires are drawn")
     };
     // A kept net whose parts are not known is taken up whole the first
     // time it is in the way: of all the times a net was taken up, as

@@ -946,6 +946,11 @@ LEF's vias between them):
   between them is closed with metal, written as a `RECT` on the net;
 - where a pin can be reached through one via only, the room of that
   via is kept for it from the start;
+- for every other pin one way up is held until its net is routed:
+  wires laid earlier over all the ways onto a pin would have to go
+  again. Another net may still cross a held way, at the price of
+  crowding that net, and then another is held for the pin while one
+  is free;
 - metal that stands alone and is smaller than the layer's least area
   (the pads of stacked vias) is lengthened along the layer's direction;
 - a space that a net's metal encloses on all sides and that is smaller
