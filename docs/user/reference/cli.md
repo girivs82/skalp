@@ -975,6 +975,21 @@ sign-off check of the PDK's own may still find what this one does not.
 Across its layer's direction a wire only steps from a track of the
 lowest routing layer to the one beside it.
 
+Where a repair on the wires had them drawn again, every pass is printed
+(`pass 1`, `pass 2`, ...: its time, the nets that kept their wires, and
+how often a net was taken up), and `design_wiring.rpt` starts with the
+same list. The first pass draws every net; each later one draws what a
+repair touched and what that pushed aside. The time and the take-ups
+in the `Detailed routing` line are those of all passes together.
+
+Each layer's line says how the drawn wires fill the grid of the global
+routes: the share of all tracks over all crossings between grid cells
+that carry a wire, and the fullest crossing. A crossing can carry more
+wires than the global routes count tracks there, because they set
+tracks aside for pins and for the pads of vias, and a net that left
+its plan uses room that was counted for others; how many crossings do
+is printed, and `design_wiring.rpt` has the figures per layer.
+
 With the wires drawn, the design is timed with them
 (`Timing after detailed routing`), and `design_timing.rpt`,
 `design_timing.csv`, `design_routed.spef` and `design_routed_wires.csv`

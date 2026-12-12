@@ -151,6 +151,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
+- **Every pass of detailed routing is reported** — a build that repairs
+  loads or hold on the wires draws them more than once, and only the
+  last pass was printed: its time and take-ups said nothing of the first,
+  which is nearly all of the work. Every pass is now printed and listed
+  in `design_wiring.rpt`, and each layer's line says how the drawn wires
+  fill the crossings of the global routes' grid (share of the tracks,
+  fullest crossing, crossings with more wires than tracks counted)
 - **Detailed routing ends a pair's turns at once** — two nets whose
   pads meet on neighbouring tracks took each other up in turn at the
   same place, up to 17 times on the ALU, until each had been taken up

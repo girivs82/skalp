@@ -647,6 +647,84 @@ impl Wired {
             .collect()
     }
 
+    /// How the wires as drawn fill the crossings of the global routes'
+    /// grid, per routed layer with wire on it: a wire that runs from
+    /// one grid cell into the next along its layer's direction takes a
+    /// track of the crossing between them, as the global routes count
+    /// it. Wire across a layer's direction, and a net's second wire on
+    /// a track it has one on already, take none.
+    pub fn crossing_use(&self, routed: &Routed) -> Vec<DrawnUse> {
+        let mut uses = Vec::new();
+        for grid in routed.layers.iter().filter(|grid| grid.routed) {
+            let Some(layer) = self.layers.iter().position(|name| *name == grid.name) else {
+                continue;
+            };
+            // Per crossing, the tracks with wire of a net over it
+            let mut over: Vec<HashSet<(usize, i64)>> =
+                vec![HashSet::default(); grid.capacity.len()];
+            let cell = |v: i64, origin: i64, count: usize| -> usize {
+                (((v - origin) / routed.side.max(1)).max(0) as usize).min(count.saturating_sub(1))
+            };
+            for (net, wiring) in self.nets.iter().enumerate() {
+                let Some(wiring) = wiring else { continue };
+                for s in wiring.segments.iter().filter(|s| s.layer == layer) {
+                    let along_x = s.from.1 == s.to.1;
+                    if along_x != grid.horizontal || s.from == s.to {
+                        continue;
+                    }
+                    if grid.horizontal {
+                        let row = cell(s.from.1, routed.origin.1, routed.rows);
+                        let (a, b) = (s.from.0.min(s.to.0), s.from.0.max(s.to.0));
+                        for column in 0..routed.columns.saturating_sub(1) {
+                            let line = routed.origin.0 + (column as i64 + 1) * routed.side;
+                            if a < line && line <= b {
+                                over[row * (routed.columns - 1) + column].insert((net, s.from.1));
+                            }
+                        }
+                    } else {
+                        let column = cell(s.from.0, routed.origin.0, routed.columns);
+                        let (a, b) = (s.from.1.min(s.to.1), s.from.1.max(s.to.1));
+                        for row in 0..routed.rows.saturating_sub(1) {
+                            let line = routed.origin.1 + (row as i64 + 1) * routed.side;
+                            if a < line && line <= b {
+                                over[row * routed.columns + column].insert((net, s.from.0));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut used = DrawnUse {
+                name: grid.name.clone(),
+                capacity: 0,
+                usage: 0,
+                over: 0,
+                beyond: 0,
+                fullest: 0.0,
+            };
+            for (wires, &capacity) in over.iter().zip(&grid.capacity) {
+                let wires = wires.len() as u64;
+                used.capacity += u64::from(capacity);
+                used.usage += wires;
+                if wires > u64::from(capacity) {
+                    used.over += 1;
+                    used.beyond += wires - u64::from(capacity);
+                }
+                if wires > 0 {
+                    let full = if capacity == 0 {
+                        f64::INFINITY
+                    } else {
+                        wires as f64 / f64::from(capacity)
+                    };
+                    used.fullest = used.fullest.max(full);
+                }
+            }
+            if used.usage > 0 {
+                uses.push(used);
+            }
+        }
+        uses
+    }
+
     /// Vias of each kind, by name, for the kinds in use
     pub fn via_counts(&self) -> Vec<(String, usize)> {
         let mut count = vec![0usize; self.vias.len()];
@@ -668,9 +746,10 @@ impl Wired {
         &self.layers[layer]
     }
 
-    /// A report of the wires: length by layer, vias by kind, what could
-    /// not be routed and what the check found
-    pub fn text(&self, design: &Design) -> String {
+    /// A report of the wires: length by layer, vias by kind, how they
+    /// fill the crossings of the global routes' grid, what could not be
+    /// routed and what the check found
+    pub fn text(&self, design: &Design, routes: &Routed) -> String {
         let mut out = String::new();
         let routed = self.nets.iter().flatten().count();
         let _ = writeln!(
@@ -684,6 +763,23 @@ impl Wired {
         }
         for (via, count) in self.via_counts() {
             let _ = writeln!(out, "  {via:<12} {count:>8}");
+        }
+        let _ = writeln!(
+            out,
+            "Crossings of the global routes' grid (wires over them, tracks, crossings with more \
+             wires than tracks, wires beyond the tracks there, fullest):"
+        );
+        for layer in self.crossing_use(routes) {
+            let _ = writeln!(
+                out,
+                "  {:<8} {:>8} {:>8} {:>6} {:>6} {:>7.0}%",
+                layer.name,
+                layer.usage,
+                layer.capacity,
+                layer.over,
+                layer.beyond,
+                100.0 * layer.fullest
+            );
         }
         let _ = writeln!(out, "Outside their global route: {}", self.astray.len());
         for &net in &self.astray {
@@ -710,6 +806,23 @@ impl Wired {
         }
         out
     }
+}
+
+/// How the wires as drawn fill one layer's crossings of the global
+/// routes' grid ([`Wired::crossing_use`])
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnUse {
+    pub name: String,
+    /// Tracks over all crossings, as the global routes count them, and
+    /// the wires drawn over all crossings
+    pub capacity: u64,
+    pub usage: u64,
+    /// Crossings with more wires over them than the global routes count
+    /// tracks there, and the wires beyond the tracks over all of those
+    pub over: usize,
+    pub beyond: u64,
+    /// The fullest crossing: wires over tracks
+    pub fullest: f64,
 }
 
 /// One routing layer's tracks and the places on them

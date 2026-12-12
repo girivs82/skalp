@@ -572,6 +572,12 @@ fn wires_kept_through_a_repair_are_as_sound_as_new_ones() {
     .expect("the design routes");
     let first = wires.wired.as_ref().expect("the wires were drawn");
     assert_eq!(first.kept, 0);
+    // Drawn once, and that is what is reported
+    assert_eq!(wires.passes.len(), 1);
+    assert_eq!(
+        (wires.passes[0].kept, wires.passes[0].reroutes),
+        (0, first.reroutes)
+    );
     let cells = built.netlist.cells.len();
     let slow = slowest(&built.placed.design, wires.timing.as_ref().unwrap());
 
@@ -620,12 +626,143 @@ fn wires_kept_through_a_repair_are_as_sound_as_new_ones() {
     assert_eq!(wires.routed.overflow(), 0);
     assert!(wired.violations.is_empty(), "{:?}", wired.violations);
     assert_eq!(wired.nets.len(), design.nets.len());
+    // Every time the wires were drawn is reported, in order: all of
+    // them at first, then once for each round of the repair, the last
+    // of which left the wires the design has
+    assert_eq!(wires.passes.len(), 1 + repaired.rounds);
+    let (start, last) = (wires.passes[0], wires.passes[wires.passes.len() - 1]);
+    assert_eq!(start.kept, 0);
+    assert!(start.seconds > 0.0 && start.nets <= routable);
+    assert_eq!(
+        (last.kept, last.reroutes, last.in_part, last.unrouted),
+        (
+            wired.kept,
+            wired.reroutes,
+            wired.in_part,
+            wired.unrouted.len()
+        )
+    );
+    assert_eq!(last.nets, wired.nets.iter().flatten().count());
+    let report = wires.wiring_text(design).expect("the wires were drawn");
+    let mut lines = report.lines();
+    assert_eq!(
+        lines.next(),
+        Some(format!("Passes of detailed routing: {}", wires.passes.len()).as_str())
+    );
+    for (index, pass) in wires.passes.iter().enumerate() {
+        assert_eq!(
+            lines.next(),
+            Some(format!("  {}: {}", index + 1, pass.text()).as_str())
+        );
+    }
+    assert!(report.ends_with(&wired.text(design, &wires.routed)));
     // Kept or new, measured on the shapes: every net in one piece on all
     // its pins as the cells stand now, and nothing too near anything
     let checked = in_one_piece(&built, wired);
     assert_eq!(checked, routable);
     let (pairs, _, _) = apart(&built, wired);
     assert!(pairs > 1000, "{pairs} pairs measured");
+}
+
+#[test]
+fn the_drawn_wires_are_counted_over_the_crossings_of_the_grid() {
+    let (built, wired) = wired_of(CHOICE);
+    let design = &built.placed.design;
+    let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
+    let uses = wired.crossing_use(&routed);
+    assert!(uses.len() >= 2, "{uses:?}");
+    for used in &uses {
+        let grid = routed
+            .layers
+            .iter()
+            .find(|grid| grid.name == used.name)
+            .expect("a layer of the grid");
+        let layer = (0..built.lef.layers.len())
+            .find(|layer| wired.layer_name(*layer) == used.name)
+            .expect("a layer of the wires");
+        // Counted here from the wires as written: a wire along its
+        // layer from a to b is over the lines between grid cells from
+        // the one after a's cell to b's, and a net's wires on one track
+        // over one line are one
+        let mut over: std::collections::BTreeMap<
+            (usize, usize),
+            std::collections::BTreeSet<(usize, i64)>,
+        > = std::collections::BTreeMap::new();
+        for (net, wiring) in wired.nets.iter().enumerate() {
+            for s in wiring.iter().flat_map(|wiring| &wiring.segments) {
+                if s.layer != layer || s.from == s.to || (s.from.1 == s.to.1) != grid.horizontal {
+                    continue;
+                }
+                let (along, across, origin, cells, lanes) = if grid.horizontal {
+                    (
+                        (s.from.0, s.to.0),
+                        s.from.1,
+                        routed.origin,
+                        routed.columns,
+                        routed.rows,
+                    )
+                } else {
+                    (
+                        (s.from.1, s.to.1),
+                        s.from.0,
+                        (routed.origin.1, routed.origin.0),
+                        routed.rows,
+                        routed.columns,
+                    )
+                };
+                let (a, b) = (along.0.min(along.1), along.0.max(along.1));
+                let lane =
+                    (((across - origin.1).div_euclid(routed.side)).max(0) as usize).min(lanes - 1);
+                let first = (a - origin.0).div_euclid(routed.side) + 1;
+                let last = (b - origin.0).div_euclid(routed.side);
+                for line in first.max(1)..=last.min(cells as i64 - 1) {
+                    over.entry((lane, line as usize))
+                        .or_default()
+                        .insert((net, across));
+                }
+            }
+        }
+        let usage: u64 = over.values().map(|wires| wires.len() as u64).sum();
+        assert!(usage > 0);
+        assert_eq!(used.usage, usage, "{}", used.name);
+        assert_eq!(
+            used.capacity,
+            grid.capacity
+                .iter()
+                .map(|tracks| u64::from(*tracks))
+                .sum::<u64>()
+        );
+        // No crossing has more wires than the layer has tracks across a
+        // grid cell, whatever the global routes left of them
+        let most = over.values().map(|wires| wires.len()).max().unwrap_or(0);
+        let pitch = built.lef.layers[layer].pitch;
+        let pitch = if grid.horizontal { pitch.1 } else { pitch.0 };
+        let pitch = (pitch * design.dbu as f64).round() as i64;
+        assert!(
+            most as i64 <= routed.side / pitch + 1,
+            "{most} wires over a crossing"
+        );
+        assert!(used.fullest > 0.0);
+        assert_eq!(used.over == 0, used.beyond == 0);
+        assert_eq!(used.over == 0, used.fullest <= 1.0);
+    }
+    // The report says the same
+    let text = wired.text(design, &routed);
+    for used in &uses {
+        assert!(
+            text.lines().any(|line| {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                words.len() == 6
+                    && words[0] == used.name
+                    && words[1] == used.usage.to_string()
+                    && words[2] == used.capacity.to_string()
+                    && words[3] == used.over.to_string()
+                    && words[4] == used.beyond.to_string()
+            }),
+            "{} is not in the report",
+            used.name
+        );
+    }
 }
 
 #[test]

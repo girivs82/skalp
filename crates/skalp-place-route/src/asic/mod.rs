@@ -591,8 +591,11 @@ pub struct Wires {
     pub routed: route::Routed,
     /// With detailed routing
     pub wired: Option<wiring::Wired>,
-    /// How long the last detailed routing took, in seconds
-    pub wiring_seconds: f64,
+    /// With detailed routing: every time the wires were drawn, in
+    /// order. The first draws all of them; each later one follows a
+    /// repair on the wires and draws what the repair touched, and the
+    /// wires of a repair that was taken back are not the design's
+    pub passes: Vec<WiringPass>,
     /// The design timed with the wires as drawn, or else as the global
     /// routes lay them; `None` for a design with nothing to time against
     pub timing: Option<TimingReport>,
@@ -607,11 +610,57 @@ pub struct Wires {
     pub hold: Option<HoldReport>,
 }
 
+impl Wires {
+    /// The report of the wires as drawn: every time they were drawn,
+    /// then what [`wiring::Wired::text`] says of them as they are
+    pub fn wiring_text(&self, design: &Design) -> Option<String> {
+        use std::fmt::Write as _;
+        let wired = self.wired.as_ref()?;
+        let mut out = String::new();
+        let _ = writeln!(out, "Passes of detailed routing: {}", self.passes.len());
+        for (index, pass) in self.passes.iter().enumerate() {
+            let _ = writeln!(out, "  {}: {}", index + 1, pass.text());
+        }
+        out.push_str(&wired.text(design, &self.routed));
+        Some(out)
+    }
+}
+
+impl WiringPass {
+    /// The pass in a line
+    pub fn text(&self) -> String {
+        let mut out = format!(
+            "{:.1} s, {} nets, {} kept as drawn, {} taken up and routed again ({} of them in part)",
+            self.seconds, self.nets, self.kept, self.reroutes, self.in_part
+        );
+        if self.unrouted > 0 {
+            out.push_str(&format!(", {} not routed", self.unrouted));
+        }
+        out
+    }
+}
+
+/// One time a design's wires were drawn
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WiringPass {
+    /// How long it took, in seconds
+    pub seconds: f64,
+    /// Nets with wires at its end
+    pub nets: usize,
+    /// Of them, the nets that kept the wires they had before it
+    pub kept: usize,
+    /// How often a net was taken up and routed again, and how often
+    /// only in part
+    pub reroutes: usize,
+    pub in_part: usize,
+    /// Nets it could not route
+    pub unrouted: usize,
+}
+
 /// A design's wires as one routing left them: what [`lay`] returns
 struct Laid {
     routed: route::Routed,
     wired: Option<wiring::Wired>,
-    wiring_seconds: f64,
     timing: Option<TimingReport>,
     global_slack_ps: Option<(Option<f64>, Option<f64>)>,
 }
@@ -624,6 +673,8 @@ struct Laying<'a> {
     options: TimingOptions<'a>,
     /// Whether the design has clocks to time it against
     timed: bool,
+    /// Every time the wires were drawn so far
+    passes: std::cell::RefCell<Vec<WiringPass>>,
     /// Whether the wires are drawn, or the global routes all there is
     detailed: bool,
 }
@@ -674,7 +725,7 @@ impl Laying<'_> {
             )?,
             false => None,
         };
-        let (mut wired, mut wiring_seconds, mut global_slack_ps) = (None, 0.0, None);
+        let (mut wired, mut global_slack_ps) = (None, None);
         if self.detailed {
             let started = std::time::Instant::now();
             let keep = match earlier {
@@ -699,7 +750,15 @@ impl Laying<'_> {
                 &wiring::WiringOptions::default(),
                 keep.as_ref(),
             )?;
-            wiring_seconds = started.elapsed().as_secs_f64();
+            let wiring_seconds = started.elapsed().as_secs_f64();
+            self.passes.borrow_mut().push(WiringPass {
+                seconds: wiring_seconds,
+                nets: drawn.nets.iter().flatten().count(),
+                kept: drawn.kept,
+                reroutes: drawn.reroutes,
+                in_part: drawn.in_part,
+                unrouted: drawn.unrouted.len(),
+            });
             log::debug!(
                 "detailed routing: {wiring_seconds:.1} s, {} nets kept as drawn, {} routed again",
                 drawn.kept,
@@ -723,7 +782,6 @@ impl Laying<'_> {
         Ok(Laid {
             routed,
             wired,
-            wiring_seconds,
             timing,
             global_slack_ps,
         })
@@ -812,6 +870,7 @@ pub fn route_and_repair(
         constraints,
         options,
         timed: placed.timing.is_some(),
+        passes: std::cell::RefCell::new(Vec::new()),
         detailed,
     };
     let slew_ps = match repair_options {
@@ -898,7 +957,7 @@ pub fn route_and_repair(
     Ok(Wires {
         routed: laid.routed,
         wired: laid.wired,
-        wiring_seconds: laid.wiring_seconds,
+        passes: laying.passes.into_inner(),
         timing: laid.timing,
         global_slack_ps: laid.global_slack_ps,
         repair: report,
