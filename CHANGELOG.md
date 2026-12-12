@@ -157,6 +157,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   left 8 ps within the target was 0.4 ps over it after a sign-off
   extraction. Nets are reported as too slow only beyond the target
   itself
+- **Load repair does not replace a driver by a slower cell** — the
+  smallest cell that drives a net in time can be one with a second stage
+  inside (sky130's `bufbuf_16` is smaller than `buf_16`), whose output
+  switches later than that of the driver it replaces. Such a cell is no
+  longer taken: the driver gets a copy or the net a buffer instead. On
+  the sky130 hierarchical ALU behind a driving cell the worst path
+  arrives 0.07 ns earlier, and with `--slew-margin 2` the ALU's worst
+  path is no later than without a margin (it was 0.09 ns later)
 - **Every pass of detailed routing is reported** — a build that repairs
   loads or hold on the wires draws them more than once, and only the
   last pass was printed: its time and take-ups said nothing of the first,

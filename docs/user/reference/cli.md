@@ -342,8 +342,11 @@ of its wire), and each net is checked against what its driver's Liberty
 transition tables and `max_capacitance` allow:
 
 - a driver over its load is replaced by the smallest cell of the same
-  function and pins that drives the load in time;
-- where no size does, the net's readers are split into groups by where
+  function and pins that drives the load in time and is no slower into
+  it than the driver is (a buffer with a second stage inside drives a
+  large load at a sharp edge, but its output switches later than that of
+  the plain buffer it would replace);
+- where no such cell is, the net's readers are split into groups by where
   they are, each small enough for a buffer, and a buffer is placed in the
   middle of each group;
 - the new and the widened cells are legalized with as little movement of
@@ -374,10 +377,10 @@ own measure of each wire, and a sign-off extraction measures a little
 differently (a percent or so on a net of many pins), so a net left
 just within the target here can be just over it there. Nets are
 reported as too slow only beyond the target itself. A margin is not
-free: every net inside it is another repair, and a stronger or another
-cell on a path that sets the clock's period can cost slack there
-(sky130 ALU behind a driving cell, 2%: one more driver sized up, and
-the worst setup slack 0.56 ns becomes 0.33 ns).
+free: every net inside it is another repair, and another cell on a
+path that sets the clock's period can cost slack there (sky130
+hierarchical ALU behind a driving cell, 2%: one more input is buffered,
+and the worst path arrives 0.10 ns later).
 
 What a driver can drive is read there from a straight line through its
 transition table: for a sharp edge at the driver's own input, and a wire
