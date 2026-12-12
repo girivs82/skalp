@@ -783,6 +783,7 @@ fn extraction_rules_weigh_the_wires_among_their_neighbours() {
             max_slew_ps: between,
             rules,
             driving_cell: None,
+            margin: 0.0,
         };
         let (design, _, repaired) =
             asic::place_and_repair(&mut netlist, &library, &lef, &tapped(0.5), &options)

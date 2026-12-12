@@ -56,13 +56,21 @@ pub struct RepairOptions {
     /// Without one a port is taken to drive what the library's strongest
     /// buffer does.
     pub driving_cell: Option<String>,
+    /// How far below the slowest transition allowed the loads are
+    /// repaired to, as a share of it (0.02: to 98% of it). Repair works
+    /// from this flow's own measure of each wire, and a sign-off
+    /// extraction measures a little differently: a net repaired to just
+    /// within the limit here can be just over it there.
+    pub margin: f64,
 }
 
 /// What repair did, over all its rounds
 #[derive(Debug, Clone, Default)]
 pub struct RepairReport {
-    /// The slew target used, in picoseconds
+    /// The slew target, in picoseconds, and the transition the loads
+    /// were repaired to (the target less the margin)
     pub max_slew_ps: f64,
+    pub repaired_to_ps: f64,
     /// Nets whose driver was over its load before anything was changed
     pub overloaded: usize,
     /// Drivers replaced by a stronger cell
@@ -77,9 +85,12 @@ pub struct RepairReport {
 /// the target (see [`repair_round`]'s `measured`)
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MeasuredRepair {
-    /// The slew target, in picoseconds
+    /// The slew target, in picoseconds, and the transition the loads
+    /// are repaired to (the target less the margin)
     pub max_slew_ps: f64,
-    /// Nets measured slower than the target before anything was changed
+    pub repaired_to_ps: f64,
+    /// Nets measured slower than they are repaired to before anything
+    /// was changed
     pub slow: usize,
     /// Drivers replaced by a stronger cell
     pub resized: usize,
@@ -95,6 +106,19 @@ pub struct MeasuredRepair {
     pub still_slow: Vec<(String, f64)>,
     /// The rows had no room for the cells a round wanted
     pub no_room: bool,
+}
+
+/// The transition the loads are repaired to: the slew target
+/// ([`slew_target_ps`]) less the margin ([`RepairOptions::margin`])
+pub fn repair_to_ps(library: &TechLibrary, options: &RepairOptions) -> Result<f64> {
+    let target = slew_target_ps(library, options)?;
+    if !(0.0..1.0).contains(&options.margin) {
+        return Err(AsicError::Design(format!(
+            "a slew margin of {} % is not from 0 to below 100",
+            100.0 * options.margin
+        )));
+    }
+    Ok(target * (1.0 - options.margin))
 }
 
 /// One round's changes
@@ -281,7 +305,7 @@ pub fn repair_round(
     options: &RepairOptions,
     measured: Option<&[Option<NetSlew>]>,
 ) -> Result<Round> {
-    let slew_ps = slew_target_ps(library, options)?;
+    let slew_ps = repair_to_ps(library, options)?;
     let terminals = Terminals::of(design, lef);
     let wires = WireModel::new(design, lef, &terminals, options.rules.as_ref())?;
     // What drives a port, as far as the library says

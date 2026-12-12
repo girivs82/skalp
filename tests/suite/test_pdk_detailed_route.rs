@@ -665,6 +665,111 @@ fn wires_kept_through_a_repair_are_as_sound_as_new_ones() {
 }
 
 #[test]
+fn a_net_just_within_the_transition_limit_is_repaired_with_a_margin() {
+    use skalp_place_route::asic::{self, RepairOptions, TimingOptions};
+    let liberty = parse_liberty(LIBERTY).expect("the library parses");
+    let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
+    let build = || {
+        let library = import_liberty_with(&liberty, &[], &clock_buffers, &[])
+            .expect("the library imports")
+            .0;
+        build_on(library, lef(), CHOICE, None)
+    };
+    let routed = |built: &mut Built, repair: Option<&RepairOptions>| {
+        let rules = built.rules.clone();
+        let options = TimingOptions {
+            rules: Some(&rules),
+            paths: 1,
+            propagated: true,
+            hold_short_of_ps: None,
+        };
+        asic::route_and_repair(
+            &mut built.netlist,
+            &built.library,
+            &built.lef,
+            &mut built.placed,
+            repair,
+            None,
+            &built.constraints,
+            &options,
+            true,
+        )
+        .expect("the design routes")
+    };
+    // How slow the slowest net is on its wires
+    let mut built = build();
+    let wires = routed(&mut built, None);
+    let slow = slowest(&built.placed.design, wires.timing.as_ref().unwrap());
+    let cells = built.netlist.cells.len();
+
+    // Held to a little more than that, nothing is repaired on the wires
+    let limit = slow + 1.0;
+    let mut built = build();
+    let exact = RepairOptions {
+        max_slew_ps: Some(limit),
+        rules: Some(built.rules.clone()),
+        ..Default::default()
+    };
+    let wires = routed(&mut built, Some(&exact));
+    let report = wires
+        .repair
+        .clone()
+        .expect("the routed design was measured");
+    assert_eq!((report.slow, report.rounds), (0, 0), "{report:?}");
+    assert_eq!(report.repaired_to_ps, limit);
+    assert_eq!(built.netlist.cells.len(), cells);
+
+    // With a margin of 2% the net is slower than what the loads are
+    // repaired to, and is repaired: it ends within the limit less the
+    // margin, and nothing is reported against the limit itself
+    let mut built = build();
+    let margin = RepairOptions {
+        margin: 0.02,
+        ..exact.clone()
+    };
+    let wires = routed(&mut built, Some(&margin));
+    let report = wires
+        .repair
+        .clone()
+        .expect("the routed design was measured");
+    assert_eq!(report.max_slew_ps, limit);
+    assert!((report.repaired_to_ps - 0.98 * limit).abs() < 1e-9);
+    assert!(report.slow >= 1 && report.rounds >= 1, "{report:?}");
+    assert!(report.resized + report.buffers >= 1, "{report:?}");
+    assert!(report.still_slow.is_empty(), "{report:?}");
+    assert_eq!(wires.passes.len(), 1 + report.rounds);
+    let after = slowest(&built.placed.design, wires.timing.as_ref().unwrap());
+    assert!(after <= 0.98 * limit, "{after} ps of {limit}");
+    let wired = wires.wired.as_ref().expect("the wires were drawn");
+    assert!(wired.violations.is_empty(), "{:?}", wired.violations);
+
+    // A margin of all the limit or more is refused
+    let mut built = build();
+    let all = RepairOptions {
+        margin: 1.0,
+        ..exact.clone()
+    };
+    let options = TimingOptions {
+        rules: None,
+        paths: 1,
+        propagated: true,
+        hold_short_of_ps: None,
+    };
+    assert!(asic::route_and_repair(
+        &mut built.netlist,
+        &built.library,
+        &built.lef,
+        &mut built.placed,
+        Some(&all),
+        None,
+        &built.constraints,
+        &options,
+        true,
+    )
+    .is_err());
+}
+
+#[test]
 fn the_drawn_wires_are_counted_over_the_crossings_of_the_grid() {
     let (built, wired) = wired_of(CHOICE);
     let design = &built.placed.design;
