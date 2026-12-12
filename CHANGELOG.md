@@ -151,6 +151,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
+- **Hold repair on routed wires** — hold repair was decided on wires
+  estimated before routing, and a repair of the loads after routing
+  moved what it had decided on. The hold checks are now made again on
+  the routed design: an end whose data comes too early on its wires
+  gets delay as before routing, each round is routed (only the nets it
+  touched) and kept when the checks are better for it on the new wires,
+  for six routings at most
 - **Load repair against measured transitions** — load repair held each
   driver to a load read from its table for a sharp edge at its input and
   a wire without resistance. The loads are now looked at again against

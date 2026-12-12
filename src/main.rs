@@ -2938,31 +2938,32 @@ fn place_on_pdk(
     }
     // Delay where data comes too early, now that the clocks are as late
     // at each flip-flop as their trees make them
-    if placement.hold_repair {
-        if placement.hold_margin_ns < 0.0 {
-            anyhow::bail!(
-                "--hold-margin {} is negative: it is how much later than needed data must come",
-                placement.hold_margin_ns
-            );
-        }
+    if placement.hold_repair && placement.hold_margin_ns < 0.0 {
+        anyhow::bail!(
+            "--hold-margin {} is negative: it is how much later than needed data must come",
+            placement.hold_margin_ns
+        );
+    }
+    let hold = placement.hold_repair.then(|| asic::HoldOptions {
+        margin_ps: placement.hold_margin_ns * 1000.0,
+        max_slew_ps: repair
+            .as_ref()
+            .and_then(|repair| asic::repair::slew_target_ps(library, repair).ok()),
+    });
+    if let Some(hold) = &hold {
         placed = asic::repair_hold(
             netlist,
             library,
             &lef,
             placed,
-            &asic::HoldOptions {
-                margin_ps: placement.hold_margin_ns * 1000.0,
-                max_slew_ps: repair
-                    .as_ref()
-                    .and_then(|repair| asic::repair::slew_target_ps(library, repair).ok()),
-            },
+            hold,
             constraints,
             &timing_options,
         )?;
     }
     // The wires, and the loads once more where a net is slower on its
-    // wires than it was estimated: the placement written is the one the
-    // wires are of
+    // wires than it was estimated, and delay once more where data is
+    // earlier on them: the placement written is the one the wires are of
     let wires = if placement.global_route {
         Some(asic::route_and_repair(
             netlist,
@@ -2970,6 +2971,7 @@ fn place_on_pdk(
             &lef,
             &mut placed,
             repair.as_ref(),
+            hold.as_ref(),
             constraints,
             &timing_options,
             placement.detailed_route,
@@ -3167,6 +3169,56 @@ fn place_on_pdk(
             eprintln!(
                 "⚠️  {} ends still have their data too early ({}{}): {} of them have nowhere \
                  on their path that could wait without failing a setup check{}",
+                held.unrepaired.len(),
+                shown.join(", "),
+                if held.unrepaired.len() > shown.len() {
+                    ", ..."
+                } else {
+                    ""
+                },
+                held.held_by_setup,
+                if held.no_room {
+                    "; the rows have no room for more delay cells (a lower --utilization \
+                     leaves some)"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+    if let Some(held) = wires
+        .as_ref()
+        .and_then(|wires| wires.hold.as_ref())
+        .filter(|held| held.short > 0)
+    {
+        let kinds: Vec<String> = held
+            .cells
+            .iter()
+            .map(|(cell, count)| format!("{count} {cell}"))
+            .collect();
+        println!(
+            "   On their routed wires {} ends had their data too early (worst slack {:.3} ns): \
+             {} delay cells added{}{}",
+            held.short,
+            held.worst_before_ps.unwrap_or(0.0) / 1000.0,
+            held.added(),
+            if kinds.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", kinds.join(", "))
+            },
+            match held.rounds {
+                0 => String::new(),
+                1 => ", and the design routed again once".to_string(),
+                rounds => format!(", and the design routed again {rounds} times"),
+            }
+        );
+        if !held.unrepaired.is_empty() {
+            let shown: Vec<&str> = held.unrepaired.iter().take(5).map(String::as_str).collect();
+            eprintln!(
+                "⚠️  {} ends still have their data too early on their routed wires ({}{}): {} \
+                 of them have nowhere on their path that could wait without failing a setup \
+                 check{}",
                 held.unrepaired.len(),
                 shown.join(", "),
                 if held.unrepaired.len() > shown.len() {
