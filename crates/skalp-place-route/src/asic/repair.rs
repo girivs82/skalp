@@ -28,6 +28,7 @@
 
 use super::design::{Design, Terminals};
 use super::lef::{Lef, PinDirection};
+use super::timing::NetSlew;
 use super::wires::{ExtractionRules, Footprint, WireModel};
 use super::{AsicError, Result};
 use crate::collections::HashMap;
@@ -72,6 +73,30 @@ pub struct RepairReport {
     pub unrepaired: Vec<String>,
 }
 
+/// What repair did where timing analysis measured a net slower than
+/// the target (see [`repair_round`]'s `measured`)
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MeasuredRepair {
+    /// The slew target, in picoseconds
+    pub max_slew_ps: f64,
+    /// Nets measured slower than the target before anything was changed
+    pub slow: usize,
+    /// Drivers replaced by a stronger cell
+    pub resized: usize,
+    /// Cells added: buffers behind a driver, and copies beside one
+    pub buffers: usize,
+    /// Of those, copies of a driver beside it
+    pub copies: usize,
+    /// Rounds that changed the netlist: each is followed by measuring
+    /// again (after routing: by routing again)
+    pub rounds: usize,
+    /// Nets still slower than the target at the end, with their slowest
+    /// transition in picoseconds, the slowest first
+    pub still_slow: Vec<(String, f64)>,
+    /// The rows had no room for the cells a round wanted
+    pub no_room: bool,
+}
+
 /// One round's changes
 #[derive(Debug, Default)]
 pub struct Round {
@@ -81,6 +106,8 @@ pub struct Round {
     pub stuck: Vec<String>,
     pub resized: usize,
     pub buffers: usize,
+    /// Of the buffers: copies of a net's driver, put beside it
+    pub copies: usize,
     /// Where each new buffer belongs: instance name to the lower left
     /// corner wanted, in database units
     pub hints: HashMap<String, (i64, i64)>,
@@ -162,16 +189,18 @@ impl<'a> Repairer<'a> {
     /// Split readers into groups by position, each within `limit`: the
     /// longer side of the box around a group is cut at its middle reader
     /// until the group and its wire load a buffer at its centre no more
-    /// than that
+    /// than that. With `parted` the readers are cut once whatever they
+    /// load.
     fn groups(
         &self,
         mut readers: Vec<Reader>,
         limit: f64,
+        parted: bool,
         own: &Footprint,
         out: &mut Vec<Vec<Reader>>,
     ) {
         let centre = centre(&readers);
-        if readers.len() <= 1 || self.load(Some(centre), &readers, &[], own) <= limit {
+        if readers.len() <= 1 || (!parted && self.load(Some(centre), &readers, &[], own) <= limit) {
             out.push(readers);
             return;
         }
@@ -192,8 +221,8 @@ impl<'a> Repairer<'a> {
             readers.sort_by_key(|r| (r.at.1, r.at.0, r.component));
         }
         let upper = readers.split_off(readers.len() / 2);
-        self.groups(readers, limit, own, out);
-        self.groups(upper, limit, own, out);
+        self.groups(readers, limit, false, own, out);
+        self.groups(upper, limit, false, own, out);
     }
 }
 
@@ -217,33 +246,50 @@ enum Change {
         cell: String,
         at: (i64, i64),
         readers: Vec<(usize, String)>,
+        /// The cell is a copy of this component, the net's driver, and
+        /// reads what that reads: beside it, not behind it
+        copy_of: Option<usize>,
     },
 }
 
 /// One round of repair on a placed design. `view` is the netlist as the
-/// design was built from it; `slew_ps` the transition time the loads are
-/// held to (see [`slew_target_ps`]); of `options` the round reads the
-/// extraction rules to weigh wires with and the cell that drives the
-/// input ports. The netlist is changed; the design is not (see
-/// [`Round::hints`]).
+/// design was built from it; `options` give the transition time the
+/// loads are held to (see [`slew_target_ps`]), the extraction rules to
+/// weigh wires with and the cell that drives the input ports. The
+/// netlist is changed; the design is not (see [`Round::hints`]).
+///
+/// What a driver can drive is read from a straight line through its
+/// transition table: the transition against the load, for a sharp edge
+/// at its input and with no resistance in the wire. `measured` is what
+/// timing analysis found instead, per net of the design
+/// ([`TimingReport::net_slew_ps`](super::timing::TimingReport::net_slew_ps)):
+/// the slowest transition at the net's driver and at any of its pins,
+/// with the edges the driver's inputs really have and the wires as they
+/// are (see [`NetSlew`]). A net with a measurement is held to the target
+/// less what the measurement is slower than the line says at the net's
+/// load: it is over its load exactly when it was measured slower than
+/// the target. Where no stronger cell will do, a buffer or an inverter
+/// gets copies of itself beside it that take the readers far from it
+/// (no path is a cell longer for it); behind any other driver the
+/// readers are parted behind buffers.
 pub fn repair_round(
     netlist: &mut GateNetlist,
     library: &TechLibrary,
     view: &PhysicalNetlist,
     design: &Design,
     lef: &Lef,
-    slew_ps: f64,
     options: &RepairOptions,
+    measured: Option<&[Option<NetSlew>]>,
 ) -> Result<Round> {
+    let slew_ps = slew_target_ps(library, options)?;
     let terminals = Terminals::of(design, lef);
     let wires = WireModel::new(design, lef, &terminals, options.rules.as_ref())?;
-    // What a port's net may load whatever drives the port
-    let port_limit = options
+    // What drives a port, as far as the library says
+    let port_drive = options
         .driving_cell
         .as_deref()
         .and_then(|name| library.get_cell(name))
-        .and_then(|entry| entry.drive.as_ref())
-        .map(|drive| drive.load_limit_ff(slew_ps));
+        .and_then(|entry| entry.drive.as_ref());
 
     let mut repairer = Repairer {
         lef,
@@ -266,7 +312,13 @@ pub fn repair_round(
             .then(a.0.name.cmp(&b.0.name))
     });
     repairer.buffers = buffers;
-    let strongest_buffer = repairer.buffers.iter().map(|b| b.1).fold(0.0_f64, f64::max);
+    // With no cell named for it, a port is taken to drive what the
+    // library's strongest buffer does
+    let port_drive = port_drive.or(repairer
+        .buffers
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .and_then(|(entry, _)| entry.drive.as_ref()));
 
     let entry_of = |component: usize| -> Option<&LibraryCell> {
         library.get_cell(&netlist.cells.get(component)?.cell_type)
@@ -331,18 +383,32 @@ pub fn repair_round(
             .collect();
         let own = repairer.wires.footprint(&all);
         let load = repairer.load(Some(driver_at), &readers, &ports, &own);
-        // A port drives what its driving cell does; with none named, what
-        // the library's strongest buffer does
         let driver_entry = driver.and_then(entry_of);
-        let limit = match (driver, driver_entry) {
-            (Some(_), Some(entry)) => match repairer.limit(entry) {
-                Some(limit) => limit,
-                None => continue,
-            },
-            (Some(_), None) => continue,
-            (None, _) => port_limit.unwrap_or(strongest_buffer),
+        let drive = match driver {
+            Some(_) => driver_entry.and_then(|entry| entry.drive.as_ref()),
+            None => port_drive,
         };
-        if load <= limit || limit <= 0.0 {
+        let Some(drive) = drive else {
+            continue;
+        };
+        // The transition the straight line is read at for this net: the
+        // target, less what the net was measured slower than the line
+        // (a port's declared edge is no measure of what drives the port:
+        // its net is held to the line unless its wire alone is too much)
+        let measure = measured.and_then(|measured| measured[n]);
+        let slow = measure.is_some_and(|slew| slew.over(slew_ps));
+        let held_to = match measure {
+            Some(slew) if slow || !slew.stated => slew_ps - (slew.slowest_ps - drive.slew_ps(load)),
+            _ => slew_ps,
+        };
+        let limit = drive.load_limit_ff(held_to);
+        // Of that, what is the driver's own (the edge at its input, its
+        // load): the rest is the wire's, and goes with the wire
+        let driver_held_to = match measure {
+            Some(slew) if slow => slew_ps - (slew.driver_ps - drive.slew_ps(load)),
+            _ => slew_ps,
+        };
+        if !slow && (load <= limit || limit <= 0.0) {
             continue;
         }
         round.overloaded.push(net.name.clone());
@@ -364,7 +430,12 @@ pub fn repair_round(
                 .into_iter()
                 .filter(|other| other.name != entry.name && same_pins(other))
                 .filter(|other| repairer.placeable(other))
-                .filter(|other| repairer.limit(other).is_some_and(|l| l >= load))
+                .filter(|other| {
+                    other
+                        .drive
+                        .as_ref()
+                        .is_some_and(|drive| drive.load_limit_ff(held_to) >= load)
+                })
                 .min_by(|a, b| {
                     let area = |c: &LibraryCell| c.area.unwrap_or(f64::MAX);
                     area(a).total_cmp(&area(b)).then(a.name.cmp(&b.name))
@@ -385,9 +456,50 @@ pub fn repair_round(
             round.stuck.push(net.name.clone());
             continue;
         }
+        // The readers of a net measured slow are parted even where one
+        // buffer would do by the line: the same load behind one more
+        // cell is no faster. What the new nets come to is measured in
+        // the next round
+        let strongest_buffer = repairer.buffers.iter().map(|b| b.1).fold(0.0_f64, f64::max);
+        // A buffer or an inverter measured slow is not given more cells
+        // behind it, which the path through it would be longer by: a
+        // copy of it beside it, reading what it reads, takes the readers
+        // far from it
+        let copied = driver.zip(driver_entry).filter(|(_, entry)| {
+            slow && entry.inputs.len() == 1
+                && entry.outputs.len() == 1
+                && matches!(entry.function, CellFunction::Buf | CellFunction::Inv)
+        });
         let mut groups = Vec::new();
-        repairer.groups(readers.clone(), strongest_buffer, &own, &mut groups);
         let mut planned: Vec<Change> = Vec::new();
+        if let Some((component, entry)) = copied {
+            repairer.groups(
+                readers.clone(),
+                drive.load_limit_ff(driver_held_to),
+                true,
+                &own,
+                &mut groups,
+            );
+            // The driver keeps the group nearest it
+            let far = |group: &Vec<Reader>| {
+                let at = centre(group);
+                (at.0 - driver_at.0).abs() + (at.1 - driver_at.1).abs()
+            };
+            if let Some(kept) = (0..groups.len()).min_by_key(|&k| (far(&groups[k]), k)) {
+                groups.remove(kept);
+            }
+            for group in groups.drain(..) {
+                planned.push(Change::Buffer {
+                    net: n,
+                    cell: entry.name.clone(),
+                    at: centre(&group),
+                    readers: group.iter().map(|r| (r.component, r.pin.clone())).collect(),
+                    copy_of: Some(component),
+                });
+            }
+        } else {
+            repairer.groups(readers.clone(), strongest_buffer, slow, &own, &mut groups);
+        }
         for group in groups {
             let mut at = centre(&group);
             if group.len() == 1 {
@@ -412,12 +524,14 @@ pub fn repair_round(
                 .iter()
                 .find(|(_, limit)| *limit >= group_load)
                 .or(repairer.buffers.iter().max_by(|a, b| a.1.total_cmp(&b.1)))
+                .map(|(entry, _)| *entry)
                 .expect("the library has a buffer");
             planned.push(Change::Buffer {
                 net: n,
-                cell: buffer.0.name.clone(),
+                cell: buffer.name.clone(),
                 at,
                 readers: group.iter().map(|r| (r.component, r.pin.clone())).collect(),
+                copy_of: None,
             });
         }
         // Buffers must lighten the driver's load, or they are no repair:
@@ -435,6 +549,9 @@ pub fn repair_round(
             continue;
         }
         round.buffers += planned.len();
+        if copied.is_some() {
+            round.copies += planned.len();
+        }
         changes.extend(planned);
     }
 
@@ -453,12 +570,18 @@ pub fn repair_round(
                 cell,
                 at,
                 readers,
+                copy_of,
             } => {
                 let source = view.net_ids[net];
                 let base = netlist.nets[source.0 as usize].name.clone();
+                // A copy reads what its original reads
+                let (reads, suffix) = match copy_of {
+                    Some(component) => (netlist.cells[component].inputs.clone(), "copy"),
+                    None => (vec![source], "buf"),
+                };
                 let mut k = 0;
                 let name = loop {
-                    let name = format!("{base}_buf{k}");
+                    let name = format!("{base}_{suffix}{k}");
                     if names.insert(name.clone()) {
                         break name;
                     }
@@ -474,7 +597,7 @@ pub fn repair_round(
                     library_name.clone(),
                     entry.fit,
                     format!("{name}.driver"),
-                    vec![source],
+                    reads,
                     vec![output],
                 );
                 buffer.function = Some(entry.function.clone());

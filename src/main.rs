@@ -2904,6 +2904,20 @@ fn place_on_pdk(
         ),
         other => other.into(),
     })?;
+    // The loads again, against the transitions timing measures: a cell
+    // behind a slow edge and the far end of a long wire are slower than
+    // the load alone says
+    if let Some(repair) = &repair {
+        placed = asic::repair_measured(
+            netlist,
+            library,
+            &lef,
+            placed,
+            repair,
+            constraints,
+            &timing_options,
+        )?;
+    }
     // The clock trees, built to the same transition limit as the loads
     // are repaired to
     if placement.clock_tree && (has_limit || placement.max_clock_slew_ns.is_some()) {
@@ -2946,6 +2960,23 @@ fn place_on_pdk(
             &timing_options,
         )?;
     }
+    // The wires, and the loads once more where a net is slower on its
+    // wires than it was estimated: the placement written is the one the
+    // wires are of
+    let wires = if placement.global_route {
+        Some(asic::route_and_repair(
+            netlist,
+            library,
+            &lef,
+            &mut placed,
+            repair.as_ref(),
+            constraints,
+            &timing_options,
+            placement.detailed_route,
+        )?)
+    } else {
+        None
+    };
     let clock_trees = placed.clock_trees;
     let held = placed.hold;
     let design = placed.design;
@@ -2984,6 +3015,63 @@ fn place_on_pdk(
                 } else {
                     ""
                 }
+            );
+        }
+    }
+    let slow_names = |slow: &[(String, f64)]| {
+        let shown: Vec<String> = slow
+            .iter()
+            .take(10)
+            .map(|(name, slew)| format!("{name} ({:.2} ns)", slew / 1e3))
+            .collect();
+        format!(
+            "{}{}",
+            shown.join(", "),
+            if slow.len() > shown.len() {
+                ", ..."
+            } else {
+                ""
+            }
+        )
+    };
+    if let Some(measured) = placed.measured.as_ref().filter(|m| m.slow > 0) {
+        println!(
+            "   Measured on the placed design, {} nets were still slower than that: {} \
+             drivers sized up, {} copied, {} buffers added",
+            measured.slow,
+            measured.resized,
+            measured.copies,
+            measured.buffers - measured.copies
+        );
+    }
+    if let Some(repair) = wires
+        .as_ref()
+        .and_then(|wires| wires.repair.as_ref())
+        .filter(|repair| repair.slow > 0)
+    {
+        println!(
+            "   On their routed wires {} nets were slower than that: {} drivers sized up, {} \
+             copied, {} buffers added, and the design routed again {}",
+            repair.slow,
+            repair.resized,
+            repair.copies,
+            repair.buffers - repair.copies,
+            match repair.rounds {
+                1 => "once".to_string(),
+                rounds => format!("{rounds} times"),
+            }
+        );
+        if !repair.still_slow.is_empty() {
+            eprintln!(
+                "⚠️  {} nets are slower than the transition limit on their routed wires{}: {}",
+                repair.still_slow.len(),
+                if repair.no_room {
+                    " (the rows have no room for more buffers; a lower --utilization leaves \
+                     some)"
+                } else {
+                    ""
+                },
+                slow_names(&repair.still_slow)
             );
         }
     }
@@ -3101,24 +3189,8 @@ fn place_on_pdk(
     // Worst setup and hold slack with the global routes' wires, where
     // the report is of the wires as drawn
     let mut global_timing: Option<(Option<f64>, Option<f64>)> = None;
-    if placement.global_route {
-        let routed = asic::route::route(&design, &lef, &asic::route::RouteOptions::default())?;
-        // The routes say more of each wire than the placement did: time
-        // the design again with them, and write them for other tools
-        if let Some(placed_timing) = &placed.timing {
-            routed_timing = asic::time_routed(
-                netlist,
-                library,
-                &lef,
-                &design,
-                &routed,
-                constraints,
-                &asic::TimingOptions {
-                    propagated: placed_timing.propagated,
-                    ..timing_options
-                },
-            )?;
-        }
+    if let Some(wires) = wires {
+        let routed = wires.routed;
         let guides = output_dir.join("design.guide");
         fs::write(&guides, routed.guides(&design))?;
         fs::write(output_dir.join("design_route.rpt"), routed.text())?;
@@ -3155,21 +3227,14 @@ fn place_on_pdk(
         }
         println!("   Guides written to {guides:?}");
         // The wires themselves, on the tracks
-        let mut drawn: Option<asic::wiring::Wired> = None;
-        if placement.detailed_route {
-            let started = std::time::Instant::now();
-            let wired = asic::wiring::wire(
-                &design,
-                &lef,
-                &routed,
-                &asic::wiring::WiringOptions::default(),
-            )?;
+        let drawn: Option<asic::wiring::Wired> = wires.wired;
+        if let Some(wired) = &drawn {
             let routed_def = output_dir.join("design_routed.def");
-            fs::write(&routed_def, asic::def::write_routed_def(&design, &wired))?;
+            fs::write(&routed_def, asic::def::write_routed_def(&design, wired))?;
             fs::write(output_dir.join("design_wiring.rpt"), wired.text(&design))?;
             println!(
                 "🧵 Detailed routing ({:.1} s): {} nets, {} taken up and routed again",
-                started.elapsed().as_secs_f64(),
+                wires.wiring_seconds,
                 wired.nets.iter().flatten().count(),
                 wired.reroutes
             );
@@ -3194,28 +3259,9 @@ fn place_on_pdk(
                 count => println!("⚠️  {count} violations (see design_wiring.rpt)"),
             }
             println!("   Wires written to {routed_def:?}");
-            drawn = Some(wired);
+            global_timing = wires.global_slack_ps;
         }
-        // The wires as drawn say more again than the routes: where they
-        // are, the design is timed with them
-        if let (Some(wired), Some(placed_timing)) = (&drawn, &placed.timing) {
-            global_timing = routed_timing
-                .as_ref()
-                .map(|timing| (timing.setup.worst_ps, timing.hold.worst_ps));
-            routed_timing = asic::time_wired(
-                netlist,
-                library,
-                &lef,
-                &design,
-                &routed,
-                wired,
-                constraints,
-                &asic::TimingOptions {
-                    propagated: placed_timing.propagated,
-                    ..timing_options
-                },
-            )?;
-        }
+        routed_timing = wires.timing;
         // The wires for other tools: as drawn where they are, else as
         // the routes lay them
         let terminals = asic::Terminals::of(&design, &lef);
