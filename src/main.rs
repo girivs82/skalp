@@ -3242,6 +3242,7 @@ fn place_on_pdk(
     // the report is of the wires as drawn
     let mut global_timing: Option<(Option<f64>, Option<f64>)> = None;
     if let Some(wires) = wires {
+        let wiring_report = wires.wiring_text(&design);
         let routed = wires.routed;
         let guides = output_dir.join("design.guide");
         fs::write(&guides, routed.guides(&design))?;
@@ -3283,23 +3284,45 @@ fn place_on_pdk(
         if let Some(wired) = &drawn {
             let routed_def = output_dir.join("design_routed.def");
             fs::write(&routed_def, asic::def::write_routed_def(&design, wired))?;
-            fs::write(output_dir.join("design_wiring.rpt"), wired.text(&design))?;
+            if let Some(report) = wiring_report {
+                fs::write(output_dir.join("design_wiring.rpt"), report)?;
+            }
+            let seconds: f64 = wires.passes.iter().map(|pass| pass.seconds).sum();
             println!(
                 "🧵 Detailed routing ({:.1} s): {} nets, {} taken up and routed again ({} of \
                  them in part)",
-                wires.wiring_seconds,
+                seconds,
                 wired.nets.iter().flatten().count(),
-                wired.reroutes,
-                wired.in_part
+                wires.passes.iter().map(|pass| pass.reroutes).sum::<usize>(),
+                wires.passes.iter().map(|pass| pass.in_part).sum::<usize>()
             );
-            if wired.kept > 0 {
-                println!(
-                    "   {} nets kept the wires they had before the loads were repaired",
-                    wired.kept
-                );
+            // Every time the wires were drawn, where a repair on them
+            // had them drawn again
+            if wires.passes.len() > 1 {
+                for (index, pass) in wires.passes.iter().enumerate() {
+                    println!("   pass {}: {}", index + 1, pass.text());
+                }
             }
+            let crossings = wired.crossing_use(&routed);
             for (layer, um) in wired.wire_um() {
-                println!("   {layer}: {um:.0} um of wire");
+                match crossings.iter().find(|used| used.name == layer) {
+                    Some(used) => println!(
+                        "   {layer}: {um:.0} um of wire, {:.1}% of its tracks, fullest crossing \
+                         {:.0}%",
+                        100.0 * used.usage as f64 / used.capacity.max(1) as f64,
+                        100.0 * used.fullest
+                    ),
+                    None => println!("   {layer}: {um:.0} um of wire"),
+                }
+            }
+            let (over, beyond) = crossings.iter().fold((0, 0), |(over, beyond), used| {
+                (over + used.over, beyond + used.beyond)
+            });
+            if over > 0 {
+                println!(
+                    "   {over} crossings carry more wires than the global routes count tracks \
+                     there ({beyond} wires beyond them)"
+                );
             }
             for (via, count) in wired.via_counts() {
                 println!("   {via}: {count}");
