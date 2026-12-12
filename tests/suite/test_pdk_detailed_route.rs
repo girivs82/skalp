@@ -156,6 +156,13 @@ fn find(sets: &mut [usize], mut a: usize) -> usize {
 #[test]
 fn every_net_is_one_piece_of_metal_from_pin_to_pin() {
     let (built, wired) = wired();
+    let checked = in_one_piece(&built, &wired);
+    assert!(checked > 200, "{checked} nets");
+}
+
+/// Whether every net's wires are one piece of metal that is on every
+/// pin of the net, measured on the shapes themselves: how many nets
+fn in_one_piece(built: &Built, wired: &Wired) -> usize {
     let design = &built.placed.design;
     assert!(wired.unrouted.is_empty(), "{:?}", wired.unrouted);
     assert!(wired.violations.is_empty(), "{:?}", wired.violations);
@@ -165,7 +172,7 @@ fn every_net_is_one_piece_of_metal_from_pin_to_pin() {
             assert!(wired.nets[n].is_none());
             continue;
         }
-        let metal = metal_of(&built, &wired, n);
+        let metal = metal_of(built, wired, n);
         let mut sets: Vec<usize> = (0..metal.shapes.len()).collect();
         for a in 0..metal.shapes.len() {
             for b in a + 1..metal.shapes.len() {
@@ -233,7 +240,7 @@ fn every_net_is_one_piece_of_metal_from_pin_to_pin() {
         }
         checked += 1;
     }
-    assert!(checked > 200, "{checked} nets");
+    checked
 }
 
 #[test]
@@ -302,6 +309,18 @@ fn wires_lie_on_their_layers_tracks() {
 #[test]
 fn no_metal_is_nearer_to_other_metal_than_the_layers_rule() {
     let (built, wired) = wired();
+    let (pairs, closed, patches) = apart(&built, &wired);
+    assert!(pairs > 1000, "{pairs} pairs measured");
+    assert!(patches > 0);
+    // The design has places where a net's pads would leave such a gap
+    assert!(closed > 0, "no gap in a net's metal had to be closed");
+}
+
+/// Whether no two pieces of the wires' metal are nearer than their
+/// layer's rule, measured on the shapes themselves, and no patch is a
+/// sliver: the pairs measured, the gaps in one net's metal found
+/// closed, and the patches
+fn apart(built: &Built, wired: &Wired) -> (u64, u64, usize) {
     let design = &built.placed.design;
     let lef = &built.lef;
     // Every net's metal, by layer
@@ -310,7 +329,7 @@ fn no_metal_is_nearer_to_other_metal_than_the_layers_rule() {
         if wired.nets[n].is_none() {
             continue;
         }
-        for (layer, rect) in metal_of(&built, &wired, n).shapes {
+        for (layer, rect) in metal_of(built, wired, n).shapes {
             by_layer.entry(layer).or_default().push((n, rect));
         }
     }
@@ -414,7 +433,6 @@ fn no_metal_is_nearer_to_other_metal_than_the_layers_rule() {
             }
         }
     }
-    assert!(pairs > 1000, "{pairs} pairs measured");
     // No patch is a sliver: each is as long one way as the layer's wires
     // are wide at least
     let mut patches = 0;
@@ -429,9 +447,182 @@ fn no_metal_is_nearer_to_other_metal_than_the_layers_rule() {
             patches += 1;
         }
     }
-    assert!(patches > 0);
-    // The design has places where a net's pads would leave such a gap
-    assert!(closed > 0, "no gap in a net's metal had to be closed");
+    (pairs, closed, patches)
+}
+
+/// The slowest transition on a net that is no clock's, as timed
+fn slowest(design: &Design, timing: &skalp_place_route::asic::TimingReport) -> f64 {
+    design
+        .nets
+        .iter()
+        .zip(&timing.net_slew_ps)
+        .filter(|(net, _)| !net.is_clock)
+        .filter_map(|(_, slew)| Some((*slew)?.slowest_ps))
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn an_unchanged_design_keeps_every_route_and_every_wire() {
+    use skalp_place_route::asic::route::route_keeping;
+    use skalp_place_route::asic::wiring::{wire_keeping, Keep};
+    let (built, wired) = wired_of(CHOICE);
+    let design = &built.placed.design;
+    let options = RouteOptions::default();
+    let routed = route(design, &built.lef, &options).expect("the nets route");
+    // Routed again with the first routing to keep: every net's ends are
+    // where they were, and every net has the way it had
+    let same: Vec<Option<usize>> = (0..design.nets.len()).map(Some).collect();
+    let again = route_keeping(design, &built.lef, &options, Some((&routed, &same)))
+        .expect("the nets route");
+    assert_eq!(again.rounds, 0);
+    assert_eq!(again.nets, routed.nets);
+    // A routing of other nets is no help: told that every net was
+    // another one then, each is kept only if its ends were that net's
+    let other: Vec<Option<usize>> = (0..design.nets.len())
+        .map(|net| Some((net + 1) % design.nets.len()))
+        .collect();
+    let astray = route_keeping(design, &built.lef, &options, Some((&routed, &other)))
+        .expect("the nets route");
+    for (net, route) in astray.nets.iter().enumerate() {
+        let Some(route) = route else { continue };
+        let ends: Vec<_> = route.ends.iter().map(|end| end.1).collect();
+        // Its way starts and ends at its own ends
+        assert!(
+            route.steps.is_empty()
+                || ends
+                    .iter()
+                    .all(|end| route.steps.iter().any(|(a, b)| a == end || b == end)),
+            "net {} is not joined at its ends",
+            design.nets[net].name
+        );
+    }
+
+    // Drawn again with the first wires to keep: all of them stay
+    let routable = design.nets.iter().filter(|net| net.pins.len() >= 2).count();
+    let keep = Keep {
+        vias: wired.vias.clone(),
+        nets: wired.nets.clone(),
+        astray: vec![false; design.nets.len()],
+    };
+    let again = wire_keeping(
+        design,
+        &built.lef,
+        &routed,
+        &WiringOptions::default(),
+        Some(&keep),
+    )
+    .expect("the wires are drawn");
+    assert_eq!((again.kept, again.reroutes), (routable, 0));
+    assert_eq!(again.nets, wired.nets);
+    assert!(again.violations.is_empty(), "{:?}", again.violations);
+    // Wires of another LEF's vias are not kept at all
+    let foreign = Keep {
+        vias: wired
+            .vias
+            .iter()
+            .cloned()
+            .chain(["ANOTHER_VIA".to_string()])
+            .collect(),
+        ..keep.clone()
+    };
+    let anew = wire_keeping(
+        design,
+        &built.lef,
+        &routed,
+        &WiringOptions::default(),
+        Some(&foreign),
+    )
+    .expect("the wires are drawn");
+    assert_eq!(anew.kept, 0);
+    assert_eq!(anew.nets, wired.nets);
+}
+
+#[test]
+fn wires_kept_through_a_repair_are_as_sound_as_new_ones() {
+    use skalp_place_route::asic::{self, RepairOptions, TimingOptions};
+    let liberty = parse_liberty(LIBERTY).expect("the library parses");
+    let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
+    let build = || {
+        let library = import_liberty_with(&liberty, &[], &clock_buffers, &[])
+            .expect("the library imports")
+            .0;
+        build_on(library, lef(), CHOICE, None)
+    };
+    // Routed and drawn with nothing to repair: how slow the slowest net
+    // is on its wires
+    let mut built = build();
+    let options = TimingOptions {
+        rules: Some(&built.rules),
+        paths: 1,
+        propagated: true,
+        hold_short_of_ps: None,
+    };
+    let wires = asic::route_and_repair(
+        &mut built.netlist,
+        &built.library,
+        &built.lef,
+        &mut built.placed,
+        None,
+        &built.constraints,
+        &options,
+        true,
+    )
+    .expect("the design routes");
+    let first = wires.wired.as_ref().expect("the wires were drawn");
+    assert_eq!(first.kept, 0);
+    let cells = built.netlist.cells.len();
+    let slow = slowest(&built.placed.design, wires.timing.as_ref().unwrap());
+
+    // The same design held to a little less than that: the slowest net
+    // is repaired once its wires are there, and the design routed again
+    let mut built = build();
+    let repair = RepairOptions {
+        max_slew_ps: Some(slow - 1.0),
+        rules: Some(built.rules.clone()),
+        ..Default::default()
+    };
+    let options = TimingOptions {
+        rules: Some(&built.rules),
+        paths: 1,
+        propagated: true,
+        hold_short_of_ps: None,
+    };
+    let wires = asic::route_and_repair(
+        &mut built.netlist,
+        &built.library,
+        &built.lef,
+        &mut built.placed,
+        Some(&repair),
+        &built.constraints,
+        &options,
+        true,
+    )
+    .expect("the design routes");
+    let repaired = wires
+        .repair
+        .clone()
+        .expect("the routed design was measured");
+    assert!(repaired.slow >= 1 && repaired.rounds >= 1, "{repaired:?}");
+    assert!(built.netlist.cells.len() >= cells);
+    let design = &built.placed.design;
+    let wired = wires.wired.as_ref().expect("the wires were drawn");
+    // Most nets have the wires they had before the repair; the ones the
+    // repair touched, and whatever those pushed aside, are new
+    let routable = design.nets.iter().filter(|net| net.pins.len() >= 2).count();
+    assert!(
+        wired.kept > routable / 2 && wired.kept < routable,
+        "{} of {routable} kept",
+        wired.kept
+    );
+    assert_eq!(wires.routed.overflow(), 0);
+    assert!(wired.violations.is_empty(), "{:?}", wired.violations);
+    assert_eq!(wired.nets.len(), design.nets.len());
+    // Kept or new, measured on the shapes: every net in one piece on all
+    // its pins as the cells stand now, and nothing too near anything
+    let checked = in_one_piece(&built, wired);
+    assert_eq!(checked, routable);
+    let (pairs, _, _) = apart(&built, wired);
+    assert!(pairs > 1000, "{pairs} pairs measured");
 }
 
 #[test]

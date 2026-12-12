@@ -384,8 +384,14 @@ where a stronger cell will do. Where none will, a buffer or an inverter
 gets a copy of itself beside it (reading what it reads, net
 `<net>_copy0`) that takes the readers far from it, so no path is a cell
 longer; behind any other driver the readers are parted behind buffers.
-The design is then measured again, and after routing that means routed
-again as a whole, for up to four rounds each. A net still slower then is
+The design is then measured again, for up to four rounds each. After
+routing that means routing again, but only what the repair touched: a
+net whose ends are in the same grid cells keeps its global route, and a
+net with the same global route and every pin where it was keeps its
+wires as drawn, so long as they are still clear of everything else
+where they lie. The nets of the changed and the moved cells are routed
+anew, and take up kept wires where they find no way past them. A net
+still slower then is
 named in a warning. Clock nets are their trees' business, and the net of
 a port that declares an `input_transition` slower than the target is
 not counted for that edge.

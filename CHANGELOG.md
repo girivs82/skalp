@@ -158,8 +158,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and once on the routed wires: a net slower than the target has its
   driver sized up, a buffer or inverter copied beside itself (no path a
   cell longer), or its readers parted behind buffers, and after routing
-  the design is routed again. The timing report's data gains each net's
-  slowest transition
+  the design is routed again: the nets the repair touched anew, the
+  others keeping their global routes and their wires as drawn. The
+  timing report's data gains each net's slowest transition
 - **Input ports with a real drive** — an input was a perfect source: a
   clean step at the port, whatever it drove. `input_transition: <time>`
   on a port (or as the entity's default in `constraint timing { }`) says
