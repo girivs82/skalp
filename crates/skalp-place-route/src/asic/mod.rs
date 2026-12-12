@@ -287,27 +287,45 @@ fn finish_report(report: &mut PlacementReport, design: &Design, lef: &Lef) {
 
 /// A changed netlist on the floorplan of the design it was changed from:
 /// every cell where it was, each new cell as near as it legally fits to
-/// where `hints` wants it (instance name to lower left corner)
+/// where `hints` wants it (instance name to lower left corner).
+///
+/// A design that is not `settled` makes room: cells move aside for the
+/// new ones, and the placement is then refined for shorter wires, which
+/// can move a cell anywhere. A settled design has its wires, and a cell
+/// that moves loses them and the delays measured on them (one flip-flop
+/// a site aside has its clock net routed again, and every flip-flop on
+/// that net its clock a little sooner or later). There every cell stays
+/// exactly where it is, and the new ones, with those changed for a cell
+/// of another width, take the nearest free sites.
 fn carry_over(
     view: &PhysicalNetlist,
     lef: &Lef,
     design: &Design,
     hints: &HashMap<String, (i64, i64)>,
+    settled: bool,
 ) -> Result<Design> {
     let mut next = Design::from_netlist(view, lef)?;
     next.die = design.die;
     next.rows = design.rows.clone();
     next.tracks = design.tracks.clone();
+    // The cells held in place while the new ones are put between them
+    let mut held = Vec::new();
     {
         let placed = design.component_index();
-        for c in &mut next.components {
+        for (index, c) in next.components.iter_mut().enumerate() {
+            c.status = Status::Placed;
             if let Some(&old) = placed.get(c.name.as_str()) {
                 let old = &design.components[old];
                 (c.x, c.y, c.orient) = (old.x, old.y, old.orient);
+                // A cell changed for one of another width is where it
+                // was only if it still fits there
+                if settled && c.width == old.width {
+                    c.status = Status::Fixed;
+                    held.push(index);
+                }
             } else if let Some(&(x, y)) = hints.get(&c.name) {
                 (c.x, c.y) = (x, y);
             }
-            c.status = Status::Placed;
         }
     }
     next.components.extend(
@@ -329,8 +347,14 @@ fn carry_over(
     if let Some(grid) = &mut next.power {
         grid.connect(&next.components, lef);
     }
-    legalize::legalize(&mut next)?;
-    detail::refine(&mut next, lef);
+    let legal = legalize::legalize(&mut next);
+    for index in held {
+        next.components[index].status = Status::Placed;
+    }
+    legal?;
+    if !settled {
+        detail::refine(&mut next, lef);
+    }
     Ok(next)
 }
 
@@ -372,7 +396,7 @@ fn repair_placed(
         repaired.buffers += round.buffers;
 
         view = view_of(netlist, library)?;
-        design = carry_over(&view, lef, &design, &round.hints)?;
+        design = carry_over(&view, lef, &design, &round.hints, false)?;
     }
 
     let violations = check::check(&design, lef);
@@ -414,7 +438,8 @@ fn slow_nets(design: &Design, timing: &TimingReport, slew_ps: f64) -> Vec<(Strin
 /// One round of load repair against what `timing` measured on `design`
 /// (see [`repair::repair_round`]), with the changed netlist carried onto
 /// the placement. `None` when the round found nothing it could change,
-/// or (`Err(AsicError::Full)`) no room for what it wanted.
+/// or (`Err(AsicError::Full)`) no room for what it wanted. `settled`: the
+/// design has its wires (see [`carry_over`]).
 fn measured_round(
     netlist: &skalp_lir::GateNetlist,
     library: &skalp_lir::TechLibrary,
@@ -422,6 +447,7 @@ fn measured_round(
     design: &Design,
     timing: &TimingReport,
     repair_options: &RepairOptions,
+    settled: bool,
 ) -> Result<Option<(skalp_lir::GateNetlist, Design, repair::Round)>> {
     let mut candidate = netlist.clone();
     let view = view_of(netlist, library)?;
@@ -438,7 +464,7 @@ fn measured_round(
         return Ok(None);
     }
     let view = view_of(&candidate, library)?;
-    let mut next = carry_over(&view, lef, design, &round.hints)?;
+    let mut next = carry_over(&view, lef, design, &round.hints, settled)?;
     let violations = check::check(&next, lef);
     if !violations.is_empty() {
         return Err(AsicError::Design(format!(
@@ -528,6 +554,7 @@ pub fn repair_measured(
             &placed.design,
             &timing,
             repair_options,
+            false,
         ) {
             Ok(Some(round)) => round,
             Ok(None) => break,
@@ -814,6 +841,7 @@ pub fn route_and_repair(
                     &placed.design,
                     now,
                     repair_options,
+                    true,
                 ) {
                     Ok(round) => round,
                     Err(AsicError::Full(_)) => {
@@ -1209,7 +1237,7 @@ fn clock_tree_round(
     )?;
     let view = view_of(netlist, library)?;
     if !built.hints.is_empty() {
-        placed.design = carry_over(&view, lef, &placed.design, &built.hints)?;
+        placed.design = carry_over(&view, lef, &placed.design, &built.hints, false)?;
         let violations = check::check(&placed.design, lef);
         if !violations.is_empty() {
             return Err(AsicError::Design(format!(
@@ -1348,6 +1376,9 @@ trait HoldGround {
     fn keep(&mut self);
     /// Rounds at most, the ones taken back counted
     fn most_tries(&self) -> usize;
+    /// Whether the design has its wires, so that the cells a round does
+    /// not touch stay where they are (see [`carry_over`])
+    fn settled(&self) -> bool;
 }
 
 /// Hold repair on the wires as placement estimates them
@@ -1392,6 +1423,10 @@ impl HoldGround for OnEstimates<'_> {
 
     fn most_tries(&self) -> usize {
         MAX_HOLD_ROUNDS
+    }
+
+    fn settled(&self) -> bool {
+        false
     }
 }
 
@@ -1456,6 +1491,10 @@ impl HoldGround for OnWires<'_, '_> {
 
     fn most_tries(&self) -> usize {
         MAX_ROUTED_HOLD_TRIES
+    }
+
+    fn settled(&self) -> bool {
+        true
     }
 }
 
@@ -1545,16 +1584,17 @@ fn hold_rounds(
             break;
         }
         let view = view_of(&candidate, library)?;
-        let mut design = match carry_over(&view, lef, &placed.design, &round.hints) {
-            Ok(design) => design,
-            Err(AsicError::Full(_)) => {
-                // Free area in pieces too small for the cells: fewer
-                limit = Some(round.area / 2);
-                report.no_room = true;
-                continue;
-            }
-            Err(other) => return Err(other),
-        };
+        let mut design =
+            match carry_over(&view, lef, &placed.design, &round.hints, ground.settled()) {
+                Ok(design) => design,
+                Err(AsicError::Full(_)) => {
+                    // Free area in pieces too small for the cells: fewer
+                    limit = Some(round.area / 2);
+                    report.no_room = true;
+                    continue;
+                }
+                Err(other) => return Err(other),
+            };
         let violations = check::check(&design, lef);
         if !violations.is_empty() {
             return Err(AsicError::Design(format!(
