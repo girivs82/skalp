@@ -934,10 +934,12 @@ LEF's vias between them):
   net's wire costs a price instead, and the net that comes too near
   takes the other up to be routed again; the price rises each time,
   and in the end other nets block too. A net left with no way is
-  reported as not routed. Of a net taken up, the wire of the first
-  pin in the way goes and that of the pins joined after it, which may
-  hang on it; what was drawn before stays, and only those pins are
-  joined again;
+  reported as not routed. A net's pins are joined one after the other,
+  each to what is drawn of the net already, so a net is a tree of
+  parts, one for each pin. Of a net taken up, the part in the way goes
+  with the parts that hang on it; the others stay, and only the pins
+  of the parts that went are joined again. That holds for wires kept
+  from before a repair as well;
 - a net's own metal is one shape where its pieces touch. Where two of
   its pieces would lie nearer than the spacing rule without touching
   (two via pads on neighbouring tracks, a pad beside a pad), the gap

@@ -62,10 +62,14 @@
 //!   never moves blocks a step. Another net's wire does not: stepping
 //!   too near it costs a price, and a net that does so takes the other
 //!   up, which is then routed again. A net's pins are joined one after
-//!   the other, each to what is drawn of the net already, so what must
-//!   go is the wire of the first pin that is in the way and of the pins
-//!   joined after it, which may hang on that: the rest stays, and only
-//!   those pins are joined again ([`Wired::in_part`]). Each time a net
+//!   the other, each to what is drawn of the net already, so the net
+//!   is a tree of parts, one for each pin joined ([`Part`]). What must
+//!   go is the part that is in the way, the parts that hang on it, and
+//!   the parts laid later so near one of those that they may have
+//!   counted on its metal: the rest stays, and only the pins of the
+//!   parts that went are joined again ([`Wired::in_part`]). Wires kept
+//!   from an earlier run are taken up the same way where their parts
+//!   are known ([`Keep::parts`]). Each time a net
 //!   is taken up the
 //!   price of crowding it rises, and the places fought over get dearer
 //!   for everyone. When that has gone on for long enough, other nets'
@@ -284,6 +288,10 @@ pub struct Wired {
     /// Per net of the design; `None` for a net with fewer than two ends
     /// and for one that could not be routed
     pub nets: Vec<Option<NetWiring>>,
+    /// Per net with wires: the parts they were drawn in, one for each
+    /// pin joined, in the order they were laid, where that is known
+    /// (not for wires kept from a run that did not say)
+    pub parts: Vec<Option<Vec<Part>>>,
     /// Nets with two ends or more that have no wires: no way was left
     /// for them, or a pin of theirs cannot be reached
     pub unrouted: Vec<usize>,
@@ -295,8 +303,8 @@ pub struct Wired {
     pub violations: Vec<Violation>,
     /// How often a net was taken up and routed again
     pub reroutes: usize,
-    /// How often of those only a part of it was: the wires of the pins
-    /// joined before the first one in the way stayed
+    /// How often of those only a part of it was: the parts in the way
+    /// and the ones that hang on them went, the others stayed
     pub in_part: usize,
     /// Nets whose wires are those of an earlier run ([`wire_keeping`])
     pub kept: usize,
@@ -992,30 +1000,60 @@ impl Shapes {
     }
 }
 
-/// How much of a net was drawn before one of its pins was joined
-#[derive(Clone, Copy)]
-struct Mark {
-    shapes: usize,
-    segments: usize,
-    vias: usize,
-    pins: usize,
-    patches: usize,
-    tree: usize,
+/// The wires that join one pin of a net to what was drawn of the net
+/// before it: a net's wires are drawn pin by pin, each pin joined to
+/// what is there already, so the net is a tree of these parts, and one
+/// can be taken up with the parts that hang on it while the rest stay
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Part {
+    /// The pin joined: its index among the net's pins
+    pub pin: usize,
+    /// Its wires alone; those of the first pin joined begin with the
+    /// driver's way onto the tracks
+    pub wiring: NetWiring,
+    /// The places its way leads over, from where it leaves what was
+    /// drawn before (or from the driver, for the first)
+    places: Vec<u32>,
+    /// Whether it starts at the driver, not on another part
+    first: bool,
+    /// Whether its way leaves the net's plan
     outside: bool,
 }
 
-/// A net's wires as one run drew them: its pins are joined one after
-/// the other, each to what is drawn already, so the wires of the first
-/// few are whole without the rest
+/// A part with its shapes: all those laid from the first to before the
+/// second
+#[derive(Clone)]
+struct Laid {
+    part: Part,
+    ids: (u32, u32),
+}
+
+/// A net's wires as they were drawn, part by part in the order they
+/// were laid: each lies as it may beside the ones before it
 #[derive(Clone, Default)]
 struct Drawn {
-    wiring: NetWiring,
-    /// The places the ways lead over
-    tree: Vec<u32>,
-    /// Before each pin joined so far, in the order they are joined
-    marks: Vec<Mark>,
-    /// Whether a way leaves the net's plan
-    outside: bool,
+    parts: Vec<Laid>,
+    /// The shapes of the metal that brought the finished net's shapes
+    /// to their least area and closed its holes (a net kept from an
+    /// earlier run has them): they belong to no part, and go when any
+    /// part goes
+    finish: Vec<u32>,
+}
+
+/// A net's parts as one list of wires, as [`NetWiring`] notes them
+fn flat<'a>(parts: impl Iterator<Item = &'a Part>) -> NetWiring {
+    let mut wiring = NetWiring::default();
+    for part in parts {
+        for segment in &part.wiring.segments {
+            wiring.add_segment(*segment);
+        }
+        for via in &part.wiring.vias {
+            wiring.add_via(*via);
+        }
+        wiring.pins.extend(part.wiring.pins.iter().copied());
+        wiring.patches.extend(part.wiring.patches.iter().copied());
+    }
+    wiring
 }
 
 /// A piece of wire along a track: the grid it is on, from where, to
@@ -1052,8 +1090,8 @@ struct Router<'a> {
     owned: Vec<Vec<u32>>,
     /// Per net: how often it was taken up
     taken_up: Vec<u32>,
-    /// Per net with wires of this run: how they were drawn, pin by
-    /// pin, so that the last of them can be taken up alone
+    /// Per net whose parts are known: its wires part by part, so that
+    /// one part can be taken up without the others
     drawn: Vec<Option<Drawn>>,
     /// The shapes of other nets that the net being routed was laid too
     /// near to
@@ -1710,40 +1748,82 @@ impl<'a> Router<'a> {
     }
 
     /// Take up as much of a net as must go for the shapes `hit` (of any
-    /// nets) to go: the wires of the first of its pins that has one of
-    /// them, and of every pin joined after it, which may hang on those.
-    /// What was drawn before stays, and the net is whole again once
-    /// [`Router::route_net`] has joined the rest. A net that was not
-    /// drawn pin by pin in this run (its wires were kept from an
-    /// earlier one) is taken up whole. Whether a part of it stayed.
+    /// nets) to go: the parts that have one of them, the parts that
+    /// hang on those, and the parts laid after one of those so near it
+    /// that they may have counted on its metal (a gap between two shapes
+    /// of a net is none where the net's own metal fills it). Every
+    /// other part stays, and the net is whole again once
+    /// [`Router::route_net`] has joined the pins of the parts taken up.
+    /// A net whose parts are not known (its wires were kept from a run
+    /// that did not say) is taken up whole, and so is one whose first
+    /// part must go: all others hang on it. Whether a part of it
+    /// stayed.
     fn take_up_for(&mut self, net: usize, hit: &[u32]) -> bool {
-        let first = hit
-            .iter()
-            .filter(|id| self.shapes.all[**id as usize].net == net as u32)
-            .filter_map(|id| self.owned[net].binary_search(id).ok())
-            .min();
-        let mark = match (&self.drawn[net], first) {
-            (Some(drawn), Some(first)) => {
-                let pin = drawn.marks.partition_point(|mark| mark.shapes <= first);
-                pin.checked_sub(1).map(|pin| (pin, drawn.marks[pin]))
-            }
-            _ => None,
-        };
-        let Some((pin, mark)) = mark.filter(|(pin, _)| *pin > 0) else {
+        let Some(drawn) = self.drawn[net].as_ref() else {
             self.take_up(net);
             return false;
         };
-        for id in self.owned[net].split_off(mark.shapes) {
-            self.shapes.remove(id);
+        let mine: Vec<u32> = hit
+            .iter()
+            .copied()
+            .filter(|id| self.shapes.all[*id as usize].net == net as u32)
+            .collect();
+        let mut found = mine.iter().any(|id| drawn.finish.contains(id));
+        let mut gone = vec![false; drawn.parts.len()];
+        let mut staying: HashSet<u32> = HashSet::default();
+        let mut leaving: Vec<(usize, Box)> = Vec::new();
+        for (index, laid) in drawn.parts.iter().enumerate() {
+            let shapes = || {
+                (laid.ids.0..laid.ids.1)
+                    .map(|id| &self.shapes.all[id as usize])
+                    .filter(|shape| shape.net == net as u32)
+            };
+            let in_the_way = mine.iter().any(|id| (laid.ids.0..laid.ids.1).contains(id));
+            found |= in_the_way;
+            let hangs = !laid.part.first
+                && laid
+                    .part
+                    .places
+                    .first()
+                    .is_none_or(|root| !staying.contains(root));
+            let counted_on = || {
+                shapes().any(|shape| {
+                    let slot = shape.slot as usize;
+                    !self.shapes.rules[slot].cut
+                        && leaving.iter().any(|(other, rect)| {
+                            *other == slot
+                                && self.shapes.too_near(slot, shape.rect, *rect).is_some()
+                        })
+                })
+            };
+            if in_the_way || hangs || counted_on() {
+                gone[index] = true;
+                leaving.extend(shapes().map(|shape| (shape.slot as usize, shape.rect)));
+            } else {
+                staying.extend(&laid.part.places);
+            }
+        }
+        if !found || gone.first().is_none_or(|first| *first) {
+            self.take_up(net);
+            return false;
         }
         let drawn = self.drawn[net].as_mut().expect("the net is drawn");
-        drawn.wiring.segments.truncate(mark.segments);
-        drawn.wiring.vias.truncate(mark.vias);
-        drawn.wiring.pins.truncate(mark.pins);
-        drawn.wiring.patches.truncate(mark.patches);
-        drawn.tree.truncate(mark.tree);
-        drawn.marks.truncate(pin);
-        drawn.outside = mark.outside;
+        let mut dead = std::mem::take(&mut drawn.finish);
+        let mut index = 0;
+        drawn.parts.retain(|laid| {
+            index += 1;
+            if gone[index - 1] {
+                dead.extend(laid.ids.0..laid.ids.1);
+            }
+            !gone[index - 1]
+        });
+        for id in dead {
+            if self.shapes.all[id as usize].net == net as u32 {
+                self.shapes.remove(id);
+            }
+        }
+        let all = &self.shapes.all;
+        self.owned[net].retain(|id| all[*id as usize].net == net as u32);
         true
     }
 
@@ -2327,26 +2407,21 @@ impl Router<'_> {
         let mut order: Vec<usize> = (0..pins.len()).filter(|&k| k != driver).collect();
         order.sort_by_key(|&k| (depth[k], far(k), k));
 
-        // What is drawn of the net already stays: the pins that were
-        // joined before the first whose wires were taken up
-        let Drawn {
-            mut wiring,
-            mut tree,
-            mut marks,
-            mut outside,
-        } = self.drawn[net].take().unwrap_or_default();
+        // What is drawn of the net already stays: the parts that were
+        // not taken up. The pins of the others are joined to them.
+        let Drawn { mut parts, finish } = self.drawn[net].take().unwrap_or_default();
+        debug_assert!(finish.is_empty(), "a net taken up in part has no finish");
+        let mut tree: Vec<u32> = Vec::new();
+        let mut joined = vec![false; pins.len()];
+        for laid in &parts {
+            tree.extend(&laid.part.places);
+            joined[laid.part.pin] = true;
+        }
         let mut victims: Vec<u32> = Vec::new();
         self.hit.clear();
-        for &k in order.iter().skip(marks.len()) {
-            marks.push(Mark {
-                shapes: self.owned[net].len(),
-                segments: wiring.segments.len(),
-                vias: wiring.vias.len(),
-                pins: wiring.pins.len(),
-                patches: wiring.patches.len(),
-                tree: tree.len(),
-                outside,
-            });
+        for &k in order.iter().filter(|&&k| !joined[k]) {
+            let begun = self.shapes.all.len() as u32;
+            let mut wiring = NetWiring::default();
             // The pin's own cells: those of its global route back to the
             // driver and of the ways onto the two pins, with the cells
             // beside them to move in. What is drawn of the net in the
@@ -2466,16 +2541,26 @@ impl Router<'_> {
             }
             close(&mut run, self, &mut wiring, &mut victims);
             self.lay_stub(net, k, &stubs[k][way.target], &mut wiring, &mut victims);
-            outside |= way.places.iter().any(|&place| {
+            let outside = way.places.iter().any(|&place| {
                 (plan[self.cell(self.point(place))] as i64) < self.at(place).0 as i64
             });
             tree.extend(&way.places);
+            parts.push(Laid {
+                part: Part {
+                    pin: k,
+                    wiring,
+                    places: way.places,
+                    first: way.source.is_some(),
+                    outside,
+                },
+                ids: (begun, self.shapes.all.len() as u32),
+            });
         }
+        let wiring = flat(parts.iter().map(|laid| &laid.part));
+        let outside = parts.iter().any(|laid| laid.part.outside);
         self.drawn[net] = Some(Drawn {
-            wiring: wiring.clone(),
-            tree,
-            marks,
-            outside,
+            parts,
+            finish: Vec::new(),
         });
         Some((wiring, victims, outside))
     }
@@ -2998,18 +3083,20 @@ pub struct Keep {
     pub nets: Vec<Option<NetWiring>>,
     /// Per net: whether those wires were outside its global route
     pub astray: Vec<bool>,
+    /// Per net, where known: the parts its wires were drawn in
+    /// ([`Wired::parts`]). With them a net that must make way later
+    /// gives up only the parts in the way; without, all its wires.
+    /// May be shorter than `nets`.
+    pub parts: Vec<Option<Vec<Part>>>,
 }
 
 impl Router<'_> {
-    /// Lay a net's wires as an earlier run drew them, if every piece of
-    /// them may lie there now: clear of the cells' metal, of the room
-    /// kept for other nets' pins and of what is laid already
-    fn keep(&mut self, net: usize, wiring: &NetWiring) -> bool {
+    /// The shapes of wires as an earlier run noted them: `None` where
+    /// they name a layer or via this run does not have
+    fn shapes_of(&self, wiring: &NetWiring) -> Option<Vec<(usize, Box)>> {
         let mut shapes: Vec<(usize, Box)> = Vec::new();
         for segment in &wiring.segments {
-            let Some(grid) = self.grids.iter().find(|g| g.layer == segment.layer) else {
-                return false;
-            };
+            let grid = self.grids.iter().find(|g| g.layer == segment.layer)?;
             let ((ax, ay), (bx, by)) = (segment.from, segment.to);
             shapes.push((
                 grid.layer,
@@ -3023,7 +3110,7 @@ impl Router<'_> {
         }
         for via in &wiring.vias {
             if via.via >= self.vias.len() {
-                return false;
+                return None;
             }
             shapes.extend(
                 self.via_shapes(via.via, via.at)
@@ -3032,6 +3119,18 @@ impl Router<'_> {
             );
         }
         shapes.extend(wiring.patches.iter().copied());
+        Some(shapes)
+    }
+
+    /// Lay a net's wires as an earlier run drew them, if every piece of
+    /// them may lie there now: clear of the cells' metal, of the room
+    /// kept for other nets' pins and of what is laid already. With the
+    /// `parts` they were drawn in, where those are the same wires, the
+    /// net can later be taken up part by part.
+    fn keep(&mut self, net: usize, wiring: &NetWiring, parts: Option<&[Part]>) -> bool {
+        let Some(shapes) = self.shapes_of(wiring) else {
+            return false;
+        };
         let mut near = Vec::new();
         for &(slot, rect) in &shapes {
             near.clear();
@@ -3044,9 +3143,51 @@ impl Router<'_> {
                 return false;
             }
         }
-        for (slot, rect) in shapes {
+        // The parts are these wires when, put together, they are them
+        // but for the metal that finished the net; and they are of this
+        // net as it is now when each joins a pin of its own over places
+        // the tracks have
+        let pins = self.design.nets[net].pins.len();
+        let places = self.history.len() as u32;
+        let parts = parts.filter(|parts| {
+            let whole = flat(parts.iter());
+            let mut joined = vec![false; pins];
+            whole.segments == wiring.segments
+                && whole.vias == wiring.vias
+                && whole.pins == wiring.pins
+                && wiring.patches.starts_with(&whole.patches)
+                && parts.first().is_some_and(|part| part.first)
+                && parts.iter().all(|part| {
+                    part.pin < pins
+                        && !std::mem::replace(&mut joined[part.pin], true)
+                        && !part.places.is_empty()
+                        && part.places.iter().all(|place| *place < places)
+                })
+        });
+        let Some(parts) = parts else {
+            for (slot, rect) in shapes {
+                self.lay(net, slot, rect);
+            }
+            return true;
+        };
+        let mut drawn = Drawn::default();
+        let mut finished = 0;
+        for part in parts {
+            let begun = self.shapes.all.len() as u32;
+            for (slot, rect) in self.shapes_of(&part.wiring).unwrap_or_default() {
+                self.lay(net, slot, rect);
+            }
+            finished += part.wiring.patches.len();
+            drawn.parts.push(Laid {
+                part: part.clone(),
+                ids: (begun, self.shapes.all.len() as u32),
+            });
+        }
+        for &(slot, rect) in &wiring.patches[finished..] {
+            drawn.finish.push(self.shapes.all.len() as u32);
             self.lay(net, slot, rect);
         }
+        self.drawn[net] = Some(drawn);
         true
     }
 }
@@ -3060,7 +3201,8 @@ pub fn wire(design: &Design, lef: &Lef, routed: &Routed, options: &WiringOptions
 /// design: a net of `keep` has its wires laid as they were where every
 /// piece of them is still clear of everything else, and only the other
 /// nets are routed. They are routed as ever: a net that finds no way
-/// past kept wires takes them up, and their net is routed again too.
+/// past kept wires takes them up, and their net is routed again too:
+/// all of it, or with [`Keep::parts`] only the parts in the way.
 pub fn wire_keeping(
     design: &Design,
     lef: &Lef,
@@ -3119,7 +3261,8 @@ pub fn wire_keeping(
     if let Some(keep) = keep {
         for &net in &order {
             if let Some(wiring) = &keep.nets[net] {
-                if router.keep(net, wiring) {
+                let parts = keep.parts.get(net).and_then(|parts| parts.as_deref());
+                if router.keep(net, wiring, parts) {
                     nets[net] = Some(wiring.clone());
                     astray[net] = keep.astray.get(net).copied().unwrap_or(false);
                     kept[net] = true;
@@ -3183,7 +3326,14 @@ pub fn wire_keeping(
         }
     }
     router.check(fixed, &fixed_of, &mut violations);
+    let parts = (0..design.nets.len())
+        .map(|net| {
+            let drawn = router.drawn[net].as_ref().filter(|_| nets[net].is_some())?;
+            Some(drawn.parts.iter().map(|laid| laid.part.clone()).collect())
+        })
+        .collect();
     Ok(Wired {
+        parts,
         vias: router.vias.iter().map(|via| via.name.clone()).collect(),
         astray: (0..design.nets.len())
             .filter(|&net| astray[net] && nets[net].is_some())
