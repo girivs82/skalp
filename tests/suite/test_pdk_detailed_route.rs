@@ -781,9 +781,12 @@ fn a_way_onto_every_pin_is_held_free_until_its_net_is_routed() {
 fn a_kept_net_in_the_way_gives_up_only_a_part_too() {
     use skalp_place_route::asic::wiring::{wire_keeping, Keep};
     // Drawn with no way onto the pins held free for their nets, here
-    // and below: held ways keep most nets out of each other's way
+    // and below: held ways keep most nets out of each other's way.
+    // And with every net kept to its plan: one that leaves it finds
+    // room where it is in nobody's way
     let crowding = WiringOptions {
         hold: false,
+        give_way: false,
         ..WiringOptions::default()
     };
     let (built, _) = wired_of(CHOICE);
@@ -934,9 +937,17 @@ fn wires_keep_to_the_layers_of_their_global_route() {
 
 #[test]
 fn a_net_taken_up_too_often_may_leave_its_plan() {
-    let (built, patient) = wired_of(CHOICE);
+    let (built, _) = wired_of(CHOICE);
     let routed =
         route(&built.placed.design, &built.lef, &RouteOptions::default()).expect("the nets route");
+    // Nets that take each other up in turn are not let go early here:
+    // only how often a net was taken up counts
+    let patient = WiringOptions {
+        give_way: false,
+        ..WiringOptions::default()
+    };
+    let patient =
+        wire(&built.placed.design, &built.lef, &routed, &patient).expect("the wires are drawn");
     // With eight rounds no net of this design is taken up so often
     // that it is let go: all keep to their plans
     assert!(patient.reroutes > 0);
@@ -951,6 +962,7 @@ fn a_net_taken_up_too_often_may_leave_its_plan() {
     // outside it, and they are the ones reported
     let options = WiringOptions {
         rounds: 1,
+        give_way: false,
         ..WiringOptions::default()
     };
     let wired =
@@ -974,6 +986,52 @@ fn a_net_taken_up_too_often_may_leave_its_plan() {
     assert!(in_one_piece(&built, &wired) > 100);
     let (pairs, _, _) = apart(&built, &wired);
     assert!(pairs > 1000, "{pairs} pairs measured");
+}
+
+#[test]
+fn a_net_taken_up_by_one_it_took_up_may_leave_its_plan_at_once() {
+    let (built, _) = wired_of(CHOICE);
+    let design = &built.placed.design;
+    let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
+    let drawn = |give_way: bool| {
+        let options = WiringOptions {
+            give_way,
+            ..WiringOptions::default()
+        };
+        wire(design, &built.lef, &routed, &options).expect("the wires are drawn")
+    };
+    // Two nets that do not both fit where they meet inside their plans
+    // take each other up in turn, and every turn may take up others.
+    // Kept to their plans until each has been taken up eight times,
+    // none of this design's nets leaves its plan
+    let turns = drawn(false);
+    assert!(turns.reroutes > 0);
+    assert!(turns.astray.is_empty(), "{:?}", turns.astray);
+    // Free to go where there is room the first time one is taken up by
+    // a net it took up itself, some do, and fewer nets are taken up
+    let yielding = drawn(true);
+    assert!(
+        4 * yielding.reroutes <= 3 * turns.reroutes,
+        "{} nets taken up giving way, {} taking turns",
+        yielding.reroutes,
+        turns.reroutes
+    );
+    assert!(!yielding.astray.is_empty());
+    // Only a net that was taken up is let go, and those outside their
+    // plans are the ones reported
+    assert!(yielding.astray.len() <= yielding.reroutes);
+    let (beyond, _) = beyond_their_plan(&built, &yielding, &routed);
+    for net in &beyond {
+        assert!(
+            yielding.astray.contains(net),
+            "{} is outside its global route and not reported",
+            design.nets[*net].name
+        );
+    }
+    // Their wires are as sound as any, and no longer
+    sound(&built, &yielding);
+    let length = |wired: &Wired| wired.wire_um().iter().map(|(_, um)| um).sum::<f64>();
+    assert!(length(&yielding) < 1.01 * length(&turns));
 }
 
 /// How far along its wire each pin of a net is from the net's driver

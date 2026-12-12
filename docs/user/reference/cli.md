@@ -914,7 +914,10 @@ LEF's vias between them):
   that finds no way there is routed where there is room, and so is
   one that other nets have taken up eight times: where more nets need
   a way than fit inside their plans, each would go on finding one by
-  taking up another. `design_wiring.rpt` lists the nets whose wires
+  taking up another. A net taken up by one it took up itself is
+  routed where there is room at once: the two do not both fit where
+  they meet (two pins whose pads lie on neighbouring tracks), and
+  would take turns there. `design_wiring.rpt` lists the nets whose wires
   left their plan under `Outside their global route`;
 - a net's wire is the tree its global route is, from the pin that
   drives it: the pins are joined going outward from the driver, each

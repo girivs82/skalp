@@ -151,6 +151,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
+- **Detailed routing ends a pair's turns at once** — two nets whose
+  pads meet on neighbouring tracks took each other up in turn at the
+  same place, up to 17 times on the ALU, until each had been taken up
+  eight times and was let out of its plan; every turn could take up
+  others. A net taken up by one it took up itself is now routed where
+  there is room straight away. Nets taken up fall from 529 to 241 on
+  the ALU with a driving cell and a hold margin and by a third to a
+  half on the other ALU builds, with shorter wire
 - **One piece of metal across each gap in a net's own metal** — where
   the metal that fills a small enclosed space lay a narrow slot away
   from a wire of the same net, the slot was covered by several other
