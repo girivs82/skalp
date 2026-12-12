@@ -151,6 +151,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
+- **One piece of metal across each gap in a net's own metal** — where
+  the metal that fills a small enclosed space lay a narrow slot away
+  from a wire of the same net, the slot was covered by several other
+  pieces of the net: one shape as drawn, but OpenROAD's `drt::check_drc`
+  measures piece by piece and reported a spacing between the two. Such a
+  slot now gets one piece across it, and the router's own check asks
+  for that
 - **Detailed routing holds a way onto every pin** — wires laid before
   a pin's net was routed could cover every way onto the pin and then
   had to go again; on the ALU that was most of the times a pin's way up

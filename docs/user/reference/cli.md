@@ -943,7 +943,10 @@ LEF's vias between them):
 - a net's own metal is one shape where its pieces touch. Where two of
   its pieces would lie nearer than the spacing rule without touching
   (two via pads on neighbouring tracks, a pad beside a pad), the gap
-  between them is closed with metal, written as a `RECT` on the net;
+  between them is closed with metal, written as a `RECT` on the net.
+  One piece lies across each such gap: where other pieces of the net
+  cover it only together, a checker that measures piece by piece
+  (OpenROAD's `drt::check_drc`) would report the two edges;
 - where a pin can be reached through one via only, the room of that
   via is kept for it from the start;
 - for every other pin one way up is held until its net is routed:
@@ -954,7 +957,8 @@ LEF's vias between them):
 - metal that stands alone and is smaller than the layer's least area
   (the pads of stacked vias) is lengthened along the layer's direction;
 - a space that a net's metal encloses on all sides and that is smaller
-  than the layer's `MINENCLOSEDAREA` is filled with metal.
+  than the layer's `MINENCLOSEDAREA` is filled with metal, and the
+  gaps that metal leaves to the net's own beside it are closed too.
 
 The finished wires are measured once more as a whole, and
 `design_wiring.rpt` lists what was found: nets not routed, shapes of
