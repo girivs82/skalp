@@ -12,8 +12,9 @@
 //!   rules (see [`super::wires`]);
 //! - a driver whose load makes its output slower than the slew target is
 //!   replaced by the smallest cell of the same function that drives the
-//!   load in time;
-//! - where no size of the driver does, the net's readers are split into
+//!   load in time and is no slower into it than the driver is (a cell
+//!   with a second stage inside is strong and small, and late);
+//! - where no such cell is, the net's readers are split into
 //!   groups by where they are, each small enough for a buffer, and a
 //!   buffer is put in the middle of each group.
 //!
@@ -141,6 +142,19 @@ impl Round {
     pub fn changed(&self) -> bool {
         self.resized + self.buffers > 0
     }
+}
+
+/// How long a cell takes to drive a load, in picoseconds: the slowest
+/// of its arcs, rising or falling, as the library's straight lines give
+/// them. `None` for a cell the library gives no arcs for.
+fn delay_ps(cell: &LibraryCell, load_ff: f64) -> Option<f64> {
+    let arcs = &cell.timing.as_ref()?.arcs;
+    arcs.values()
+        .map(|arc| {
+            let fall = f64::from(arc.fall_base_ps) + arc.fall_slope_ps_per_ff * load_ff;
+            arc.rise_delay_ps(load_ff).max(fall)
+        })
+        .reduce(f64::max)
 }
 
 /// The slew target for a library
@@ -438,6 +452,7 @@ pub fn repair_round(
         round.overloaded.push(net.name.clone());
 
         // A stronger cell of the same function, the smallest that will do
+        // and is no slower
         if let (Some(component), Some(entry)) = (driver, driver_entry) {
             let same_pins = |other: &LibraryCell| {
                 let pins = |c: &LibraryCell| {
@@ -460,6 +475,15 @@ pub fn repair_round(
                         .as_ref()
                         .is_some_and(|drive| drive.load_limit_ff(held_to) >= load)
                 })
+                // And no slower into this load than the cell it would
+                // replace: a cell with a second stage inside drives
+                // more at a sharper edge, but later
+                .filter(
+                    |other| match (delay_ps(other, load), delay_ps(entry, load)) {
+                        (Some(new), Some(old)) => new <= old,
+                        _ => true,
+                    },
+                )
                 .min_by(|a, b| {
                     let area = |c: &LibraryCell| c.area.unwrap_or(f64::MAX);
                     area(a).total_cmp(&area(b)).then(a.name.cmp(&b.name))

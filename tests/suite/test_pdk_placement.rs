@@ -438,6 +438,57 @@ fn a_driver_over_its_load_is_sized_up() {
     );
 }
 
+/// The library and the cells with one buffer more: as strong as `buf_2`
+/// and smaller, and `later_ps` later than it into any load
+fn with_a_second_buffer(later_ps: u32) -> (TechLibrary, Lef) {
+    let (mut library, mut lef) = (demo_library(), demo_lef());
+    let mut cell = library.get_cell("demo_sc__buf_2").unwrap().clone();
+    cell.name = "demo_sc__bufbuf_2".to_string();
+    cell.area = Some(5.0);
+    for arc in cell.timing.as_mut().unwrap().arcs.values_mut() {
+        arc.rise_base_ps += later_ps;
+        arc.fall_base_ps += later_ps;
+    }
+    let mut shape = lef.macros["demo_sc__buf_1"].clone();
+    shape.name = cell.name.clone();
+    lef.macros.insert(cell.name.clone(), shape);
+    library.add_cell(cell);
+    (library, lef)
+}
+
+#[test]
+fn a_driver_is_not_replaced_by_a_slower_cell() {
+    // Fourteen inverter inputs are too much for the smallest buffer and
+    // within what the next drives. The smallest cell that will do is the
+    // added one, and it is taken while it is no slower than the driver
+    let sized_up_to = |later_ps: u32| {
+        let (library, lef) = with_a_second_buffer(later_ps);
+        let mut netlist = fan("buf_1", 14, &library);
+        let (design, _, repaired) = asic::place_and_repair(
+            &mut netlist,
+            &library,
+            &lef,
+            &tapped(0.5),
+            &RepairOptions::default(),
+        )
+        .expect("the design places");
+        assert_eq!(
+            (repaired.overloaded, repaired.resized, repaired.buffers),
+            (1, 1, 0),
+            "{repaired:?}"
+        );
+        assert_eq!(repaired.unrepaired, Vec::<String>::new());
+        assert_eq!(asic::check::check(&design, &lef), Vec::<String>::new());
+        assert!(still_overloaded(&netlist, &library, &design, &lef, 750.0).is_empty());
+        netlist.cells[0].cell_type.clone()
+    };
+    assert_eq!(sized_up_to(0), "demo_sc__bufbuf_2");
+    // A second stage inside makes it later than the driver it would
+    // replace, into the same load: then the next size of the driver's own
+    // kind is taken, though it is larger
+    assert_eq!(sized_up_to(1000), "demo_sc__buf_2");
+}
+
 #[test]
 fn a_net_no_size_of_its_driver_can_drive_is_buffered() {
     let library = demo_library();
