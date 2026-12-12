@@ -360,11 +360,40 @@ it did:
 🔧 Load repair (transitions within 0.75 ns): 2 nets over their driver's load, 1 drivers sized up, 1 buffers added
 ```
 
-The target is deliberately tighter than the library's limit, because the
-load model leaves out the resistance of the wires, and clock trees and
-routing detours add load later. A library that gives no
+The target is deliberately tighter than the library's limit, because
+clock trees and routing detours add load later. A library that gives no
 `default_max_transition` is placed without repair unless `--max-slew`
 is given.
+
+What a driver can drive is read there from a straight line through its
+transition table: for a sharp edge at the driver's own input, and a wire
+without resistance. Timing analysis knows more, so the loads are looked
+at twice again, against the transitions it measures on every net (at the
+driver and at the slowest pin along the wire):
+
+- once the design is placed and timed, with the edges each cell really
+  gets at its inputs: a buffer behind a slow input port is slower than
+  its load alone says;
+- once the wires are routed (drawn, unless `--no-detailed-route`), with
+  each net's wire as it is: the nets with the most pins are the ones
+  whose wire is hardest to foresee.
+
+A net measured slower than the target is held to as much less than the
+target as the measurement was over the line. Its driver is sized up
+where a stronger cell will do. Where none will, a buffer or an inverter
+gets a copy of itself beside it (reading what it reads, net
+`<net>_copy0`) that takes the readers far from it, so no path is a cell
+longer; behind any other driver the readers are parted behind buffers.
+The design is then measured again, and after routing that means routed
+again as a whole, for up to four rounds each. A net still slower then is
+named in a warning. Clock nets are their trees' business, and the net of
+a port that declares an `input_transition` slower than the target is
+not counted for that edge.
+
+```
+   Measured on the placed design, 1 nets were still slower than that: 1 drivers sized up, 0 copied, 0 buffers added
+   On their routed wires 2 nets were slower than that: 1 drivers sized up, 1 copied, 0 buffers added, and the design routed again once
+```
 
 **What a wire weighs.** No wire exists when the loads are repaired, so a
 net's wire capacitance is worked out from what placement tells of the wire

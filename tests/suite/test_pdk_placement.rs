@@ -305,8 +305,11 @@ fn still_overloaded(
         &view,
         design,
         lef,
-        slew_ps,
-        &RepairOptions::default(),
+        &RepairOptions {
+            max_slew_ps: Some(slew_ps),
+            ..Default::default()
+        },
+        None,
     )
     .expect("the round runs")
     .overloaded
@@ -794,4 +797,442 @@ fn extraction_rules_weigh_the_wires_among_their_neighbours() {
     };
     assert_eq!(repair(None), (0, 0, "demo_sc__inv_1".to_string()));
     assert_eq!(repair(Some(rules)), (1, 1, "demo_sc__inv_2".to_string()));
+}
+
+// ---------------------------------------------------------------------
+// Load repair against measured transitions
+// ---------------------------------------------------------------------
+
+use skalp_lir::timing_constraints::{PortConstraint, TimingConstraints};
+use skalp_place_route::asic::{Placed, TimingOptions, TimingReport};
+
+/// Input `d`, whose edge takes a nanosecond, through one `driver` cell
+/// onto net `b`, read by `readers` flip-flops
+fn slow_bank(driver: &str, readers: usize, library: &TechLibrary) -> GateNetlist {
+    let mut netlist = GateNetlist::new("Slow".to_string(), library.name.clone());
+    let clk = netlist.add_input("clk".to_string());
+    netlist.clocks.push(clk);
+    netlist.nets[clk.0 as usize].is_clock = true;
+    let d = netlist.add_input("d".to_string());
+    let b = netlist.add_net(skalp_lir::gate_netlist::GateNet::new(
+        GateNetId(0),
+        "b".to_string(),
+    ));
+    comb(&mut netlist, driver, "slow.driver".to_string(), &[d], b);
+    for i in 0..readers {
+        let q = netlist.add_output(format!("q{i}"));
+        netlist.add_cell(Cell::new_seq(
+            CellId(0),
+            "demo_sc__dfxtp_1".to_string(),
+            library.name.clone(),
+            0.0,
+            format!("slow.r{i}"),
+            vec![b],
+            vec![q],
+            clk,
+            None,
+        ));
+    }
+    netlist.rebuild_net_connectivity();
+    fit_to_library(&mut netlist, library).expect("the netlist fits the library");
+    netlist
+}
+
+fn slow_input() -> TimingConstraints {
+    let mut constraints = TimingConstraints::uniform(10_000.0);
+    constraints.ports.insert(
+        "d".to_string(),
+        PortConstraint {
+            input_transition_ps: Some(1000.0),
+            ..Default::default()
+        },
+    );
+    constraints
+}
+
+const NO_RULES: TimingOptions = TimingOptions {
+    rules: None,
+    paths: 1,
+    propagated: false,
+    hold_short_of_ps: None,
+};
+
+/// The slowest transition on any net of a timed design that is no
+/// clock's, with the net's name
+fn slowest_net(design: &asic::Design, timing: &TimingReport) -> (String, f64) {
+    assert_eq!(timing.net_slew_ps.len(), design.nets.len());
+    design
+        .nets
+        .iter()
+        .zip(&timing.net_slew_ps)
+        .filter(|(net, _)| !net.is_clock)
+        .filter_map(|(net, slew)| Some((net, (*slew)?)))
+        // A declared edge is as slow as it is declared
+        .filter(|(_, slew)| !slew.stated)
+        .map(|(net, slew)| (net.name.clone(), slew.slowest_ps))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("the design has a net with an edge on it")
+}
+
+/// The cells of a netlist that read net `from`, by kind
+fn cells_reading(netlist: &GateNetlist, from: &str, kind: &str) -> usize {
+    let net = netlist.nets.iter().position(|n| n.name == from).unwrap();
+    netlist
+        .cells
+        .iter()
+        .filter(|cell| cell.cell_type == kind)
+        .filter(|cell| cell.inputs.iter().any(|input| input.0 as usize == net))
+        .count()
+}
+
+fn placed_for(
+    netlist: &mut GateNetlist,
+    library: &TechLibrary,
+    lef: &Lef,
+    repair: Option<&RepairOptions>,
+) -> Placed {
+    asic::place_for_timing(
+        netlist,
+        library,
+        lef,
+        &tapped(0.5),
+        repair,
+        &slow_input(),
+        &NO_RULES,
+        false,
+    )
+    .expect("the design places")
+}
+
+#[test]
+fn a_driver_behind_a_slow_edge_is_repaired_by_what_timing_measures() {
+    let library = demo_library();
+    let lef = demo_lef();
+    let options = RepairOptions {
+        max_slew_ps: Some(750.0),
+        ..Default::default()
+    };
+    // The weakest buffer and eight flip-flops: 16 fF and a little wire,
+    // which the buffer's table gives a transition near 0.6 ns for a
+    // sharp edge at its input. Nothing is over its load by that
+    let mut netlist = slow_bank("buf_1", 8, &library);
+    let placed = placed_for(&mut netlist, &library, &lef, Some(&options));
+    let by_load = placed.repair.clone().expect("the loads were looked at");
+    assert_eq!(
+        (by_load.overloaded, by_load.resized, by_load.buffers),
+        (0, 0, 0)
+    );
+    assert_eq!(netlist.cells.len(), 9);
+    // But the edge at the buffer's input takes a nanosecond, and the
+    // buffer's output is slower for it than the target
+    let before = slowest_net(&placed.design, placed.timing.as_ref().unwrap());
+    assert_eq!(before.0, "b");
+    assert!(before.1 > 800.0 && before.1 < 900.0, "{before:?}");
+
+    let placed = asic::repair_measured(
+        &mut netlist,
+        &library,
+        &lef,
+        placed,
+        &options,
+        &slow_input(),
+        &NO_RULES,
+    )
+    .expect("the repair runs");
+    let measured = placed.measured.clone().expect("the design was measured");
+    assert_eq!(measured.slow, 1, "{measured:?}");
+    // A stronger buffer does it: no cell is added
+    assert_eq!(
+        (measured.resized, measured.buffers, measured.rounds),
+        (1, 0, 1),
+        "{measured:?}"
+    );
+    assert_eq!(measured.still_slow, Vec::new());
+    assert_eq!(netlist.cells.len(), 9);
+    assert_eq!(cells_reading(&netlist, "d", "demo_sc__buf_1"), 0);
+    // The timing that comes back is of the repaired design, and nothing
+    // on it is slower than the target
+    let after = slowest_net(&placed.design, placed.timing.as_ref().unwrap());
+    assert!(after.1 <= 750.0, "{after:?}");
+    assert_eq!(
+        asic::check::check(&placed.design, &lef),
+        Vec::<String>::new()
+    );
+    assert_placement_is_of(&placed.design, &netlist, &library);
+
+    // With a sharp edge at the input the same design is left alone
+    let mut netlist = slow_bank("buf_1", 8, &library);
+    let sharp = TimingConstraints::uniform(10_000.0);
+    let placed = asic::place_for_timing(
+        &mut netlist,
+        &library,
+        &lef,
+        &tapped(0.5),
+        Some(&options),
+        &sharp,
+        &NO_RULES,
+        false,
+    )
+    .expect("the design places");
+    let placed = asic::repair_measured(
+        &mut netlist,
+        &library,
+        &lef,
+        placed,
+        &options,
+        &sharp,
+        &NO_RULES,
+    )
+    .expect("the repair runs");
+    let measured = placed.measured.expect("the design was measured");
+    assert_eq!((measured.slow, measured.rounds), (0, 0), "{measured:?}");
+    assert_eq!(cells_reading(&netlist, "d", "demo_sc__buf_1"), 1);
+}
+
+#[test]
+fn a_slow_buffer_with_none_stronger_gets_a_copy_beside_it() {
+    let library = demo_library();
+    let lef = demo_lef();
+    let options = RepairOptions {
+        max_slew_ps: Some(800.0),
+        ..Default::default()
+    };
+    // The strongest buffer and eighty flip-flops: within its load for a
+    // sharp edge at its input, a full nanosecond slow behind this one
+    let mut netlist = slow_bank("buf_8", 80, &library);
+    let placed = placed_for(&mut netlist, &library, &lef, Some(&options));
+    let by_load = placed.repair.clone().expect("the loads were looked at");
+    assert_eq!((by_load.overloaded, by_load.buffers), (0, 0));
+    let before = slowest_net(&placed.design, placed.timing.as_ref().unwrap());
+    assert_eq!(before.0, "b");
+    assert!(before.1 > 950.0, "{before:?}");
+    // What the path from `d` to a flip-flop takes before
+    let arrival = |placed: &Placed| {
+        let timing = placed.timing.as_ref().unwrap();
+        timing
+            .setup
+            .ends
+            .iter()
+            .map(|end| end.arrival_ps)
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    let took = arrival(&placed);
+
+    let placed = asic::repair_measured(
+        &mut netlist,
+        &library,
+        &lef,
+        placed,
+        &options,
+        &slow_input(),
+        &NO_RULES,
+    )
+    .expect("the repair runs");
+    let measured = placed.measured.clone().expect("the design was measured");
+    assert_eq!(measured.slow, 1, "{measured:?}");
+    assert!(
+        measured.resized == 0 && measured.copies >= 1 && measured.copies == measured.buffers,
+        "{measured:?}"
+    );
+    assert_eq!(measured.still_slow, Vec::new());
+    // The copies read `d` as the first does, each drives a net of its
+    // own, and every flip-flop still reads one of them: no path has a
+    // cell more on it than before
+    assert_eq!(
+        cells_reading(&netlist, "d", "demo_sc__buf_8"),
+        1 + measured.copies
+    );
+    assert_eq!(netlist.cells.len(), 81 + measured.copies);
+    let read: usize = netlist
+        .nets
+        .iter()
+        .filter(|net| net.name == "b" || net.name.starts_with("b_copy"))
+        .map(|net| cells_reading(&netlist, &net.name, "demo_sc__dfxtp_1"))
+        .sum();
+    assert_eq!(read, 80);
+    assert_eq!(cells_reading(&netlist, "b", "demo_sc__buf_8"), 0);
+    let after = slowest_net(&placed.design, placed.timing.as_ref().unwrap());
+    assert!(after.1 <= 800.0, "{after:?}");
+    // and the data is there sooner, not later
+    assert!(arrival(&placed) < took, "{} after {took}", arrival(&placed));
+    assert_eq!(
+        asic::check::check(&placed.design, &lef),
+        Vec::<String>::new()
+    );
+    assert_placement_is_of(&placed.design, &netlist, &library);
+}
+
+#[test]
+fn a_net_slower_on_its_routed_wires_is_repaired_and_routed_again() {
+    let library = demo_library();
+    let lef = demo_lef();
+    let build = || {
+        let mut netlist = slow_bank("buf_8", 80, &library);
+        let placed = placed_for(&mut netlist, &library, &lef, None);
+        (netlist, placed)
+    };
+    // As placed, and as routed with nothing repaired: the wires as drawn
+    // weigh more than the estimate, and `b` is slower on them
+    let (mut netlist, mut placed) = build();
+    let estimated = slowest_net(&placed.design, placed.timing.as_ref().unwrap());
+    let wires = asic::route_and_repair(
+        &mut netlist,
+        &library,
+        &lef,
+        &mut placed,
+        None,
+        &slow_input(),
+        &NO_RULES,
+        true,
+    )
+    .expect("the design routes");
+    assert_eq!(wires.repair, None);
+    let drawn = slowest_net(&placed.design, wires.timing.as_ref().unwrap());
+    assert_eq!((estimated.0.as_str(), drawn.0.as_str()), ("b", "b"));
+    assert!(drawn.1 > estimated.1 + 5.0, "{drawn:?} after {estimated:?}");
+    assert_eq!(netlist.cells.len(), 81);
+
+    // A target between the two: nothing is slow until the wires are there
+    let options = RepairOptions {
+        max_slew_ps: Some((estimated.1 + drawn.1) / 2.0),
+        ..Default::default()
+    };
+    let target = options.max_slew_ps.unwrap();
+    let (mut netlist, placed) = build();
+    let mut placed = asic::repair_measured(
+        &mut netlist,
+        &library,
+        &lef,
+        placed,
+        &options,
+        &slow_input(),
+        &NO_RULES,
+    )
+    .expect("the repair runs");
+    assert_eq!(placed.measured.as_ref().map(|m| m.slow), Some(0));
+    assert_eq!(netlist.cells.len(), 81);
+    let wires = asic::route_and_repair(
+        &mut netlist,
+        &library,
+        &lef,
+        &mut placed,
+        Some(&options),
+        &slow_input(),
+        &NO_RULES,
+        true,
+    )
+    .expect("the design routes");
+    let repair = wires
+        .repair
+        .clone()
+        .expect("the routed design was measured");
+    assert_eq!(repair.slow, 1, "{repair:?}");
+    assert!(repair.rounds >= 1 && repair.copies >= 1, "{repair:?}");
+    assert_eq!(repair.still_slow, Vec::new());
+    assert_eq!(netlist.cells.len(), 81 + repair.buffers);
+    // What comes back is the repaired design with its own wires: every
+    // net of it routed and drawn, the timing of those wires, and nothing
+    // on them slower than the target
+    let wired = wires.wired.as_ref().expect("the wires were drawn");
+    assert_eq!(wired.nets.len(), placed.design.nets.len());
+    assert_eq!(wired.unrouted, Vec::<usize>::new());
+    let timing = wires.timing.as_ref().expect("the design is timed");
+    assert!(timing.drawn);
+    let after = slowest_net(&placed.design, timing);
+    assert!(after.1 <= target, "{after:?} against {target}");
+    assert!(placed.design.nets.iter().any(|net| net.name == "b_copy0"));
+    assert_eq!(
+        asic::check::check(&placed.design, &lef),
+        Vec::<String>::new()
+    );
+    assert_placement_is_of(&placed.design, &netlist, &library);
+    // The estimate that comes back is of the same design
+    assert_eq!(
+        placed.timing.as_ref().unwrap().net_slew_ps.len(),
+        placed.design.nets.len()
+    );
+}
+
+#[test]
+fn a_net_measured_slow_has_its_readers_parted_behind_buffers() {
+    use skalp_place_route::asic::timing::NetSlew;
+    let library = demo_library();
+    let lef = demo_lef();
+    // A driver that is no buffer or inverter: here a port, with twelve
+    // inverters on it
+    let port_fan = || {
+        let mut netlist = GateNetlist::new("Fan".to_string(), library.name.clone());
+        let a = netlist.add_input("a".to_string());
+        for i in 0..12 {
+            let y = netlist.add_output(format!("y{i}"));
+            comb(&mut netlist, "inv_1", format!("fan.r{i}"), &[a], y);
+        }
+        netlist.rebuild_net_connectivity();
+        fit_to_library(&mut netlist, &library).expect("the netlist fits the library");
+        netlist
+    };
+    let options = RepairOptions {
+        max_slew_ps: Some(750.0),
+        ..Default::default()
+    };
+    let run = |slowest_ps: Option<f64>, stated: bool| {
+        let mut netlist = port_fan();
+        let view = physical_netlist(&netlist, &library).expect("the netlist can be placed");
+        let (design, _) = asic::place(&view, &lef, &tapped(0.5)).expect("the design places");
+        let measured: Vec<Option<NetSlew>> = design
+            .nets
+            .iter()
+            .map(|net| {
+                let slowest_ps = slowest_ps.filter(|_| net.name == "a")?;
+                Some(NetSlew {
+                    driver_ps: if stated { slowest_ps } else { 0.0 },
+                    slowest_ps,
+                    stated,
+                })
+            })
+            .collect();
+        let round = repair_round(
+            &mut netlist,
+            &library,
+            &view,
+            &design,
+            &lef,
+            &options,
+            slowest_ps.map(|_| measured.as_slice()),
+        )
+        .expect("the round runs");
+        (round, netlist)
+    };
+
+    // By its load the port's net is fine, and measured within the target
+    // it is as fine
+    for measured in [None, Some(700.0)] {
+        let (round, netlist) = run(measured, false);
+        assert_eq!(round.overloaded, Vec::<String>::new(), "{measured:?}");
+        assert!(!round.changed());
+        assert_eq!(netlist.cells.len(), 12);
+    }
+    // Measured slower than the target, its readers are parted behind
+    // buffers that read the port: nothing can be copied beside a port
+    let (round, netlist) = run(Some(900.0), false);
+    assert_eq!(round.overloaded, ["a"]);
+    assert!(round.buffers >= 2 && round.copies == 0, "{round:?}");
+    assert_eq!(netlist.cells.len(), 12 + round.buffers);
+    let buffers = netlist
+        .cells
+        .iter()
+        .filter(|cell| cell.cell_type.starts_with("demo_sc__buf_"))
+        .count();
+    assert_eq!(buffers, round.buffers);
+    let behind: usize = netlist
+        .nets
+        .iter()
+        .filter(|net| net.name.starts_with("a_buf"))
+        .map(|net| cells_reading(&netlist, &net.name, "demo_sc__inv_1"))
+        .sum();
+    assert_eq!(behind + cells_reading(&netlist, "a", "demo_sc__inv_1"), 12);
+    assert!(behind >= 6, "{behind}");
+    // An edge the port declares that slow is not the net's doing
+    let (round, _) = run(Some(900.0), true);
+    assert!(!round.changed(), "{round:?}");
 }

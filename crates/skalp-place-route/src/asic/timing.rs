@@ -221,6 +221,9 @@ pub struct TimingReport {
     /// later its driver could switch with every check still met), or
     /// `None` on no checked path
     pub net_slack_ps: Vec<Option<f64>>,
+    /// Per net of the design: the slowest transition its edges have.
+    /// `None` for a net nothing drives or no edge reaches.
+    pub net_slew_ps: Vec<Option<NetSlew>>,
     /// The longest any checked path takes, in picoseconds
     pub longest_path_ps: f64,
     /// With [`TimingOptions::hold_short_of_ps`]: the ends short of their
@@ -228,6 +231,34 @@ pub struct TimingReport {
     pub hold_short: Vec<HoldShort>,
     /// What the timed input ports are driven by
     pub inputs: Inputs,
+}
+
+/// The slowest transition the edges on a net have, in picoseconds
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NetSlew {
+    /// At the net's driver
+    pub driver_ps: f64,
+    /// At the slowest of all its pins: a wire's resistance makes an edge
+    /// slower on its way
+    pub slowest_ps: f64,
+    /// The driver is an input port that declares how long its edge
+    /// takes: nothing the port drives makes that edge faster or slower
+    pub stated: bool,
+}
+
+impl NetSlew {
+    /// Whether the net is slower than `limit_ps` by anything that what
+    /// it drives could change. A declared edge is slow by declaration:
+    /// the net of a port with one is over the limit only where its wire
+    /// makes the edge slower than both.
+    pub fn over(&self, limit_ps: f64) -> bool {
+        let limit = if self.stated {
+            limit_ps.max(self.driver_ps)
+        } else {
+            limit_ps
+        };
+        self.slowest_ps > limit
+    }
 }
 
 /// How many of a design's timed input ports are driven by what
@@ -1435,6 +1466,44 @@ impl<'a> Analysis<'a> {
             .collect()
     }
 
+    /// Per net: the slowest transition at its driver, and at any of
+    /// its pins
+    fn net_slews(&self) -> Vec<Option<NetSlew>> {
+        let slowest = |pin: usize| {
+            let [rise, fall] = self.slew[LATE][pin];
+            [rise, fall]
+                .into_iter()
+                .filter(|slew| slew.is_finite())
+                .fold(None, |most: Option<f64>, slew| {
+                    Some(most.map_or(slew, |most| most.max(slew)))
+                })
+        };
+        let mut slews: Vec<Option<NetSlew>> = self
+            .driver
+            .iter()
+            .map(|driver| {
+                let driver = (*driver)?;
+                let stated = match self.pins[driver].on {
+                    On::Port(port) => {
+                        matches!(self.port_drive.get(&port), Some(Drive::Transition(_)))
+                    }
+                    On::Cell(_) => false,
+                };
+                slowest(driver).map(|slew| NetSlew {
+                    driver_ps: slew,
+                    slowest_ps: slew,
+                    stated,
+                })
+            })
+            .collect();
+        for (pin, node) in self.pins.iter().enumerate() {
+            if let (Some(net), Some(slew)) = (slews[node.net].as_mut(), slowest(pin)) {
+                net.slowest_ps = net.slowest_ps.max(slew);
+            }
+        }
+        slews
+    }
+
     /// The path that decides an arrival, from its start
     fn path(&self, pass: &Pass, which: usize, pin: usize, edge: usize) -> Vec<PathStep> {
         let mut steps = Vec::new();
@@ -1745,6 +1814,7 @@ fn analyze_with(
         drawn: routed.is_some_and(|(_, wired)| wired.is_some()),
         propagated: options.propagated,
         net_slack_ps: analysis.net_slacks(&passes),
+        net_slew_ps: analysis.net_slews(),
         inputs: analysis.inputs(),
         longest_path_ps,
         hold_short: options

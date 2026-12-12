@@ -59,7 +59,7 @@ pub use floorplan::FloorplanOptions;
 pub use hold::{HoldOptions, HoldReport};
 pub use lef::Lef;
 pub use power::{PowerGrid, PowerOptions};
-pub use repair::{RepairOptions, RepairReport};
+pub use repair::{MeasuredRepair, RepairOptions, RepairReport};
 pub use timing::{TimingOptions, TimingReport};
 pub use wires::{ExtractionRules, WireEstimate, WireModel};
 
@@ -352,15 +352,8 @@ fn repair_placed(
     };
 
     for round_number in 0..=MAX_REPAIR_ROUNDS {
-        let round = repair::repair_round(
-            netlist,
-            library,
-            &view,
-            &design,
-            lef,
-            slew_ps,
-            repair_options,
-        )?;
+        let round =
+            repair::repair_round(netlist, library, &view, &design, lef, repair_options, None)?;
         if round_number == 0 {
             repaired.overloaded = round.overloaded.len();
         }
@@ -395,6 +388,315 @@ fn repair_placed(
         )));
     }
     Ok((design, repaired))
+}
+
+/// Rounds of repair against measured transitions, each followed by
+/// measuring again
+const MAX_MEASURED_ROUNDS: usize = 4;
+
+/// The nets of a design that timing measured slower than `slew_ps`
+/// somewhere along them, clock nets apart (their trees are built to a
+/// limit of their own): name and slowest transition, the slowest first
+fn slow_nets(design: &Design, timing: &TimingReport, slew_ps: f64) -> Vec<(String, f64)> {
+    let mut slow: Vec<(String, f64)> = design
+        .nets
+        .iter()
+        .zip(&timing.net_slew_ps)
+        .filter(|(net, _)| !net.is_clock)
+        .filter_map(|(net, slew)| Some((net, (*slew)?)))
+        .filter(|(_, slew)| slew.over(slew_ps))
+        .map(|(net, slew)| (net.name.clone(), slew.slowest_ps))
+        .collect();
+    slow.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    slow
+}
+
+/// One round of load repair against what `timing` measured on `design`
+/// (see [`repair::repair_round`]), with the changed netlist carried onto
+/// the placement. `None` when the round found nothing it could change,
+/// or (`Err(AsicError::Full)`) no room for what it wanted.
+fn measured_round(
+    netlist: &skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    design: &Design,
+    timing: &TimingReport,
+    repair_options: &RepairOptions,
+) -> Result<Option<(skalp_lir::GateNetlist, Design, repair::Round)>> {
+    let mut candidate = netlist.clone();
+    let view = view_of(netlist, library)?;
+    let round = repair::repair_round(
+        &mut candidate,
+        library,
+        &view,
+        design,
+        lef,
+        repair_options,
+        Some(&timing.net_slew_ps),
+    )?;
+    if !round.changed() {
+        return Ok(None);
+    }
+    let view = view_of(&candidate, library)?;
+    let mut next = carry_over(&view, lef, design, &round.hints)?;
+    let violations = check::check(&next, lef);
+    if !violations.is_empty() {
+        return Err(AsicError::Design(format!(
+            "the placement is not legal after repair (a defect in the placer): {}",
+            violations
+                .iter()
+                .take(5)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )));
+    }
+    // The nets of the clock trees stay clock nets
+    let clock: std::collections::HashSet<&str> = design
+        .nets
+        .iter()
+        .filter(|net| net.is_clock)
+        .map(|net| net.name.as_str())
+        .collect();
+    for net in &mut next.nets {
+        if clock.contains(net.name.as_str()) {
+            net.is_clock = true;
+        }
+    }
+    Ok(Some((candidate, next, round)))
+}
+
+/// Time a placed netlist with its wires as placement estimates them
+fn time_placed(
+    netlist: &skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    design: &Design,
+    constraints: &skalp_lir::timing_constraints::TimingConstraints,
+    options: &TimingOptions,
+) -> Result<Option<TimingReport>> {
+    match skalp_lir::pdk_netlist::TimedDesign::of(netlist, constraints) {
+        Ok(Some(timed)) => {
+            timing::analyze(netlist, library, design, lef, &timed, options).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Repair the loads of a placed design against the transitions timing
+/// analysis measures on it.
+///
+/// [`place_and_repair`] holds each driver to the load a straight line
+/// through its transition table allows: for a sharp edge at the driver's
+/// input and a wire without resistance. The analysis knows better: a
+/// buffer behind a slow edge is slower itself, and an edge is slower at
+/// the far end of a long wire than at its driver. Every net it measures
+/// slower than the target is held to as much less than the target as the
+/// measurement was over the line, its driver sized up or its readers
+/// parted behind buffers, and the design is measured again, for up to
+/// four rounds. A design with no clock is not timed and comes back as it
+/// was.
+pub fn repair_measured(
+    netlist: &mut skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    mut placed: Placed,
+    repair_options: &RepairOptions,
+    constraints: &skalp_lir::timing_constraints::TimingConstraints,
+    timing_options: &TimingOptions,
+) -> Result<Placed> {
+    let Some(mut timing) = placed.timing.clone() else {
+        return Ok(placed);
+    };
+    let slew_ps = repair::slew_target_ps(library, repair_options)?;
+    let options = TimingOptions {
+        propagated: timing.propagated,
+        ..*timing_options
+    };
+    let mut report = MeasuredRepair {
+        max_slew_ps: slew_ps,
+        slow: slow_nets(&placed.design, &timing, slew_ps).len(),
+        ..Default::default()
+    };
+    while report.rounds < MAX_MEASURED_ROUNDS
+        && !slow_nets(&placed.design, &timing, slew_ps).is_empty()
+    {
+        let round = match measured_round(
+            netlist,
+            library,
+            lef,
+            &placed.design,
+            &timing,
+            repair_options,
+        ) {
+            Ok(Some(round)) => round,
+            Ok(None) => break,
+            Err(AsicError::Full(_)) => {
+                report.no_room = true;
+                break;
+            }
+            Err(other) => return Err(other),
+        };
+        let (candidate, design, round) = round;
+        let Some(then) = time_placed(&candidate, library, lef, &design, constraints, &options)?
+        else {
+            break;
+        };
+        *netlist = candidate;
+        placed.design = design;
+        timing = then;
+        report.rounds += 1;
+        report.resized += round.resized;
+        report.buffers += round.buffers;
+        report.copies += round.copies;
+    }
+    report.still_slow = slow_nets(&placed.design, &timing, slew_ps);
+    finish_report(&mut placed.placement, &placed.design, lef);
+    placed.timing = Some(timing);
+    placed.measured = Some(report);
+    Ok(placed)
+}
+
+/// A placed design's wires: its global routes, the wires drawn from
+/// them, and its timing with them
+#[derive(Debug, Clone)]
+pub struct Wires {
+    pub routed: route::Routed,
+    /// With detailed routing
+    pub wired: Option<wiring::Wired>,
+    /// How long the last detailed routing took, in seconds
+    pub wiring_seconds: f64,
+    /// The design timed with the wires as drawn, or else as the global
+    /// routes lay them; `None` for a design with nothing to time against
+    pub timing: Option<TimingReport>,
+    /// With drawn wires: worst setup and hold slack, in picoseconds, with
+    /// the wires as the global routes lay them
+    pub global_slack_ps: Option<(Option<f64>, Option<f64>)>,
+    /// With `repair_options` and a timed design: what repair did where
+    /// a net was slower than the target on these wires
+    pub repair: Option<MeasuredRepair>,
+}
+
+/// Route a placed design (global routes, and with `detailed` the wires
+/// drawn from them), time it with those wires, and with `repair_options`
+/// repair what is slower than the target on them.
+///
+/// Until the wires are there, every transition is an estimate: a net
+/// that load repair left just within the target can be over it once its
+/// real wire is weighed, and the nets with the most pins are the ones
+/// whose wire is hardest to foresee. Each net measured slower than the
+/// target on its wires is repaired as [`repair_measured`] does it, the
+/// new cells are put in the rows, and the whole design is routed and
+/// timed again, for up to four rounds. `placed` comes back with the
+/// design as routed, and its estimated timing is of that design.
+#[allow(clippy::too_many_arguments)]
+pub fn route_and_repair(
+    netlist: &mut skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    placed: &mut Placed,
+    repair_options: Option<&RepairOptions>,
+    constraints: &skalp_lir::timing_constraints::TimingConstraints,
+    timing_options: &TimingOptions,
+    detailed: bool,
+) -> Result<Wires> {
+    let propagated = placed.timing.as_ref().is_some_and(|t| t.propagated);
+    let options = TimingOptions {
+        propagated,
+        ..*timing_options
+    };
+    let slew_ps = match repair_options {
+        Some(repair_options) => Some(repair::slew_target_ps(library, repair_options)?),
+        None => None,
+    };
+    let mut report: Option<MeasuredRepair> = None;
+    loop {
+        let routed = route::route(&placed.design, lef, &route::RouteOptions::default())?;
+        let mut timing = match &placed.timing {
+            Some(_) => time_routed(
+                netlist,
+                library,
+                lef,
+                &placed.design,
+                &routed,
+                constraints,
+                &options,
+            )?,
+            None => None,
+        };
+        let (mut wired, mut wiring_seconds, mut global_slack_ps) = (None, 0.0, None);
+        if detailed {
+            let started = std::time::Instant::now();
+            let drawn = wiring::wire(
+                &placed.design,
+                lef,
+                &routed,
+                &wiring::WiringOptions::default(),
+            )?;
+            wiring_seconds = started.elapsed().as_secs_f64();
+            log::debug!(
+                "detailed routing: {wiring_seconds:.1} s, {} nets routed again",
+                drawn.reroutes
+            );
+            if let Some(global) = &timing {
+                global_slack_ps = Some((global.setup.worst_ps, global.hold.worst_ps));
+                timing = time_wired(
+                    netlist,
+                    library,
+                    lef,
+                    &placed.design,
+                    &routed,
+                    &drawn,
+                    constraints,
+                    &options,
+                )?;
+            }
+            wired = Some(drawn);
+        }
+        let done = |repair: Option<MeasuredRepair>, timing: Option<TimingReport>| Wires {
+            routed,
+            wired,
+            wiring_seconds,
+            timing,
+            global_slack_ps,
+            repair,
+        };
+        let (Some(repair_options), Some(slew_ps), Some(now)) =
+            (repair_options, slew_ps, timing.as_ref())
+        else {
+            return Ok(done(None, timing));
+        };
+        let slow = slow_nets(&placed.design, now, slew_ps);
+        let so_far = report.get_or_insert_with(|| MeasuredRepair {
+            max_slew_ps: slew_ps,
+            slow: slow.len(),
+            ..Default::default()
+        });
+        let round = if slow.is_empty() || so_far.rounds >= MAX_MEASURED_ROUNDS {
+            None
+        } else {
+            match measured_round(netlist, library, lef, &placed.design, now, repair_options) {
+                Ok(round) => round,
+                Err(AsicError::Full(_)) => {
+                    so_far.no_room = true;
+                    None
+                }
+                Err(other) => return Err(other),
+            }
+        };
+        let Some((candidate, design, round)) = round else {
+            so_far.still_slow = slow;
+            return Ok(done(report, timing));
+        };
+        so_far.rounds += 1;
+        so_far.resized += round.resized;
+        so_far.buffers += round.buffers;
+        so_far.copies += round.copies;
+        *netlist = candidate;
+        placed.design = design;
+        finish_report(&mut placed.placement, &placed.design, lef);
+        placed.timing = time_placed(netlist, library, lef, &placed.design, constraints, &options)?;
+    }
 }
 
 /// Rounds of placing again with the nets weighed by how little time
@@ -445,6 +747,9 @@ pub struct Placed {
     pub clock_trees: Option<ClockTreeReport>,
     /// When early data was looked for and delayed ([`repair_hold`])
     pub hold: Option<HoldReport>,
+    /// When the loads were repaired against measured transitions on the
+    /// wires as placement estimates them ([`repair_measured`])
+    pub measured: Option<MeasuredRepair>,
 }
 
 /// What building the clock trees did
@@ -1080,5 +1385,6 @@ pub fn place_for_timing(
         for_timing: outcome,
         clock_trees: None,
         hold: None,
+        measured: None,
     })
 }

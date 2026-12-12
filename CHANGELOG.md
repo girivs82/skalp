@@ -151,6 +151,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
+- **Load repair against measured transitions** — load repair held each
+  driver to a load read from its table for a sharp edge at its input and
+  a wire without resistance. The loads are now looked at again against
+  what timing analysis measures on each net, once on the placed design
+  and once on the routed wires: a net slower than the target has its
+  driver sized up, a buffer or inverter copied beside itself (no path a
+  cell longer), or its readers parted behind buffers, and after routing
+  the design is routed again. The timing report's data gains each net's
+  slowest transition
 - **Input ports with a real drive** — an input was a perfect source: a
   clean step at the port, whatever it drove. `input_transition: <time>`
   on a port (or as the entity's default in `constraint timing { }`) says
