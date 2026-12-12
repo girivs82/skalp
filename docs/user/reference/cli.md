@@ -697,11 +697,23 @@ that could wait; a lower `--utilization` is the remedy for want of room.
 ```
 
 The cells are in `design_gates.v` and `design_placed.def` (nets
-`<net>_hold<n>`). Like the steps before it, the repair is decided on the
-wires as estimated before routing: the timing after global routing is
-printed after it, and where the routed wires differ a hold check can
-come out a few tens of picoseconds off. `--hold-margin` is the room for
-that. Clock nets get no delay cells, and a design that meets its hold
+`<net>_hold<n>`). Like the steps before it, this repair is decided on the
+wires as estimated before routing, and where the routed wires differ a
+hold check can come out a few tens of picoseconds off. So the checks are
+made again once the design is routed: an end whose data comes too early
+on its wires (by `--hold-margin`, if given) gets delay the same way, the
+design is routed again, and the round is kept when the checks are better
+for it on the new wires, under the same rules as before routing. Only
+the nets a round touched are routed anew; the others keep their routes
+and their wires (see "Repairing the loads"). Each round costs a routing
+whether it is kept or not, so there are six at most:
+
+```
+   On their routed wires 2 ends had their data too early (worst slack 1.899 ns): 5 delay cells added (5 sky130_fd_sc_hd__buf_1), and the design routed again 4 times
+```
+
+The timing printed after routing is of the design as these rounds left
+it. Clock nets get no delay cells, and a design that meets its hold
 checks is not touched.
 
 **The power grid.** A cell takes its supply from two rails it draws

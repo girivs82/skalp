@@ -655,3 +655,123 @@ fn delay_goes_where_no_other_way_into_the_end_is_as_early() {
         );
     }
 }
+
+/// `built` routed and drawn, with hold repair on the wires when `hold`
+fn routed(built: &mut Built, hold: Option<&HoldOptions>) -> asic::Wires {
+    let options = TimingOptions {
+        rules: Some(&built.rules),
+        paths: 3,
+        propagated: true,
+        hold_short_of_ps: None,
+    };
+    asic::route_and_repair(
+        &mut built.netlist,
+        &built.library,
+        &built.lef,
+        &mut built.placed,
+        None,
+        hold,
+        &built.constraints,
+        &options,
+        true,
+    )
+    .expect("the design routes")
+}
+
+#[test]
+fn data_too_early_on_its_routed_wires_is_delayed_there() {
+    const NO_MARGIN: HoldOptions = HoldOptions {
+        margin_ps: 0.0,
+        max_slew_ps: None,
+    };
+    // Routed as it is, the design fails hold on its wires as it did on
+    // the estimate
+    let mut plain = early(false);
+    let cells_before = plain.netlist.cells.len();
+    let before = routed(&mut plain, None);
+    assert_eq!(before.hold, None);
+    let failing = before.timing.as_ref().expect("the design is timed");
+    assert!(failing.drawn && failing.hold.violations > 0);
+    assert_eq!(plain.netlist.cells.len(), cells_before);
+
+    // With hold repair the same routing is where it starts from
+    let mut built = early(false);
+    let wires = routed(&mut built, Some(&NO_MARGIN));
+    let held = wires.hold.as_ref().expect("hold repair reports");
+    assert_eq!(held.short, failing.hold.violations);
+    assert_eq!(held.worst_before_ps, failing.hold.worst_ps);
+    assert!(held.rounds >= 1 && held.added() > 0, "{held:?}");
+    assert!(held.unrepaired.is_empty(), "{:?}", held.unrepaired);
+    assert_eq!(added(&built).len(), held.added());
+    assert_eq!(built.netlist.cells.len(), cells_before + held.added());
+
+    // The timing reported is of the design as it is now, on the wires
+    // it has now: no end fails either check
+    let after = wires.timing.as_ref().expect("the design is timed");
+    assert!(after.drawn);
+    assert_eq!(after.hold.violations, 0, "{:?}", after.hold.worst_ps);
+    assert_eq!(after.setup.violations, 0, "{:?}", after.setup.worst_ps);
+    let wired = wires.wired.as_ref().expect("the wires were drawn");
+    let again = asic::time_wired(
+        &built.netlist,
+        &built.library,
+        &built.lef,
+        &built.placed.design,
+        &wires.routed,
+        wired,
+        &built.constraints,
+        &TimingOptions {
+            rules: Some(&built.rules),
+            paths: 3,
+            propagated: true,
+            hold_short_of_ps: None,
+        },
+    )
+    .expect("the design is timed")
+    .expect("it has a clock");
+    assert_eq!(again.hold.worst_ps, after.hold.worst_ps);
+    assert_eq!(again.setup.worst_ps, after.setup.worst_ps);
+
+    // The cells are placed legally, every net is routed and drawn (the
+    // new ones too), and the nets the repair left alone kept their wires
+    let design = &built.placed.design;
+    assert_eq!(asic::check::check(design, &built.lef), Vec::<String>::new());
+    assert_eq!(wires.routed.overflow(), 0);
+    assert!(wired.violations.is_empty(), "{:?}", wired.violations);
+    assert_eq!(wired.unrouted, Vec::<usize>::new());
+    for (net, drawn) in design.nets.iter().zip(&wired.nets) {
+        assert_eq!(net.pins.len() >= 2, drawn.is_some(), "{}", net.name);
+    }
+    assert!(wired.kept > 0, "no net kept its wires");
+    // The placement's own estimate is of the same design
+    let estimate = built.placed.timing.as_ref().expect("the design is timed");
+    assert!(!estimate.drawn && !estimate.routed);
+    assert_eq!(estimate.hold.ends.len(), after.hold.ends.len());
+}
+
+#[test]
+fn a_design_that_meets_hold_on_its_wires_is_routed_once() {
+    let margin = HoldOptions {
+        margin_ps: 0.0,
+        max_slew_ps: None,
+    };
+    let build = || build_on(library(false), lef(false), SHIFT, Some(2000.0));
+    let mut plain = build();
+    let without = routed(&mut plain, None);
+    let mut built = build();
+    let cells = built.netlist.cells.len();
+    let with = routed(&mut built, Some(&margin));
+    let held = with.hold.as_ref().expect("hold repair reports");
+    assert_eq!((held.short, held.added(), held.rounds), (0, 0, 0));
+    assert_eq!(built.netlist.cells.len(), cells);
+    let wired = with.wired.as_ref().expect("the wires were drawn");
+    assert_eq!(wired.kept, 0);
+    assert_eq!(
+        asic::def::write_routed_def(&built.placed.design, wired),
+        asic::def::write_routed_def(&plain.placed.design, without.wired.as_ref().unwrap())
+    );
+    assert_eq!(
+        with.timing.as_ref().unwrap().hold.worst_ps,
+        without.timing.as_ref().unwrap().hold.worst_ps
+    );
+}
