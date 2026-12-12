@@ -61,7 +61,12 @@
 //!   via a fixed length. Metal that
 //!   never moves blocks a step. Another net's wire does not: stepping
 //!   too near it costs a price, and a net that does so takes the other
-//!   up, which is then routed again; each time a net is taken up the
+//!   up, which is then routed again. A net's pins are joined one after
+//!   the other, each to what is drawn of the net already, so what must
+//!   go is the wire of the first pin that is in the way and of the pins
+//!   joined after it, which may hang on that: the rest stays, and only
+//!   those pins are joined again ([`Wired::in_part`]). Each time a net
+//!   is taken up the
 //!   price of crowding it rises, and the places fought over get dearer
 //!   for everyone. When that has gone on for long enough, other nets'
 //!   wires block like any metal, and a net with no way left is reported
@@ -290,6 +295,9 @@ pub struct Wired {
     pub violations: Vec<Violation>,
     /// How often a net was taken up and routed again
     pub reroutes: usize,
+    /// How often of those only a part of it was: the wires of the pins
+    /// joined before the first one in the way stayed
+    pub in_part: usize,
     /// Nets whose wires are those of an earlier run ([`wire_keeping`])
     pub kept: usize,
     dbu: i64,
@@ -629,8 +637,9 @@ impl Wired {
         let routed = self.nets.iter().flatten().count();
         let _ = writeln!(
             out,
-            "Detailed routing: {routed} nets, {} taken up and routed again",
-            self.reroutes
+            "Detailed routing: {routed} nets, {} taken up and routed again ({} of them in \
+             part)",
+            self.reroutes, self.in_part
         );
         for (layer, um) in self.wire_um() {
             let _ = writeln!(out, "  {layer:<8} {um:>12.3} um");
@@ -942,6 +951,19 @@ impl Shapes {
         net: u32,
         nets: &mut Vec<u32>,
     ) -> std::result::Result<(), ()> {
+        self.probe_shapes(slot, rect, net, nets, None)
+    }
+
+    /// [`Shapes::probe`], with the shapes of other nets that are too
+    /// near added to `ids`
+    fn probe_shapes(
+        &self,
+        slot: usize,
+        rect: Box,
+        net: u32,
+        nets: &mut Vec<u32>,
+        mut ids: Option<&mut Vec<u32>>,
+    ) -> std::result::Result<(), ()> {
         let r = self.rules[slot].reach;
         let around = (rect.0 - r, rect.1 - r, rect.2 + r, rect.3 + r);
         for key in self.bins_of(around) {
@@ -959,10 +981,41 @@ impl Shapes {
                 if !nets.contains(&other.net) {
                     nets.push(other.net);
                 }
+                if other.net != net {
+                    if let Some(ids) = ids.as_deref_mut() {
+                        ids.push(id);
+                    }
+                }
             }
         }
         Ok(())
     }
+}
+
+/// How much of a net was drawn before one of its pins was joined
+#[derive(Clone, Copy)]
+struct Mark {
+    shapes: usize,
+    segments: usize,
+    vias: usize,
+    pins: usize,
+    patches: usize,
+    tree: usize,
+    outside: bool,
+}
+
+/// A net's wires as one run drew them: its pins are joined one after
+/// the other, each to what is drawn already, so the wires of the first
+/// few are whole without the rest
+#[derive(Clone, Default)]
+struct Drawn {
+    wiring: NetWiring,
+    /// The places the ways lead over
+    tree: Vec<u32>,
+    /// Before each pin joined so far, in the order they are joined
+    marks: Vec<Mark>,
+    /// Whether a way leaves the net's plan
+    outside: bool,
 }
 
 /// A piece of wire along a track: the grid it is on, from where, to
@@ -999,6 +1052,12 @@ struct Router<'a> {
     owned: Vec<Vec<u32>>,
     /// Per net: how often it was taken up
     taken_up: Vec<u32>,
+    /// Per net with wires of this run: how they were drawn, pin by
+    /// pin, so that the last of them can be taken up alone
+    drawn: Vec<Option<Drawn>>,
+    /// The shapes of other nets that the net being routed was laid too
+    /// near to
+    hit: Vec<u32>,
     /// Per place: how often nets fought over it
     history: Vec<u16>,
     /// The global route's grid
@@ -1326,6 +1385,8 @@ impl<'a> Router<'a> {
             shapes,
             owned: vec![Vec::new(); design.nets.len()],
             taken_up: vec![0; design.nets.len()],
+            drawn: vec![None; design.nets.len()],
+            hit: Vec::new(),
             history: vec![0; places],
             origin: routed.origin,
             side: routed.side,
@@ -1642,9 +1703,48 @@ impl<'a> Router<'a> {
 
     /// Take a net's wires up
     fn take_up(&mut self, net: usize) {
+        self.drawn[net] = None;
         for id in std::mem::take(&mut self.owned[net]) {
             self.shapes.remove(id);
         }
+    }
+
+    /// Take up as much of a net as must go for the shapes `hit` (of any
+    /// nets) to go: the wires of the first of its pins that has one of
+    /// them, and of every pin joined after it, which may hang on those.
+    /// What was drawn before stays, and the net is whole again once
+    /// [`Router::route_net`] has joined the rest. A net that was not
+    /// drawn pin by pin in this run (its wires were kept from an
+    /// earlier one) is taken up whole. Whether a part of it stayed.
+    fn take_up_for(&mut self, net: usize, hit: &[u32]) -> bool {
+        let first = hit
+            .iter()
+            .filter(|id| self.shapes.all[**id as usize].net == net as u32)
+            .filter_map(|id| self.owned[net].binary_search(id).ok())
+            .min();
+        let mark = match (&self.drawn[net], first) {
+            (Some(drawn), Some(first)) => {
+                let pin = drawn.marks.partition_point(|mark| mark.shapes <= first);
+                pin.checked_sub(1).map(|pin| (pin, drawn.marks[pin]))
+            }
+            _ => None,
+        };
+        let Some((pin, mark)) = mark.filter(|(pin, _)| *pin > 0) else {
+            self.take_up(net);
+            return false;
+        };
+        for id in self.owned[net].split_off(mark.shapes) {
+            self.shapes.remove(id);
+        }
+        let drawn = self.drawn[net].as_mut().expect("the net is drawn");
+        drawn.wiring.segments.truncate(mark.segments);
+        drawn.wiring.vias.truncate(mark.vias);
+        drawn.wiring.pins.truncate(mark.pins);
+        drawn.wiring.patches.truncate(mark.patches);
+        drawn.tree.truncate(mark.tree);
+        drawn.marks.truncate(pin);
+        drawn.outside = mark.outside;
+        true
     }
 
     fn lay(&mut self, net: usize, slot: usize, rect: Box) {
@@ -2047,7 +2147,11 @@ impl Router<'_> {
 
     /// Lay a shape of a net, noting the nets it is too near to
     fn lay_noting(&mut self, net: usize, slot: usize, rect: Box, victims: &mut Vec<u32>) {
-        let _ = self.shapes.probe(slot, rect, net as u32, victims);
+        let mut hit = std::mem::take(&mut self.hit);
+        let _ = self
+            .shapes
+            .probe_shapes(slot, rect, net as u32, victims, Some(&mut hit));
+        self.hit = hit;
         victims.retain(|other| *other != net as u32);
         self.lay(net, slot, rect);
     }
@@ -2169,7 +2273,6 @@ impl Router<'_> {
         } else {
             plan.clone()
         };
-        let mut outside = false;
 
         // The net's global route is a tree from its driver, and the
         // wire is drawn as that tree: the pins are joined going outward
@@ -2224,10 +2327,26 @@ impl Router<'_> {
         let mut order: Vec<usize> = (0..pins.len()).filter(|&k| k != driver).collect();
         order.sort_by_key(|&k| (depth[k], far(k), k));
 
-        let mut wiring = NetWiring::default();
+        // What is drawn of the net already stays: the pins that were
+        // joined before the first whose wires were taken up
+        let Drawn {
+            mut wiring,
+            mut tree,
+            mut marks,
+            mut outside,
+        } = self.drawn[net].take().unwrap_or_default();
         let mut victims: Vec<u32> = Vec::new();
-        let mut tree: Vec<u32> = Vec::new();
-        for &k in &order {
+        self.hit.clear();
+        for &k in order.iter().skip(marks.len()) {
+            marks.push(Mark {
+                shapes: self.owned[net].len(),
+                segments: wiring.segments.len(),
+                vias: wiring.vias.len(),
+                pins: wiring.pins.len(),
+                patches: wiring.patches.len(),
+                tree: tree.len(),
+                outside,
+            });
             // The pin's own cells: those of its global route back to the
             // driver and of the ways onto the two pins, with the cells
             // beside them to move in. What is drawn of the net in the
@@ -2352,6 +2471,12 @@ impl Router<'_> {
             });
             tree.extend(&way.places);
         }
+        self.drawn[net] = Some(Drawn {
+            wiring: wiring.clone(),
+            tree,
+            marks,
+            outside,
+        });
         Some((wiring, victims, outside))
     }
 }
@@ -3012,6 +3137,7 @@ pub fn wire_keeping(
     order.retain(|net| !kept[*net]);
     let mut queue: VecDeque<usize> = order.into();
     let mut reroutes = 0usize;
+    let mut in_part = 0usize;
     while let Some(net) = queue.pop_front() {
         router.hard = reroutes >= budget;
         // A net with no way near its global route may go anywhere. So
@@ -3029,9 +3155,10 @@ pub fn wire_keeping(
             Some((wiring, victims, outside)) => {
                 nets[net] = Some(wiring);
                 astray[net] = outside;
+                let hit = std::mem::take(&mut router.hit);
                 for victim in victims {
                     let victim = victim as usize;
-                    router.take_up(victim);
+                    in_part += usize::from(router.take_up_for(victim, &hit));
                     router.taken_up[victim] += 1;
                     nets[victim] = None;
                     kept[victim] = false;
@@ -3065,6 +3192,7 @@ pub fn wire_keeping(
         unrouted,
         violations,
         reroutes,
+        in_part,
         kept: kept.iter().filter(|kept| **kept).count(),
         dbu: design.dbu,
         layers: lef.layers.iter().map(|layer| layer.name.clone()).collect(),
