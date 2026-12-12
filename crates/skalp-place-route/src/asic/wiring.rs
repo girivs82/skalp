@@ -72,6 +72,10 @@
 //!   there are rounds: where more nets need a way than fit inside
 //!   their plans, each would go on finding one by taking up another
 //!   ([`Wired::astray`] lists the nets whose wires left their plan).
+//!   So may a net taken up by one it took up itself: the two have
+//!   shown that they do not both fit where they meet (two pins whose
+//!   pads lie on neighbouring tracks), and would take turns there
+//!   until both had been taken up as often as there are rounds.
 //!   A step costs its length and a
 //!   via a fixed length. Metal that
 //!   never moves blocks a step. Another net's wire does not: stepping
@@ -151,6 +155,11 @@ pub struct WiringOptions {
     /// the net is routed: a wire of another net may cross it only at
     /// the price of crowding that net
     pub hold: bool,
+    /// Whether a net taken up by a net it took up itself is free of
+    /// its global route's grid cells and layers at once: the two do
+    /// not both fit where they meet, and would take each other up in
+    /// turn until each had been as often as there are rounds
+    pub give_way: bool,
 }
 
 impl Default for WiringOptions {
@@ -160,6 +169,7 @@ impl Default for WiringOptions {
             margin: 1,
             via: 2.0,
             hold: true,
+            give_way: true,
         }
     }
 }
@@ -3415,6 +3425,10 @@ pub fn wire_keeping(
             router.hold(net, pin);
         }
     }
+    // Which net took which up, and the nets that were taken up by one
+    // they had taken up themselves
+    let mut took: HashSet<(usize, usize)> = HashSet::default();
+    let mut turns = vec![false; design.nets.len()];
     let mut queue: VecDeque<usize> = order.into();
     let mut reroutes = 0usize;
     let mut in_part = 0usize;
@@ -3430,8 +3444,9 @@ pub fn wire_keeping(
         // may one that has been taken up as often as there are rounds:
         // where more nets need a way than fit inside their plans, each
         // finds one by taking up another, at any price, and none would
-        // ever leave
-        let planned = if (router.taken_up[net] as usize) < options.rounds {
+        // ever leave. And so may one taken up by a net it took up: the
+        // two do not both fit where they meet, and would take turns
+        let planned = if (router.taken_up[net] as usize) < options.rounds && !turns[net] {
             router.route_net(net, routed, false)
         } else {
             None
@@ -3452,6 +3467,8 @@ pub fn wire_keeping(
                     }
                     in_part += usize::from(router.take_up_for(victim, &hit));
                     router.taken_up[victim] += 1;
+                    took.insert((net, victim));
+                    turns[victim] |= options.give_way && took.contains(&(victim, net));
                     nets[victim] = None;
                     kept[victim] = false;
                     reroutes += 1;
