@@ -3238,6 +3238,12 @@ fn place_on_pdk(
                 wired.nets.iter().flatten().count(),
                 wired.reroutes
             );
+            if wired.kept > 0 {
+                println!(
+                    "   {} nets kept the wires they had before the loads were repaired",
+                    wired.kept
+                );
+            }
             for (layer, um) in wired.wire_um() {
                 println!("   {layer}: {um:.0} um of wire");
             }

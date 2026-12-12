@@ -586,8 +586,11 @@ pub struct Wires {
 /// real wire is weighed, and the nets with the most pins are the ones
 /// whose wire is hardest to foresee. Each net measured slower than the
 /// target on its wires is repaired as [`repair_measured`] does it, the
-/// new cells are put in the rows, and the whole design is routed and
-/// timed again, for up to four rounds. `placed` comes back with the
+/// new cells are put in the rows, and the design is routed and timed
+/// again, for up to four rounds. Routed again are the nets the repair
+/// touched: the others keep their global routes
+/// ([`route::route_keeping`]) and, where their pins stand as they did,
+/// their wires ([`wiring::wire_keeping`]). `placed` comes back with the
 /// design as routed, and its estimated timing is of that design.
 #[allow(clippy::too_many_arguments)]
 pub fn route_and_repair(
@@ -610,8 +613,36 @@ pub fn route_and_repair(
         None => None,
     };
     let mut report: Option<MeasuredRepair> = None;
+    // The design as last routed, with its routes and wires: what of
+    // them still holds after a repair is kept
+    let mut earlier: Option<(Design, route::Routed, Option<wiring::Wired>)> = None;
     loop {
-        let routed = route::route(&placed.design, lef, &route::RouteOptions::default())?;
+        // Each net of the design now is the net of that name then
+        let then: Vec<Option<usize>> = match &earlier {
+            Some((before, _, _)) => {
+                let by_name: HashMap<&str, usize> = before
+                    .nets
+                    .iter()
+                    .enumerate()
+                    .map(|(index, net)| (net.name.as_str(), index))
+                    .collect();
+                placed
+                    .design
+                    .nets
+                    .iter()
+                    .map(|net| by_name.get(net.name.as_str()).copied())
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        let routed = route::route_keeping(
+            &placed.design,
+            lef,
+            &route::RouteOptions::default(),
+            earlier
+                .as_ref()
+                .map(|(_, routed, _)| (routed, then.as_slice())),
+        )?;
         let mut timing = match &placed.timing {
             Some(_) => time_routed(
                 netlist,
@@ -627,15 +658,25 @@ pub fn route_and_repair(
         let (mut wired, mut wiring_seconds, mut global_slack_ps) = (None, 0.0, None);
         if detailed {
             let started = std::time::Instant::now();
-            let drawn = wiring::wire(
+            let keep = match &earlier {
+                Some((before, routes, Some(wires))) => Some(wires_to_keep(
+                    (before, routes, wires),
+                    (&placed.design, &routed),
+                    &then,
+                )),
+                _ => None,
+            };
+            let drawn = wiring::wire_keeping(
                 &placed.design,
                 lef,
                 &routed,
                 &wiring::WiringOptions::default(),
+                keep.as_ref(),
             )?;
             wiring_seconds = started.elapsed().as_secs_f64();
             log::debug!(
-                "detailed routing: {wiring_seconds:.1} s, {} nets routed again",
+                "detailed routing: {wiring_seconds:.1} s, {} nets kept as drawn, {} routed again",
+                drawn.kept,
                 drawn.reroutes
             );
             if let Some(global) = &timing {
@@ -653,50 +694,136 @@ pub fn route_and_repair(
             }
             wired = Some(drawn);
         }
-        let done = |repair: Option<MeasuredRepair>, timing: Option<TimingReport>| Wires {
-            routed,
-            wired,
-            wiring_seconds,
-            timing,
-            global_slack_ps,
-            repair,
-        };
-        let (Some(repair_options), Some(slew_ps), Some(now)) =
+        // Whether anything is slower than the target on these wires, and
+        // can be repaired
+        let mut round = None;
+        if let (Some(repair_options), Some(slew_ps), Some(now)) =
             (repair_options, slew_ps, timing.as_ref())
-        else {
-            return Ok(done(None, timing));
-        };
-        let slow = slow_nets(&placed.design, now, slew_ps);
-        let so_far = report.get_or_insert_with(|| MeasuredRepair {
-            max_slew_ps: slew_ps,
-            slow: slow.len(),
-            ..Default::default()
-        });
-        let round = if slow.is_empty() || so_far.rounds >= MAX_MEASURED_ROUNDS {
-            None
-        } else {
-            match measured_round(netlist, library, lef, &placed.design, now, repair_options) {
-                Ok(round) => round,
-                Err(AsicError::Full(_)) => {
-                    so_far.no_room = true;
-                    None
-                }
-                Err(other) => return Err(other),
+        {
+            let slow = slow_nets(&placed.design, now, slew_ps);
+            let so_far = report.get_or_insert_with(|| MeasuredRepair {
+                max_slew_ps: slew_ps,
+                slow: slow.len(),
+                ..Default::default()
+            });
+            if !slow.is_empty() && so_far.rounds < MAX_MEASURED_ROUNDS {
+                round = match measured_round(
+                    netlist,
+                    library,
+                    lef,
+                    &placed.design,
+                    now,
+                    repair_options,
+                ) {
+                    Ok(round) => round,
+                    Err(AsicError::Full(_)) => {
+                        so_far.no_room = true;
+                        None
+                    }
+                    Err(other) => return Err(other),
+                };
             }
-        };
+            if round.is_none() {
+                so_far.still_slow = slow;
+            }
+        }
         let Some((candidate, design, round)) = round else {
-            so_far.still_slow = slow;
-            return Ok(done(report, timing));
+            return Ok(Wires {
+                routed,
+                wired,
+                wiring_seconds,
+                timing,
+                global_slack_ps,
+                repair: report,
+            });
         };
-        so_far.rounds += 1;
-        so_far.resized += round.resized;
-        so_far.buffers += round.buffers;
-        so_far.copies += round.copies;
+        if let Some(so_far) = report.as_mut() {
+            so_far.rounds += 1;
+            so_far.resized += round.resized;
+            so_far.buffers += round.buffers;
+            so_far.copies += round.copies;
+        }
         *netlist = candidate;
-        placed.design = design;
+        earlier = Some((std::mem::replace(&mut placed.design, design), routed, wired));
         finish_report(&mut placed.placement, &placed.design, lef);
         placed.timing = time_placed(netlist, library, lef, &placed.design, constraints, &options)?;
     }
+}
+
+/// The wires of an earlier routing that a design changed since may
+/// keep: those of each net that has the same pins in the same places
+/// (the same cells, where and as they stood, and the same ports) and
+/// the same global route. `then` gives each net's index in the earlier
+/// design.
+fn wires_to_keep(
+    (before, routes, wires): (&Design, &route::Routed, &wiring::Wired),
+    (design, routed): (&Design, &route::Routed),
+    then: &[Option<usize>],
+) -> wiring::Keep {
+    let same_pin = |old: &NetPin, new: &NetPin| match (old, new) {
+        (NetPin::Port(old), NetPin::Port(new)) => {
+            let (old, new) = (&before.pins[*old], &design.pins[*new]);
+            (&old.name, &old.layer, old.shape, old.x, old.y)
+                == (&new.name, &new.layer, new.shape, new.x, new.y)
+        }
+        (
+            NetPin::Cell {
+                component: old,
+                pin: old_pin,
+            },
+            NetPin::Cell {
+                component: new,
+                pin: new_pin,
+            },
+        ) => {
+            let (old, new) = (&before.components[*old], &design.components[*new]);
+            old_pin == new_pin
+                && (&old.name, &old.cell, old.x, old.y, old.orient)
+                    == (&new.name, &new.cell, new.x, new.y, new.orient)
+        }
+        _ => false,
+    };
+    let astray: std::collections::HashSet<usize> = wires.astray.iter().copied().collect();
+    let (mut moved, mut rerouted) = (0, 0);
+    let mut keep = wiring::Keep {
+        vias: wires.vias.clone(),
+        nets: vec![None; design.nets.len()],
+        astray: vec![false; design.nets.len()],
+    };
+    for (index, net) in design.nets.iter().enumerate() {
+        let Some(old) = then.get(index).copied().flatten() else {
+            continue;
+        };
+        let Some(drawn) = wires.nets.get(old).and_then(|drawn| drawn.as_ref()) else {
+            continue;
+        };
+        let was = &before.nets[old];
+        let same_pins = was.pins.len() == net.pins.len()
+            && was
+                .pins
+                .iter()
+                .zip(&net.pins)
+                .all(|(old, new)| same_pin(old, new));
+        let same_route = match (&routes.nets[old], &routed.nets[index]) {
+            (Some(old), Some(new)) => old.steps == new.steps && old.ends == new.ends,
+            (None, None) => true,
+            _ => false,
+        };
+        if same_pins && same_route {
+            keep.nets[index] = Some(drawn.clone());
+            keep.astray[index] = astray.contains(&old);
+        } else {
+            moved += usize::from(!same_pins);
+            rerouted += usize::from(same_pins && !same_route);
+        }
+    }
+    log::debug!(
+        "wires to keep: {} of {} nets; {moved} have a pin that moved or changed, {rerouted} \
+         more a new global route",
+        keep.nets.iter().flatten().count(),
+        design.nets.len()
+    );
+    keep
 }
 
 /// Rounds of placing again with the nets weighed by how little time

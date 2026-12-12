@@ -283,6 +283,8 @@ pub struct Wired {
     pub violations: Vec<Violation>,
     /// How often a net was taken up and routed again
     pub reroutes: usize,
+    /// Nets whose wires are those of an earlier run ([`wire_keeping`])
+    pub kept: usize,
     dbu: i64,
     layers: Vec<String>,
     /// Per via: the layer of its lower metal
@@ -2840,8 +2842,88 @@ pub fn laid_wires(
     laid
 }
 
+/// Wires of an earlier run to keep where they still hold
+/// ([`wire_keeping`])
+#[derive(Debug, Clone, Default)]
+pub struct Keep {
+    /// The earlier run's vias ([`Wired::vias`]), which the wires name by
+    /// index
+    pub vias: Vec<String>,
+    /// Per net of the design now: the wires it had, where its pins are
+    /// where they were and its global route is the same
+    pub nets: Vec<Option<NetWiring>>,
+    /// Per net: whether those wires were outside its global route
+    pub astray: Vec<bool>,
+}
+
+impl Router<'_> {
+    /// Lay a net's wires as an earlier run drew them, if every piece of
+    /// them may lie there now: clear of the cells' metal, of the room
+    /// kept for other nets' pins and of what is laid already
+    fn keep(&mut self, net: usize, wiring: &NetWiring) -> bool {
+        let mut shapes: Vec<(usize, Box)> = Vec::new();
+        for segment in &wiring.segments {
+            let Some(grid) = self.grids.iter().find(|g| g.layer == segment.layer) else {
+                return false;
+            };
+            let ((ax, ay), (bx, by)) = (segment.from, segment.to);
+            shapes.push((
+                grid.layer,
+                (
+                    ax.min(bx) - grid.half,
+                    ay.min(by) - grid.half,
+                    ax.max(bx) + grid.half,
+                    ay.max(by) + grid.half,
+                ),
+            ));
+        }
+        for via in &wiring.vias {
+            if via.via >= self.vias.len() {
+                return false;
+            }
+            shapes.extend(
+                self.via_shapes(via.via, via.at)
+                    .into_iter()
+                    .filter(|(slot, _)| *slot >= self.lowest),
+            );
+        }
+        shapes.extend(wiring.patches.iter().copied());
+        let mut near = Vec::new();
+        for &(slot, rect) in &shapes {
+            near.clear();
+            if self
+                .shapes
+                .probe(slot, rect, net as u32, &mut near)
+                .is_err()
+                || !near.is_empty()
+            {
+                return false;
+            }
+        }
+        for (slot, rect) in shapes {
+            self.lay(net, slot, rect);
+        }
+        true
+    }
+}
+
 /// Draw the wires of a design whose nets have their global routes
 pub fn wire(design: &Design, lef: &Lef, routed: &Routed, options: &WiringOptions) -> Result<Wired> {
+    wire_keeping(design, lef, routed, options, None)
+}
+
+/// [`wire`], keeping what an earlier run drew for nearly the same
+/// design: a net of `keep` has its wires laid as they were where every
+/// piece of them is still clear of everything else, and only the other
+/// nets are routed. They are routed as ever: a net that finds no way
+/// past kept wires takes them up, and their net is routed again too.
+pub fn wire_keeping(
+    design: &Design,
+    lef: &Lef,
+    routed: &Routed,
+    options: &WiringOptions,
+    keep: Option<&Keep>,
+) -> Result<Wired> {
     let mut router = Router::new(design, lef, routed, *options)?;
     let mut fixed_of: Vec<Vec<u32>> = vec![Vec::new(); design.nets.len()];
     for (id, shape) in router.shapes.all.iter().enumerate() {
@@ -2876,10 +2958,40 @@ pub fn wire(design: &Design, lef: &Lef, routed: &Routed, options: &WiringOptions
         .collect();
     order.sort_by_key(|net| (reach(*net), *net));
     let budget = options.rounds * order.len();
-    let mut queue: VecDeque<usize> = order.into();
     let mut nets: Vec<Option<NetWiring>> = vec![None; design.nets.len()];
     let mut unrouted: Vec<usize> = Vec::new();
     let mut astray = vec![false; design.nets.len()];
+    // The earlier wires that may stay, before anything is routed
+    let mut kept = vec![false; design.nets.len()];
+    let keep = keep.filter(|keep| {
+        keep.nets.len() == design.nets.len()
+            && keep.vias.len() == router.vias.len()
+            && keep
+                .vias
+                .iter()
+                .zip(&router.vias)
+                .all(|(a, b)| *a == b.name)
+    });
+    if let Some(keep) = keep {
+        for &net in &order {
+            if let Some(wiring) = &keep.nets[net] {
+                if router.keep(net, wiring) {
+                    nets[net] = Some(wiring.clone());
+                    astray[net] = keep.astray.get(net).copied().unwrap_or(false);
+                    kept[net] = true;
+                }
+            }
+        }
+    }
+    if let Some(keep) = keep {
+        log::debug!(
+            "wires kept as drawn: {} of the {} offered",
+            kept.iter().filter(|kept| **kept).count(),
+            keep.nets.iter().flatten().count()
+        );
+    }
+    order.retain(|net| !kept[*net]);
+    let mut queue: VecDeque<usize> = order.into();
     let mut reroutes = 0usize;
     while let Some(net) = queue.pop_front() {
         router.hard = reroutes >= budget;
@@ -2896,6 +3008,7 @@ pub fn wire(design: &Design, lef: &Lef, routed: &Routed, options: &WiringOptions
                     router.take_up(victim);
                     router.taken_up[victim] += 1;
                     nets[victim] = None;
+                    kept[victim] = false;
                     reroutes += 1;
                     if !queue.contains(&victim) {
                         queue.push_back(victim);
@@ -2926,6 +3039,7 @@ pub fn wire(design: &Design, lef: &Lef, routed: &Routed, options: &WiringOptions
         unrouted,
         violations,
         reroutes,
+        kept: kept.iter().filter(|kept| **kept).count(),
         dbu: design.dbu,
         layers: lef.layers.iter().map(|layer| layer.name.clone()).collect(),
         via_layers: router.vias.iter().map(|via| via.slots[0]).collect(),

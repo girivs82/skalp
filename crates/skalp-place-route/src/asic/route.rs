@@ -1139,6 +1139,22 @@ type Landing = (usize, (i64, i64, i64, i64), bool);
 
 /// Route every net of a placed design over the grid
 pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Routed> {
+    route_keeping(design, lef, options, None)
+}
+
+/// [`route`], keeping what an earlier routing of nearly the same design
+/// found: `before` is that routing and, per net of this design, the net
+/// of the earlier one it is. A net whose ends are in the same grid cells
+/// on the same layers as then starts on the way it had; only the others
+/// are routed anew, and whatever is then over a crossing's tracks is
+/// taken up and routed again as ever. An earlier routing on another
+/// grid is not used.
+pub fn route_keeping(
+    design: &Design,
+    lef: &Lef,
+    options: &RouteOptions,
+    before: Option<(&Routed, &[Option<usize>])>,
+) -> Result<Routed> {
     let used = design
         .components
         .iter()
@@ -1602,15 +1618,38 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
             margin = columns.max(rows);
         }
     };
-    for &net in &order {
-        let steps = route_net(&mut router, net, 0);
-        router.count(net, &steps, true);
-        routes[net] = Some(NetRoute {
-            steps,
-            ends: ends[net].clone(),
-            own: router.owned[net].clone(),
-            lands: router.lands[net].clone(),
-        });
+    // What an earlier routing on this grid found for a net whose ends
+    // are where they were
+    let before = before.filter(|(earlier, _)| {
+        (earlier.origin, earlier.side, earlier.columns, earlier.rows)
+            == ((x0, y0), side, columns, rows)
+            && earlier.layers.len() == router.layers.len()
+    });
+    let kept = |net: usize| -> Option<&NetRoute> {
+        let (earlier, of) = before?;
+        let old = earlier.nets.get((*of.get(net)?)?)?.as_ref()?;
+        (old.ends == ends[net]).then_some(old)
+    };
+    // Those first, so that the nets routed anew find them there
+    let mut as_before = vec![false; design.nets.len()];
+    for anew in [false, true] {
+        for &net in &order {
+            let steps = match (kept(net), anew) {
+                (Some(old), false) => {
+                    as_before[net] = true;
+                    old.steps.clone()
+                }
+                (None, true) => route_net(&mut router, net, 0),
+                _ => continue,
+            };
+            router.count(net, &steps, true);
+            routes[net] = Some(NetRoute {
+                steps,
+                ends: ends[net].clone(),
+                own: router.owned[net].clone(),
+                lands: router.lands[net].clone(),
+            });
+        }
     }
     let mut rounds = 0;
     while rounds < options.rounds {
@@ -1626,6 +1665,14 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
         if over.is_empty() {
             break;
         }
+        // Where a crossing is over, the nets that came to it new make
+        // way first: a way kept from before is given up only when no
+        // new net is over anything
+        let over: Vec<usize> = if over.iter().any(|&net| !as_before[net]) {
+            over.into_iter().filter(|&net| !as_before[net]).collect()
+        } else {
+            over
+        };
         rounds += 1;
         // What is over now is remembered against the crossing
         for (layer, history) in router.layers.iter().zip(router.history.iter_mut()) {
@@ -1640,6 +1687,7 @@ pub fn route(design: &Design, lef: &Lef, options: &RouteOptions) -> Result<Route
         }
         router.pressure *= 1.5;
         for net in over {
+            as_before[net] = false;
             let old = routes[net].take().expect("the net was routed");
             router.count(net, &old.steps, false);
             let steps = route_net(&mut router, net, rounds);
