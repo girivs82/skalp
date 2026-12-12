@@ -220,6 +220,20 @@ enum Commands {
         #[arg(long, value_name = "NS")]
         max_slew: Option<f64>,
 
+        /// How far below --max-slew the loads are repaired to, in percent
+        /// of it (with --lef): 2 repairs every net to 98% of the limit.
+        /// Repair goes by this flow's own measure of each wire, and a
+        /// sign-off extraction measures a little differently, so a net
+        /// repaired to just within the limit can be just over it there.
+        /// Nets are reported as too slow only beyond the limit itself
+        #[arg(
+            long,
+            value_name = "PERCENT",
+            default_value = "0",
+            conflicts_with = "no_repair"
+        )]
+        slew_margin: f64,
+
         /// The PDK's parasitic extraction rules in OpenRCX's format (with
         /// --lef): the capacitance of a wire against the distance to its
         /// neighbours, from which each net's wire is weighed before it is
@@ -1260,6 +1274,7 @@ fn main() -> Result<()> {
             tap_cell,
             tap_distance,
             max_slew,
+            slew_margin,
             extraction_rules,
             no_repair,
             no_timing_driven,
@@ -1357,6 +1372,7 @@ fn main() -> Result<()> {
                     tap: tap_cell.zip(tap_distance),
                     repair: !no_repair,
                     max_slew_ns: max_slew,
+                    slew_margin_percent: slew_margin,
                     extraction_rules,
                     timing_driven: !no_timing_driven,
                     clock_tree: !no_clock_tree,
@@ -2808,6 +2824,8 @@ struct PlacementBuildOptions {
     repair: bool,
     /// The slowest transition repair allows, in nanoseconds
     max_slew_ns: Option<f64>,
+    /// How far below it the loads are repaired to, in percent of it
+    slew_margin_percent: f64,
     /// The PDK's extraction rules, to weigh wires with
     extraction_rules: Option<PathBuf>,
     /// Place again with the nets weighed by their timing slack
@@ -2878,6 +2896,7 @@ fn place_on_pdk(
         max_slew_ps: placement.max_slew_ns.map(|ns| ns * 1000.0),
         rules: rules.clone(),
         driving_cell: placement.driving_cell.clone(),
+        margin: placement.slew_margin_percent / 100.0,
     });
     let timing_options = asic::TimingOptions {
         rules: rules.as_ref(),
@@ -2930,6 +2949,7 @@ fn place_on_pdk(
                 max_slew_ps: placement.max_slew_ns.map(|ns| ns * 1000.0),
                 rules: rules.clone(),
                 driving_cell: placement.driving_cell.clone(),
+                margin: placement.slew_margin_percent / 100.0,
             },
             placement.max_clock_slew_ns.map(|ns| ns * 1000.0),
             constraints,
@@ -2993,9 +3013,14 @@ fn place_on_pdk(
         }
     }
     if let Some(repaired) = &placed.repair {
+        let aim = if repaired.repaired_to_ps < repaired.max_slew_ps {
+            format!(", repaired to {:.3} ns", repaired.repaired_to_ps / 1000.0)
+        } else {
+            String::new()
+        };
         println!(
-            "🔧 Load repair (transitions within {:.2} ns): {} nets over their driver's load, {} \
-             drivers sized up, {} buffers added",
+            "🔧 Load repair (transitions within {:.2} ns{aim}): {} nets over their driver's load, \
+             {} drivers sized up, {} buffers added",
             repaired.max_slew_ps / 1000.0,
             repaired.overloaded,
             repaired.resized,

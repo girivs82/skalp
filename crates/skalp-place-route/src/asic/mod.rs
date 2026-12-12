@@ -372,6 +372,7 @@ fn repair_placed(
     let mut view = view_of(netlist, library)?;
     let mut repaired = RepairReport {
         max_slew_ps: slew_ps,
+        repaired_to_ps: repair::repair_to_ps(library, repair_options)?,
         ..Default::default()
     };
 
@@ -535,17 +536,21 @@ pub fn repair_measured(
         return Ok(placed);
     };
     let slew_ps = repair::slew_target_ps(library, repair_options)?;
+    // Repaired is what is slower than the target less the margin; still
+    // slow at the end is what is slower than the target itself
+    let aim_ps = repair::repair_to_ps(library, repair_options)?;
     let options = TimingOptions {
         propagated: timing.propagated,
         ..*timing_options
     };
     let mut report = MeasuredRepair {
         max_slew_ps: slew_ps,
-        slow: slow_nets(&placed.design, &timing, slew_ps).len(),
+        repaired_to_ps: aim_ps,
+        slow: slow_nets(&placed.design, &timing, aim_ps).len(),
         ..Default::default()
     };
     while report.rounds < MAX_MEASURED_ROUNDS
-        && !slow_nets(&placed.design, &timing, slew_ps).is_empty()
+        && !slow_nets(&placed.design, &timing, aim_ps).is_empty()
     {
         let round = match measured_round(
             netlist,
@@ -873,8 +878,12 @@ pub fn route_and_repair(
         passes: std::cell::RefCell::new(Vec::new()),
         detailed,
     };
+    // The target, and what is repaired to: the target less the margin
     let slew_ps = match repair_options {
-        Some(repair_options) => Some(repair::slew_target_ps(library, repair_options)?),
+        Some(repair_options) => Some((
+            repair::slew_target_ps(library, repair_options)?,
+            repair::repair_to_ps(library, repair_options)?,
+        )),
         None => None,
     };
     let mut report: Option<MeasuredRepair> = None;
@@ -883,12 +892,13 @@ pub fn route_and_repair(
         // Whether anything is slower than the target on these wires, and
         // can be repaired
         let mut round = None;
-        if let (Some(repair_options), Some(slew_ps), Some(now)) =
+        if let (Some(repair_options), Some((slew_ps, aim_ps)), Some(now)) =
             (repair_options, slew_ps, laid.timing.as_ref())
         {
-            let slow = slow_nets(&placed.design, now, slew_ps);
+            let slow = slow_nets(&placed.design, now, aim_ps);
             let so_far = report.get_or_insert_with(|| MeasuredRepair {
                 max_slew_ps: slew_ps,
+                repaired_to_ps: aim_ps,
                 slow: slow.len(),
                 ..Default::default()
             });
@@ -911,7 +921,7 @@ pub fn route_and_repair(
                 };
             }
             if round.is_none() {
-                so_far.still_slow = slow;
+                so_far.still_slow = slow_nets(&placed.design, now, slew_ps);
             }
         }
         let Some((candidate, design, round)) = round else {
@@ -946,7 +956,7 @@ pub fn route_and_repair(
                     time_placed(netlist, library, lef, &placed.design, constraints, &options)?;
                 // The delay cells' nets are held to the same transition
                 // as every other: say so where one is not
-                if let (Some(report), Some(slew_ps)) = (report.as_mut(), slew_ps) {
+                if let (Some(report), Some((slew_ps, _))) = (report.as_mut(), slew_ps) {
                     report.still_slow = slow_nets(&placed.design, &timed, slew_ps);
                 }
                 laid.timing = Some(timed);
