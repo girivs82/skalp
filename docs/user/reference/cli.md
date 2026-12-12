@@ -705,7 +705,12 @@ on its wires (by `--hold-margin`, if given) gets delay the same way, the
 design is routed again, and the round is kept when the checks are better
 for it on the new wires, under the same rules as before routing. Only
 the nets a round touched are routed anew; the others keep their routes
-and their wires (see "Repairing the loads"). Each round costs a routing
+and their wires (see "Repairing the loads"). The cells stay too: once
+a design has its wires, a repair moves no cell to make room, and a new
+cell takes the nearest free sites to where it wants to be. A flip-flop
+pushed one site aside would have its clock net routed again, and every
+flip-flop on that net its clock a few picoseconds sooner or later, which
+is as much as these rounds are about. Each round costs a routing
 whether it is kept or not, so there are six at most:
 
 ```

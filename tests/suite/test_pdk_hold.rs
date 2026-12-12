@@ -14,6 +14,7 @@ use skalp_lir::tech_library::CellFunction;
 use skalp_lir::TechLibrary;
 use skalp_place_route::asic::timing::TimingOptions;
 use skalp_place_route::asic::{self, HoldOptions, Lef, Placed};
+use std::collections::HashMap;
 
 /// The buffers kept for clock trees
 const CLOCK_BUFFERS: [&str; 2] = ["demo_sc__buf_4", "demo_sc__buf_8"];
@@ -676,6 +677,46 @@ fn routed(built: &mut Built, hold: Option<&HoldOptions>) -> asic::Wires {
         true,
     )
     .expect("the design routes")
+}
+
+/// A design with its wires is settled: a repair there adds cells, and
+/// every cell that was there before stays exactly where it was. One
+/// flip-flop pushed a site aside to make room would have its clock net
+/// routed again, and the other flip-flops on that net their clock, and
+/// with it their hold checks, a little off what the repair was sized on.
+#[test]
+fn cells_with_wires_stay_where_they_are_when_hold_is_repaired_on_them() {
+    let mut built = early(false);
+    let before: HashMap<String, (i64, i64, String)> = built
+        .placed
+        .design
+        .components
+        .iter()
+        .map(|c| (c.name.clone(), (c.x, c.y, c.orient.name().to_string())))
+        .collect();
+    let wires = routed(
+        &mut built,
+        Some(&HoldOptions {
+            margin_ps: 0.0,
+            max_slew_ps: None,
+        }),
+    );
+    let held = wires.hold.as_ref().expect("hold repair reports");
+    assert!(held.added() > 0, "{held:?}");
+    let design = &built.placed.design;
+    assert_eq!(design.components.len(), before.len() + held.added());
+    let moved: Vec<&str> = design
+        .components
+        .iter()
+        .filter(|c| {
+            before
+                .get(&c.name)
+                .is_some_and(|was| *was != (c.x, c.y, c.orient.name().to_string()))
+        })
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(moved, Vec::<&str>::new());
+    assert_eq!(asic::check::check(design, &built.lef), Vec::<String>::new());
 }
 
 #[test]

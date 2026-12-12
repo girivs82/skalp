@@ -151,6 +151,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
+- **Repairs after routing move no cell** — a delay cell or buffer added
+  once a design had its wires was given room by pushing its neighbours
+  aside, and the placement was then refined all over. One flip-flop a
+  site aside had its clock net routed again; on the hierarchical ALU
+  that moved five other hold checks by up to 7 ps, more than the 2 ps
+  the round was to gain, and the round was taken back. Now every cell
+  stays where it is and new cells take the nearest free sites
 - **Detailed routing takes up only part of a net** — a net in the way
   of another was taken up whole and routed again from its first pin,
   all seventy of them for one crossing. Its pins are joined one after
