@@ -503,6 +503,7 @@ fn an_unchanged_design_keeps_every_route_and_every_wire() {
         vias: wired.vias.clone(),
         nets: wired.nets.clone(),
         astray: vec![false; design.nets.len()],
+        parts: wired.parts.clone(),
     };
     let again = wire_keeping(
         design,
@@ -632,7 +633,6 @@ fn a_net_in_the_way_keeps_the_wires_of_the_pins_joined_before() {
     // The nets with many pins all over the design are in each other's
     // way: most of the times one is taken up, part of it stays
     let (built, wired) = wired_of(CHOICE);
-    let design = &built.placed.design;
     assert!(wired.reroutes > 0);
     assert!(
         wired.in_part > 0 && wired.in_part <= wired.reroutes,
@@ -641,26 +641,159 @@ fn a_net_in_the_way_keeps_the_wires_of_the_pins_joined_before() {
         wired.reroutes
     );
     // What stayed and what was joined again are one net's wires like
-    // any: every pin is met once, the metal is one piece from pin to
-    // pin and keeps its distance from other nets'
+    // any
+    sound(&built, &wired);
+}
+
+/// What every drawn design must be, however its nets were taken up
+/// and joined again: every net routed, every pin met once, the metal
+/// of a net one piece from pin to pin and clear of other nets', and
+/// the parts the nets were drawn in one for each pin joined
+fn sound(built: &Built, wired: &Wired) {
+    let design = &built.placed.design;
     assert_eq!(wired.unrouted, Vec::<usize>::new());
     assert!(wired.violations.is_empty(), "{:?}", wired.violations);
     for (net, wiring) in wired.nets.iter().enumerate() {
         let Some(wiring) = wiring else {
             continue;
         };
+        let name = &design.nets[net].name;
+        let pins = design.nets[net].pins.len();
         let mut met: Vec<usize> = wiring.pins.iter().map(|pin| pin.pin).collect();
         met.sort_unstable();
-        assert_eq!(
-            met,
-            (0..design.nets[net].pins.len()).collect::<Vec<_>>(),
-            "{}",
-            design.nets[net].name
-        );
+        assert_eq!(met, (0..pins).collect::<Vec<_>>(), "{name}");
+        let parts = wired.parts[net].as_ref().expect("its parts are known");
+        let mut joined: Vec<usize> = parts.iter().map(|part| part.pin).collect();
+        joined.sort_unstable();
+        joined.dedup();
+        assert_eq!((parts.len(), joined.len()), (pins - 1, pins - 1), "{name}");
+        // The parts are the net's wires: nothing of them is missing
+        // from it, and no pin is met by two
+        let of_parts: usize = parts.iter().map(|part| part.wiring.pins.len()).sum();
+        assert_eq!(of_parts, pins, "{name}");
+        for part in parts {
+            for via in &part.wiring.vias {
+                assert!(wiring.vias.contains(via), "{name}");
+            }
+        }
     }
-    assert!(in_one_piece(&built, &wired) > 100);
-    let (pairs, _, _) = apart(&built, &wired);
+    assert!(in_one_piece(built, wired) > 100);
+    let (pairs, _, _) = apart(built, wired);
     assert!(pairs > 1000, "{pairs} pairs measured");
+}
+
+/// The pins of a net in the order its parts were laid
+fn laid_order(wired: &Wired, net: usize) -> Vec<usize> {
+    wired.parts[net]
+        .iter()
+        .flatten()
+        .map(|part| part.pin)
+        .collect()
+}
+
+#[test]
+fn a_net_in_the_way_gives_up_only_the_parts_that_hang_on_what_is_in_the_way() {
+    use skalp_place_route::asic::wiring::{wire_keeping, Keep};
+    let (built, wired) = wired_of(CHOICE);
+    let design = &built.placed.design;
+    let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
+    sound(&built, &wired);
+    // A net drawn in one go has its pins joined in one order, the same
+    // every time. So has one of which only the last pins were taken up
+    // and joined again. Where a pin in the middle was joined again and
+    // later ones stayed, it comes after them. The order of one go is
+    // had by drawing the net alone, among the wires of all the others.
+    let mut many: Vec<usize> = (0..design.nets.len())
+        .filter(|net| wired.nets[*net].is_some())
+        .collect();
+    many.sort_by_key(|net| (std::cmp::Reverse(design.nets[*net].pins.len()), *net));
+    let out_of_order = many.iter().take(10).any(|&net| {
+        let mut nets = wired.nets.clone();
+        nets[net] = None;
+        let keep = Keep {
+            vias: wired.vias.clone(),
+            nets,
+            astray: vec![false; design.nets.len()],
+            parts: wired.parts.clone(),
+        };
+        let alone = wire_keeping(
+            design,
+            &built.lef,
+            &routed,
+            &WiringOptions::default(),
+            Some(&keep),
+        )
+        .expect("the wires are drawn");
+        let (first, again) = (laid_order(&wired, net), laid_order(&alone, net));
+        let sorted = |order: &[usize]| {
+            let mut order = order.to_vec();
+            order.sort_unstable();
+            order
+        };
+        assert_eq!(sorted(&first), sorted(&again));
+        first != again
+    });
+    assert!(
+        out_of_order,
+        "no net with many pins had a part in the middle joined again"
+    );
+}
+
+#[test]
+fn a_kept_net_in_the_way_gives_up_only_a_part_too() {
+    use skalp_place_route::asic::wiring::{wire_keeping, Keep};
+    let (built, wired) = wired_of(CHOICE);
+    let design = &built.placed.design;
+    let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
+    // Every sixth net loses its wires and is drawn again among the
+    // wires of the others. Drawn in another order than at first, some
+    // take other ways and are in the way of nets that were kept.
+    let mut nets = wired.nets.clone();
+    for net in (1..nets.len()).step_by(6) {
+        nets[net] = None;
+    }
+    let offered = (0..nets.len())
+        .filter(|net| nets[*net].is_some() && design.nets[*net].pins.len() >= 2)
+        .count();
+    let run = |parts: Vec<Option<Vec<skalp_place_route::asic::wiring::Part>>>| {
+        let keep = Keep {
+            vias: wired.vias.clone(),
+            nets: nets.clone(),
+            astray: vec![false; design.nets.len()],
+            parts,
+        };
+        wire_keeping(
+            design,
+            &built.lef,
+            &routed,
+            &WiringOptions::default(),
+            Some(&keep),
+        )
+        .expect("the wires are drawn")
+    };
+    // A kept net whose parts are not known is taken up whole the first
+    // time it is in the way: of all the times a net was taken up, as
+    // many as there are kept nets that lost their wires were whole
+    let whole = run(Vec::new());
+    let lost = offered - whole.kept;
+    assert!(lost > 0, "no kept net was in the way");
+    assert!(whole.in_part + lost <= whole.reroutes);
+    // With their parts, more were taken up in part than that allows:
+    // kept nets among them
+    let again = run(wired.parts.clone());
+    let lost = offered - again.kept;
+    assert!(
+        lost > 0 && again.in_part + lost > again.reroutes,
+        "{} of {} in part, {lost} kept nets taken up",
+        again.in_part,
+        again.reroutes
+    );
+    sound(&built, &again);
+    // The nets left alone have the very wires they had
+    let same = (0..nets.len())
+        .filter(|net| nets[*net].is_some() && again.nets[*net] == wired.nets[*net])
+        .count();
+    assert!(same >= again.kept);
 }
 
 /// The nets with a wire or a via where their global route does not plan

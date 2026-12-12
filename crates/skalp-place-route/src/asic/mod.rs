@@ -945,6 +945,7 @@ fn wires_to_keep(
         vias: wires.vias.clone(),
         nets: vec![None; design.nets.len()],
         astray: vec![false; design.nets.len()],
+        parts: vec![None; design.nets.len()],
     };
     for (index, net) in design.nets.iter().enumerate() {
         let Some(old) = then.get(index).copied().flatten() else {
@@ -967,6 +968,7 @@ fn wires_to_keep(
         };
         if same_pins && same_route {
             keep.nets[index] = Some(drawn.clone());
+            keep.parts[index] = wires.parts.get(old).cloned().flatten();
             keep.astray[index] = astray.contains(&old);
         } else {
             moved += usize::from(!same_pins);
