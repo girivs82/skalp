@@ -29,6 +29,9 @@
 //!
 //! Every flip-flop is then behind the same number of buffers of the same
 //! kinds, each driving about the same load over about the same distance.
+//! The buffer a clock's port drives keeps its place from then on:
+//! refining the placement for shorter wires does not move it (see
+//! [`super::detail::refine`]), or it would go to the port.
 //! What unevenness is left (groups are not identical, and the legal
 //! places of the buffers are not exactly their middles) is measured, not
 //! assumed: timing analysis follows the clock through the tree as built

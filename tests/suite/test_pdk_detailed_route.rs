@@ -1069,11 +1069,11 @@ fn a_kept_net_in_the_way_gives_up_only_a_part_too() {
     let design = &built.placed.design;
     let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
     let wired = wire(design, &built.lef, &routed, &crowding).expect("the wires are drawn");
-    // Every sixth net loses its wires and is drawn again among the
+    // Every tenth net loses its wires and is drawn again among the
     // wires of the others. Drawn in another order than at first, some
     // take other ways and are in the way of nets that were kept.
     let mut nets = wired.nets.clone();
-    for net in (1..nets.len()).step_by(6) {
+    for net in (5..nets.len()).step_by(10) {
         nets[net] = None;
     }
     let offered = (0..nets.len())

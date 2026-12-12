@@ -157,6 +157,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   left 8 ps within the target was 0.4 ps over it after a sign-off
   extraction. Nets are reported as too slow only beyond the target
   itself
+- **A clock tree's first buffer stays in the middle of the pins it
+  drives** — the refinement that shortens wires after new cells are
+  placed moved the buffer a clock's port drives to the port at the edge
+  of the die (up to 90 um from where the tree was built for it), which
+  left the clock uneven and slower than the tree's own estimate. That
+  buffer now keeps its place. sky130, on drawn wires: clock skew of
+  the ALU behind a driving cell 0.015 to 0.004 ns, of the asynchronous
+  FIFO's write clock 0.134 to 0.033 ns, its slowest edge 0.576 to
+  0.496 ns
 - **Load repair does not replace a driver by a slower cell** — the
   smallest cell that drives a net in time can be one with a second stage
   inside (sky130's `bufbuf_16` is smaller than `buf_16`), whose output

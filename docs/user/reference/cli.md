@@ -587,7 +587,12 @@ net is replaced by a tree of buffers:
   buffer at the clock's source. A clock port always drives exactly one
   buffer, since nothing is known about what drives the port;
 - the buffers are legalized into the rows with as little movement of the
-  other cells as possible;
+  other cells as possible. The buffer the clock's port drives then
+  stays there: when the wires of the design are made shorter afterwards
+  by moving cells, it is not moved (the length of a net is judged by
+  the box around its pins, which says nothing of where in it the driver
+  should be, and with nothing but the port on its other net this buffer
+  would go to the port at the edge of the die);
 - the design is timed with the trees as placed. A clock whose edge is
   slower at a flip-flop than the limit (a tree is built on estimates of
   its groups' wires) gets its tree built again from the same placement,

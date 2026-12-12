@@ -297,17 +297,37 @@ fn finish_report(report: &mut PlacementReport, design: &Design, lef: &Lef) {
 /// that net its clock a little sooner or later). There every cell stays
 /// exactly where it is, and the new ones, with those changed for a cell
 /// of another width, take the nearest free sites.
+///
+/// The clock nets of `design` are clock nets of the new design too, and
+/// so are those named in `clocks` (the nets of trees just built): the
+/// buffer a clock's port drives stays where it is put when the placement
+/// is refined (see [`detail::refine`]).
 fn carry_over(
     view: &PhysicalNetlist,
     lef: &Lef,
     design: &Design,
     hints: &HashMap<String, (i64, i64)>,
+    clocks: &[&str],
     settled: bool,
 ) -> Result<Design> {
     let mut next = Design::from_netlist(view, lef)?;
     next.die = design.die;
     next.rows = design.rows.clone();
     next.tracks = design.tracks.clone();
+    {
+        let clock: std::collections::HashSet<&str> = design
+            .nets
+            .iter()
+            .filter(|net| net.is_clock)
+            .map(|net| net.name.as_str())
+            .chain(clocks.iter().copied())
+            .collect();
+        for net in &mut next.nets {
+            if clock.contains(net.name.as_str()) {
+                net.is_clock = true;
+            }
+        }
+    }
     // The cells held in place while the new ones are put between them
     let mut held = Vec::new();
     {
@@ -397,7 +417,7 @@ fn repair_placed(
         repaired.buffers += round.buffers;
 
         view = view_of(netlist, library)?;
-        design = carry_over(&view, lef, &design, &round.hints, false)?;
+        design = carry_over(&view, lef, &design, &round.hints, &[], false)?;
     }
 
     let violations = check::check(&design, lef);
@@ -465,7 +485,7 @@ fn measured_round(
         return Ok(None);
     }
     let view = view_of(&candidate, library)?;
-    let mut next = carry_over(&view, lef, design, &round.hints, settled)?;
+    let mut next = carry_over(&view, lef, design, &round.hints, &[], settled)?;
     let violations = check::check(&next, lef);
     if !violations.is_empty() {
         return Err(AsicError::Design(format!(
@@ -1308,7 +1328,14 @@ fn clock_tree_round(
     )?;
     let view = view_of(netlist, library)?;
     if !built.hints.is_empty() {
-        placed.design = carry_over(&view, lef, &placed.design, &built.hints, false)?;
+        let clocks: Vec<&str> = view
+            .net_ids
+            .iter()
+            .zip(&view.nets)
+            .filter(|(id, _)| built.nets.contains(id))
+            .map(|(_, name)| name.as_str())
+            .collect();
+        placed.design = carry_over(&view, lef, &placed.design, &built.hints, &clocks, false)?;
         let violations = check::check(&placed.design, lef);
         if !violations.is_empty() {
             return Err(AsicError::Design(format!(
@@ -1585,6 +1612,7 @@ fn hold_rounds(
     let Some(mut timed) = ground.kept(netlist, &placed.design, options.margin_ps)? else {
         return Ok(None);
     };
+
     let short_of =
         |timing: &TimingReport| -> f64 { timing.hold_short.iter().map(|end| end.short_ps).sum() };
     let mut report = HoldReport {
@@ -1655,17 +1683,23 @@ fn hold_rounds(
             break;
         }
         let view = view_of(&candidate, library)?;
-        let mut design =
-            match carry_over(&view, lef, &placed.design, &round.hints, ground.settled()) {
-                Ok(design) => design,
-                Err(AsicError::Full(_)) => {
-                    // Free area in pieces too small for the cells: fewer
-                    limit = Some(round.area / 2);
-                    report.no_room = true;
-                    continue;
-                }
-                Err(other) => return Err(other),
-            };
+        let mut design = match carry_over(
+            &view,
+            lef,
+            &placed.design,
+            &round.hints,
+            &[],
+            ground.settled(),
+        ) {
+            Ok(design) => design,
+            Err(AsicError::Full(_)) => {
+                // Free area in pieces too small for the cells: fewer
+                limit = Some(round.area / 2);
+                report.no_room = true;
+                continue;
+            }
+            Err(other) => return Err(other),
+        };
         let violations = check::check(&design, lef);
         if !violations.is_empty() {
             return Err(AsicError::Design(format!(
