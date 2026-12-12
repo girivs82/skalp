@@ -984,11 +984,13 @@ in the `Detailed routing` line are those of all passes together.
 
 Each layer's line says how the drawn wires fill the grid of the global
 routes: the share of all tracks over all crossings between grid cells
-that carry a wire, and the fullest crossing. A crossing can carry more
-wires than the global routes count tracks there, because they set
-tracks aside for pins and for the pads of vias, and a net that left
-its plan uses room that was counted for others; how many crossings do
-is printed, and `design_wiring.rpt` has the figures per layer.
+that carry a wire, and the fullest crossing. Wires are counted as the
+global routes count nets: the track over a pin belongs to the pin's
+landing and is not among a crossing's tracks, so the wire that runs on
+from a net's own landing is not among its wires. A crossing carries
+more wires than tracks where nets changed tracks or left their plans
+and use room that was counted for others; how many crossings do is
+printed, and `design_wiring.rpt` has the figures per layer.
 
 With the wires drawn, the design is timed with them
 (`Timing after detailed routing`), and `design_timing.rpt`,

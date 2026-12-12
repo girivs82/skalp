@@ -157,7 +157,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which is nearly all of the work. Every pass is now printed and listed
   in `design_wiring.rpt`, and each layer's line says how the drawn wires
   fill the crossings of the global routes' grid (share of the tracks,
-  fullest crossing, crossings with more wires than tracks counted)
+  fullest crossing, crossings with more wires than tracks counted; a
+  wire that runs on from its net's own landing rides the landing's
+  track and is counted no more than the global routes count it)
 - **Detailed routing ends a pair's turns at once** — two nets whose
   pads meet on neighbouring tracks took each other up in turn at the
   same place, up to 17 times on the ALU, until each had been taken up

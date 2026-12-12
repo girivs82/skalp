@@ -652,10 +652,18 @@ impl Wired {
     /// one grid cell into the next along its layer's direction takes a
     /// track of the crossing between them, as the global routes count
     /// it. Wire across a layer's direction, and a net's second wire on
-    /// a track it has one on already, take none.
+    /// a track it has one on already, take none. Nor does one wire of
+    /// a net over a crossing beside a landing of its own whose track
+    /// is clear ([`super::route::NetRoute::own`]): that track is the
+    /// landing's, which the global routes took out of the crossing's
+    /// tracks before any net was routed, and the net's route over it
+    /// is not counted there either.
     pub fn crossing_use(&self, routed: &Routed) -> Vec<DrawnUse> {
         let mut uses = Vec::new();
-        for grid in routed.layers.iter().filter(|grid| grid.routed) {
+        for (index, grid) in routed.layers.iter().enumerate() {
+            if !grid.routed {
+                continue;
+            }
             let Some(layer) = self.layers.iter().position(|name| *name == grid.name) else {
                 continue;
             };
@@ -690,6 +698,22 @@ impl Wired {
                                 over[row * routed.columns + column].insert((net, s.from.0));
                             }
                         }
+                    }
+                }
+            }
+            // The wire that runs on from a net's own landing
+            for (net, route) in routed.nets.iter().enumerate() {
+                for &(layer, crossing) in route.iter().flat_map(|route| &route.own) {
+                    if layer != index {
+                        continue;
+                    }
+                    let first = over[crossing]
+                        .iter()
+                        .filter(|(other, _)| *other == net)
+                        .min()
+                        .copied();
+                    if let Some(first) = first {
+                        over[crossing].remove(&first);
                     }
                 }
             }
@@ -814,7 +838,8 @@ impl Wired {
 pub struct DrawnUse {
     pub name: String,
     /// Tracks over all crossings, as the global routes count them, and
-    /// the wires drawn over all crossings
+    /// the wires drawn over all crossings (but those that run on from
+    /// their nets' own landings, whose tracks are not among them)
     pub capacity: u64,
     pub usage: u64,
     /// Crossings with more wires over them than the global routes count
