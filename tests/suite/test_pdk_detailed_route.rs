@@ -722,6 +722,40 @@ fn the_drawn_wires_are_counted_over_the_crossings_of_the_grid() {
                 }
             }
         }
+        // A net's wire that runs on from its own landing rides the
+        // landing's track, which is not among the crossing's: one wire
+        // less for each such crossing the net is drawn over
+        let index = routed
+            .layers
+            .iter()
+            .position(|other| other.name == grid.name)
+            .expect("a layer of the grid");
+        let mut rides = 0;
+        for (net, route) in routed.nets.iter().enumerate() {
+            for &(on, crossing) in route.iter().flat_map(|route| &route.own) {
+                if on != index {
+                    continue;
+                }
+                let at = if grid.horizontal {
+                    (
+                        crossing / (routed.columns - 1),
+                        crossing % (routed.columns - 1) + 1,
+                    )
+                } else {
+                    (crossing % routed.columns, crossing / routed.columns + 1)
+                };
+                if let Some(wires) = over.get_mut(&at) {
+                    let first = wires.iter().find(|(other, _)| *other == net).copied();
+                    if let Some(first) = first {
+                        wires.remove(&first);
+                        rides += 1;
+                    }
+                }
+            }
+        }
+        if index == routed.layers.iter().position(|grid| grid.routed).unwrap() {
+            assert!(rides > 0, "no net runs on from a landing of its own");
+        }
         let usage: u64 = over.values().map(|wires| wires.len() as u64).sum();
         assert!(usage > 0);
         assert_eq!(used.usage, usage, "{}", used.name);
