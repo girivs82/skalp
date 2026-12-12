@@ -151,6 +151,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
+- **Detailed routing holds a way onto every pin** — wires laid before
+  a pin's net was routed could cover every way onto the pin and then
+  had to go again; on the ALU that was most of the times a pin's way up
+  took another net up. One way onto each pin is now held for its net
+  until the net is routed, and others cross it only at the price of
+  crowding that net. Nets taken up fall by a quarter on the ALU and
+  from 40 to 2 on the async FIFO
 - **Repairs after routing move no cell** — a delay cell or buffer added
   once a design had its wires was given room by pushing its neighbours
   aside, and the placement was then refined all over. One flip-flop a

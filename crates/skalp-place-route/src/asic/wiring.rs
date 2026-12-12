@@ -41,6 +41,16 @@
 //!   via only, the room of that via is the pin's from the start, like
 //!   the pin's own metal: another net's wire there would have to go
 //!   again as soon as the pin's net is routed.
+//! - **A way held for every other pin.** A pin with several ways up
+//!   can lose them all to wires laid before its net is routed, which
+//!   then have to go again. So before anything is routed, one way up
+//!   that is clear of everything is held for each pin (the pins with
+//!   the fewest ways first): its metal lies there as the net's. It is
+//!   not fixed like a pin's only way: another net's wire may cross it
+//!   at the price of crowding that net, and then another way is held
+//!   for the pin while one is free. When the net is routed its held
+//!   ways go, and its pins are reached by whichever way is cheapest
+//!   then ([`WiringOptions::hold`]).
 //! - **Ways.** A net's global route is a tree from the pin that drives
 //!   it, and the wire is drawn as that tree: the pins are joined going
 //!   outward from the driver, each by the cheapest way (A* over the
@@ -132,6 +142,10 @@ pub struct WiringOptions {
     pub margin: usize,
     /// What a via costs, in pitches of the lowest routing layer
     pub via: f64,
+    /// Whether one way onto every pin is held free for its net until
+    /// the net is routed: a wire of another net may cross it only at
+    /// the price of crowding that net
+    pub hold: bool,
 }
 
 impl Default for WiringOptions {
@@ -140,6 +154,7 @@ impl Default for WiringOptions {
             rounds: 8,
             margin: 1,
             via: 2.0,
+            hold: true,
         }
     }
 }
@@ -1093,6 +1108,10 @@ struct Router<'a> {
     /// Per net whose parts are known: its wires part by part, so that
     /// one part can be taken up without the others
     drawn: Vec<Option<Drawn>>,
+    /// Per net not routed yet: the ways onto its pins that are held
+    /// free for it (the pin's index among the net's, and the shapes
+    /// that hold the way)
+    held: Vec<Vec<(usize, Vec<u32>)>>,
     /// The shapes of other nets that the net being routed was laid too
     /// near to
     hit: Vec<u32>,
@@ -1424,6 +1443,7 @@ impl<'a> Router<'a> {
             owned: vec![Vec::new(); design.nets.len()],
             taken_up: vec![0; design.nets.len()],
             drawn: vec![None; design.nets.len()],
+            held: vec![Vec::new(); design.nets.len()],
             hit: Vec::new(),
             history: vec![0; places],
             origin: routed.origin,
@@ -1735,6 +1755,71 @@ impl<'a> Router<'a> {
                         self.shapes.add(slot, rect, net as u32);
                     }
                 }
+            }
+        }
+    }
+
+    /// Hold one way onto a pin free for its net, if one is: the metal
+    /// of the first of the pin's ways up that is clear of everything
+    /// laid and held so far lies there as the net's, until the net is
+    /// routed. Another net's wire may cross it at the price of crowding
+    /// that net, and then another way is held, while there is one.
+    /// A pin with one way up has it for good ([`Router::claim`]); a
+    /// pin on the routing layers needs none.
+    fn hold(&mut self, net: usize, pin: usize) {
+        let stubs = self.access(&self.design.nets[net].pins[pin]);
+        let Some(first) = stubs.first().and_then(|stub| stub.vias.first()) else {
+            return;
+        };
+        if stubs.iter().all(|stub| stub.vias.first() == Some(first)) {
+            return;
+        }
+        let mut near = Vec::new();
+        let free = stubs.iter().find_map(|stub| {
+            let shapes: Vec<(usize, Box)> = self
+                .stub_shapes(stub)
+                .into_iter()
+                .filter(|(slot, _)| *slot >= self.lowest)
+                .collect();
+            near.clear();
+            shapes
+                .iter()
+                .all(|(slot, rect)| {
+                    self.shapes
+                        .probe(*slot, *rect, net as u32, &mut near)
+                        .is_ok()
+                        && near.is_empty()
+                })
+                .then_some(shapes)
+        });
+        if let Some(shapes) = free {
+            let ids = shapes
+                .into_iter()
+                .map(|(slot, rect)| self.shapes.add(slot, rect, net as u32))
+                .collect();
+            self.held[net].push((pin, ids));
+        }
+    }
+
+    /// Give up the ways held for a net: all of them, or with `hit` the
+    /// ones that have one of those shapes, for which others are held
+    /// where there are any
+    fn release(&mut self, net: usize, hit: Option<&[u32]>) {
+        let held = std::mem::take(&mut self.held[net]);
+        let mut again = Vec::new();
+        for (pin, ids) in held {
+            if hit.is_some_and(|hit| !ids.iter().any(|id| hit.contains(id))) {
+                self.held[net].push((pin, ids));
+                continue;
+            }
+            for id in ids {
+                self.shapes.remove(id);
+            }
+            again.push(pin);
+        }
+        if hit.is_some() {
+            for pin in again {
+                self.hold(net, pin);
             }
         }
     }
@@ -2283,6 +2368,10 @@ impl Router<'_> {
         routed: &Routed,
         wide: bool,
     ) -> Option<(NetWiring, Vec<u32>, bool)> {
+        // The ways held for its pins were held for now: its own wires
+        // are measured against its own metal, and nothing of it may lie
+        // where no wire of it ends
+        self.release(net, None);
         let pins = &self.design.nets[net].pins;
         let stubs: Vec<Vec<Stub>> = pins.iter().map(|pin| self.access(pin)).collect();
         if stubs.iter().any(|s| s.is_empty()) {
@@ -3278,10 +3367,31 @@ pub fn wire_keeping(
         );
     }
     order.retain(|net| !kept[*net]);
+    // A way onto every pin of the nets to route is held free for it,
+    // the pins with the fewest ways first: a wire laid over all the
+    // ways onto a pin has to go again when the pin's net is routed
+    if options.hold {
+        let mut pins: Vec<(usize, usize, usize)> = Vec::new();
+        for &net in &order {
+            for (pin, end) in design.nets[net].pins.iter().enumerate() {
+                pins.push((router.access(end).len(), net, pin));
+            }
+        }
+        pins.sort_unstable();
+        for (_, net, pin) in pins {
+            router.hold(net, pin);
+        }
+    }
     let mut queue: VecDeque<usize> = order.into();
     let mut reroutes = 0usize;
     let mut in_part = 0usize;
     while let Some(net) = queue.pop_front() {
+        if reroutes >= budget && !router.hard {
+            // Wires block from now on, and what is only held must not
+            for other in 0..design.nets.len() {
+                router.release(other, None);
+            }
+        }
         router.hard = reroutes >= budget;
         // A net with no way near its global route may go anywhere. So
         // may one that has been taken up as often as there are rounds:
@@ -3301,6 +3411,12 @@ pub fn wire_keeping(
                 let hit = std::mem::take(&mut router.hit);
                 for victim in victims {
                     let victim = victim as usize;
+                    router.release(victim, Some(&hit));
+                    if router.owned[victim].is_empty() {
+                        // Not routed yet: only a way held for it was
+                        // in the way
+                        continue;
+                    }
                     in_part += usize::from(router.take_up_for(victim, &hit));
                     router.taken_up[victim] += 1;
                     nets[victim] = None;
@@ -3316,6 +3432,9 @@ pub fn wire_keeping(
     }
     unrouted.sort_unstable();
     unrouted.dedup();
+    for net in 0..design.nets.len() {
+        router.release(net, None);
+    }
 
     let mut violations = Vec::new();
     for net in 0..design.nets.len() {
