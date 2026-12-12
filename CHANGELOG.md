@@ -151,6 +151,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
+- **Detailed routing takes up only part of a net** — a net in the way
+  of another was taken up whole and routed again from its first pin,
+  all seventy of them for one crossing. Its pins are joined one after
+  the other, so now the wires of the pins joined before the first one
+  in the way stay, and only the rest are joined again
 - **Detailed routing lets a net leave its plan** — where more nets
   needed a way than fit inside the grid cells of their global routes,
   each found one by taking up another, and none could leave: the ALU

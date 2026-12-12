@@ -3285,10 +3285,12 @@ fn place_on_pdk(
             fs::write(&routed_def, asic::def::write_routed_def(&design, wired))?;
             fs::write(output_dir.join("design_wiring.rpt"), wired.text(&design))?;
             println!(
-                "🧵 Detailed routing ({:.1} s): {} nets, {} taken up and routed again",
+                "🧵 Detailed routing ({:.1} s): {} nets, {} taken up and routed again ({} of \
+                 them in part)",
                 wires.wiring_seconds,
                 wired.nets.iter().flatten().count(),
-                wired.reroutes
+                wired.reroutes,
+                wired.in_part
             );
             if wired.kept > 0 {
                 println!(

@@ -627,6 +627,42 @@ fn wires_kept_through_a_repair_are_as_sound_as_new_ones() {
     assert!(pairs > 1000, "{pairs} pairs measured");
 }
 
+#[test]
+fn a_net_in_the_way_keeps_the_wires_of_the_pins_joined_before() {
+    // The nets with many pins all over the design are in each other's
+    // way: most of the times one is taken up, part of it stays
+    let (built, wired) = wired_of(CHOICE);
+    let design = &built.placed.design;
+    assert!(wired.reroutes > 0);
+    assert!(
+        wired.in_part > 0 && wired.in_part <= wired.reroutes,
+        "{} of {} in part",
+        wired.in_part,
+        wired.reroutes
+    );
+    // What stayed and what was joined again are one net's wires like
+    // any: every pin is met once, the metal is one piece from pin to
+    // pin and keeps its distance from other nets'
+    assert_eq!(wired.unrouted, Vec::<usize>::new());
+    assert!(wired.violations.is_empty(), "{:?}", wired.violations);
+    for (net, wiring) in wired.nets.iter().enumerate() {
+        let Some(wiring) = wiring else {
+            continue;
+        };
+        let mut met: Vec<usize> = wiring.pins.iter().map(|pin| pin.pin).collect();
+        met.sort_unstable();
+        assert_eq!(
+            met,
+            (0..design.nets[net].pins.len()).collect::<Vec<_>>(),
+            "{}",
+            design.nets[net].name
+        );
+    }
+    assert!(in_one_piece(&built, &wired) > 100);
+    let (pairs, _, _) = apart(&built, &wired);
+    assert!(pairs > 1000, "{pairs} pairs measured");
+}
+
 /// The nets with a wire or a via where their global route does not plan
 /// one, and how many places were measured. Measured from the wires as
 /// written: a net is planned in the grid cells its route passes, as
