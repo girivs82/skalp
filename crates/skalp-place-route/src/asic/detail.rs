@@ -13,8 +13,8 @@
 //!
 //! Passes over all cells repeat until one gains almost nothing.
 
-use super::design::{Design, Orient, Status, Terminals};
-use super::lef::Lef;
+use super::design::{Design, NetPin, Orient, Status, Terminals};
+use super::lef::{Lef, PinDirection};
 
 /// Nets with more ends than this (clocks, resets) are left out of the
 /// wirelength a change is judged by: one cell barely changes their box,
@@ -404,6 +404,61 @@ impl Refiner<'_> {
 /// Shorten the wires of a legal placement by local changes. Returns the
 /// wirelength gained, in database units.
 pub fn refine(design: &mut Design, lef: &Lef) -> i64 {
+    // The buffer a clock's port drives stays where it is: a clock tree
+    // puts it in the middle of the pins it drives, and the box around a
+    // net, which is all that is judged here, is the same wherever in it
+    // the driver is. Left to move, it goes all the way to the port at the
+    // edge of the die (the net from the port has no other pin to hold it
+    // back), and the clock then reaches the pins on the far side later
+    // than those on the near one.
+    let direction = |component: usize, pin: &str| {
+        lef.macros
+            .get(&design.components[component].cell)
+            .and_then(|m| m.pins.get(pin))
+            .map(|p| p.direction)
+    };
+    let from_a_port: std::collections::HashSet<usize> = design
+        .nets
+        .iter()
+        .filter(|net| net.is_clock && net.pins.iter().any(|pin| matches!(pin, NetPin::Port(_))))
+        .flat_map(|net| &net.pins)
+        .filter_map(|pin| match pin {
+            NetPin::Cell { component, pin }
+                if direction(*component, pin) == Some(PinDirection::Input) =>
+            {
+                Some(*component)
+            }
+            _ => None,
+        })
+        .collect();
+    let held: Vec<usize> = design
+        .nets
+        .iter()
+        .filter(|net| net.is_clock)
+        .flat_map(|net| &net.pins)
+        .filter_map(|pin| match pin {
+            NetPin::Cell { component, pin }
+                if direction(*component, pin) == Some(PinDirection::Output)
+                    && from_a_port.contains(component)
+                    && design.components[*component].status == Status::Placed =>
+            {
+                Some(*component)
+            }
+            _ => None,
+        })
+        .collect();
+    for &c in &held {
+        design.components[c].status = Status::Fixed;
+    }
+    let gained = refine_movable(design, lef);
+    for &c in &held {
+        design.components[c].status = Status::Placed;
+    }
+    gained
+}
+
+/// [`refine`] of the cells that are not fixed
+fn refine_movable(design: &mut Design, lef: &Lef) -> i64 {
     let terminals = Terminals::of(design, lef);
     let mut rows: Vec<Vec<usize>> = vec![Vec::new(); design.rows.len()];
     let mut row_of = vec![usize::MAX; design.components.len()];

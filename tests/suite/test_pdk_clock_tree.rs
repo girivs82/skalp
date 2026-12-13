@@ -207,6 +207,80 @@ fn clock_buffers_are_read_from_the_library_for_clocks_alone() {
     assert!(library.get_cell("demo_sc__inv_1").is_none());
 }
 
+/// How far the buffer a clock's port drives is from the middle of the pins
+/// that buffer drives, in rows' heights: its name, across and up
+fn off_its_middle(built: &Built) -> Vec<(String, f64, f64)> {
+    let design = &built.placed.design;
+    let row = design.rows[0].height as f64;
+    let cells_of = |net: &asic::Net| -> Vec<(usize, String)> {
+        net.pins
+            .iter()
+            .filter_map(|pin| match pin {
+                asic::NetPin::Cell { component, pin } => Some((*component, pin.clone())),
+                asic::NetPin::Port(_) => None,
+            })
+            .collect()
+    };
+    let mut off = Vec::new();
+    for from_port in design.nets.iter().filter(|net| {
+        net.is_clock
+            && net
+                .pins
+                .iter()
+                .any(|pin| matches!(pin, asic::NetPin::Port(_)))
+    }) {
+        for (buffer, _) in cells_of(from_port) {
+            let buffer = &design.components[buffer];
+            assert!(CLOCK_BUFFERS.contains(&buffer.cell.as_str()));
+            let driven: Vec<&asic::Component> = design
+                .nets
+                .iter()
+                .map(cells_of)
+                .find(|cells| {
+                    cells
+                        .iter()
+                        .any(|(c, pin)| design.components[*c].name == buffer.name && pin == "X")
+                })
+                .expect("the buffer drives a net")
+                .into_iter()
+                .map(|(c, _)| &design.components[c])
+                .filter(|c| c.name != buffer.name)
+                .collect();
+            let middle = |of: &dyn Fn(&asic::Component) -> i64| {
+                driven.iter().map(|c| of(c)).sum::<i64>() as f64 / driven.len() as f64
+            };
+            let x = |c: &asic::Component| c.x + c.width / 2;
+            let y = |c: &asic::Component| c.y + c.height / 2;
+            off.push((
+                buffer.name.clone(),
+                (x(buffer) as f64 - middle(&x)).abs() / row,
+                (y(buffer) as f64 - middle(&y)).abs() / row,
+            ));
+        }
+    }
+    off
+}
+
+#[test]
+fn the_buffer_a_clock_port_drives_stays_in_the_middle_of_its_pins() {
+    // A tree is built for buffers at the middles of their groups. Placing
+    // them moves each to a legal place nearby, and the wires of the rest
+    // are then made shorter by moving cells. The buffer the port drives
+    // would go with them all the way to the port, at the edge of the die:
+    // the box around the net it drives is the same wherever in it the
+    // buffer is, and the net from the port has no other pin
+    for built in [build(None), tight()] {
+        let off = off_its_middle(&built);
+        assert_eq!(off.len(), 1);
+        for (name, across, up) in &off {
+            assert!(
+                *across <= 2.0 && *up <= 2.0,
+                "{name} is {across:.1} rows' heights across and {up:.1} up from the middle of its pins"
+            );
+        }
+    }
+}
+
 #[test]
 fn every_flip_flop_is_behind_the_same_buffers() {
     let built = tight();
