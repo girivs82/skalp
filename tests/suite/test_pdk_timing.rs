@@ -454,7 +454,13 @@ fn a_path_is_timed_from_the_tables_and_the_wires() {
 /// from the port to the flip-flop (ohms, picofarads) and the name of the
 /// flip-flop's data pin
 fn one_input(constraints: TimingConstraints) -> (Timed, (f64, f64), String) {
-    let library = library();
+    one_input_on(library(), constraints)
+}
+
+fn one_input_on(
+    library: TechLibrary,
+    constraints: TimingConstraints,
+) -> (Timed, (f64, f64), String) {
     let mut netlist = GateNetlist::new("One".to_string(), library.name.clone());
     let clk = netlist.add_input("clk".to_string());
     netlist.clocks.push(clk);
@@ -675,6 +681,95 @@ impl Link {
     flag = seen
 }
 "#;
+
+// A library may state its transition times as the time measured
+// between its two thresholds divided by a factor
+// (`slew_derate_from_library`; gf180mcu measures from 30% to 70% and
+// divides by 0.5). Its tables are read with such figures, so an edge a
+// wire has shaped is stated the same way before a table is read with it.
+#[test]
+fn a_transition_time_is_stated_as_the_library_states_its_own() {
+    const PIN: [f64; 2] = [0.0021, 0.0019];
+    const SETUP: [[[f64; 3]; 3]; 2] = [
+        [[0.06, 0.08, 0.20], [0.05, 0.07, 0.19], [0.02, 0.04, 0.16]],
+        [[0.08, 0.10, 0.24], [0.07, 0.09, 0.23], [0.04, 0.06, 0.20]],
+    ];
+    // The fixture's wire is short, and its time constant a few
+    // picoseconds: a factor of a hundredth makes what it does to an edge
+    // count in the flip-flop's setup time
+    const FACTOR: f64 = 0.01;
+    // The file says it, and the fixture, which does not, is read as before
+    assert_eq!(library().slew_derate, None);
+    let said = LIBERTY.replacen(
+        "slew_lower_threshold_pct_rise",
+        "slew_derate_from_library : 0.01;\n    slew_lower_threshold_pct_rise",
+        1,
+    );
+    assert_ne!(said, LIBERTY);
+    let derated = import_liberty(&parse_liberty(&said).expect("the library parses"), &[])
+        .expect("the library imports")
+        .0;
+    assert_eq!(derated.slew_derate, Some(FACTOR));
+    assert_eq!(derated.slew_thresholds, Some((0.2, 0.8)));
+
+    let edge_of = |end: &Endpoint| if end.rising { 0 } else { 1 };
+    let check = |run: &Timed, pin: &str, at_pin: f64, slew: f64, what: &str| {
+        let found = end(&run.report.setup.ends, pin);
+        close(found.arrival_ps, at_pin * 1e3, what);
+        let setup = table(SLEWS, SLEWS, SETUP[edge_of(found)], 0.0, slew);
+        close(found.required_ps, 10_000.0 - setup * 1e3, what);
+    };
+    let required = |run: &Timed, pin: &str| end(&run.report.setup.ends, pin).required_ps;
+
+    // A perfect source: the step comes through the wire's time constant
+    // as on any library, half way after ln 2 of it, and takes ln 4 of it
+    // from a fifth to four fifths. This library states that as a hundred
+    // times as much, and the flip-flop's setup time is read there
+    let (ideal, (ohm, wire), pin) =
+        one_input_on(derated.clone(), TimingConstraints::uniform(10_000.0));
+    let edge = edge_of(end(&ideal.report.setup.ends, &pin));
+    let tau = ohm * (wire / 2.0 + PIN[edge]) * 1e-3;
+    let measured = tau * 4.0_f64.ln();
+    check(
+        &ideal,
+        &pin,
+        2.0 + tau * 2.0_f64.ln(),
+        measured / FACTOR,
+        "ideal",
+    );
+    // On the fixture as it is, the measured time itself. The two are
+    // much further apart than `close` allows for
+    let (plain, same, _) = one_input(TimingConstraints::uniform(10_000.0));
+    assert_eq!(same, (ohm, wire), "the placement is the same");
+    check(&plain, &pin, 2.0 + tau * 2.0_f64.ln(), measured, "plain");
+    let apart = required(&plain, &pin) - required(&ideal, &pin);
+    assert!(apart > 0.5, "{apart} ps");
+
+    // An edge said to take 0.3 ns is said as the library says its own:
+    // 0.003 ns between the thresholds. It goes through the wire as that
+    // edge, and what comes out is stated again (so short a wire leaves
+    // it as it was: this agrees with the hand's figure on either reading)
+    let mut stated = TimingConstraints::uniform(10_000.0);
+    stated.ports.insert(
+        "d".to_string(),
+        PortConstraint {
+            input_transition_ps: Some(300.0),
+            ..Default::default()
+        },
+    );
+    let (stated, same, _) = one_input_on(derated, stated);
+    assert_eq!(same, (ohm, wire), "the placement is the same");
+    let edge = edge_of(end(&stated.report.setup.ends, &pin));
+    let tau = ohm * (wire / 2.0 + PIN[edge]) * 1e-3;
+    let (through_wire, measured) = through(tau, 0.3 * FACTOR);
+    check(
+        &stated,
+        &pin,
+        2.0 + through_wire,
+        measured / FACTOR,
+        "stated",
+    );
+}
 
 #[test]
 fn each_path_is_checked_against_the_clocks_at_its_two_ends() {

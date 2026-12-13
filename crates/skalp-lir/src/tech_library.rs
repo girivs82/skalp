@@ -2030,6 +2030,13 @@ pub struct TechLibrary {
     /// and upper; 0.2 and 0.8 when the library does not say)
     #[serde(default)]
     pub slew_thresholds: Option<(f64, f64)>,
+    /// What the time between those two points was divided by to give
+    /// the library's transition times (`slew_derate_from_library`; 1
+    /// when the library does not say): every transition time in the
+    /// library, on its tables' axes and in them, is the measured time
+    /// over this
+    #[serde(default)]
+    pub slew_derate: Option<f64>,
     /// All library cells indexed by name
     cells: IndexMap<String, LibraryCell>,
     /// Cells indexed by function
@@ -2051,6 +2058,7 @@ impl TechLibrary {
             mapping_clock_period_ps: None,
             max_transition_ps: None,
             slew_thresholds: None,
+            slew_derate: None,
             cells: IndexMap::new(),
             cells_by_function: IndexMap::new(),
             decomposition_rules: Vec::new(),

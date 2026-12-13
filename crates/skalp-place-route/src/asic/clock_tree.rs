@@ -49,7 +49,7 @@
 
 use super::design::{Design, NetPin, Terminals};
 use super::lef::{Lef, PinDirection};
-use super::wires::{elmore_ps, ramp_through, ExtractionRules, Footprint, WireModel};
+use super::wires::{elmore_ps, ramp_through, ExtractionRules, Footprint, Swing, WireModel};
 use super::Result;
 use crate::collections::HashMap;
 use skalp_lir::gate_netlist::{Cell, CellId, GateNet, GateNetId, GateNetlist};
@@ -121,8 +121,8 @@ struct Builder<'a> {
     wires: WireModel<'a>,
     /// The clock net's wire as placed, which the tree replaces
     own: Footprint,
-    /// The shares of the swing a transition is timed between
-    thresholds: (f64, f64),
+    /// How the library states a transition time
+    swing: Swing,
     /// The slowest transition a clock pin may see, in picoseconds
     slew_ps: f64,
 }
@@ -154,8 +154,7 @@ impl Builder<'_> {
         let farthest = elmore_ps(&branches, &pins)
             .into_iter()
             .fold(0.0_f64, f64::max);
-        let (lower, upper) = self.thresholds;
-        ramp_through(farthest, leaves, lower, upper).1
+        ramp_through(farthest, leaves, self.swing).1
     }
 
     /// Whether a cell with `drive` at `from` brings the clock to every
@@ -285,7 +284,7 @@ pub fn build(
 ) -> Result<ClockTrees> {
     let terminals = Terminals::of(design, lef);
     let limit_ps = slew_ps;
-    let thresholds = library.slew_thresholds.unwrap_or((0.2, 0.8));
+    let swing = Swing::of(library);
     let mut built = ClockTrees::default();
     let mut names: std::collections::HashSet<String> =
         netlist.nets.iter().map(|n| n.name.clone()).collect();
@@ -382,7 +381,7 @@ pub fn build(
         let builder = Builder {
             own: wires.footprint(&all),
             wires,
-            thresholds,
+            swing,
             slew_ps,
         };
 

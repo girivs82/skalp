@@ -604,18 +604,65 @@ pub fn pi_load(branches: &[Branch], load_ff: &[f64]) -> PiLoad {
     }
 }
 
+/// How a library states a transition time: the two shares of the swing
+/// it is measured between, and the factor the measured time was divided
+/// by to give the library's figure (Liberty's `slew_derate_from_library`;
+/// gf180mcu measures from 30% to 70% and states twice that, the time
+/// from 10% to 90% of a straight edge). Every transition time of a
+/// library is such a figure: its tables' axes and values and its limits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Swing {
+    pub lower: f64,
+    pub upper: f64,
+    pub derate: f64,
+}
+
+impl Swing {
+    /// Measured between two shares of the swing and stated as measured
+    pub fn between(lower: f64, upper: f64) -> Self {
+        Swing {
+            lower,
+            upper,
+            derate: 1.0,
+        }
+    }
+
+    /// A library's: from 20% to 80% as measured where it does not say
+    pub fn of(library: &skalp_lir::tech_library::TechLibrary) -> Self {
+        let (lower, upper) = library.slew_thresholds.unwrap_or((0.2, 0.8));
+        Swing {
+            lower,
+            upper,
+            derate: library.slew_derate.unwrap_or(1.0),
+        }
+    }
+
+    /// How long a straight edge with the stated transition time takes
+    /// from rail to rail
+    pub fn ramp(&self, slew: f64) -> f64 {
+        slew * self.derate / (self.upper - self.lower)
+    }
+
+    /// The transition time stated for an edge that takes `measured`
+    /// between the two shares
+    pub fn stated(&self, measured: f64) -> f64 {
+        measured / self.derate
+    }
+}
+
 /// A ramp through a wire: the delay it adds between the middles of the
 /// two edges, and the transition time at the far end, in picoseconds.
 /// The wire is one time constant (its Elmore delay, `tau_ps`); the edge
-/// going in takes `slew_ps` between the thresholds `lower` and `upper`
-/// of its swing and is a straight line from rail to rail. A sharp step
+/// going in has the transition time `slew_ps` as its library states one
+/// ([`Swing`]) and is a straight line from rail to rail. A sharp step
 /// comes out after 0.69 of the time constant, a slow ramp after all of
 /// it: Elmore's sum is the bound, not the delay.
-pub fn ramp_through(tau_ps: f64, slew_ps: f64, lower: f64, upper: f64) -> (f64, f64) {
+pub fn ramp_through(tau_ps: f64, slew_ps: f64, swing: Swing) -> (f64, f64) {
     if tau_ps <= 0.0 {
         return (0.0, slew_ps);
     }
-    let ramp = slew_ps / (upper - lower);
+    let (lower, upper) = (swing.lower, swing.upper);
+    let ramp = swing.ramp(slew_ps);
     // The far end's voltage, as a share of the swing
     let at = |t: f64| -> f64 {
         if ramp <= 0.0 {
@@ -640,7 +687,7 @@ pub fn ramp_through(tau_ps: f64, slew_ps: f64, lower: f64, upper: f64) -> (f64, 
     };
     (
         crossing(0.5) - ramp / 2.0,
-        crossing(upper) - crossing(lower),
+        swing.stated(crossing(upper) - crossing(lower)),
     )
 }
 
@@ -661,9 +708,8 @@ pub fn ramp_through(tau_ps: f64, slew_ps: f64, lower: f64, upper: f64) -> (f64, 
 /// the cell's pin. Without wire resistance this is the table's own value.
 #[derive(Debug, Clone)]
 pub struct Source {
-    /// The shares of the swing a transition is timed between
-    lower: f64,
-    upper: f64,
+    /// How a transition time is stated
+    swing: Swing,
     /// Ramp lengths in time constants, rising, and for each how much the
     /// transition into a capacitor grows when the capacitor grows by
     /// [`Source::STEP`]: from all of it (a step) to none (a ramp far
@@ -680,12 +726,10 @@ impl Source {
     const SHORTEST: f64 = 1e-3;
     const LONGEST: f64 = 1e4;
 
-    /// For transitions timed between the shares `lower` and `upper` of
-    /// the swing
-    pub fn new(lower: f64, upper: f64) -> Self {
+    /// For transition times stated as `swing` says
+    pub fn new(swing: Swing) -> Self {
         let mut source = Source {
-            lower,
-            upper,
+            swing,
             lengths: Vec::with_capacity(Self::POINTS),
             growths: Vec::with_capacity(Self::POINTS),
         };
@@ -703,7 +747,8 @@ impl Source {
     /// Into a capacitor, a ramp `x` time constants long comes out with a
     /// transition of this many time constants
     fn shape(&self, x: f64) -> f64 {
-        ramp_through(1.0, x * (self.upper - self.lower), self.lower, self.upper).1
+        let slew = x * (self.swing.upper - self.swing.lower) / self.swing.derate;
+        ramp_through(1.0, slew, self.swing).1
     }
 
     /// The ramp length, in time constants, at which the transition grows
@@ -804,7 +849,8 @@ impl Source {
             }
             (low + high) / 2.0
         };
-        crossing(self.upper) - crossing(self.lower)
+        self.swing
+            .stated(crossing(self.swing.upper) - crossing(self.swing.lower))
     }
 }
 
@@ -2774,29 +2820,84 @@ mod tests {
         let tau = 40.0;
         // A step: half way after ln 2 time constants, from 20% to 80% in
         // ln 4
-        let (delay, slew) = ramp_through(tau, 0.0, 0.2, 0.8);
+        let (delay, slew) = ramp_through(tau, 0.0, Swing::between(0.2, 0.8));
         assert!((delay - tau * 2f64.ln()).abs() < 1e-6, "{delay}");
         assert!((slew - tau * 4f64.ln()).abs() < 1e-6, "{slew}");
         // A ramp much slower than the wire comes out a time constant
         // later, as it went in
-        let (delay, slew) = ramp_through(tau, 3_000.0, 0.2, 0.8);
+        let (delay, slew) = ramp_through(tau, 3_000.0, Swing::between(0.2, 0.8));
         assert!((delay - tau).abs() < 1e-3, "{delay}");
         assert!((slew - 3_000.0).abs() < 1.0, "{slew}");
         // In between, in between
-        let (delay, slew) = ramp_through(tau, 60.0, 0.2, 0.8);
+        let (delay, slew) = ramp_through(tau, 60.0, Swing::between(0.2, 0.8));
         assert!(delay > tau * 2f64.ln() && delay < tau, "{delay}");
         assert!(slew > 60.0 && slew < 60.0 + tau * 4f64.ln(), "{slew}");
         // No wire, no change
-        assert_eq!(ramp_through(0.0, 60.0, 0.2, 0.8), (0.0, 60.0));
+        assert_eq!(
+            ramp_through(0.0, 60.0, Swing::between(0.2, 0.8)),
+            (0.0, 60.0)
+        );
+    }
+
+    #[test]
+    fn a_library_that_states_twice_what_it_measures_gets_its_own_figures() {
+        // From 30% to 70%, stated as twice that
+        let swing = Swing {
+            lower: 0.3,
+            upper: 0.7,
+            derate: 0.5,
+        };
+        let tau = 40.0;
+        // A step: the same delay, and between the two shares the time
+        // constant's ln(7/3), stated twice
+        let (delay, slew) = ramp_through(tau, 0.0, swing);
+        assert!((delay - tau * 2f64.ln()).abs() < 1e-6, "{delay}");
+        assert!(
+            (slew - 2.0 * tau * (7f64 / 3.0).ln()).abs() < 1e-6,
+            "{slew}"
+        );
+        // A straight edge stated as 3,000 ps takes 3,000 x 0.5 / 0.4 from
+        // rail to rail, and comes out of a short wire as it went in
+        assert!((swing.ramp(3_000.0) - 3_750.0).abs() < 1e-9);
+        assert!((swing.stated(1_500.0) - 3_000.0).abs() < 1e-9);
+        let (delay, slew) = ramp_through(tau, 3_000.0, swing);
+        assert!((delay - tau).abs() < 1e-3, "{delay}");
+        assert!((slew - 3_000.0).abs() < 1.0, "{slew}");
+        // The same edge on a library that states what it measures
+        // between the same shares is 1,500 ps there
+        let plain = Swing::between(0.3, 0.7);
+        let (same_delay, measured) = ramp_through(tau, 1_500.0, plain);
+        assert!((same_delay - delay).abs() < 1e-9);
+        assert!((measured - slew * 0.5).abs() < 1e-9);
+
+        // A cell that is a 100 ps ramp behind 2 kilohms drives 30 fF at
+        // its pin and 50 fF behind 3 kilohms: stated by either library,
+        // the edge at the pin is the same edge
+        let table = |swing: Swing| {
+            move |ff: f64| ramp_through(2.0 * ff, swing.stated(100.0 * 0.4), swing).1
+        };
+        let load = PiLoad {
+            total_ff: 80.0,
+            near_ff: 30.0,
+            far_ff: 50.0,
+            ohm: 3000.0,
+        };
+        let stated = Source::new(swing).slew_into(&load, 55.0, table(swing));
+        let measured = Source::new(plain).slew_into(&load, 55.0, table(plain));
+        assert!(
+            (stated * 0.5 - measured).abs() < 1e-6 * measured,
+            "{stated} against {measured}"
+        );
+        assert!(measured > table(plain)(55.0));
     }
 
     #[test]
     fn a_cells_edge_on_a_resistive_wire_is_slower_than_its_table_says() {
-        let source = Source::new(0.2, 0.8);
+        let source = Source::new(Swing::between(0.2, 0.8));
         // A cell that is a 100 ps ramp behind 2 kilohms, as its table
         // would show it: the transition into a plain capacitor
         let (ramp, kilohm) = (100.0, 2.0);
-        let table = |ff: f64| ramp_through(kilohm * ff, ramp * 0.6, 0.2, 0.8).1;
+        let table = |ff: f64| ramp_through(kilohm * ff, ramp * 0.6, Swing::between(0.2, 0.8)).1;
         // No resistance in the wire: the table's own value, at any load
         let plain = PiLoad {
             total_ff: 80.0,

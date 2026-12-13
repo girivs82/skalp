@@ -226,6 +226,11 @@ pub fn import_liberty_with(
             tech.slew_thresholds = Some((lower, upper));
         }
     }
+    if let Some(derate) = library.number("slew_derate_from_library") {
+        if 0.0 < derate && derate <= 1.0 {
+            tech.slew_derate = Some(derate);
+        }
+    }
     tech.reference_voltage = library.number("nom_voltage");
     tech.reference_temperature = library.number("nom_temperature");
     for entry in entries {

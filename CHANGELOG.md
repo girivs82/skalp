@@ -151,6 +151,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
+- **A library's `slew_derate_from_library` is applied** — a library may
+  state a transition time as the time between its thresholds divided
+  by a factor (gf180mcu: 30% to 70%, divided by 0.5; sky130: 1). The
+  edge a wire had shaped was taken as measured and the cells' tables
+  read with it, too sharp by that factor: on gf180mcu's ALU the first
+  gate behind an input port came out 47 ps early against OpenSTA. Wire
+  delay, the edge at a pin, what a driver sees of its net and clock
+  trees now state transitions as the library does. Libraries with a
+  factor of 1 are timed as before
 - **Detailed routing draws every net as a tree** — a pin is joined to
   what is drawn of its net on its own branch of the global route, and
   its way could run through a place of another branch on the way,

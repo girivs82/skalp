@@ -63,7 +63,7 @@
 use super::design::{Design, NetPin, Terminals};
 use super::route::Routed;
 use super::wires::{
-    elmore_ps, net_wires, pi_load, ramp_through, ExtractionRules, NetWire, PiLoad, Source,
+    elmore_ps, net_wires, pi_load, ramp_through, ExtractionRules, NetWire, PiLoad, Source, Swing,
     WireModel,
 };
 use super::wiring::{laid_wires, Wired};
@@ -350,8 +350,8 @@ struct Analysis<'a> {
     wire_ps: Vec<[f64; 2]>,
     /// Per late/early, per pin, per rise/fall: transition time
     slew: Times,
-    /// The shares of a swing a transition time is measured between
-    thresholds: (f64, f64),
+    /// How the library states a transition time
+    swing: Swing,
     /// How a cell's output moves on a wire with resistance
     source: Source,
     /// Per design port: its entry in the constraints' ports, unless it
@@ -517,8 +517,8 @@ impl<'a> Analysis<'a> {
         if load.far_ff <= 0.0 || load.ohm <= 0.0 {
             return (load.total_ff, load.total_ff);
         }
-        let (lower, upper) = self.thresholds;
-        let ramp = |for_slew: f64| table.at(input_slew, for_slew) / (upper - lower);
+        let (lower, upper) = (self.swing.lower, self.swing.upper);
+        let ramp = |for_slew: f64| self.swing.ramp(table.at(input_slew, for_slew));
         let mut for_slew = load.total_ff;
         for _ in 0..32 {
             let next = load.charged_ff(ramp(for_slew), lower, upper);
@@ -553,8 +553,7 @@ impl<'a> Analysis<'a> {
     /// The delay a wire adds to an edge on its way to a pin, and the
     /// edge's transition time there
     fn through_wire(&self, pin: usize, edge: usize, slew: f64) -> (f64, f64) {
-        let (lower, upper) = self.thresholds;
-        ramp_through(self.wire_ps[pin][edge], slew, lower, upper)
+        ramp_through(self.wire_ps[pin][edge], slew, self.swing)
     }
 
     /// When a clock's edge comes, after its rising edge
@@ -1215,7 +1214,7 @@ impl<'a> Analysis<'a> {
             port_drive.insert(design_port, drive);
         }
 
-        let (lower, upper) = library.slew_thresholds.unwrap_or((0.2, 0.8));
+        let swing = Swing::of(library);
         let mut analysis = Self {
             design,
             netlist,
@@ -1233,8 +1232,8 @@ impl<'a> Analysis<'a> {
                 vec![[unset(LATE); 2]; count],
                 vec![[unset(EARLY); 2]; count],
             ],
-            thresholds: (lower, upper),
-            source: Source::new(lower, upper),
+            swing,
+            source: Source::new(swing),
             port_timing,
             port_drive,
             excepted,
