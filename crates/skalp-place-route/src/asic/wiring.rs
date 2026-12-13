@@ -63,6 +63,8 @@
 //!   global route leads through from the driver to it, inside those
 //!   cells and the ones beside them (and only if there is no way
 //!   there, from anything of the net inside its whole global route).
+//!   A way meets nothing of its net but what it starts from: through
+//!   a place of another branch it would close a ring of wire.
 //!   In each grid cell the net goes no higher than its global route is
 //!   there (but on the second routing layer at least, and around a pin
 //!   as high as the way onto it ends): the global route counted the
@@ -2298,6 +2300,7 @@ impl Router<'_> {
         sources: &[Stub],
         targets: &[Stub],
         high: &[i8],
+        barred: &[u32],
     ) -> Option<Way> {
         // A way onto the target that has cuts of its own (two vias on
         // each other) cannot follow a way that came through a via whose
@@ -2305,14 +2308,24 @@ impl Router<'_> {
         // place, the cheapest. Where that left the target without any
         // way, the search is made again with no via of the way there.
         let mut refused: Vec<(usize, Box)> = Vec::new();
-        let way = self.search_clear_of(net, tree, sources, targets, high, &[], &mut refused);
+        let way =
+            self.search_clear_of(net, tree, sources, targets, high, barred, &[], &mut refused);
         if way.is_some() || refused.is_empty() {
             return way;
         }
         refused.sort_unstable();
         refused.dedup();
         let ends = std::mem::take(&mut refused);
-        self.search_clear_of(net, tree, sources, targets, high, &ends, &mut refused)
+        self.search_clear_of(
+            net,
+            tree,
+            sources,
+            targets,
+            high,
+            barred,
+            &ends,
+            &mut refused,
+        )
     }
 
     /// [`Router::search`] with no via of the way where its cut would
@@ -2327,6 +2340,7 @@ impl Router<'_> {
         sources: &[Stub],
         targets: &[Stub],
         high: &[i8],
+        barred: &[u32],
         ends: &[(usize, Box)],
         refused: &mut Vec<(usize, Box)>,
     ) -> Option<Way> {
@@ -2389,7 +2403,7 @@ impl Router<'_> {
             }
             // The cuts of the way that led here, as far back as matters:
             // a via laid next must keep its distance from them too
-            let behind = self.shapes_behind(id, &from, sources);
+            let behind = self.shapes_behind(id, &from, sources, 8);
             let mut filling: Vec<u32> = Vec::new();
             let mut apart = |this: &Self, slot: usize, rect: Box| {
                 this.own_price(slot, rect, net, &behind, &mut filling)
@@ -2397,6 +2411,24 @@ impl Router<'_> {
             if let Some(stubs) = target_at.get(&id) {
                 for &i in stubs {
                     let shapes = self.stub_shapes(&targets[i]);
+                    // Two vias on each other join the way where it
+                    // ends, on the layer above their pads between. A
+                    // way whose wire on the layer between runs through
+                    // where they stand would be joined to them there as
+                    // well, and close a ring
+                    if let [_, (_, stack)] = targets[i].vias[..] {
+                        let slot = self.grids[0].layer;
+                        let whole = self.shapes_behind(id, &from, sources, usize::MAX);
+                        if whole.iter().any(|&(on, laid)| {
+                            on == slot
+                                && laid.0 <= stack.0
+                                && stack.0 <= laid.2
+                                && laid.1 <= stack.1
+                                && stack.1 <= laid.3
+                        }) {
+                            continue;
+                        }
+                    }
                     let Some(fill) = shapes
                         .iter()
                         .map(|&(slot, rect)| apart(self, slot, rect))
@@ -2517,6 +2549,9 @@ impl Router<'_> {
                 if (high[self.cell(point)] as i64) < self.at(next).0 as i64 {
                     continue;
                 }
+                if barred.binary_search(&next).is_ok() {
+                    continue;
+                }
                 let total = cost + step + self.history[n] as i64 * self.pitch;
                 if stamp[n] != now || total < best[n] {
                     stamp[n] = now;
@@ -2557,10 +2592,16 @@ impl Router<'_> {
     /// its places and the stub it began with. They are not laid yet,
     /// and what is laid next must be joined to them or keep its
     /// distance as from any metal.
-    fn shapes_behind(&self, place: u32, from: &[u32], sources: &[Stub]) -> Vec<(usize, Box)> {
+    fn shapes_behind(
+        &self,
+        place: u32,
+        from: &[u32],
+        sources: &[Stub],
+        steps: usize,
+    ) -> Vec<(usize, Box)> {
         let mut shapes = Vec::new();
         let mut at = place;
-        for _ in 0..8 {
+        for _ in 0..steps {
             let origin = from[at as usize];
             if origin == FROM_TREE {
                 break;
@@ -2945,17 +2986,28 @@ impl Router<'_> {
                     .zip(&near)
                     .map(|(&high, &near)| if near { high } else { -1 })
                     .collect();
-                let from: Vec<u32> = tree
+                let (from, mut other): (Vec<u32>, Vec<u32>) = tree
                     .iter()
                     .copied()
-                    .filter(|&place| own[self.cell(self.point(place))])
-                    .collect();
+                    .partition(|&place| own[self.cell(self.point(place))]);
+                // The way begins on what it starts from and meets
+                // nothing else of the net: through a place of another
+                // branch it would close a ring of wire with it
+                other.sort_unstable();
+                other.dedup();
                 if tree.is_empty() || !from.is_empty() {
-                    way = self.search(net as u32, &from, &stubs[driver], &stubs[k], &within);
+                    way = self.search(
+                        net as u32,
+                        &from,
+                        &stubs[driver],
+                        &stubs[k],
+                        &within,
+                        &other,
+                    );
                 }
             }
             if way.is_none() {
-                way = self.search(net as u32, &tree, &stubs[driver], &stubs[k], &high);
+                way = self.search(net as u32, &tree, &stubs[driver], &stubs[k], &high, &[]);
             }
             let Some(way) = way else {
                 self.take_up(net);

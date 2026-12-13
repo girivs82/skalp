@@ -182,6 +182,66 @@ fn metal_of(built: &Built, wired: &Wired, net: usize) -> Metal {
     metal
 }
 
+/// A piece of a net's wire between two points (layer, x, y)
+type Step = ((usize, i64, i64), (usize, i64, i64));
+
+/// The rings a net's wires close (the piece that closes each), measured on the wires as
+/// drawn: their middle lines, cut wherever another of them or a via
+/// ends on them, and the vias between the layers. A net that is a tree
+/// has as many pieces between those points as points, less one.
+fn rings(built: &Built, wired: &Wired, net: usize) -> Vec<Step> {
+    let lef = &built.lef;
+    let wiring = wired.nets[net].as_ref().expect("the net has wires");
+    let mut points: Vec<(usize, i64, i64)> = Vec::new();
+    for s in &wiring.segments {
+        points.push((s.layer, s.from.0, s.from.1));
+        points.push((s.layer, s.to.0, s.to.1));
+    }
+    let mut steps: Vec<Step> = Vec::new();
+    for via in &wiring.vias {
+        let kind = &lef.vias[&wired.vias[via.via]];
+        let layers: Vec<usize> = kind
+            .shapes
+            .iter()
+            .filter_map(|(layer, _)| lef.layers.iter().position(|l| l.name == *layer))
+            .collect();
+        assert_eq!(layers.len(), 2, "a via joins two routing layers");
+        let ends = (
+            (layers[0], via.at.0, via.at.1),
+            (layers[1], via.at.0, via.at.1),
+        );
+        points.extend([ends.0, ends.1]);
+        steps.push((ends.0.min(ends.1), ends.0.max(ends.1)));
+    }
+    points.sort_unstable();
+    points.dedup();
+    for s in &wiring.segments {
+        let (x0, x1) = (s.from.0.min(s.to.0), s.from.0.max(s.to.0));
+        let (y0, y1) = (s.from.1.min(s.to.1), s.from.1.max(s.to.1));
+        let on: Vec<(usize, i64, i64)> = points
+            .iter()
+            .copied()
+            .filter(|&(layer, x, y)| layer == s.layer && x0 <= x && x <= x1 && y0 <= y && y <= y1)
+            .collect();
+        steps.extend(on.windows(2).map(|pair| (pair[0], pair[1])));
+    }
+    steps.sort_unstable();
+    steps.dedup();
+    let mut sets: Vec<usize> = (0..points.len()).collect();
+    let mut closed = Vec::new();
+    for step in steps {
+        let a = points.binary_search(&step.0).expect("an end of the step");
+        let b = points.binary_search(&step.1).expect("an end of the step");
+        let (a, b) = (find(&mut sets, a), find(&mut sets, b));
+        if a == b {
+            closed.push(step);
+        } else {
+            sets[a] = b;
+        }
+    }
+    closed
+}
+
 fn overlap(a: Box, b: Box) -> bool {
     a.0 <= b.2 && b.0 <= a.2 && a.1 <= b.3 && b.1 <= a.3
 }
@@ -233,6 +293,31 @@ fn every_net_is_one_piece_of_metal_from_pin_to_pin() {
     assert!(wired.violations.is_empty(), "{:?}", wired.violations);
     let checked = in_one_piece(&built, &wired);
     assert!(checked > 200, "{checked} nets");
+}
+
+// A pin is joined to what is drawn of its net in the grid cells of its
+// own branch of the global route. Its way may not run through a place
+// of another branch on the way to its pin: the two would close a ring
+// of wire, which no rule forbids but which is no tree to time or to
+// extract (OpenRCX left pins behind such a ring without resistance).
+#[test]
+fn a_net_is_a_tree_of_wire_however_its_branches_meet() {
+    let mut branched = 0;
+    for source in [SHIFT, CHOICE] {
+        let (built, wired) = wired_of(source);
+        let design = &built.placed.design;
+        assert_eq!(wired.unrouted, Vec::<usize>::new());
+        for (net, wiring) in wired.nets.iter().enumerate() {
+            if wiring.is_none() {
+                continue;
+            }
+            if design.nets[net].pins.len() > 2 {
+                branched += 1;
+            }
+            assert_eq!(rings(&built, &wired, net), [], "{}", design.nets[net].name);
+        }
+    }
+    assert!(branched > 50, "{branched} nets with more than two pins");
 }
 
 /// Whether every net's wires are one piece of metal that is on every
@@ -1041,6 +1126,12 @@ fn whole(built: &Built, wired: &Wired) {
         }
     }
     assert!(in_one_piece(built, wired) > 100);
+    // Each a tree: no way of a pin runs through another branch
+    for (net, wiring) in wired.nets.iter().enumerate() {
+        if wiring.is_some() {
+            assert_eq!(rings(built, wired, net), [], "{}", design.nets[net].name);
+        }
+    }
     let (pairs, _, _) = apart(built, wired);
     assert!(pairs > 1000, "{pairs} pairs measured");
 }

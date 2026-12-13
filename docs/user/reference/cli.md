@@ -958,7 +958,13 @@ LEF's vias between them):
   through the grid cells its global route leads through from the
   driver to it, to what is drawn of the net there. Joined to whatever
   of the net lies nearest, a pin could hang at the far end of a branch
-  that only passes close to it, behind all of that branch's wire;
+  that only passes close to it, behind all of that branch's wire.
+  The way begins on that branch and meets no other: it may not run
+  through a place where another branch of the net is drawn, nor under
+  the two vias it ends through (see below), or the net's wire would
+  close a ring there. No rule forbids a ring, but a net with one is no
+  tree to time or to extract (OpenRCX left the pins behind one without
+  wire resistance);
 - a pin below the routing layers is reached through a via whose lower
   metal lies inside the pin: on a track of the lowest routing layer
   that passes over it, or, where none does, through a second via
