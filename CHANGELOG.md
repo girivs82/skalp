@@ -151,6 +151,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
+- **Detailed routing draws every net as a tree** — a pin is joined to
+  what is drawn of its net on its own branch of the global route, and
+  its way could run through a place of another branch on the way,
+  closing a ring of wire (on gf180mcu's ALU one link drawn on Metal2
+  and on Metal3 with a via at each end, behind which OpenRCX left
+  three pins without wire resistance). A way now meets nothing of its
+  net but what it starts from, and does not pass under the two vias on
+  each other that it ends through. Measured on 14 sky130 and 5
+  gf180mcu builds: 36 rings before, none after, all still clean
 - **gf180mcu** — the ASIC flow (placement, clock trees, load and hold
   repair, global and detailed routing, timing on the drawn wires) runs
   on GlobalFoundries' open 180 nm PDK beside sky130. `--tracks <file>`
