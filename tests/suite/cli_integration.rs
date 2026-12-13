@@ -283,7 +283,7 @@ impl Counter {
     let stdout = text(&output.stdout);
     let line = stdout
         .lines()
-        .find(|l| l.contains("Load repair (transitions within 0.25 ns):"))
+        .find(|l| l.contains("Load repair (transitions within 0.25 ns, repaired to 0.2475 ns):"))
         .unwrap_or_else(|| panic!("no repair line in {stdout}"));
     assert!(!line.contains(": 0 nets over"), "{line}");
     assert!(
@@ -343,7 +343,8 @@ impl Counter {
         .unwrap();
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert!(!text(&output.stderr).contains("No --extraction-rules"));
-    assert!(text(&output.stdout).contains("Load repair (transitions within 0.25 ns):"));
+    assert!(text(&output.stdout)
+        .contains("Load repair (transitions within 0.25 ns, repaired to 0.2475 ns):"));
     assert_eq!(def_cells(&ruled), verilog_cells(&ruled));
 
     // `check-placement` reports each net's wire as it is estimated to be
@@ -470,14 +471,48 @@ impl Counter {
     let stdout = text(&output.stdout);
     assert!(stdout.contains("Placement:"), "{stdout}");
     assert!(stdout.contains("Wirelength (half perimeter):"), "{stdout}");
-    // The loads are checked against half the library's transition limit,
-    // and a counter this small is within it
+    // The loads are checked against half the library's transition limit
+    // and repaired to a percent within it, and a counter this small is
+    // within that
     assert!(
         stdout.contains(
+            "Load repair (transitions within 0.75 ns, repaired to 0.7425 ns): 0 nets over \
+             their driver's load, 0 drivers sized up, 0 buffers added"
+        ),
+        "{stdout}"
+    );
+    // Without the margin the loads are repaired to the limit itself
+    let to_the_limit = temp_dir.path().join("to_the_limit");
+    let output = run(&[
+        "build".as_ref(),
+        source.as_ref(),
+        "-t".as_ref(),
+        "gates".as_ref(),
+        "--library-frequency".as_ref(),
+        "50".as_ref(),
+        "-o".as_ref(),
+        to_the_limit.as_ref(),
+        "--library".as_ref(),
+        library.as_ref(),
+        "--lef".as_ref(),
+        lef.as_ref(),
+        "--utilization".as_ref(),
+        "40".as_ref(),
+        "--tap-cell".as_ref(),
+        "demo_sc__tap_1".as_ref(),
+        "--tap-distance".as_ref(),
+        "13".as_ref(),
+        "--slew-margin".as_ref(),
+        "0".as_ref(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains(
             "Load repair (transitions within 0.75 ns): 0 nets over their driver's load, 0 \
              drivers sized up, 0 buffers added"
         ),
-        "{stdout}"
+        "{}",
+        text(&output.stdout)
     );
 
     // Every instance of the netlist is placed, and nothing else but taps

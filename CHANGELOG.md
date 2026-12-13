@@ -151,12 +151,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
-- **`--slew-margin`** — load repair can hold nets to the transition
-  target less a margin (percent of it, default 0), before and after
-  routing. Repair goes by this flow's own measure of a wire, and a net
-  left 8 ps within the target was 0.4 ps over it after a sign-off
-  extraction. Nets are reported as too slow only beyond the target
-  itself
+- **`--slew-margin`** — load repair holds nets to the transition
+  target less a margin (percent of it, default 1; 0 for the target
+  itself), before and after routing. Repair goes by this flow's own
+  measure of a wire, and a net left 1 ps within the target was 4 ps
+  over it after a sign-off extraction (0.7% more, twice on one net of
+  71 pins). Of fourteen sky130 builds the default changes two, the ALU
+  behind a driving cell with and without a hold margin: worst setup
+  slack 0.02 to 0.03 ns less of 0.70 ns. Nets are reported as too slow
+  only beyond the target itself
 - **Placement for timing is kept by the steps after it** — the weights
   that placement for timing gives the nets with little time to spare
   were dropped when it was done, and the first step after it that added
