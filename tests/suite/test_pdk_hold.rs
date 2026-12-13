@@ -459,10 +459,12 @@ fn no_setup_check_is_failed_to_meet_a_hold_check() {
 fn delay_cells_take_no_more_room_than_the_rows_have() {
     // A margin that takes more buffers than the rows have room for: the
     // repair goes as far as the room does, and no further than helps
-    // (cells pushed aside to make room change the clocks too)
+    // (cells pushed aside to make room change the clocks too). The
+    // report says so though the last rounds, held to fewer cells than
+    // the rows would take, are not themselves short of room
     let mut built = early(false);
     let before = built.placed.timing.clone().unwrap();
-    let placed = repaired(&mut built, 300.0);
+    let placed = repaired(&mut built, 400.0);
     let report = placed.hold.as_ref().unwrap();
     let after = placed.timing.as_ref().unwrap();
     assert!(report.added() > 0);
@@ -639,7 +641,9 @@ fn delay_goes_where_no_other_way_into_the_end_is_as_early() {
     // Every end's earliest data comes from one bit of the register, and
     // nearly as early from another: delay on one bit's net would leave
     // the end as early by the other. The delay goes in front of each
-    // end instead, and one round is enough
+    // end instead, and one round does it, but for an end that the
+    // cells, once they have their places, leave a few picoseconds
+    // short
     let mut built = build_on(library(false), lef(false), DECODER, None);
     let before = built.placed.timing.clone().unwrap();
     let margin = before.hold.worst_ps.unwrap() + 300.0;
@@ -648,7 +652,7 @@ fn delay_goes_where_no_other_way_into_the_end_is_as_early() {
     let after = placed.timing.as_ref().unwrap();
     assert!(report.unrepaired.is_empty(), "{:?}", report.unrepaired);
     assert!(after.hold.worst_ps.unwrap() >= margin);
-    assert_eq!(report.rounds, 1);
+    assert!(report.rounds <= 2, "{} rounds", report.rounds);
     for cell in added(&built) {
         assert_eq!(
             built.netlist.nets[cell.outputs[0].0 as usize].fanout.len(),

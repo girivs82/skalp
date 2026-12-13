@@ -1689,7 +1689,13 @@ fn hold_rounds(
             timing_options.rules,
         )?;
         report.held_by_setup = round.stuck;
-        report.no_room = round.crowded > 0 && limit.is_none();
+        // Whether the rows have room is what a round with all of it to
+        // use says. One held to less (after cells pushed aside cost
+        // more than they gained) says nothing of the rows, and leaves
+        // what the last such round found
+        if limit.is_none() {
+            report.no_room = round.crowded > 0;
+        }
         if round.added.is_empty() {
             break;
         }

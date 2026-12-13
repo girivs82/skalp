@@ -447,8 +447,12 @@ placement, the LEF's geometry and the PDK's own extraction tables.
   capacitance per length of a wire on each layer against the distance to
   its neighbour, for each combination of layers under and over it. The
   estimate is the expectation of those tables over the neighbour distances
-  above, and over how much of the wire the adjacent layers cover (the
-  share of the area their metal takes up).
+  above, and over how much of the wire the adjacent layers cover. Cover
+  is counted as the extractor counts it: a wire that crosses on the next
+  layer keeps the whole of its track, a pitch wide, from the wire over
+  or under it, and a rail or strap of the power grid the whole of every
+  track it touches; a wire that runs the same way is no cover, and
+  neither is the cells' own metal, which the extractor never sees.
 
 Checked against OpenROAD's routing and OpenRCX's extraction of three
 sky130 designs (2,393 nets): the estimated share of occupied tracks
@@ -893,7 +897,9 @@ net's wire as its route lays it:
   by how full its part of the chip is on average. A clock's trunk
   between flip-flops and a stub among a gate's pins are in the same part
   of the chip with quite different company, which only the tracks tell.)
-  What covers it from the layers under and over it is taken as before;
+  What covers it from the layers under and over it is taken as before:
+  the wires that cross it there, a whole track each, and the power
+  grid;
 - a wire also has capacitance to the wires that run the same way on
   the layers under it, as a met4 wire has to the met2 wires below: the
   rules' tables of diagonal coupling (`DIAGUNDER`), read at the sideways
@@ -906,6 +912,14 @@ net's wire as its route lays it:
   lower wires, a cell's own metal does not. On the upper layers, where a
   wire has few neighbours beside it, this can be a third of what it
   weighs;
+- the same holds for the steps a detailed router draws where a wire
+  changes track. Such a piece runs across its own layer's tracks, and so
+  the same way as the wires of the layer over it: a Metal2 step under a
+  Metal3 wire on gf180mcu. It counts over its drawn length (half a width
+  past each end), for the wire nearest over it, and twice where no other
+  step of its layer is within ten pitches on its lower side, which is
+  the extractor's own way of counting it. On gf180mcu's ALU that is
+  about 100 fF of 7,900;
 - the delay to each pin is then worked out over that tree as before, the
   clocks through their trees included.
 

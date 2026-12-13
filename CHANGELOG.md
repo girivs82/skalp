@@ -160,6 +160,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   delay, the edge at a pin, what a driver sees of its net and clock
   trees now state transitions as the library does. Libraries with a
   factor of 1 are timed as before
+- **Wires are covered, and weigh on the wire above, as extraction
+  counts it** — against OpenRCX on gf180mcu a routed wire on Metal3 came
+  out 9 to 11% light, and the slowest nets 1.5% fast. What a wire has
+  under and over it was taken as the share of the area the next layers'
+  metal takes up. A wire that crosses now keeps the whole of its track
+  (a pitch, not its width), a rail or strap every track it touches, a
+  wire that runs the same way none, and the cells' own metal none. The
+  steps a detailed router draws from one track to the next, which run
+  the same way as the wires of the layer over them, now weigh on those
+  wires by the rules' diagonal tables. Metal3 is then 1 to 4% light,
+  and a design's wires together 2 to 4% heavier than extracted, the
+  safe side; on sky130 wires weigh 2 to 7% more than before
+- **Hold repair says when the rows had no room** — the report went by
+  the last round alone, and a last round held to fewer cells than the
+  rows would take said nothing of room: a repair that had run out of it
+  rounds before was reported as short for no reason. It now goes by the
+  last round that had all the free room to use
 - **Detailed routing draws every net as a tree** — a pin is joined to
   what is drawn of its net on its own branch of the global route, and
   its way could run through a place of another branch on the way,
