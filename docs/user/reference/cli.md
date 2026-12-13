@@ -558,7 +558,13 @@ The placement written is the one of all rounds with the best timing it
 measured (worst setup slack, then total negative slack), so it is never
 worse than the placement for the least wire. The gain is paid for with
 longer wires on the nets that had time to spare, and the build prints
-both:
+both. The nets keep their weights for the rest of the build: the steps
+after it (measured load repair, clock trees, hold repair) put new cells
+into the placement and shorten its wires again by local moves, and those
+moves count a net's wire by its weight too. Counted without, they moved
+the cells of the critical paths back to where the least wire is (sky130
+ALU behind a driving cell: 233 cells, by up to 80 um, and the worst
+setup slack with ideal clocks went from 0.079 ns to -0.120 ns).
 
 ```
 🎯 Placed for timing: worst setup slack 0.125 ns, from -0.288 ns placed for the least wire (1 rounds; wirelength 21022 um, from 19257 um)

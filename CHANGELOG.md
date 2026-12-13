@@ -157,6 +157,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   left 8 ps within the target was 0.4 ps over it after a sign-off
   extraction. Nets are reported as too slow only beyond the target
   itself
+- **Placement for timing is kept by the steps after it** — the weights
+  that placement for timing gives the nets with little time to spare
+  were dropped when it was done, and the first step after it that added
+  a cell (measured load repair, a clock tree, hold repair) shortened the
+  wires again without them, moving the critical paths' cells back. The
+  weights now stay on the nets. sky130, on drawn wires: worst setup slack
+  of the ALU behind a driving cell 0.533 to 0.696 ns (0.413 to 0.675 ns
+  with `--slew-margin 2`), of the hierarchical ALU behind a driving cell
+  0.921 to 0.949 ns, with 4 to 5% more wire; designs that meet their
+  timing as placed for the least wire are unchanged
 - **A clock tree's first buffer stays in the middle of the pins it
   drives** — the refinement that shortens wires after new cells are
   placed moved the buffer a clock's port drives to the port at the edge

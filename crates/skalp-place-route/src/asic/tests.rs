@@ -766,3 +766,59 @@ fn a_net_that_weighs_more_is_placed_shorter() {
         assert_eq!((a.x, a.y), (b.x, b.y));
     }
 }
+
+#[test]
+fn a_placement_carried_over_keeps_its_weights() {
+    let lef = demo_lef();
+    let view = mesh(12);
+    let (design, _) = place(&view, &lef, &with_taps()).unwrap();
+    let terminals = Terminals::of(&design, &lef);
+    let mut inner: Vec<usize> = (0..design.nets.len())
+        .filter(|&n| design.nets[n].name.starts_with("n_"))
+        .collect();
+    inner.sort_by_key(|&n| (std::cmp::Reverse(terminals.net_hpwl(&design, n)), n));
+    let heavy = &inner[..12];
+    let length = |design: &Design, nets: &[usize]| -> i64 {
+        let terminals = Terminals::of(design, &lef);
+        nets.iter().map(|&n| terminals.net_hpwl(design, n)).sum()
+    };
+    // Placed with twelve nets ten times as heavy, as a placement for
+    // timing leaves it
+    let mut weighed = design.clone();
+    for &n in heavy {
+        weighed.nets[n].weight = 10.0;
+    }
+    place_design(&mut weighed, &lef, false).unwrap();
+
+    // The same netlist carried over to it, as a repair does with a
+    // changed one: the design is built anew and refined for shorter
+    // wires. The nets weigh what they did, and the heavy ones are no
+    // longer for it
+    let none = crate::collections::HashMap::default();
+    let carried = super::carry_over(&view, &lef, &weighed, &none, &[], false).unwrap();
+    assert_eq!(check::check(&carried, &lef), Vec::<String>::new());
+    for (net, old) in carried.nets.iter().zip(&weighed.nets) {
+        assert_eq!((&net.name, net.weight), (&old.name, old.weight));
+    }
+    assert!(carried.nets.iter().filter(|net| net.weight == 10.0).count() == 12);
+    assert!(
+        length(&carried, heavy) <= length(&weighed, heavy),
+        "{} against {}",
+        length(&carried, heavy),
+        length(&weighed, heavy)
+    );
+
+    // Without the weights the same refinement gives the heavy nets'
+    // shortness away for less wire in all
+    let mut unweighed = weighed.clone();
+    for net in &mut unweighed.nets {
+        net.weight = 1.0;
+    }
+    let refined = super::carry_over(&view, &lef, &unweighed, &none, &[], false).unwrap();
+    assert!(
+        length(&refined, heavy) > length(&carried, heavy),
+        "{} against {}",
+        length(&refined, heavy),
+        length(&carried, heavy)
+    );
+}

@@ -298,6 +298,8 @@ fn finish_report(report: &mut PlacementReport, design: &Design, lef: &Lef) {
 /// exactly where it is, and the new ones, with those changed for a cell
 /// of another width, take the nearest free sites.
 ///
+/// The nets keep the weights a placement for timing gave them
+/// ([`place_for_timing`]), by name, so that the refinement goes by them.
 /// The clock nets of `design` are clock nets of the new design too, and
 /// so are those named in `clocks` (the nets of trees just built): the
 /// buffer a clock's port drives stays where it is put when the placement
@@ -322,9 +324,18 @@ fn carry_over(
             .map(|net| net.name.as_str())
             .chain(clocks.iter().copied())
             .collect();
+        let weights: HashMap<&str, f64> = design
+            .nets
+            .iter()
+            .filter(|net| net.weight != 1.0)
+            .map(|net| (net.name.as_str(), net.weight))
+            .collect();
         for net in &mut next.nets {
             if clock.contains(net.name.as_str()) {
                 net.is_clock = true;
+            }
+            if let Some(weight) = weights.get(net.name.as_str()) {
+                net.weight = *weight;
             }
         }
     }
@@ -1794,7 +1805,8 @@ fn hold_rounds(
 /// design returned is the one of all rounds whose measured timing is
 /// best (worst setup slack, then total negative slack), with its timing:
 /// never worse than the placement for wirelength alone, at the price of
-/// longer wires elsewhere.
+/// longer wires elsewhere. Its nets keep the weights it was placed with,
+/// for the refinements of the steps after it.
 ///
 /// `constraints` give the clocks; a design with no clock, or a clock of
 /// unknown period, is placed for wirelength and comes back with no
@@ -1918,10 +1930,11 @@ pub fn place_for_timing(
         }
         trial = (candidate_netlist, candidate, Some(then));
     }
-    // Weights are the placer's own business: what is written is the nets
-    for net in &mut design.nets {
-        net.weight = 1.0;
-    }
+    // The weights stay on the nets of the placement that is kept. What
+    // comes after (repairs, clock trees, delay cells) puts new cells into
+    // it and refines it for shorter wires; judged without the weights,
+    // that refinement moves the cells of the critical paths back to where
+    // the least wire is, and takes back what the weights bought.
     finish_report(&mut report, &design, lef);
     outcome.after_ps = timed.as_ref().map(figures);
     Ok(Placed {

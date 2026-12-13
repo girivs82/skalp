@@ -1469,12 +1469,16 @@ fn placing_for_timing_keeps_the_best_placement_it_measures() {
         assert!(after > before, "{after} after {before}");
     }
     // What comes back is a legal placement of the netlist that comes
-    // back, timed as reported, with no weights left on its nets
+    // back, timed as reported. The weights it was placed with are still
+    // on its nets: the nets on the paths with the least time weigh more
     assert_eq!(
         asic::check::check(&timed.design, &lef),
         Vec::<String>::new()
     );
-    assert!(timed.design.nets.iter().all(|net| net.weight == 1.0));
+    assert!(timed.for_timing.rounds > 0);
+    assert!(timed.design.nets.iter().all(|net| net.weight >= 1.0));
+    assert!(timed.design.nets.iter().any(|net| net.weight > 1.0));
+    assert!(plain.design.nets.iter().all(|net| net.weight == 1.0));
     let settled = TimedDesign::of(&netlist, &constraints).unwrap().unwrap();
     let again = analyze(&netlist, &library, &timed.design, &lef, &settled, &options).unwrap();
     assert_eq!(again.setup.worst_ps, Some(after));
