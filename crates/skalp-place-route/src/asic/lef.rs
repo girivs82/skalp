@@ -284,6 +284,50 @@ impl Lef {
         lef.finish()
     }
 
+    /// Where the tracks of the routing layers lie, from a file of lines
+    /// `<layer> X|Y <offset> <pitch>` in microns (the `tracks.info` of
+    /// OpenLane's PDK settings): X for the tracks a vertical wire runs
+    /// on (their places in x), Y for those in y. The layers named take
+    /// these in place of the technology LEF's `OFFSET` and `PITCH`: a
+    /// technology LEF may give no offset where its cells' pins are
+    /// drawn for tracks half a pitch in (gf180mcu). Empty lines and
+    /// lines that begin with `#` are skipped.
+    pub fn read_tracks(&mut self, text: &str, file: &str) -> Result<()> {
+        for (number, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let error = |what: String| {
+                Err(AsicError::Design(format!(
+                    "{file}:{}: {what} (expected `<layer> X|Y <offset> <pitch>`)",
+                    number + 1
+                )))
+            };
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let [layer, axis, offset, pitch] = words.as_slice() else {
+                return error(format!("`{line}` is not four words"));
+            };
+            let (Ok(offset), Ok(pitch)) = (offset.parse::<f64>(), pitch.parse::<f64>()) else {
+                return error(format!("`{offset}` and `{pitch}` are not both numbers"));
+            };
+            if !(offset >= 0.0 && pitch > 0.0) {
+                return error(format!(
+                    "an offset of {offset} and a pitch of {pitch} are not tracks"
+                ));
+            }
+            let Some(found) = self.layers.iter_mut().find(|l| l.name == *layer) else {
+                return error(format!("the LEF files have no routing layer `{layer}`"));
+            };
+            match *axis {
+                "X" | "x" => (found.offset.0, found.pitch.0) = (offset, pitch),
+                "Y" | "y" => (found.offset.1, found.pitch.1) = (offset, pitch),
+                _ => return error(format!("`{axis}` is neither X nor Y")),
+            }
+        }
+        Ok(())
+    }
+
     /// Read LEF text (one file's worth) into this description
     pub fn read_text(&mut self, text: &str, file: &str) -> Result<()> {
         Parser::new(text, file).parse(self)
@@ -605,7 +649,13 @@ impl<'a> Parser<'a> {
                     site.height = self.number()?;
                     self.statement()?;
                 }
-                "CLASS" => site.is_core = self.statement()?.first() == Some(&"CORE"),
+                // In either case: gf180mcu's technology LEF writes `core`
+                "CLASS" => {
+                    site.is_core = self
+                        .statement()?
+                        .first()
+                        .is_some_and(|class| class.eq_ignore_ascii_case("CORE"))
+                }
                 "SYMMETRY" => {
                     site.symmetry = self.statement()?.iter().map(|s| s.to_string()).collect()
                 }
@@ -898,7 +948,12 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 "CLASS" => {
-                    let words = self.statement()?;
+                    let words: Vec<String> = self
+                        .statement()?
+                        .iter()
+                        .map(|word| word.to_ascii_uppercase())
+                        .collect();
+                    let words: Vec<&str> = words.iter().map(String::as_str).collect();
                     cell.class = match words.as_slice() {
                         ["CORE"] => MacroClass::Core,
                         ["CORE", "WELLTAP"] => MacroClass::WellTap,

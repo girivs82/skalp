@@ -198,6 +198,15 @@ enum Commands {
         #[arg(long, value_name = "PATH")]
         lef: Vec<PathBuf>,
 
+        /// Where the routing layers' tracks lie (with --lef): a file of
+        /// lines `<layer> X|Y <offset> <pitch>` in microns, as the
+        /// `tracks.info` of OpenLane's settings for a PDK. Without it
+        /// the tracks are the technology LEF's OFFSET and PITCH; give it
+        /// where those are not the tracks the cells' pins are drawn for
+        /// (gf180mcu)
+        #[arg(long, value_name = "PATH", requires = "lef")]
+        tracks: Option<PathBuf>,
+
         /// Percentage of the row area the design's cells are to fill when
         /// it is placed (with --lef)
         #[arg(long, value_name = "PERCENT", default_value = "50")]
@@ -1272,6 +1281,7 @@ fn main() -> Result<()> {
             library_frequency,
             driving_cell,
             lef,
+            tracks,
             utilization,
             tap_cell,
             tap_distance,
@@ -1370,6 +1380,7 @@ fn main() -> Result<()> {
                 &PlacementBuildOptions {
                     driving_cell,
                     lef,
+                    tracks,
                     utilization_percent: utilization,
                     tap: tap_cell.zip(tap_distance),
                     repair: !no_repair,
@@ -2818,6 +2829,8 @@ struct PlacementBuildOptions {
     driving_cell: Option<String>,
     /// The PDK's LEF files; the design is placed when any are given
     lef: Vec<PathBuf>,
+    /// Where the routing layers' tracks lie, when not as the LEF says
+    tracks: Option<PathBuf>,
     /// Share of the row area the cells fill, in percent
     utilization_percent: f64,
     /// Well tap cell and the largest distance to a tap in microns
@@ -2865,7 +2878,12 @@ fn place_on_pdk(
 ) -> Result<bool> {
     use skalp_place_route::asic;
 
-    let lef = asic::Lef::read(&placement.lef)?;
+    let mut lef = asic::Lef::read(&placement.lef)?;
+    if let Some(path) = &placement.tracks {
+        let text = fs::read_to_string(path).with_context(|| format!("Failed to read {path:?}"))?;
+        lef.read_tracks(&text, &path.display().to_string())?;
+    }
+    let lef = lef;
     let rules = placement
         .extraction_rules
         .as_deref()

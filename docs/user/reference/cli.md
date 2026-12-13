@@ -298,6 +298,7 @@ skalp build design.sk -t gates -o build/gates \
 | Option | Meaning |
 |--------|---------|
 | `--lef <file>` | A LEF file of the PDK. Repeatable; the technology LEF (units, sites, layers) must be among them |
+| `--tracks <file>` | Where the routing layers' tracks lie, for a PDK whose technology LEF does not say it as its cells' pins are drawn: lines `<layer> X\|Y <offset> <pitch>` in microns, as the `tracks.info` of OpenLane's settings for the PDK. The layers and directions named take these in place of the LEF's `OFFSET` and `PITCH`. See "Another PDK: gf180mcu" below |
 | `--utilization <percent>` | How full the rows are to be (default 50): the area of the design's cells over the row area the well taps leave |
 | `--tap-cell <cell>` and `--tap-distance <microns>` | The well tap cell to put in the rows, and the largest distance the process allows from any point of a row to a tap. Without them no taps are placed |
 | `--max-slew <ns>` | The slowest transition a cell's output may have once the design is placed (default: half the library's `default_max_transition`). See "Repairing the loads" below |
@@ -961,7 +962,24 @@ LEF's vias between them):
 - a pin below the routing layers is reached through a via whose lower
   metal lies inside the pin: on a track of the lowest routing layer
   that passes over it, or, where none does, through a second via
-  stacked on it up to a track of the next layer;
+  stacked on it up to a track of the next layer. Where the LEF has
+  several vias between the two layers (gf180mcu: `Via1_HV`, `Via1_VV`
+  and two more, their pads long one way or the other), a rectangle of
+  the pin takes the first whose pad can stand in it on a track, or
+  else the first that fits in it at all. A pin drawn as a polygon
+  comes as strips, none of which may take a pad: the pad may then
+  stand in the largest rectangles that lie inside the strips together;
+- two vias on each other leave nothing on the layer between them but
+  their two pads. Where those are less than the layer's least area
+  (gf180mcu's Metal2: 0.106 um2 of the 0.1444 wanted), the way carries
+  the metal that makes them enough, along the layer's direction to
+  either side or to both, and is priced with it: a way with no room
+  for that metal is not taken;
+- a way that ends through two vias on each other cannot follow one
+  that came through a via whose cut lies beside theirs. The search
+  keeps the cheapest way to each place; where that left a pin with no
+  way at all, it is made again with no via beside the cuts of the ways
+  onto that pin;
 - every piece of wire and every via pad is measured, before it is
   laid, against the metal already on its layer (other nets, the cells'
   own metal, the power grid) with the technology LEF's spacing rule
@@ -1035,6 +1053,45 @@ wire. The greater width of a pad is not weighed. The worst slacks with
 the global routes' wires are printed beside (`With wires as their
 global routes laid them`). A net that could not be drawn keeps the wire
 of its global route.
+
+**Another PDK: gf180mcu.** The same flow runs on GlobalFoundries'
+180 nm open PDK (gf180mcuC, the seven-track 5 V cells):
+
+```bash
+PDK=~/.ciel/ciel/gf180mcu/versions/<version>/gf180mcuC
+LIB=gf180mcu_fd_sc_mcu7t5v0
+skalp build design.sk -t gates -o build/gates --library-frequency 50 \
+    --library $PDK/libs.ref/$LIB/lib/${LIB}__tt_025C_5v00.lib \
+    --library-exclude $PDK/libs.tech/openlane/$LIB/no_synth.cells \
+    --library-exclude $PDK/libs.tech/openlane/$LIB/drc_exclude.cells \
+    --lef $PDK/libs.ref/$LIB/techlef/${LIB}__nom.tlef \
+    --lef $PDK/libs.ref/$LIB/lef/$LIB.lef \
+    --tracks $PDK/libs.tech/openlane/$LIB/tracks.info \
+    --tap-cell ${LIB}__filltie --tap-distance 20 \
+    --max-slew 3 \
+    --clock-buffer "${LIB}__clkbuf_*" \
+    --extraction-rules $PDK/libs.tech/openlane/rules.openrcx.gf180mcuC.nom
+```
+
+What it needs that sky130 does not:
+
+- `--tracks`: the technology LEF gives its routing layers no `OFFSET`
+  that fits the cells (the pins are drawn for tracks 0.28 um in), and
+  OpenLane's `tracks.info` says where they are. Without it most pins
+  have no track over them;
+- `--max-slew`: the library has no `default_max_transition` (its pins
+  allow up to 4 ns or more); 3 ns is what OpenLane takes for it;
+- its cells' pins are on Metal1, which is not a routing layer here
+  (wires run from Metal2 up), and many are polygons: see the ways onto
+  a pin under "Detailed routing" above;
+- its technology LEF writes `CLASS core` in lower case, which the
+  reader takes as `CORE`.
+
+At 50 MHz the five example designs (counter, clock domain crossing,
+asynchronous FIFO, and the ALU flat and hierarchical) are routed with
+every net drawn and nothing for this flow's own checker to report, and
+meet setup and hold on their drawn wires. At 100 MHz the two ALUs miss
+setup by 4.4 to 5.2 ns: these cells are slower than sky130's.
 
 Two commands work on DEF files directly, with the same `--lef` options:
 

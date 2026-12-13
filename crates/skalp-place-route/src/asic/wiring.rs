@@ -1245,6 +1245,9 @@ struct Stub {
     place: u32,
     vias: Vec<(usize, (i64, i64))>,
     wire: Option<Piece>,
+    /// Metal that makes a pad between two stacked vias as large as its
+    /// layer wants a shape: the layer and the rectangle
+    pad: Option<(usize, Box)>,
     cost: i64,
 }
 
@@ -1262,7 +1265,7 @@ struct Router<'a> {
     /// The via from each grid to the next above
     up: Vec<Option<usize>>,
     /// The via from the layer below the lowest grid, where pins are
-    pin_via: Option<usize>,
+    pin_vias: Vec<usize>,
     shapes: Shapes,
     /// Per net: its shapes
     owned: Vec<Vec<u32>>,
@@ -1311,6 +1314,74 @@ fn placed(design: &Design, component: usize, rect: &Rect) -> Box {
     (c.x + a, c.y + lo, c.x + b, c.y + hi)
 }
 
+/// The largest rectangles that lie inside the metal `rects` cover
+/// together: every rectangle inside it lies inside one of these. A pin
+/// drawn as a polygon comes as several rectangles, and a via's pad that
+/// fits in none of them may fit where two of them meet.
+fn largest_within(rects: &[Box]) -> Vec<Box> {
+    let mut xs: Vec<i64> = rects.iter().flat_map(|r| [r.0, r.2]).collect();
+    xs.sort_unstable();
+    xs.dedup();
+    // Per slab between two neighbouring x: the spans in y that are metal
+    let slabs: Vec<Vec<(i64, i64)>> = xs
+        .windows(2)
+        .map(|x| {
+            let mut spans: Vec<(i64, i64)> = rects
+                .iter()
+                .filter(|r| r.0 <= x[0] && r.2 >= x[1] && r.1 < r.3)
+                .map(|r| (r.1, r.3))
+                .collect();
+            spans.sort_unstable();
+            let mut joined: Vec<(i64, i64)> = Vec::new();
+            for (lo, hi) in spans {
+                match joined.last_mut() {
+                    Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                    _ => joined.push((lo, hi)),
+                }
+            }
+            joined
+        })
+        .collect();
+    let mut found: Vec<Box> = Vec::new();
+    for first in 0..slabs.len() {
+        let mut common = slabs[first].clone();
+        for last in first..slabs.len() {
+            if last > first {
+                let mut both = Vec::new();
+                for &(a, b) in &common {
+                    for &(c, d) in &slabs[last] {
+                        let (lo, hi) = (a.max(c), b.min(d));
+                        if lo < hi {
+                            both.push((lo, hi));
+                        }
+                    }
+                }
+                common = both;
+            }
+            if common.is_empty() {
+                break;
+            }
+            found.extend(
+                common
+                    .iter()
+                    .map(|&(lo, hi)| (xs[first], lo, xs[last + 1], hi)),
+            );
+        }
+    }
+    let inside = |a: &Box, b: &Box| a.0 >= b.0 && a.1 >= b.1 && a.2 <= b.2 && a.3 <= b.3;
+    let mut largest: Vec<Box> = Vec::new();
+    for (i, a) in found.iter().enumerate() {
+        let covered = found
+            .iter()
+            .enumerate()
+            .any(|(j, b)| j != i && inside(a, b) && (a != b || j < i));
+        if !covered {
+            largest.push(*a);
+        }
+    }
+    largest
+}
+
 fn is_rail(pin: &MacroPin, width: f64) -> bool {
     matches!(pin.pin_use, PinUse::Power | PinUse::Ground)
         && pin
@@ -1346,10 +1417,16 @@ impl<'a> Router<'a> {
         // for signal wires, the one whose metal reaches least across
         // each layer's tracks
         let mut vias: Vec<ViaKind> = Vec::new();
-        let mut via_between = |lower: usize| -> Option<usize> {
-            let below = &lef.layers[lower];
-            let above = lef.layers.get(lower + 1)?;
-            let cut = below.cut_above.as_ref()?;
+        let mut vias_between = |lower: usize, every: bool| -> Vec<usize> {
+            let Some(below) = lef.layers.get(lower) else {
+                return Vec::new();
+            };
+            let Some(above) = lef.layers.get(lower + 1) else {
+                return Vec::new();
+            };
+            let Some(cut) = below.cut_above.as_ref() else {
+                return Vec::new();
+            };
             let across = |layer: &super::lef::Layer, r: Box| {
                 if layer.direction == Direction::Horizontal {
                     r.3 - r.1
@@ -1357,7 +1434,7 @@ impl<'a> Router<'a> {
                     r.2 - r.0
                 }
             };
-            let mut found: Option<(i64, &str, [Box; 3])> = None;
+            let mut found: Vec<(i64, &str, [Box; 3])> = Vec::new();
             for via in lef.vias.values().filter(|via| via.default) {
                 let on = |name: &str| -> Option<Box> {
                     let mut all = via.shapes.iter().filter(|(layer, _)| layer == name);
@@ -1375,21 +1452,27 @@ impl<'a> Router<'a> {
                 else {
                     continue;
                 };
-                let reach = across(below, b) + across(above, a);
-                if found
-                    .as_ref()
-                    .is_none_or(|(other, name, _)| (reach, via.name.as_str()) < (*other, *name))
-                {
-                    found = Some((reach, via.name.as_str(), [b, c, a]));
-                }
+                found.push((
+                    across(below, b) + across(above, a),
+                    via.name.as_str(),
+                    [b, c, a],
+                ));
             }
-            let (_, name, shapes) = found?;
-            vias.push(ViaKind {
-                name: name.to_string(),
-                slots: [lower, layers + lower, lower + 1],
-                shapes,
-            });
-            Some(vias.len() - 1)
+            found.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            if !every {
+                found.truncate(1);
+            }
+            found
+                .into_iter()
+                .map(|(_, name, shapes)| {
+                    vias.push(ViaKind {
+                        name: name.to_string(),
+                        slots: [lower, layers + lower, lower + 1],
+                        shapes,
+                    });
+                    vias.len() - 1
+                })
+                .collect()
         };
 
         // The layers with tracks, from the lowest up while each crosses
@@ -1416,7 +1499,7 @@ impl<'a> Router<'a> {
                 if lef.layers[*before].direction == lef.layers[index].direction {
                     break;
                 }
-                let Some(via) = via_between(*before) else {
+                let Some(via) = vias_between(*before, false).first().copied() else {
                     break;
                 };
                 up.push(Some(via));
@@ -1431,7 +1514,16 @@ impl<'a> Router<'a> {
                     .into(),
             ));
         }
-        let pin_via = lowest.checked_sub(1).and_then(&mut via_between);
+        // Onto a pin below the lowest routing layer: every such via,
+        // the one that reaches least across the tracks first. A pin too
+        // narrow for the lower metal of that one takes the next that
+        // fits (gf180mcu's pins are strips of the first metal 0.365 um
+        // wide, and a via's pad there is 0.38 by 0.26 um or 0.26 by
+        // 0.38 um)
+        let pin_vias = lowest
+            .checked_sub(1)
+            .map(|below| vias_between(below, true))
+            .unwrap_or_default();
 
         let mut grids: Vec<Grid> = Vec::new();
         let mut base = 0u32;
@@ -1601,7 +1693,7 @@ impl<'a> Router<'a> {
             grids,
             vias,
             up,
-            pin_via,
+            pin_vias,
             shapes,
             owned: vec![Vec::new(); design.nets.len()],
             taken_up: vec![0; design.nets.len()],
@@ -1724,6 +1816,7 @@ impl<'a> Router<'a> {
             let (_, b) = grid.split(to);
             shapes.push((grid.layer, grid.wire(across, a, b)));
         }
+        shapes.extend(stub.pad);
         shapes
     }
 
@@ -1760,6 +1853,28 @@ impl<'a> Router<'a> {
                 }
             }
         }
+        // A pin below the routing layers none of whose rectangles takes
+        // a via's pad: the pad may fit where they meet
+        let fits = |rect: &Box| {
+            self.pin_vias.iter().any(|&via| {
+                let (bx0, by0, bx1, by1) = self.vias[via].shapes[0];
+                rect.0 - bx0 <= rect.2 - bx1 && rect.1 - by0 <= rect.3 - by1
+            })
+        };
+        let below: Vec<Box> = shapes
+            .iter()
+            .filter(|(layer, _)| layer + 1 == self.lowest)
+            .map(|(_, rect)| *rect)
+            .collect();
+        if below.len() > 1 && !below.iter().any(fits) {
+            let layer = self.lowest - 1;
+            shapes.extend(
+                largest_within(&below)
+                    .into_iter()
+                    .filter(fits)
+                    .map(|rect| (layer, rect)),
+            );
+        }
         let mut stubs: Vec<Stub> = Vec::new();
         let within = |list: &[i64], lo: i64, hi: i64| {
             let first = list.partition_point(|v| *v < lo);
@@ -1789,22 +1904,42 @@ impl<'a> Router<'a> {
                             place: grid.place(t, s),
                             vias: Vec::new(),
                             wire: None,
+                            pad: None,
                             cost: 0,
                         });
                     }
                 }
                 continue;
             }
-            let Some(via) = self.pin_via.filter(|_| layer + 1 == self.lowest) else {
-                continue;
-            };
-            // Where the via's middle may be for its lower metal to lie
-            // inside the pin
-            let (bx0, by0, bx1, by1) = self.vias[via].shapes[0];
-            let (wx0, wy0, wx1, wy1) = (rect.0 - bx0, rect.1 - by0, rect.2 - bx1, rect.3 - by1);
-            if wx0 > wx1 || wy0 > wy1 {
+            if layer + 1 != self.lowest {
                 continue;
             }
+            // Where the via's middle may be for its lower metal to lie
+            // inside the pin: of the first via that can stand on a track
+            // of the lowest layer there, or else of the first that fits
+            // there at all
+            let windows: Vec<(usize, Box)> = self
+                .pin_vias
+                .iter()
+                .filter_map(|&via| {
+                    let (bx0, by0, bx1, by1) = self.vias[via].shapes[0];
+                    let window = (rect.0 - bx0, rect.1 - by0, rect.2 - bx1, rect.3 - by1);
+                    (window.0 <= window.2 && window.1 <= window.3).then_some((via, window))
+                })
+                .collect();
+            let on_a_track = |window: &Box| {
+                let grid = &self.grids[0];
+                let (lo, _) = grid.split((window.0, window.1));
+                let (hi, _) = grid.split((window.2, window.3));
+                !within(&grid.tracks, lo, hi).is_empty()
+            };
+            let Some(&(via, (wx0, wy0, wx1, wy1))) = windows
+                .iter()
+                .find(|(_, window)| on_a_track(window))
+                .or(windows.first())
+            else {
+                continue;
+            };
             let grid = &self.grids[0];
             let (lo, a) = grid.split((wx0, wy0));
             let (hi, b) = grid.split((wx1, wy1));
@@ -1836,6 +1971,7 @@ impl<'a> Router<'a> {
                             place: grid.place(t, s),
                             vias: vec![(via, join(across, grid.stops[s]))],
                             wire: None,
+                            pad: None,
                             cost: self.via_cost,
                         });
                     }
@@ -1858,6 +1994,7 @@ impl<'a> Router<'a> {
                         place: grid.place(t, s),
                         vias: vec![(via, join(across, along))],
                         wire: Some((0, join(across, along), join(across, grid.stops[s]))),
+                        pad: None,
                         cost: self.via_cost + (grid.stops[s] - along).abs(),
                     });
                 }
@@ -1873,6 +2010,57 @@ impl<'a> Router<'a> {
             if across < lo || across > hi {
                 continue;
             }
+            // Between the two vias nothing lies on the lowest layer but
+            // their pads. Where those are less than the layer wants a
+            // shape to be, the way carries the metal that makes them
+            // enough, along the layer's direction to either side or to
+            // both: it is measured for room with the way itself, and a
+            // way with no room for it is not taken (when the net is
+            // drawn there may be none left; see [`Router::fill_out`])
+            let pads = |at: (i64, i64)| -> Vec<Option<(usize, Box)>> {
+                let slot = grid.layer;
+                let dbu = self.design.dbu as f64;
+                let Some(least) = self.lef.layers[slot]
+                    .min_area
+                    .map(|a| (a * dbu * dbu).ceil() as i64)
+                else {
+                    return vec![None];
+                };
+                let here = |r: Box| (r.0 + at.0, r.1 + at.1, r.2 + at.0, r.3 + at.1);
+                let own = [
+                    here(self.vias[via].shapes[2]),
+                    here(self.vias[second].shapes[0]),
+                ];
+                if area_of(&own) >= least {
+                    return vec![None];
+                }
+                let seed = *own
+                    .iter()
+                    .max_by_key(|r| ((r.2 - r.0) * (r.3 - r.1), std::cmp::Reverse(**r)))
+                    .expect("two pads");
+                let (lo, hi, wide) = if grid.horizontal {
+                    (seed.0, seed.2, seed.3 - seed.1)
+                } else {
+                    (seed.1, seed.3, seed.2 - seed.0)
+                };
+                let grain = self.grain;
+                let length = ((least + wide - 1) / wide.max(1) + grain - 1) / grain * grain;
+                let more = (length - (hi - lo)).max(0);
+                let half = (more / 2 + grain - 1) / grain * grain;
+                [(half, more - half.min(more)), (more, 0), (0, more)]
+                    .into_iter()
+                    .map(|(before, after)| {
+                        Some((
+                            slot,
+                            if grid.horizontal {
+                                (lo - before, seed.1, hi + after, seed.3)
+                            } else {
+                                (seed.0, lo - before, seed.2, hi + after)
+                            },
+                        ))
+                    })
+                    .collect()
+            };
             for t in within(&upper.tracks, a, b) {
                 let along = upper.tracks[t];
                 let at = join(across, along);
@@ -1884,12 +2072,15 @@ impl<'a> Router<'a> {
                 .into_iter()
                 .flatten()
                 {
-                    stubs.push(Stub {
-                        place: upper.place(t, s),
-                        vias: vec![(via, at), (second, at)],
-                        wire: Some((1, at, upper.point(t, s))),
-                        cost: 2 * self.via_cost + (upper.stops[s] - across).abs(),
-                    });
+                    for pad in pads(at) {
+                        stubs.push(Stub {
+                            place: upper.place(t, s),
+                            vias: vec![(via, at), (second, at)],
+                            wire: Some((1, at, upper.point(t, s))),
+                            pad,
+                            cost: 2 * self.via_cost + (upper.stops[s] - across).abs(),
+                        });
+                    }
                 }
             }
         }
@@ -2108,6 +2299,37 @@ impl Router<'_> {
         targets: &[Stub],
         high: &[i8],
     ) -> Option<Way> {
+        // A way onto the target that has cuts of its own (two vias on
+        // each other) cannot follow a way that came through a via whose
+        // cut lies beside them, and the search keeps one way to a
+        // place, the cheapest. Where that left the target without any
+        // way, the search is made again with no via of the way there.
+        let mut refused: Vec<(usize, Box)> = Vec::new();
+        let way = self.search_clear_of(net, tree, sources, targets, high, &[], &mut refused);
+        if way.is_some() || refused.is_empty() {
+            return way;
+        }
+        refused.sort_unstable();
+        refused.dedup();
+        let ends = std::mem::take(&mut refused);
+        self.search_clear_of(net, tree, sources, targets, high, &ends, &mut refused)
+    }
+
+    /// [`Router::search`] with no via of the way where its cut would
+    /// lie beside one of `ends`. The cuts of the ways onto the target
+    /// that the way found to their place could not be followed by are
+    /// added to `refused`.
+    #[allow(clippy::too_many_arguments)]
+    fn search_clear_of(
+        &mut self,
+        net: u32,
+        tree: &[u32],
+        sources: &[Stub],
+        targets: &[Stub],
+        high: &[i8],
+        ends: &[(usize, Box)],
+        refused: &mut Vec<(usize, Box)>,
+    ) -> Option<Way> {
         self.now += 1;
         let now = self.now;
         let mut best = std::mem::take(&mut self.best);
@@ -2174,12 +2396,16 @@ impl Router<'_> {
             };
             if let Some(stubs) = target_at.get(&id) {
                 for &i in stubs {
-                    let Some(fill) = self
-                        .stub_shapes(&targets[i])
-                        .into_iter()
-                        .map(|(slot, rect)| apart(self, slot, rect))
+                    let shapes = self.stub_shapes(&targets[i]);
+                    let Some(fill) = shapes
+                        .iter()
+                        .map(|&(slot, rect)| apart(self, slot, rect))
                         .sum::<Option<i64>>()
                     else {
+                        refused.extend(shapes.into_iter().filter(|&(slot, rect)| {
+                            self.shapes.rules[slot].cut
+                                && self.own_gaps(slot, rect, net, &behind).is_none()
+                        }));
                         continue;
                     };
                     if let Some(price) = self
@@ -2250,6 +2476,15 @@ impl Router<'_> {
                 let Some(via) = via else {
                     return;
                 };
+                if self.via_shapes(via, at).into_iter().any(|(slot, rect)| {
+                    ends.iter().any(|&(other, cut)| {
+                        other == slot
+                            && cut != rect
+                            && self.shapes.clash(slot, rect, cut, true).is_some()
+                    })
+                }) {
+                    return;
+                }
                 let Some(fill) = self
                     .via_shapes(via, at)
                     .into_iter()
@@ -2510,6 +2745,7 @@ impl Router<'_> {
         for &(via, at) in &stub.vias {
             wiring.add_via(ViaAt { via, at });
         }
+        wiring.patches.extend(stub.pad);
         if let Some((g, from, to)) = stub.wire {
             if from != to {
                 wiring.add_segment(Segment {
@@ -3665,6 +3901,33 @@ pub fn wire_keeping(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_largest_rectangles_within_metal_reach_over_its_pieces() {
+        // One rectangle is its own
+        assert_eq!(largest_within(&[(0, 0, 4, 2)]), [(0, 0, 4, 2)]);
+        // Strips side by side are one rectangle
+        let strips = [(0, 0, 2, 10), (2, 0, 4, 10), (4, 0, 6, 10)];
+        assert_eq!(largest_within(&strips), [(0, 0, 6, 10)]);
+        // An L: its two arms, each as long as the metal goes
+        let mut bent = largest_within(&[(0, 0, 2, 10), (2, 0, 10, 2)]);
+        bent.sort_unstable();
+        assert_eq!(bent, [(0, 0, 2, 10), (0, 0, 10, 2)]);
+        // A step: the low part, the high part, and what they share over
+        // the whole width
+        let mut step = largest_within(&[(0, 0, 4, 6), (4, 2, 8, 10)]);
+        step.sort_unstable();
+        assert_eq!(step, [(0, 0, 4, 6), (0, 2, 8, 6), (4, 2, 8, 10)]);
+        // Pieces that do not touch stay apart
+        let mut apart = largest_within(&[(0, 0, 2, 2), (5, 0, 7, 2)]);
+        apart.sort_unstable();
+        assert_eq!(apart, [(0, 0, 2, 2), (5, 0, 7, 2)]);
+        // Pieces over each other in one slab are joined
+        assert_eq!(
+            largest_within(&[(0, 0, 2, 3), (0, 3, 2, 8)]),
+            [(0, 0, 2, 8)]
+        );
+    }
 
     #[test]
     fn a_space_is_a_hole_only_where_metal_is_all_around_it() {

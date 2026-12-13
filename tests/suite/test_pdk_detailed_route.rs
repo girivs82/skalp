@@ -11,7 +11,7 @@ use skalp_lir::liberty::{import_liberty_with, parse_liberty};
 use skalp_place_route::asic::design::{Design, NetPin};
 use skalp_place_route::asic::lef::Direction;
 use skalp_place_route::asic::route::{route, RouteOptions, Routed};
-use skalp_place_route::asic::wiring::{wire, Wired, WiringOptions};
+use skalp_place_route::asic::wiring::{wire, ViolationKind, Wired, WiringOptions};
 use skalp_place_route::asic::{def, Lef};
 
 type Box = (i64, i64, i64, i64);
@@ -64,6 +64,51 @@ fn wired_of(source: &str) -> (Built, Wired) {
     let wired =
         wire(design, &built.lef, &routed, &WiringOptions::default()).expect("the wires are drawn");
     (built, wired)
+}
+
+/// A design placed with its clock tree on the cells of another LEF, and
+/// its wires
+fn wired_on(lef_text: &str, source: &str) -> (Built, Wired) {
+    let mut lef = Lef::default();
+    lef.read_text(lef_text, "demo_sc.lef")
+        .expect("the LEF reads");
+    let lef = lef.finish().expect("the LEF is complete");
+    let liberty = parse_liberty(LIBERTY).expect("the library parses");
+    let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
+    let library = import_liberty_with(&liberty, &[], &clock_buffers, &[])
+        .expect("the library imports")
+        .0;
+    let built = build_on(library, lef, source, None);
+    let design = &built.placed.design;
+    let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
+    let wired =
+        wire(design, &built.lef, &routed, &WiringOptions::default()).expect("the wires are drawn");
+    (built, wired)
+}
+
+/// The fixture's LEF with the metal of every cell's signal pins (one
+/// rectangle of the cells' own layer each) drawn anew
+fn with_pins(redraw: impl Fn([f64; 4]) -> Vec<[f64; 4]>) -> String {
+    let (head, cells) = LEF.split_at(LEF.find("MACRO ").expect("the fixture has cells"));
+    let mut text = head.to_string();
+    let mut on_li1 = false;
+    for line in cells.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["RECT", x0, y0, x1, y1, ";"] if on_li1 => {
+                let old = [x0, y0, x1, y1].map(|v| v.parse::<f64>().expect("a number"));
+                for [x0, y0, x1, y1] in redraw(old) {
+                    text.push_str(&format!("        RECT {x0:.3} {y0:.3} {x1:.3} {y1:.3} ;\n"));
+                }
+            }
+            _ => {
+                on_li1 = words.as_slice() == ["LAYER", "li1", ";"];
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+    }
+    text
 }
 
 /// A cell's shape where the cell is placed
@@ -141,6 +186,35 @@ fn overlap(a: Box, b: Box) -> bool {
     a.0 <= b.2 && b.0 <= a.2 && a.1 <= b.3 && b.1 <= a.3
 }
 
+/// Whether rectangles cover all of another between them
+fn covered(inner: Box, by: &[Box]) -> bool {
+    let mut xs: Vec<i64> = vec![inner.0, inner.2];
+    let mut ys: Vec<i64> = vec![inner.1, inner.3];
+    for r in by {
+        xs.extend(
+            [r.0, r.2]
+                .into_iter()
+                .filter(|x| *x > inner.0 && *x < inner.2),
+        );
+        ys.extend(
+            [r.1, r.3]
+                .into_iter()
+                .filter(|y| *y > inner.1 && *y < inner.3),
+        );
+    }
+    xs.sort_unstable();
+    ys.sort_unstable();
+    xs.windows(2).all(|x| {
+        ys.windows(2).all(|y| {
+            x[0] == x[1]
+                || y[0] == y[1]
+                || by
+                    .iter()
+                    .any(|r| r.0 <= x[0] && r.2 >= x[1] && r.1 <= y[0] && r.3 >= y[1])
+        })
+    })
+}
+
 fn inside(inner: Box, outer: Box) -> bool {
     inner.0 >= outer.0 && inner.1 >= outer.1 && inner.2 <= outer.2 && inner.3 <= outer.3
 }
@@ -156,6 +230,7 @@ fn find(sets: &mut [usize], mut a: usize) -> usize {
 #[test]
 fn every_net_is_one_piece_of_metal_from_pin_to_pin() {
     let (built, wired) = wired();
+    assert!(wired.violations.is_empty(), "{:?}", wired.violations);
     let checked = in_one_piece(&built, &wired);
     assert!(checked > 200, "{checked} nets");
 }
@@ -165,7 +240,6 @@ fn every_net_is_one_piece_of_metal_from_pin_to_pin() {
 fn in_one_piece(built: &Built, wired: &Wired) -> usize {
     let design = &built.placed.design;
     assert!(wired.unrouted.is_empty(), "{:?}", wired.unrouted);
-    assert!(wired.violations.is_empty(), "{:?}", wired.violations);
     let mut checked = 0;
     for (n, net) in design.nets.iter().enumerate() {
         if net.pins.len() < 2 {
@@ -212,14 +286,20 @@ fn in_one_piece(built: &Built, wired: &Wired) -> usize {
             };
             let on = (0..metal.shapes.len()).find(|&i| {
                 let (layer, rect) = &metal.shapes[i];
-                shapes.iter().any(|(pin_layer, pin_rect)| {
-                    pin_layer == layer
-                        && if built.lef.layers[0].name == *layer {
-                            inside(*rect, *pin_rect)
-                        } else {
-                            overlap(*rect, *pin_rect)
-                        }
-                })
+                if built.lef.layers[0].name == *layer {
+                    // On the cells' own layer: all of it on the pin's
+                    // metal, which may be several rectangles
+                    let of_pin: Vec<Box> = shapes
+                        .iter()
+                        .filter(|(pin_layer, _)| pin_layer == layer)
+                        .map(|(_, pin_rect)| *pin_rect)
+                        .collect();
+                    covered(*rect, &of_pin)
+                } else {
+                    shapes.iter().any(|(pin_layer, pin_rect)| {
+                        pin_layer == layer && overlap(*rect, *pin_rect)
+                    })
+                }
             });
             let on = on.unwrap_or_else(|| panic!("net {} does not reach {pin:?}", net.name));
             pieces.push(find(&mut sets, on));
@@ -658,6 +738,7 @@ fn wires_kept_through_a_repair_are_as_sound_as_new_ones() {
     assert!(report.ends_with(&wired.text(design, &wires.routed)));
     // Kept or new, measured on the shapes: every net in one piece on all
     // its pins as the cells stand now, and nothing too near anything
+    assert!(wired.violations.is_empty(), "{:?}", wired.violations);
     let checked = in_one_piece(&built, wired);
     assert_eq!(checked, routable);
     let (pairs, _, _) = apart(&built, wired);
@@ -926,9 +1007,15 @@ fn a_net_in_the_way_keeps_the_wires_of_the_pins_joined_before() {
 /// of a net one piece from pin to pin and clear of other nets', and
 /// the parts the nets were drawn in one for each pin joined
 fn sound(built: &Built, wired: &Wired) {
+    assert!(wired.violations.is_empty(), "{:?}", wired.violations);
+    whole(built, wired);
+}
+
+/// Every net is routed, each as one tree of parts that meets all its
+/// pins, whatever the rules say of the metal
+fn whole(built: &Built, wired: &Wired) {
     let design = &built.placed.design;
     assert_eq!(wired.unrouted, Vec::<usize>::new());
-    assert!(wired.violations.is_empty(), "{:?}", wired.violations);
     for (net, wiring) in wired.nets.iter().enumerate() {
         let Some(wiring) = wiring else {
             continue;
@@ -1259,6 +1346,7 @@ fn a_net_taken_up_too_often_may_leave_its_plan() {
     // to pin, and no metal too near another net's
     assert_eq!(wired.unrouted, Vec::<usize>::new());
     assert!(wired.violations.is_empty(), "{:?}", wired.violations);
+    assert!(wired.violations.is_empty(), "{:?}", wired.violations);
     assert!(in_one_piece(&built, &wired) > 100);
     let (pairs, _, _) = apart(&built, &wired);
     assert!(pairs > 1000, "{pairs} pairs measured");
@@ -1539,4 +1627,240 @@ fn the_routed_def_carries_the_wires_and_reads_back() {
     }
     // Without wires the DEF is the placed one
     assert_eq!(def::write_def(&back), def::write_def(design));
+}
+
+/// The metal of the cells' own layer under each cell pin's via, as
+/// (net, pin of the net, the via's name, the pad)
+fn pads_on_pins(built: &Built, wired: &Wired) -> Vec<(usize, usize, String, Box)> {
+    let design = &built.placed.design;
+    let lef = &built.lef;
+    let mut pads = Vec::new();
+    for (net, wiring) in wired.nets.iter().enumerate() {
+        let Some(wiring) = wiring else {
+            continue;
+        };
+        for met in &wiring.pins {
+            if !matches!(design.nets[net].pins[met.pin], NetPin::Cell { .. }) {
+                continue;
+            }
+            let layer = &lef.layers[met.layer].name;
+            let via = wiring
+                .vias
+                .iter()
+                .find(|via| {
+                    via.at == met.at
+                        && lef.vias[&wired.vias[via.via]]
+                            .shapes
+                            .iter()
+                            .any(|(on, _)| on == layer)
+                })
+                .unwrap_or_else(|| {
+                    panic!("no via on pin {} of {}", met.pin, design.nets[net].name)
+                });
+            let name = wired.vias[via.via].clone();
+            let (_, r) = lef.vias[&name]
+                .shapes
+                .iter()
+                .find(|(on, _)| on == layer)
+                .expect("the via has metal on the pin's layer");
+            pads.push((
+                net,
+                met.pin,
+                name,
+                (
+                    met.at.0 + design.to_dbu(r.x0),
+                    met.at.1 + design.to_dbu(r.y0),
+                    met.at.0 + design.to_dbu(r.x1),
+                    met.at.1 + design.to_dbu(r.y1),
+                ),
+            ));
+        }
+    }
+    pads
+}
+
+/// The rectangles of a cell pin where its cell is placed
+fn pin_metal(built: &Built, net: usize, pin: usize) -> Vec<Box> {
+    let design = &built.placed.design;
+    let NetPin::Cell { component, pin } = &design.nets[net].pins[pin] else {
+        panic!("a cell's pin");
+    };
+    built.lef.macros[&design.components[*component].cell].pins[pin]
+        .shapes
+        .iter()
+        .map(|(_, rect)| placed(design, *component, rect))
+        .collect()
+}
+
+// A PDK may define several vias between two layers that differ in how
+// their pads lie (gf180mcu: 0.38 by 0.26 um and 0.26 by 0.38 um on the
+// first metal, where the cells' pins are strips 0.365 um wide). The one
+// that reaches least across the tracks is the router's first choice,
+// and a pin that one does not fit in takes another.
+#[test]
+fn a_pin_too_small_for_one_via_takes_another() {
+    // A second via whose pad on the cells' layer is longer than any pin
+    // (0.80 um; the pins are 0.68 um long), as wide across the tracks as
+    // the fixture's own, and before it by name: the first choice
+    let tall = "VIA L1M1_A DEFAULT\n  LAYER li1 ;\n    RECT -0.085 -0.4 0.085 0.4 ;\n  LAYER mcon ;\n    \
+                RECT -0.085 -0.085 0.085 0.085 ;\n  LAYER met1 ;\n    RECT -0.145 -0.115 0.145 0.115 ;\n\
+                END L1M1_A\n\n";
+    let at = LEF.find("VIA L1M1_PR DEFAULT").expect("the fixture's via");
+    let both = format!("{}{tall}{}", &LEF[..at], &LEF[at..]);
+    let (built, wired) = wired_on(&both, SHIFT);
+    sound(&built, &wired);
+    let pads = pads_on_pins(&built, &wired);
+    assert!(pads.len() > 300, "{} pins", pads.len());
+    for (net, pin, via, pad) in &pads {
+        assert_eq!(via, "L1M1_PR");
+        let metal = pin_metal(&built, *net, *pin);
+        assert!(
+            metal.iter().any(|rect| inside(*pad, *rect)),
+            "{pad:?} {metal:?}"
+        );
+    }
+
+    // With that via alone no pin can be reached: it is the one that does
+    // not fit, not one the router passes over
+    let end = LEF[at..].find("END L1M1_PR").expect("the via ends") + at + "END L1M1_PR".len();
+    let alone = format!("{}{}{}", &LEF[..at], tall.trim_end(), &LEF[end..]);
+    let (built, wired) = wired_on(&alone, SHIFT);
+    let nets = built
+        .placed
+        .design
+        .nets
+        .iter()
+        .filter(|net| net.pins.len() >= 2)
+        .count();
+    assert_eq!(wired.unrouted.len(), nets);
+}
+
+// A pin drawn as a polygon comes as several rectangles in the LEF, and
+// a via's pad may fit in none of them alone but where they lie together
+// (gf180mcu: strips of the first metal 0.23 um wide, a pad of 0.26 um).
+#[test]
+fn a_via_stands_where_the_rectangles_of_a_pin_lie_together() {
+    // Every pin cut along into strips of 0.10 um: the via's pad on that
+    // layer is 0.17 um square
+    let strips = with_pins(|[x0, y0, x1, y1]| {
+        let count = ((y1 - y0) / 0.1).round() as usize;
+        (0..count)
+            .map(|i| {
+                let top = if i + 1 == count {
+                    y1
+                } else {
+                    y0 + 0.1 * (i + 1) as f64
+                };
+                [x0, y0 + 0.1 * i as f64, x1, top]
+            })
+            .collect()
+    });
+    let (built, wired) = wired_on(&strips, SHIFT);
+    let dbu = |um: f64| built.placed.design.to_dbu(um);
+    sound(&built, &wired);
+    let pads = pads_on_pins(&built, &wired);
+    assert!(pads.len() > 300, "{} pins", pads.len());
+    for (net, pin, _, pad) in &pads {
+        let metal = pin_metal(&built, *net, *pin);
+        assert!(metal.len() >= 6, "{metal:?}");
+        // No strip holds the pad, and the strips together do: they
+        // touch, so their outline is one rectangle
+        assert!(metal.iter().all(|rect| rect.3 - rect.1 < dbu(0.17)));
+        let outline = metal.iter().fold(metal[0], |a, b| {
+            (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+        });
+        let covered: i64 = metal.iter().map(|r| (r.2 - r.0) * (r.3 - r.1)).sum();
+        assert_eq!(covered, (outline.2 - outline.0) * (outline.3 - outline.1));
+        assert!(inside(*pad, outline), "{pad:?} {outline:?}");
+    }
+}
+
+// A pin no track of the lowest routing layer passes over is reached
+// through two vias, one on the other. Nothing of the net lies on the
+// layer between them but their two pads, which may be less metal than
+// that layer wants a shape to be (gf180mcu: 0.28 by 0.38 um, of
+// 0.1444 um2 wanted). The way then carries metal that makes them enough.
+#[test]
+fn two_vias_on_each_other_carry_the_metal_their_layer_wants() {
+    // The second pin of every cell (and every third after it) 0.20 um
+    // long between two tracks of the first routing layer (they lie
+    // 0.34 um apart from 0.17 um, in every row), and that layer
+    // wanting 0.12 um2: the two pads cover 0.0832 um2. No two such pins
+    // lie beside each other, also where a cell is mirrored
+    let short = with_pins(|[x0, y0, x1, y1]| {
+        let column = ((x0 + x1) / 2.0 / 0.46).floor() as usize;
+        if column % 3 == 1 {
+            vec![[x0, 1.26, x1, 1.46]]
+        } else {
+            vec![[x0, y0, x1, y1]]
+        }
+    })
+    .replace("AREA 0.083 ;", "AREA 0.12 ;");
+    assert!(short.contains("AREA 0.12 ;"));
+    let (built, wired) = wired_on(&short, SHIFT);
+    let design = &built.placed.design;
+    whole(&built, &wired);
+    let met1 = built
+        .lef
+        .layers
+        .iter()
+        .position(|layer| layer.name == "met1")
+        .expect("the fixture's first routing layer");
+    let least = (0.12 * (design.dbu * design.dbu) as f64).ceil() as i64;
+    // Between two tracks: 0.17 um from the one below
+    let between = |y: i64| (y - design.to_dbu(0.17)).rem_euclid(design.to_dbu(0.34)) != 0;
+    let mut pads: Vec<(i64, i64, i64, i64)> = Vec::new();
+    for wiring in wired.nets.iter().flatten() {
+        // The cells' pins, not the ports
+        for met in wiring
+            .pins
+            .iter()
+            .filter(|met| met.layer + 1 == met1 && between(met.at.1))
+        {
+            let here: Vec<&str> = wiring
+                .vias
+                .iter()
+                .filter(|via| via.at == met.at)
+                .map(|via| wired.vias[via.via].as_str())
+                .collect();
+            assert!(
+                here == ["L1M1_PR", "M1M2_PR"] || here == ["M1M2_PR", "L1M1_PR"],
+                "{:?} {here:?}",
+                met.at
+            );
+            // The metal with the two pads on it: one rectangle that
+            // holds both and is large enough
+            let pad = (
+                met.at.0 - design.to_dbu(0.16),
+                met.at.1 - design.to_dbu(0.13),
+                met.at.0 + design.to_dbu(0.16),
+                met.at.1 + design.to_dbu(0.13),
+            );
+            assert!(
+                wiring.patches.iter().any(|(layer, rect)| {
+                    *layer == met1
+                        && inside(pad, *rect)
+                        && (rect.2 - rect.0) * (rect.3 - rect.1) >= least
+                }),
+                "{:?} {:?}",
+                met.at,
+                wiring.patches
+            );
+            pads.push(pad);
+        }
+    }
+    let stacks = pads.len();
+    // The fixture's cells are drawn for 0.083 um2, which a via down
+    // onto a pin under a track covers: with more wanted, some of those
+    // find no room to be lengthened after their net is routed. That is
+    // all the checker finds, and none of it at two vias on each other
+    for violation in &wired.violations {
+        assert!(
+            violation.kind == ViolationKind::Area
+                && violation.layer == "met1"
+                && !pads.iter().any(|pad| inside(violation.at, *pad)),
+            "{violation:?}"
+        );
+    }
+    assert!(stacks > 100, "{stacks} pins reached through two vias");
 }
