@@ -221,15 +221,17 @@ enum Commands {
         max_slew: Option<f64>,
 
         /// How far below --max-slew the loads are repaired to, in percent
-        /// of it (with --lef): 2 repairs every net to 98% of the limit.
-        /// Repair goes by this flow's own measure of each wire, and a
-        /// sign-off extraction measures a little differently, so a net
-        /// repaired to just within the limit can be just over it there.
-        /// Nets are reported as too slow only beyond the limit itself
+        /// of it (with --lef): 1, the default, repairs every net to 99%
+        /// of the limit. Repair goes by this flow's own measure of each
+        /// wire, and a sign-off extraction measures a little differently
+        /// (up to 0.7% on a net of many pins, measured on sky130), so a
+        /// net repaired to just within the limit can be just over it
+        /// there. Nets are reported as too slow only beyond the limit
+        /// itself. 0 repairs to the limit
         #[arg(
             long,
             value_name = "PERCENT",
-            default_value = "0",
+            default_value = "1",
             conflicts_with = "no_repair"
         )]
         slew_margin: f64,
@@ -3014,7 +3016,12 @@ fn place_on_pdk(
     }
     if let Some(repaired) = &placed.repair {
         let aim = if repaired.repaired_to_ps < repaired.max_slew_ps {
-            format!(", repaired to {:.3} ns", repaired.repaired_to_ps / 1000.0)
+            // To a tenth of a picosecond, without the zeros at its end
+            let ns = format!("{:.4}", repaired.repaired_to_ps / 1000.0);
+            format!(
+                ", repaired to {} ns",
+                ns.trim_end_matches('0').trim_end_matches('.')
+            )
         } else {
             String::new()
         };

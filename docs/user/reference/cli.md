@@ -301,7 +301,7 @@ skalp build design.sk -t gates -o build/gates \
 | `--utilization <percent>` | How full the rows are to be (default 50): the area of the design's cells over the row area the well taps leave |
 | `--tap-cell <cell>` and `--tap-distance <microns>` | The well tap cell to put in the rows, and the largest distance the process allows from any point of a row to a tap. Without them no taps are placed |
 | `--max-slew <ns>` | The slowest transition a cell's output may have once the design is placed (default: half the library's `default_max_transition`). See "Repairing the loads" below |
-| `--slew-margin <percent>` | How far below `--max-slew` the loads are repaired to, in percent of it (default 0). See "Repairing the loads" below |
+| `--slew-margin <percent>` | How far below `--max-slew` the loads are repaired to, in percent of it (default 1; 0 repairs to the limit itself). See "Repairing the loads" below |
 | `--extraction-rules <file>` | The PDK's parasitic extraction rules in OpenRCX's format (sky130: `libs.tech/openlane/rules.openrcx.sky130A.nom.calibre`), from which each net's wire is weighed. See "What a wire weighs" below |
 | `--driving-cell <cell>` | The library cell taken to drive every input port that states no `input_transition` in the source: a buffer or an inverter of the `--library`. Works with `--library` alone too (it is then only written to `design.sdc`). See "What drives the inputs" below |
 | `--no-repair` | Place the netlist as synthesized: no drivers sized up, no buffers added |
@@ -361,7 +361,7 @@ design is placed for good (see "Clock trees" below). The build prints what
 it did:
 
 ```
-🔧 Load repair (transitions within 0.75 ns): 2 nets over their driver's load, 1 drivers sized up, 1 buffers added
+🔧 Load repair (transitions within 0.75 ns, repaired to 0.7425 ns): 2 nets over their driver's load, 1 drivers sized up, 1 buffers added
 ```
 
 The target is deliberately tighter than the library's limit, because
@@ -369,18 +369,23 @@ clock trees and routing detours add load later. A library that gives no
 `default_max_transition` is placed without repair unless `--max-slew`
 is given.
 
-`--slew-margin <percent>` repairs to less than the target: with
-`--slew-margin 2` every net, measured on its estimated and then on its
-drawn wires, is repaired to 98% of it, and the line reads `transitions
-within 0.75 ns, repaired to 0.735 ns`. The repair goes by this flow's
-own measure of each wire, and a sign-off extraction measures a little
-differently (a percent or so on a net of many pins), so a net left
-just within the target here can be just over it there. Nets are
-reported as too slow only beyond the target itself. A margin is not
-free: every net inside it is another repair, and another cell on a
-path that sets the clock's period can cost slack there (sky130
-hierarchical ALU behind a driving cell, 2%: one more input is buffered,
-and the worst path arrives 0.10 ns later).
+The loads are repaired to a little less than the target, by
+`--slew-margin <percent>` (1 by default): every net, measured on its
+estimated and then on its drawn wires, is repaired to 99% of it, and
+the line reads `transitions within 0.75 ns, repaired to 0.7425 ns`.
+The repair goes by this flow's own measure of each wire, and a sign-off
+extraction measures a little differently, so a net left just within
+the target here can be just over it there: on sky130 a net of 71 pins
+that this flow measured at 0.7453 and 0.7488 ns was 0.7504 and
+0.7540 ns after extraction, 0.7% more. Nets are reported as too slow
+only beyond the target itself, and `--slew-margin 0` repairs to the
+target. A margin is not free: every net inside it is another repair,
+and another cell on a path that sets the clock's period can cost slack
+there. Measured on fourteen sky130 builds against no margin: 1% changes
+the two with a net inside it (the ALU behind a driving cell, worst
+setup slack 0.02 to 0.03 ns less of 0.70 ns); 2% also buffers one more
+input of the hierarchical ALU behind a driving cell (0.04 ns less); 5%
+costs that design 0.14 ns.
 
 What a driver can drive is read there from a straight line through its
 transition table: for a sharp edge at the driver's own input, and a wire
