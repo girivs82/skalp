@@ -491,7 +491,11 @@ estimate, nothing in it is fitted:
   is a straight ramp: its delay and its transition time at the pin are
   that ramp's exact response, between the library's own thresholds. A
   sharp edge is through in 0.69 of the time constant, a slow one in all
-  of it.
+  of it. A library may state its transition times as the time between
+  its thresholds divided by a factor (`slew_derate_from_library`:
+  gf180mcu measures from 30% to 70% and divides by 0.5); the edge a
+  wire has shaped is then stated the same way, since the cells' tables
+  are read with such figures.
 - *What a driver sees.* A wire's resistance hides the far part of a net
   from a fast edge. The net is reduced to a capacitor at the driver and
   one behind a resistor (matching the first three moments of the tree),
@@ -1091,7 +1095,10 @@ What it needs that sky130 does not:
   (wires run from Metal2 up), and many are polygons: see the ways onto
   a pin under "Detailed routing" above;
 - its technology LEF writes `CLASS core` in lower case, which the
-  reader takes as `CORE`.
+  reader takes as `CORE`;
+- its library states a transition time as twice what it measures
+  between 30% and 70% of the swing (`slew_derate_from_library : 0.5`),
+  which timing follows wherever a wire shapes an edge.
 
 At 50 MHz the five example designs (counter, clock domain crossing,
 asynchronous FIFO, and the ALU flat and hierarchical) are routed with
