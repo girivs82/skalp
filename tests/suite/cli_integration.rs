@@ -1068,6 +1068,160 @@ impl Counter {
     );
 }
 
+/// `--tracks` puts the routing layers' tracks where a file says, in
+/// place of the technology LEF's OFFSET and PITCH
+#[test]
+fn test_build_takes_the_tracks_from_a_file() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = temp_dir.path().join("counter.sk");
+    fs::write(
+        &source,
+        r#"
+entity Counter {
+    in clk: clock
+    in rst: reset
+    out count: bit[4]
+}
+
+impl Counter {
+    signal c: bit[4] = 0
+    on(clk.rise) {
+        if (rst) {
+            c = 0
+        } else {
+            c = c + 1
+        }
+    }
+    count = c
+}
+"#,
+    )
+    .unwrap();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdk");
+    let (library, lef) = (fixtures.join("demo_sc.lib"), fixtures.join("demo_sc.lef"));
+    let tracks = temp_dir.path().join("tracks.info");
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let build = |out: &std::path::Path, with_lef: bool, with_tracks: bool| {
+        let mut command = Command::new(skalp_binary());
+        command
+            .arg("build")
+            .arg(&source)
+            .args(["-t", "gates", "--library-frequency", "50", "-o"])
+            .arg(out)
+            .arg("--library")
+            .arg(&library);
+        if with_lef {
+            command.arg("--lef").arg(&lef).args(["--utilization", "40"]);
+        }
+        if with_tracks {
+            command.arg("--tracks").arg(&tracks);
+        }
+        command.output().expect("Failed to execute command")
+    };
+    let tracks_of = |out: &std::path::Path| -> Vec<String> {
+        fs::read_to_string(out.join("design_routed.def"))
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("TRACKS"))
+            .map(str::to_string)
+            .collect()
+    };
+
+    // As the LEF says
+    let plain = temp_dir.path().join("plain");
+    let output = build(&plain, true, false);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let as_the_lef = tracks_of(&plain);
+    assert!(
+        as_the_lef
+            .iter()
+            .any(|line| line.starts_with("TRACKS Y 340 DO ")
+                && line.ends_with(" STEP 680 LAYER met3 ;")),
+        "{as_the_lef:?}"
+    );
+
+    // The file's tracks, for the layers and directions it names: the
+    // third metal's tracks in y a quarter of their pitch further in.
+    // The design is routed on them
+    fs::write(
+        &tracks,
+        "# layer, direction, offset, pitch\nmet3 Y 0.51 0.68\n",
+    )
+    .unwrap();
+    let moved = temp_dir.path().join("moved");
+    let output = build(&moved, true, true);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.contains("No rule this router checks is broken")
+            && !stdout.contains("could not be routed"),
+        "{stdout}"
+    );
+    let from_the_file = tracks_of(&moved);
+    assert_eq!(from_the_file.len(), as_the_lef.len());
+    for (with, without) in from_the_file.iter().zip(&as_the_lef) {
+        if without.starts_with("TRACKS Y") && without.ends_with("LAYER met3 ;") {
+            assert!(
+                with.starts_with("TRACKS Y 510 DO ") && with.ends_with(" STEP 680 LAYER met3 ;"),
+                "{with}"
+            );
+        } else {
+            assert_eq!(with, without);
+        }
+    }
+    // and its wires on that layer lie on them
+    for (out, first) in [(&plain, 340), (&moved, 510)] {
+        let routed = fs::read_to_string(out.join("design_routed.def")).unwrap();
+        let wires: Vec<i64> = routed
+            .lines()
+            .filter_map(|line| {
+                // A piece of wire, not a patch of metal (`RECT`)
+                let words: Vec<&str> = line.split_whitespace().collect();
+                if words.contains(&"RECT") {
+                    return None;
+                }
+                let at = words
+                    .windows(3)
+                    .position(|w| matches!(w, ["ROUTED" | "NEW", "met3", "("]))?;
+                words.get(at + 4)?.parse().ok()
+            })
+            .collect();
+        assert!(wires.len() > 1, "{wires:?}");
+        for y in wires {
+            assert_eq!((y - first).rem_euclid(680), 0, "a wire at y = {y}");
+        }
+    }
+
+    // What is wrong in the file is named with its line
+    fs::write(&tracks, "met3 Y 0.51 0.68\nmet9 X 0.23 0.46\n").unwrap();
+    let output = build(&temp_dir.path().join("wrong"), true, true);
+    assert!(!output.status.success());
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("tracks.info:2: the LEF files have no routing layer `met9`"),
+        "{stderr}"
+    );
+
+    // A file that is not there
+    fs::remove_file(&tracks).unwrap();
+    let output = build(&temp_dir.path().join("missing"), true, true);
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("Failed to read"),
+        "{}",
+        text(&output.stderr)
+    );
+
+    // The tracks are those of a placement
+    let output = build(&temp_dir.path().join("alone"), false, true);
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("--lef"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
 /// Timing declared in the source is what `design.sdc` holds, with no
 /// frequency on the command line
 #[test]

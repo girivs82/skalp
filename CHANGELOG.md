@@ -151,6 +151,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the DEF as special nets with their vias and a pin each, read back
   from a DEF that has one, and counted as metal in the way of routing.
   `--power-strap-pitch`, `--power-strap-width`, `--no-power-grid`
+- **gf180mcu** — the ASIC flow (placement, clock trees, load and hold
+  repair, global and detailed routing, timing on the drawn wires) runs
+  on GlobalFoundries' open 180 nm PDK beside sky130. `--tracks <file>`
+  reads where the routing layers' tracks lie (OpenLane's `tracks.info`)
+  where the technology LEF does not say it as the cells are drawn; the
+  LEF reader takes `CLASS core` in either case; the detailed router
+  reaches pins on a layer below the routing layers through whichever
+  of the LEF's vias has its pad inside the pin (on a track where one
+  can), and inside the largest rectangles of a pin drawn as a polygon;
+  two vias on each other carry the metal their two pads lack of the
+  layer's least area, priced with the way; and a pin whose ways all
+  end through two such vias is searched for again clear of their cuts
+  when the cheapest way to it came through a via beside them
 - **`--slew-margin`** — load repair holds nets to the transition
   target less a margin (percent of it, default 1; 0 for the target
   itself), before and after routing. Repair goes by this flow's own

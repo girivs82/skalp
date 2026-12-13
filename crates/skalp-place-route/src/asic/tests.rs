@@ -190,6 +190,80 @@ fn the_lef_reader_reads_polygons_and_skips_what_it_does_not_use() {
     assert_eq!(lef.dbu(0.2), 400);
 }
 
+// gf180mcu's technology LEF writes its site's class in lower case
+#[test]
+fn the_lef_reader_takes_a_class_in_either_case() {
+    let text = r#"
+        VERSION 5.8 ;
+        UNITS DATABASE MICRONS 2000 ; END UNITS
+        SITE unit SYMMETRY Y ; CLASS core ; SIZE 0.56 BY 3.92 ; END unit
+        LAYER Metal2 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.56 ; WIDTH 0.28 ; END Metal2
+        MACRO tap CLASS core WELLTAP ; SIZE 1.12 BY 3.92 ; SITE unit ; END tap
+        MACRO gate CLASS Core ; SIZE 1.12 BY 3.92 ; SITE unit ; END gate
+        END LIBRARY
+    "#;
+    let mut lef = Lef::default();
+    lef.read_text(text, "lower.lef").unwrap();
+    let lef = lef
+        .finish()
+        .expect("a site of class core is the cells' site");
+    assert_eq!(lef.macros["tap"].class, MacroClass::WellTap);
+    assert_eq!(lef.macros["gate"].class, MacroClass::Core);
+}
+
+#[test]
+fn a_tracks_file_says_where_the_tracks_of_a_layer_lie() {
+    let mut lef = Lef::default();
+    lef.read_text(LEF, "demo_sc.lef").unwrap();
+    let before: Vec<_> = lef
+        .layers
+        .iter()
+        .map(|layer| (layer.name.clone(), layer.offset, layer.pitch))
+        .collect();
+    lef.read_tracks(
+        "# layer axis offset pitch\n\nmet1 X 0.28 0.56\nmet1 Y 0.14 0.42\nmet2 x 0.3 0.6\n",
+        "tracks.info",
+    )
+    .unwrap();
+    for (name, offset, pitch) in before {
+        let layer = lef.layers.iter().find(|l| l.name == name).unwrap();
+        let expected = match name.as_str() {
+            "met1" => ((0.28, 0.14), (0.56, 0.42)),
+            "met2" => ((0.3, offset.1), (0.6, pitch.1)),
+            _ => (offset, pitch),
+        };
+        assert_eq!((layer.offset, layer.pitch), expected, "{name}");
+    }
+
+    // What is wrong in it is named with its file and line
+    for (text, expected) in [
+        ("met1 X 0.28\n", "t:1: `met1 X 0.28` is not four words"),
+        (
+            "\nmet1 X a 0.56\n",
+            "t:2: `a` and `0.56` are not both numbers",
+        ),
+        (
+            "met1 X 0.28 0\n",
+            "t:1: an offset of 0.28 and a pitch of 0 are not tracks",
+        ),
+        (
+            "met1 X -0.1 0.56\n",
+            "t:1: an offset of -0.1 and a pitch of 0.56 are not tracks",
+        ),
+        (
+            "# one\nmet9 X 0.28 0.56\n",
+            "t:2: the LEF files have no routing layer `met9`",
+        ),
+        ("met1 Z 0.28 0.56\n", "t:1: `Z` is neither X nor Y"),
+    ] {
+        let error = lef.read_tracks(text, "t").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("{expected} (expected `<layer> X|Y <offset> <pitch>`)")
+        );
+    }
+}
+
 #[test]
 fn a_lef_error_names_its_file_and_line() {
     let mut lef = Lef::default();
