@@ -169,9 +169,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wire that runs the same way none, and the cells' own metal none. The
   steps a detailed router draws from one track to the next, which run
   the same way as the wires of the layer over them, now weigh on those
-  wires by the rules' diagonal tables. Metal3 is then 1 to 4% light,
-  and a design's wires together 2 to 4% heavier than extracted, the
-  safe side; on sky130 wires weigh 2 to 7% more than before
+  wires by the rules' diagonal tables. Against OpenRCX, Metal3 is then
+  2 to 5% light on gf180mcu, the slowest nets within 1%, and a design's
+  wires together 1 to 4% heavier (on sky130 2 to 9%), the safe side:
+  what is over is the metal of via pads and patches, which the
+  extractor gives nothing
 - **Hold repair says when the rows had no room** — the report went by
   the last round alone, and a last round held to fewer cells than the
   rows would take said nothing of room: a repair that had run out of it
