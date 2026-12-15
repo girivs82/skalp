@@ -1198,6 +1198,10 @@ pub struct Part {
     first: bool,
     /// Whether its way leaves the net's plan
     outside: bool,
+    /// Where its ways onto pins stand as two vias on each other, with
+    /// a pad between them on the lowest routing layer that is on no
+    /// place of the grid
+    stacks: Vec<(i64, i64)>,
 }
 
 /// A part with its shapes: all those laid from the first to before the
@@ -2288,6 +2292,18 @@ struct Way {
 
 const FINISH: u32 = 0xC000_0000;
 
+/// What of its own net a way keeps off, or it would be joined to the
+/// net twice and close a ring of wire
+#[derive(Clone, Copy, Default)]
+struct KeepOff<'a> {
+    /// The places of the net's other branches (sorted)
+    places: &'a [u32],
+    /// The points where the net has two vias on each other already: no
+    /// wire of the way runs through one on the layer between them (see
+    /// `over_a_stack` in [`Router::search_clear_of`])
+    stacks: &'a [(i64, i64)],
+}
+
 impl Router<'_> {
     /// The cheapest way for `net` from its tree (or, with none yet,
     /// from one of `sources`) to one of `targets`, through the grid
@@ -2300,7 +2316,7 @@ impl Router<'_> {
         sources: &[Stub],
         targets: &[Stub],
         high: &[i8],
-        barred: &[u32],
+        off: KeepOff,
     ) -> Option<Way> {
         // A way onto the target that has cuts of its own (two vias on
         // each other) cannot follow a way that came through a via whose
@@ -2308,24 +2324,14 @@ impl Router<'_> {
         // place, the cheapest. Where that left the target without any
         // way, the search is made again with no via of the way there.
         let mut refused: Vec<(usize, Box)> = Vec::new();
-        let way =
-            self.search_clear_of(net, tree, sources, targets, high, barred, &[], &mut refused);
+        let way = self.search_clear_of(net, tree, sources, targets, high, off, &[], &mut refused);
         if way.is_some() || refused.is_empty() {
             return way;
         }
         refused.sort_unstable();
         refused.dedup();
         let ends = std::mem::take(&mut refused);
-        self.search_clear_of(
-            net,
-            tree,
-            sources,
-            targets,
-            high,
-            barred,
-            &ends,
-            &mut refused,
-        )
+        self.search_clear_of(net, tree, sources, targets, high, off, &ends, &mut refused)
     }
 
     /// [`Router::search`] with no via of the way where its cut would
@@ -2340,10 +2346,14 @@ impl Router<'_> {
         sources: &[Stub],
         targets: &[Stub],
         high: &[i8],
-        barred: &[u32],
+        off: KeepOff,
         ends: &[(usize, Box)],
         refused: &mut Vec<(usize, Box)>,
     ) -> Option<Way> {
+        let KeepOff {
+            places: barred,
+            stacks,
+        } = off;
         self.now += 1;
         let now = self.now;
         let mut best = std::mem::take(&mut self.best);
@@ -2390,6 +2400,7 @@ impl Router<'_> {
             }
         }
 
+        let stacked_source = tree.is_empty() && sources.iter().any(|stub| stub.vias.len() == 2);
         let mut finish: Vec<(i64, u32)> = vec![(i64::MAX, 0); targets.len()];
         let mut found: Option<usize> = None;
         while let Some(Reverse((_, cost, id))) = heap.pop() {
@@ -2454,6 +2465,34 @@ impl Router<'_> {
             let (g, t, s) = self.at(id);
             let grid = &self.grids[g];
             let mut moves: Vec<(u32, i64)> = Vec::new();
+            // Two vias on each other have a pad between them on the
+            // lowest routing layer, where no place of the grid is. A
+            // wire of the way through that spot would be joined to the
+            // net there a second time and close a ring: through the
+            // stack the way itself began with, or one the net has
+            let began_on = if g == 0 && stacked_source {
+                let mut at = id;
+                loop {
+                    let origin = from[at as usize];
+                    if origin == FROM_TREE {
+                        break None;
+                    }
+                    if origin & FROM_STUB != 0 {
+                        break match sources[(origin & !FROM_STUB) as usize].vias[..] {
+                            [_, (_, stack)] => Some(stack),
+                            _ => None,
+                        };
+                    }
+                    at = origin;
+                }
+            } else {
+                None
+            };
+            let over_a_stack = |rect: Box| {
+                stacks.iter().chain(&began_on).any(|stack| {
+                    rect.0 <= stack.0 && stack.0 <= rect.2 && rect.1 <= stack.1 && stack.1 <= rect.3
+                })
+            };
             // Along the track
             for s2 in [
                 s.checked_sub(1),
@@ -2463,6 +2502,9 @@ impl Router<'_> {
             .flatten()
             {
                 let rect = grid.wire(grid.tracks[t], grid.stops[s], grid.stops[s2]);
+                if g == 0 && over_a_stack(rect) {
+                    continue;
+                }
                 let Some(fill) = apart(self, grid.layer, rect) else {
                     continue;
                 };
@@ -2493,6 +2535,9 @@ impl Router<'_> {
                 {
                     let next = grid.place(t2, s);
                     let (slot, rect) = self.piece(id, next);
+                    if over_a_stack(rect) {
+                        continue;
+                    }
                     let Some(fill) = apart(self, slot, rect) else {
                         continue;
                     };
@@ -2942,9 +2987,12 @@ impl Router<'_> {
         debug_assert!(finish.is_empty(), "a net taken up in part has no finish");
         let mut tree: Vec<u32> = Vec::new();
         let mut joined = vec![false; pins.len()];
+        // Where the net has two vias on each other
+        let mut stacks: Vec<(i64, i64)> = Vec::new();
         for laid in &parts {
             tree.extend(&laid.part.places);
             joined[laid.part.pin] = true;
+            stacks.extend(&laid.part.stacks);
         }
         let mut victims: Vec<u32> = Vec::new();
         self.hit.clear();
@@ -3002,12 +3050,25 @@ impl Router<'_> {
                         &stubs[driver],
                         &stubs[k],
                         &within,
-                        &other,
+                        KeepOff {
+                            places: &other,
+                            stacks: &stacks,
+                        },
                     );
                 }
             }
             if way.is_none() {
-                way = self.search(net as u32, &tree, &stubs[driver], &stubs[k], &high, &[]);
+                way = self.search(
+                    net as u32,
+                    &tree,
+                    &stubs[driver],
+                    &stubs[k],
+                    &high,
+                    KeepOff {
+                        places: &[],
+                        stacks: &stacks,
+                    },
+                );
             }
             let Some(way) = way else {
                 self.take_up(net);
@@ -3085,6 +3146,17 @@ impl Router<'_> {
                 (plan[self.cell(self.point(place))] as i64) < self.at(place).0 as i64
             });
             tree.extend(&way.places);
+            let own: Vec<(i64, i64)> = way
+                .source
+                .map(|source| &stubs[driver][source])
+                .into_iter()
+                .chain([&stubs[k][way.target]])
+                .filter_map(|stub| match stub.vias[..] {
+                    [_, (_, stack)] => Some(stack),
+                    _ => None,
+                })
+                .collect();
+            stacks.extend(&own);
             parts.push(Laid {
                 part: Part {
                     pin: k,
@@ -3092,6 +3164,7 @@ impl Router<'_> {
                     places: way.places,
                     first: way.source.is_some(),
                     outside,
+                    stacks: own,
                 },
                 ids: (begun, self.shapes.all.len() as u32),
             });

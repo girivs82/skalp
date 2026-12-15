@@ -1955,3 +1955,72 @@ fn two_vias_on_each_other_carry_the_metal_their_layer_wants() {
     }
     assert!(stacks > 100, "{stacks} pins reached through two vias");
 }
+
+#[test]
+fn a_way_that_begins_on_two_vias_does_not_come_back_under_them() {
+    // The first pin of every cell (and every third after it) 0.20 um
+    // long between two tracks of the first routing layer, near the top
+    // of the cell: reached through two vias on each other, whose pad
+    // between them is on no place of the grid. A net's first way
+    // begins on its driver's two vias, on the layer above; coming down
+    // again beside them and along the track through where they stand,
+    // it would meet their pad and close a ring
+    let short = with_pins(|[x0, y0, x1, y1]| {
+        let column = ((x0 + x1) / 2.0 / 0.46).floor() as usize;
+        if column.is_multiple_of(3) {
+            vec![[x0, 1.60, x1, 1.80]]
+        } else {
+            vec![[x0, y0, x1, y1]]
+        }
+    });
+    let (built, wired) = wired_on(&short, SHIFT);
+    // No net left out, every net one piece and a tree
+    assert!(wired.nets.iter().all(Option::is_some));
+    whole(&built, &wired);
+    assert_eq!(wired.violations, Vec::new());
+    // and no wire of the layer between two such vias through the spot
+    // they stand on, however near its middle line passes
+    let design = &built.placed.design;
+    let met1 = built
+        .lef
+        .layers
+        .iter()
+        .position(|layer| layer.name == "met1")
+        .expect("the fixture's first routing layer");
+    let half = design.to_dbu(built.lef.layers[met1].width) / 2;
+    // Between two tracks: 0.17 um from the one below (two vias on a
+    // track are a place of the grid, where a wire may begin)
+    let between = |y: i64| (y - design.to_dbu(0.17)).rem_euclid(design.to_dbu(0.34)) != 0;
+    let mut stacks = 0;
+    for wiring in wired.nets.iter().flatten() {
+        for met in wiring
+            .pins
+            .iter()
+            .filter(|met| met.layer + 1 == met1 && between(met.at.1))
+        {
+            let above = wiring
+                .vias
+                .iter()
+                .filter(|via| via.at == met.at)
+                .any(|via| wired.vias[via.via] == "M1M2_PR");
+            if !above {
+                continue;
+            }
+            stacks += 1;
+            for segment in wiring.segments.iter().filter(|s| s.layer == met1) {
+                let wire = (
+                    segment.from.0.min(segment.to.0) - half,
+                    segment.from.1.min(segment.to.1) - half,
+                    segment.from.0.max(segment.to.0) + half,
+                    segment.from.1.max(segment.to.1) + half,
+                );
+                assert!(
+                    !inside((met.at.0, met.at.1, met.at.0, met.at.1), wire),
+                    "{segment:?} through the two vias at {:?}",
+                    met.at
+                );
+            }
+        }
+    }
+    assert!(stacks > 100, "{stacks} pins reached through two vias");
+}

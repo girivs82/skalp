@@ -179,6 +179,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rows would take said nothing of room: a repair that had run out of it
   rounds before was reported as short for no reason. It now goes by the
   last round that had all the free room to use
+- **No wire runs under two vias of its own net** — a pin below the
+  routing layers and between two tracks is reached through two vias on
+  each other, whose pad between them is on no place of the routing
+  grid. A net's first way, which begins on such a pair, could come down
+  beside it and run along the track through where it stands: joined to
+  the net twice there, a ring of wire (one net of sky130's ALU with a
+  3.0 ns hold margin, 0.17 um of met2). A way now keeps off the spots
+  where its net has two vias on each other, the pair it began on
+  included
 - **Detailed routing draws every net as a tree** — a pin is joined to
   what is drawn of its net on its own branch of the global route, and
   its way could run through a place of another branch on the way,
