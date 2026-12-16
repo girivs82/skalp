@@ -1187,8 +1187,10 @@ fn a_design_with_drawn_wires_is_timed_with_them() {
         let on_the_way: f64 = laid.links.iter().map(|link| link.via_ohm).sum();
         assert!(on_the_way <= all_cuts + 1e-9, "{}", net.name);
         assert!(on_the_way > 0.0, "{}", net.name);
-        // No less wire than the pieces drawn cover on their tracks, and
-        // no more than those with every via's pads and every patch
+        // The wire the pieces drawn cover on their tracks, and for every
+        // piece between two points what it is drawn beyond its ends:
+        // half its layer's width at each. Nothing for the vias' pads
+        // and the patches.
         let mut tracks: std::collections::BTreeMap<(usize, i64), Vec<(i64, i64)>> =
             Default::default();
         for segment in &wiring.segments {
@@ -1213,21 +1215,18 @@ fn a_design_with_drawn_wires_is_timed_with_them() {
                 }
             }
         }
-        let weighed: i64 = laid
-            .links
-            .iter()
-            .flat_map(|link| &link.runs)
-            .map(|piece| (piece.to - piece.from).abs())
-            .sum();
-        let most = drawn
-            + wiring.vias.len() as i64 * 2 * run.design.to_dbu(1.0)
-            + wiring
-                .patches
-                .iter()
-                .map(|(_, r)| (r.2 - r.0).max(r.3 - r.1))
-                .sum::<i64>();
-        assert!(
-            weighed >= drawn && weighed <= most,
+        let pieces = || laid.links.iter().flat_map(|link| &link.runs);
+        let weighed: i64 = pieces().map(|piece| (piece.to - piece.from).abs()).sum();
+        // A piece and its two ends are three pieces of one layer
+        assert_eq!(pieces().count() % 3, 0, "{}", net.name);
+        let ends: i64 = pieces()
+            .map(|piece| 2 * (run.design.to_dbu(run.lef.layers[piece.layer].width) / 2))
+            .sum::<i64>()
+            / 3;
+        assert!(ends > 0, "{}", net.name);
+        assert_eq!(
+            weighed,
+            drawn + ends,
             "{}: {} um weighed, {} um drawn",
             net.name,
             weighed as f64 / dbu,

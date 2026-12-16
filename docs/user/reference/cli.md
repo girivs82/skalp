@@ -891,9 +891,15 @@ net's wire as its route lays it:
   the next is free to lie on any track of its grid cells, and they are
   given their tracks as a router assigns them: the longest first, each
   on the track with the least metal in its way, the nearest to its pins
-  among equals. What is then on the tracks next to a wire, a few tracks'
-  width at a time along it, is its neighbours; wires still left on one
-  track are taken to lie side by side. (Before routing a wire is weighed
+  among equals. What wire is then on the tracks next to a wire, a few
+  tracks' width at a time along it, is its neighbours: the nets' wires
+  and the power grid, not the cells' own metal, which the extractor the
+  rules are written for never sees. Wires still left on one
+  track are taken to lie side by side. A piece of the wire's own net
+  beside it is no neighbour to charge, the two being at one voltage, but
+  it is metal: that side weighs what the rules give a wire to everything
+  but a neighbour that near, and the two pieces that face each other
+  share that figure, half each. (Before routing a wire is weighed
   by how full its part of the chip is on average. A clock's trunk
   between flip-flops and a stub among a gate's pins are in the same part
   of the chip with quite different company, which only the tracks tell.)
@@ -908,8 +914,12 @@ net's wire as its route lays it:
   up to three above it, the first met going outward track by track up to
   three tracks to either side, where no metal crosses between the two.
   The upper wire weighs more for it; the lower one does not, since its
-  own tables already count that field. Wires of the power grid count as
-  lower wires, a cell's own metal does not. On the upper layers, where a
+  own tables already count that field. A lower wire with nothing on its
+  own layer within ten tracks of its lower side counts twice, which is
+  the extractor's way of measuring it. A rail or strap of the power grid
+  counts as a lower wire only where the next thing on its upper side,
+  within the same ten tracks, is a net's wire, and for as long as that
+  runs beside it; a cell's own metal never does. On the upper layers, where a
   wire has few neighbours beside it, this can be a third of what it
   weighs;
 - the same holds for the steps a detailed router draws where a wire
@@ -917,9 +927,12 @@ net's wire as its route lays it:
   the same way as the wires of the layer over it: a Metal2 step under a
   Metal3 wire on gf180mcu. It counts over its drawn length (half a width
   past each end), for the wire nearest over it, and twice where no other
-  step of its layer is within ten pitches on its lower side, which is
-  the extractor's own way of counting it. On gf180mcu's ALU that is
-  about 100 fF of 7,900;
+  step of its layer is within ten pitches on its lower side. On
+  gf180mcu's ALU that is about 100 fF of 7,900. What a step weighs
+  itself goes by the pieces beside it that run its way, which are the
+  steps of other wires: the wires along the tracks meet it end on and
+  are no neighbours of it. Most steps have none and weigh as a wire
+  alone;
 - the delay to each pin is then worked out over that tree as before, the
   clocks through their trees included.
 
@@ -1071,9 +1084,16 @@ With the wires drawn, the design is timed with them
 (`Timing after detailed routing`), and `design_timing.rpt`,
 `design_timing.csv`, `design_routed.spef` and `design_routed_wires.csv`
 are of the drawn wires: every piece on its own track with what lies on
-the tracks beside it, every via with its cut's resistance, and the
-vias' pads and the patches where they reach along the track beyond the
-wire. The greater width of a pad is not weighed. The worst slacks with
+the tracks beside it, and every via with its cut's resistance. A piece
+is weighed as it is drawn, half its width beyond each end, and so is
+every part of it between two places where a via stands on it or
+another piece of its net ends: where two pieces meet, their ends lie
+over each other and are both weighed. That is how the extractor the
+rules are written for takes a net apart, and its tables are fitted to
+it. The vias' pads and the patches, which reach a little further than
+the wires' ends, have no weight, as they have none there. (On
+gf180mcu, whose router draws a short step onto most pins, the ends are
+a tenth of the Metal2 that is weighed.) The worst slacks with
 the global routes' wires are printed beside (`With wires as their
 global routes laid them`). A net that could not be drawn keeps the wire
 of its global route.

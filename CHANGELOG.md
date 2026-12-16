@@ -188,6 +188,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   3.0 ns hold margin, 0.17 um of met2). A way now keeps off the spots
   where its net has two vias on each other, the pair it began on
   included
+- **A drawn wire is weighed piece by piece as extraction takes it
+  apart** — what was over against OpenRCX after the last change was
+  not only the metal of via pads and patches. That metal stood in for
+  something that was missing: a piece of wire is drawn half its width
+  beyond each end, and those ends were weighed nowhere (on gf180mcu,
+  with a short step onto most pins, a tenth of the Metal2). Now every
+  piece between two vias or branches weighs as it is drawn, ends
+  included, and pads and patches weigh nothing, as in extraction. With
+  the ends counted, three things that had made up for them had to go
+  too. A piece of the wire's own net beside it is no neighbour to
+  charge: the two share what one gap gives to everything else. A step
+  across the tracks has only other steps for neighbours, and mostly
+  weighs as a wire alone. A cell's own metal beside a wire, which the
+  extractor never sees, is no neighbour either. And a rail of the power
+  grid adds to a wire two layers over it only where a net's wire runs
+  beside the rail. On gf180mcu's counter, whose layout is the same as
+  before, the wires together weigh 80.9 fF against OpenRCX's 81.6
+  (85.1 before)
 - **Detailed routing draws every net as a tree** — a pin is joined to
   what is drawn of its net on its own branch of the global route, and
   its way could run through a place of another branch on the way,
