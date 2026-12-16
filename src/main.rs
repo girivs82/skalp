@@ -3189,6 +3189,42 @@ fn place_on_pdk(
                 );
             }
         }
+        if let Some(mended) = wires
+            .as_ref()
+            .and_then(|wires| wires.clocks.as_ref())
+            .filter(|mended| mended.slow > 0)
+        {
+            let ns = format!("{:.4}", mended.repaired_to_ps / 1000.0);
+            println!(
+                "   On their routed wires {} nets of the trees were slower than {} ns: {} \
+                 buffers sized up, {} copied, {} added over copies, and the design routed \
+                 again {}",
+                mended.slow,
+                ns.trim_end_matches('0').trim_end_matches('.'),
+                mended.resized,
+                mended.copies,
+                mended.added,
+                match mended.rounds {
+                    0 => "not at all".to_string(),
+                    1 => "once".to_string(),
+                    rounds => format!("{rounds} times"),
+                }
+            );
+            if !mended.still_slow.is_empty() {
+                eprintln!(
+                    "⚠️  {} nets of the clock trees are slower than the transition limit on \
+                     their routed wires{}: {}",
+                    mended.still_slow.len(),
+                    if mended.no_room {
+                        " (the rows have no room for more buffers; a lower --utilization \
+                         leaves some)"
+                    } else {
+                        ""
+                    },
+                    slow_names(&mended.still_slow)
+                );
+            }
+        }
     }
     if let Some(held) = held.as_ref().filter(|held| held.short > 0) {
         let kinds: Vec<String> = held

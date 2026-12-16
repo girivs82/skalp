@@ -415,7 +415,8 @@ wires as drawn, so long as they are still clear of everything else
 where they lie. The nets of the changed and the moved cells are routed
 anew, and take up kept wires where they find no way past them. A net
 still slower then is
-named in a warning. Clock nets are their trees' business, and the net of
+named in a warning. Clock nets are their trees' business (they are
+measured on the routed wires too: see "Clock trees"), and the net of
 a port that declares an `input_transition` slower than the target is
 not counted for that edge.
 
@@ -618,6 +619,21 @@ net is replaced by a tree of buffers:
   its groups' wires) gets its tree built again from the same placement,
   to a limit tighter by as much as it was over, up to four times. If it
   is still over, the build says so;
+- once the design is routed, the trees are measured on the wires as
+  drawn. A tree is built on an estimate of its wires, and a net of it
+  can be slower on the real ones than the limit, less the margin of
+  `--slew-margin`. It is then mended with the tree's shape kept: every
+  buffer of the net's level is changed for the same stronger cell, the
+  smallest with which the whole level comes within the limit. Where
+  the library has none strong enough, every buffer of the level gets a
+  copy beside it that takes half of its pins, as if the tree had been
+  halved once more there; the level above, which drives the copies too,
+  is strengthened in the same way and in the same round where it would
+  be too slow with them, and a clock's first buffer and its copy get
+  one buffer over them, so that the port still drives one. No other
+  cell moves, only the nets that changed are routed again, and the
+  trees are measured again, up to four times. The hold checks on the
+  routed wires come after this, with the clocks as they are then;
 - within its limit a tree is as light as it can be, and a light tree
   brings the clock later and less evenly. That is worth more buffers
   only when a check fails with it: then the clocks of the failing checks
@@ -639,6 +655,18 @@ register beyond the limit.
 ⏱️  Timing after global routing (clocks through their trees):
    Clock wr_clk: reaches 148 flip-flops 0.365 to 0.454 ns after its source (skew 0.089 ns)
       its transition at the flip-flops: at most 0.539 ns
+```
+
+A tree mended on its routed wires is printed as it is then, with what
+was done to it. A stronger buffer is a faster one: here the clock is at
+the flip-flops 0.2 ns sooner than with the `clkbuf_2` the tree was built
+with, which the paths from the input ports pay for and the hold checks
+gain:
+
+```
+🌳 Clock trees (transitions within 0.75 ns): 1 buffers added
+   clk: 34 pins behind 1 sky130_fd_sc_hd__clkbuf_4
+   On their routed wires 1 nets of the trees were slower than 0.7425 ns: 1 buffers sized up, 0 copied, 0 added over copies, and the design routed again once
 ```
 
 The timing analysis then follows each clock's edge from its source

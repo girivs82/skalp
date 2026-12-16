@@ -38,6 +38,11 @@
 //! ([`super::timing::TimingOptions::propagated`]) and reports when the
 //! edge reaches the first and the last flip-flop.
 //!
+//! A tree is built on the wires its groups are estimated to take. Once
+//! the wires are drawn it is measured on them, and a net of it that is
+//! slower there than the tree was built to is mended with the tree's
+//! shape and evenness kept (see [`mend`]).
+//!
 //! Buffers come from the library's clock buffers
 //! ([`CellFunction::ClkBuf`]: cells a PDK keeps for clocks, with rising
 //! and falling delays alike), or from its ordinary buffers when it names
@@ -49,6 +54,7 @@
 
 use super::design::{Design, NetPin, Terminals};
 use super::lef::{Lef, PinDirection};
+use super::timing::NetSlew;
 use super::wires::{elmore_ps, ramp_through, ExtractionRules, Footprint, Swing, WireModel};
 use super::Result;
 use crate::collections::HashMap;
@@ -262,6 +268,31 @@ fn tree_buffers<'a>(
         of(CellFunction::Buf)
     } else {
         clock
+    }
+}
+
+/// Join the pin of a cell that reads net `from` to net `to` instead
+fn join(
+    netlist: &mut GateNetlist,
+    library: &TechLibrary,
+    component: usize,
+    pin: &str,
+    from: GateNetId,
+    to: GateNetId,
+) {
+    let reader = &mut netlist.cells[component];
+    let Some(entry) = library.get_cell(&reader.cell_type) else {
+        return;
+    };
+    let pins = entry.pins.as_ref();
+    if let Some(slot) = entry.inputs.iter().position(|p| p == pin) {
+        if reader.inputs.get(slot) == Some(&from) {
+            reader.inputs[slot] = to;
+        }
+    } else if pins.and_then(|p| p.clock.as_deref()) == Some(pin) && reader.clock == Some(from) {
+        reader.clock = Some(to);
+    } else if pins.and_then(|p| p.reset.as_deref()) == Some(pin) && reader.reset == Some(from) {
+        reader.reset = Some(to);
     }
 }
 
@@ -509,24 +540,7 @@ pub fn build(
                         netlist.cells[cells[*index].0 as usize].inputs[0] = output;
                     }
                     What::Pin { component, pin } => {
-                        let reader = &mut netlist.cells[*component];
-                        let Some(entry) = library.get_cell(&reader.cell_type) else {
-                            continue;
-                        };
-                        let pins = entry.pins.as_ref();
-                        if let Some(slot) = entry.inputs.iter().position(|p| p == pin) {
-                            if reader.inputs.get(slot) == Some(&source_net) {
-                                reader.inputs[slot] = output;
-                            }
-                        } else if pins.and_then(|p| p.clock.as_deref()) == Some(pin.as_str())
-                            && reader.clock == Some(source_net)
-                        {
-                            reader.clock = Some(output);
-                        } else if pins.and_then(|p| p.reset.as_deref()) == Some(pin.as_str())
-                            && reader.reset == Some(source_net)
-                        {
-                            reader.reset = Some(output);
-                        }
+                        join(netlist, library, *component, pin, source_net, output);
                     }
                 }
             }
@@ -537,4 +551,475 @@ pub fn build(
         netlist.rebuild_net_connectivity();
     }
     Ok(built)
+}
+
+/// What one round of [`mend`] did
+#[derive(Debug, Clone, Default)]
+pub struct Mended {
+    /// The nets of the trees measured slower than they may be, by name
+    pub slow: Vec<String>,
+    /// Buffers changed for a stronger cell
+    pub resized: usize,
+    /// Buffers added: copies of a buffer beside it
+    pub copies: usize,
+    /// Buffers added over the copies of a clock's first buffer
+    pub added: usize,
+    /// Where each new buffer belongs: instance name to the lower left
+    /// corner wanted, in database units
+    pub hints: HashMap<String, (i64, i64)>,
+    /// The nets the new buffers drive, by name: clock nets
+    pub nets: Vec<String>,
+    /// The levels that changed: the clock's own net, the level counted
+    /// from the flip-flops up, and the buffer cell and how many it has
+    /// now
+    pub levels: Vec<(String, usize, String, usize)>,
+}
+
+impl Mended {
+    pub fn changed(&self) -> bool {
+        self.resized + self.copies + self.added > 0
+    }
+}
+
+/// A buffer of a tree as [`mend`] finds it in a design
+struct Grown {
+    component: usize,
+    /// The net it drives and the net it reads, as the design counts them
+    drives: usize,
+    reads: usize,
+    at: (i64, i64),
+    /// What it drives
+    loads: Vec<Load>,
+}
+
+/// One round of mending the clock trees of a design against what timing
+/// analysis measured on it: `measured` is per net of the design (see
+/// [`super::timing::TimingReport::net_slew_ps`]), and `aim_ps` the slowest
+/// transition a net of a tree may have. `view` is the netlist as the
+/// design was built from it. The netlist is changed; the design is not
+/// (see [`Mended::hints`]).
+///
+/// A tree is built on the wires its groups are estimated to take, and is
+/// what it is once its wires are drawn: a net of it can then be slower
+/// than the tree was built to. The tree keeps its shape, which the wires
+/// are drawn to, and its evenness: where a net is slower than `aim_ps`,
+/// every buffer of its level (the buffers as many levels above the
+/// flip-flops of the same clock) is changed for the same stronger cell,
+/// the smallest with which every net of the level comes within the aim,
+/// going by how much less its transition is into the same load by the
+/// library's straight line. Where no cell is strong enough, every buffer
+/// of the level gets a copy beside it that reads what it reads and takes
+/// the half of its pins farther from it, as the tree would be were it
+/// split once more there. The level above then drives more than it did:
+/// it is looked at with the copies it was given (or the heavier pins of
+/// stronger cells), and where the same line says it will be slower than
+/// the aim with them it is strengthened the same way, in the same round. The first buffer of a clock has no level
+/// above: it and its copy get one buffer over them, so that the clock's
+/// source still drives one pin. The caller places the cells, routes what
+/// changed, measures and calls again.
+#[allow(clippy::too_many_arguments)]
+pub fn mend(
+    netlist: &mut GateNetlist,
+    library: &TechLibrary,
+    view: &PhysicalNetlist,
+    design: &Design,
+    lef: &Lef,
+    aim_ps: f64,
+    measured: &[Option<NetSlew>],
+    rules: Option<&ExtractionRules>,
+) -> Result<Mended> {
+    let terminals = Terminals::of(design, lef);
+    let wires = WireModel::new(design, lef, &terminals, rules)?;
+    let mut mended = Mended::default();
+
+    // The buffers of the trees: a cell with one input and one output
+    // that reads a clock net and drives one
+    let entry_of = |netlist: &GateNetlist, component: usize| {
+        library.get_cell(&netlist.cells.get(component)?.cell_type)
+    };
+    let is_buffer = |component: usize| {
+        entry_of(netlist, component).is_some_and(|entry| {
+            entry.inputs.len() == 1
+                && entry.outputs.len() == 1
+                && matches!(entry.function, CellFunction::ClkBuf | CellFunction::Buf)
+        })
+    };
+    let mut grown: Vec<Grown> = Vec::new();
+    // Per component: the clock net it reads as a buffer would
+    let mut reads: HashMap<usize, usize> = HashMap::default();
+    for (n, net) in design.nets.iter().enumerate() {
+        if !net.is_clock {
+            continue;
+        }
+        let mut driver: Option<(usize, (i64, i64))> = None;
+        let mut loads: Vec<Load> = Vec::new();
+        for (terminal, pin) in terminals.nets[n].iter().zip(&net.pins) {
+            let NetPin::Cell { component, pin } = pin else {
+                continue;
+            };
+            let at = terminals.position(design, terminal);
+            let direction = lef
+                .macros
+                .get(&design.components[*component].cell)
+                .and_then(|m| m.pins.get(pin))
+                .map(|p| p.direction);
+            if direction == Some(PinDirection::Output) {
+                driver = Some((*component, at));
+            } else {
+                if is_buffer(*component) {
+                    reads.insert(*component, n);
+                }
+                let capacitance_ff = entry_of(netlist, *component)
+                    .and_then(|e| e.drive.as_ref())
+                    .and_then(|d| d.pin_capacitance_ff.get(pin))
+                    .copied()
+                    .unwrap_or(0.0);
+                loads.push(Load {
+                    at,
+                    capacitance_ff,
+                    what: What::Pin {
+                        component: *component,
+                        pin: pin.clone(),
+                    },
+                });
+            }
+        }
+        if let Some((component, at)) = driver.filter(|(component, _)| is_buffer(*component)) {
+            if !loads.is_empty() {
+                grown.push(Grown {
+                    component,
+                    drives: n,
+                    reads: usize::MAX,
+                    at,
+                    loads,
+                });
+            }
+        }
+    }
+    grown.retain_mut(|buffer| match reads.get(&buffer.component) {
+        Some(net) => {
+            buffer.reads = *net;
+            true
+        }
+        None => false,
+    });
+    // Each buffer's clock (the net at the top of its tree) and its level
+    // (how many buffers at most are between it and a flip-flop)
+    let by_net: HashMap<usize, usize> = grown
+        .iter()
+        .enumerate()
+        .map(|(index, buffer)| (buffer.drives, index))
+        .collect();
+    let root = |mut index: usize| {
+        // No tree is deeper than it has buffers
+        for _ in 0..grown.len() {
+            match by_net.get(&grown[index].reads) {
+                Some(above) => index = *above,
+                None => break,
+            }
+        }
+        grown[index].reads
+    };
+    let mut level = vec![0usize; grown.len()];
+    for _ in 0..grown.len() {
+        let mut moved = false;
+        for index in 0..grown.len() {
+            if let Some(&above) = by_net.get(&grown[index].reads) {
+                if level[above] < level[index] + 1 {
+                    level[above] = level[index] + 1;
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    let mut levels: std::collections::BTreeMap<(usize, usize), Vec<usize>> = Default::default();
+    for (index, level) in level.iter().enumerate() {
+        levels.entry((root(index), *level)).or_default().push(index);
+    }
+
+    let buffers = tree_buffers(library, design, lef, aim_ps);
+    let mut names: std::collections::HashSet<String> =
+        netlist.nets.iter().map(|n| n.name.clone()).collect();
+    let library_name = netlist.library_name.clone();
+    // A net of the trees for a new buffer, named after its clock
+    let mut net_for = |netlist: &mut GateNetlist, root: usize| {
+        let base = netlist.nets[view.net_ids[root].0 as usize].name.clone();
+        let mut k = 0;
+        let name = loop {
+            let name = format!("{base}_tree{k}");
+            if names.insert(name.clone()) {
+                break name;
+            }
+            k += 1;
+        };
+        let mut tree_net = GateNet::new(GateNetId(0), name.clone());
+        tree_net.is_clock = true;
+        (netlist.add_net(tree_net), name)
+    };
+    // The load of a buffer at `from` with `loads` on a net that takes
+    // the place of design net `net`
+    let load_of = |net: usize, from: (i64, i64), loads: &[Load]| {
+        let all: Vec<(i64, i64)> = terminals.nets[net]
+            .iter()
+            .map(|t| terminals.position(design, t))
+            .collect();
+        let own = wires.footprint(&all);
+        let mut points = vec![from];
+        points.extend(loads.iter().map(|l| l.at));
+        loads.iter().map(|l| l.capacitance_ff).sum::<f64>()
+            + wires.estimate(&points, Some(&own)).capacitance_ff
+    };
+    // The buffers made in this round, and per buffer of the design the
+    // copies made a level below it that read what it drives
+    let mut made: Vec<CellId> = Vec::new();
+    let mut more: HashMap<usize, Vec<Load>> = HashMap::default();
+    // and how much heavier the pins it drives are for stronger cells there
+    let mut heavier: HashMap<usize, f64> = HashMap::default();
+    // The levels of each clock from the flip-flops up: what a level is
+    // given to drive is known when the level above is looked at
+    for ((root, height), members) in levels {
+        // Each net of the level that is slower than the aim, or would be
+        // with the copies it was just given: its load as it will be, its
+        // slowest transition as measured, and what its buffer's
+        // transition is by the library's line into the load it has. A
+        // cell is taken to be faster or slower on the net by as much as
+        // its line is lower or higher at its load
+        let mut nets: Vec<(f64, f64, f64)> = Vec::new();
+        let mut strongest_now = 0.0_f64;
+        for index in &members {
+            let buffer = &grown[*index];
+            let Some(measure) = measured[buffer.drives] else {
+                continue;
+            };
+            let Some(drive) = entry_of(netlist, buffer.component).and_then(|e| e.drive.as_ref())
+            else {
+                continue;
+            };
+            let load = load_of(buffer.drives, buffer.at, &buffer.loads);
+            let line = drive.slew_ps(load);
+            let given = more.contains_key(index) || heavier.contains_key(index);
+            let (load, slowest) = match given {
+                true => {
+                    let mut loads = buffer.loads.clone();
+                    loads.extend(more.get(index).into_iter().flatten().cloned());
+                    let load = load_of(buffer.drives, buffer.at, &loads)
+                        + heavier.get(index).copied().unwrap_or(0.0);
+                    (load, measure.slowest_ps - line + drive.slew_ps(load))
+                }
+                false => (load, measure.slowest_ps),
+            };
+            let over = match given {
+                true => slowest > aim_ps,
+                false => measure.over(aim_ps),
+            };
+            if !over {
+                continue;
+            }
+            if measure.over(aim_ps) {
+                mended.slow.push(design.nets[buffer.drives].name.clone());
+            }
+            nets.push((load, measure.slowest_ps, line));
+            strongest_now = strongest_now.max(drive.load_limit_ff(aim_ps));
+        }
+        if nets.is_empty() {
+            continue;
+        }
+        let stronger = buffers
+            .iter()
+            .filter(|(_, limit)| *limit > strongest_now)
+            .filter_map(|(cell, _)| Some((*cell, cell.drive.as_ref()?)))
+            .find(|(_, drive)| {
+                nets.iter().all(|&(load, slowest, line)| {
+                    load <= drive.max_capacitance_ff.unwrap_or(f64::INFINITY)
+                        && slowest - line + drive.slew_ps(load) <= aim_ps
+                })
+            });
+        let root_name = design.nets[root].name.clone();
+        if let Some((cell, _)) = stronger {
+            let input_ff = |entry: &LibraryCell| {
+                entry
+                    .drive
+                    .as_ref()
+                    .and_then(|drive| drive.pin_capacitance_ff.get(entry.inputs.first()?))
+                    .copied()
+                    .unwrap_or(0.0)
+            };
+            for index in &members {
+                let component = grown[*index].component;
+                if netlist.cells[component].cell_type != cell.name {
+                    // The buffer above drives a heavier pin
+                    if let (Some(above), Some(was)) = (
+                        by_net.get(&grown[*index].reads),
+                        entry_of(netlist, component),
+                    ) {
+                        *heavier.entry(*above).or_default() += input_ff(cell) - input_ff(was);
+                    }
+                    netlist.cells[component].cell_type = cell.name.clone();
+                    netlist.cells[component].function = Some(cell.function.clone());
+                    mended.resized += 1;
+                }
+            }
+            mended
+                .levels
+                .push((root_name, height, cell.name.clone(), members.len()));
+            continue;
+        }
+        // No cell is strong enough: every buffer of the level shares its
+        // pins with a copy of itself
+        let mut count = members.len();
+        let mut cell_name = None;
+        let mut copied: Vec<(CellId, (i64, i64))> = Vec::new();
+        for index in &members {
+            let buffer = &grown[*index];
+            let mut loads = buffer.loads.clone();
+            loads.extend(more.get(index).into_iter().flatten().cloned());
+            let mut halves = Vec::new();
+            Builder::split(loads, 1, &mut halves);
+            if halves.len() < 2 {
+                continue;
+            }
+            // The buffer keeps the half nearer it
+            let far = |group: &Vec<Load>| {
+                let at = middle(group);
+                (at.0 - buffer.at.0).abs() + (at.1 - buffer.at.1).abs()
+            };
+            let kept = usize::from(far(&halves[1]) < far(&halves[0]));
+            let group = halves.swap_remove(1 - kept);
+            let source = view.net_ids[buffer.drives];
+            let (output, name) = net_for(netlist, root);
+            let original = &netlist.cells[buffer.component];
+            let (cell_type, reads) = (original.cell_type.clone(), original.inputs.clone());
+            let entry = library
+                .get_cell(&cell_type)
+                .expect("the buffer is in the library");
+            let mut copy = Cell::new_comb(
+                CellId(0),
+                cell_type.clone(),
+                library_name.clone(),
+                entry.fit,
+                format!("{name}.driver"),
+                reads,
+                vec![output],
+            );
+            copy.function = Some(entry.function.clone());
+            let id = netlist.add_cell(copy);
+            for load in &group {
+                match &load.what {
+                    What::Pin { component, pin } => {
+                        join(netlist, library, *component, pin, source, output);
+                    }
+                    What::Buffer(below) => {
+                        netlist.cells[made[*below].0 as usize].inputs[0] = output;
+                    }
+                }
+            }
+            let at = middle(&group);
+            let lef_cell = &lef.macros[entry.physical_name()];
+            let (w, h) = (
+                design.to_dbu(lef_cell.width),
+                design.to_dbu(lef_cell.height),
+            );
+            mended.hints.insert(
+                instance_name(&netlist.cells[id.0 as usize]),
+                (at.0 - w / 2, at.1 - h / 2),
+            );
+            mended.nets.push(name);
+            mended.copies += 1;
+            count += 1;
+            cell_name = Some(cell_type);
+            copied.push((id, at));
+            // The buffer above drives the copy too
+            if let Some(above) = by_net.get(&buffer.reads) {
+                let capacitance_ff = entry
+                    .drive
+                    .as_ref()
+                    .and_then(|drive| drive.pin_capacitance_ff.get(&entry.inputs[0]))
+                    .copied()
+                    .unwrap_or(0.0);
+                more.entry(*above).or_default().push(Load {
+                    at,
+                    capacitance_ff,
+                    what: What::Buffer(made.len()),
+                });
+            }
+            made.push(id);
+        }
+        let Some(cell) = cell_name else {
+            continue;
+        };
+        mended
+            .levels
+            .push((root_name.clone(), height, cell.clone(), count));
+        // The level at the top is what the clock's source drives, and a
+        // source drives one pin of a tree: the buffers and their copies
+        // get one buffer over them
+        if grown[members[0]].reads != root {
+            continue;
+        }
+        let input_ff = library
+            .get_cell(&cell)
+            .and_then(|entry| Some((entry.drive.as_ref()?, entry.inputs.first()?)))
+            .and_then(|(drive, pin)| drive.pin_capacitance_ff.get(pin))
+            .copied()
+            .unwrap_or(0.0);
+        let under: Vec<Load> = members
+            .iter()
+            .map(|index| grown[*index].at)
+            .chain(copied.iter().map(|(_, at)| *at))
+            .map(|at| Load {
+                at,
+                capacitance_ff: input_ff,
+                what: What::Buffer(0),
+            })
+            .collect();
+        let at = middle(&under);
+        let load = load_of(root, at, &under);
+        let Some((over, _)) = buffers
+            .iter()
+            .find(|(_, limit)| *limit >= load)
+            .or(buffers.iter().max_by(|a, b| a.1.total_cmp(&b.1)))
+        else {
+            continue;
+        };
+        let source = view.net_ids[root];
+        let (output, name) = net_for(netlist, root);
+        let mut buffer = Cell::new_comb(
+            CellId(0),
+            over.name.clone(),
+            library_name.clone(),
+            over.fit,
+            format!("{name}.driver"),
+            vec![source],
+            vec![output],
+        );
+        buffer.function = Some(over.function.clone());
+        let id = netlist.add_cell(buffer);
+        for index in &members {
+            netlist.cells[grown[*index].component].inputs[0] = output;
+        }
+        for (copy, _) in &copied {
+            netlist.cells[copy.0 as usize].inputs[0] = output;
+        }
+        let lef_cell = &lef.macros[over.physical_name()];
+        let (w, h) = (
+            design.to_dbu(lef_cell.width),
+            design.to_dbu(lef_cell.height),
+        );
+        mended.hints.insert(
+            instance_name(&netlist.cells[id.0 as usize]),
+            (at.0 - w / 2, at.1 - h / 2),
+        );
+        mended.nets.push(name);
+        mended.added += 1;
+        mended
+            .levels
+            .push((root_name, height + 1, over.name.clone(), 1));
+    }
+    if mended.changed() {
+        netlist.rebuild_net_connectivity();
+    }
+    Ok(mended)
 }

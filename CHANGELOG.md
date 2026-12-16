@@ -188,6 +188,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   3.0 ns hold margin, 0.17 um of met2). A way now keeps off the spots
   where its net has two vias on each other, the pair it began on
   included
+- **Clock trees are mended on their routed wires** — a tree is built
+  on an estimate of its wires, and nothing looked at it again once the
+  wires were drawn: the repair of the loads after routing leaves clock
+  nets to their trees. On sky130's ALU behind a driving cell, the one
+  `clkbuf_2` of the tree came out at 0.78 ns at the flip-flops against
+  the 0.75 ns the tree was built to (0.77 ns after extraction). Now
+  each net of a tree that is slower on its wires than the limit, less
+  `--slew-margin`, has every buffer of its level changed for the same
+  stronger cell; where the library has none, the level is split once
+  more, each buffer sharing its pins with a copy beside it, and the
+  levels above are strengthened in the same round where they would be
+  too slow with the copies. No other cell moves and only the nets that
+  changed are routed again. The two ALU builds get a `clkbuf_4` (0.43
+  ns at the flip-flops); the 17 other layouts measured before are
+  unchanged
 - **The capacitance between layers is taken from the drawn pieces** —
   what a wire has to the wires that run its way on other layers and
   are not over it (the rules' `DIAGUNDER` tables) was the last part of
