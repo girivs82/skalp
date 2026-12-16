@@ -188,6 +188,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   3.0 ns hold margin, 0.17 um of met2). A way now keeps off the spots
   where its net has two vias on each other, the pair it began on
   included
+- **The router keeps the antenna rules** — the LEF files' antenna
+  figures were not read, and OpenROAD's `check_antennas` found three
+  gates on sky130's ALU behind a driving cell with more metal on them
+  than allowed while a layer is made (a ratio of the sides' area to
+  the gate's of 675 on met3, 552 on met4 and 427 on met2, against
+  400): all on nets of input ports, which have no cell's output to let
+  the charge go. The layers' ratios and thickness and the pins' gate
+  and diffusion areas are now read (sky130's tables by diffusion area
+  and gf180mcu's plain numbers), the drawn wires are measured layer by
+  layer as OpenROAD measures them (Skalp's own check finds the same
+  three gates at 674.9, 551.7 and 426.8 and no other), and a net with
+  too much of a layer on a gate is routed again with a band of that
+  layer kept free of it, so that part of the stretch lies on another
+  layer. `design_antenna.rpt` lists what is left over. On the 14
+  sky130 and 5 gf180mcu builds no gate is over a limit; the wires of
+  the two builds that had findings change (a net was routed again
+  three times in one and once in the other), the other 17 layouts are
+  the same byte for byte. No diode
+  cell is added where no other layer has room; such gates are reported
 - **Clock trees are mended on their routed wires** — a tree is built
   on an estimate of its wires, and nothing looked at it again once the
   wires were drawn: the repair of the loads after routing leaves clock

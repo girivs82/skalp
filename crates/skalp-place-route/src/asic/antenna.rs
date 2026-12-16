@@ -28,7 +28,7 @@
 
 use super::design::{Design, NetPin};
 use super::lef::{Antenna, Lef};
-use super::wiring::{Box, Wired};
+use super::wiring::{Box, NetWiring, Wired};
 
 /// A gate that bears more metal than a rule allows
 #[derive(Debug, Clone, PartialEq)]
@@ -87,7 +87,7 @@ fn touch(a: &Box, b: &Box) -> bool {
 
 /// The area of rectangles taken together, and the length around them
 /// (around their holes too), in database units
-fn outline(rects: &[Box]) -> (f64, f64) {
+pub(super) fn outline(rects: &[Box]) -> (f64, f64) {
     let mut xs: Vec<i64> = rects.iter().flat_map(|r| [r.0, r.2]).collect();
     let mut ys: Vec<i64> = rects.iter().flat_map(|r| [r.1, r.3]).collect();
     xs.sort_unstable();
@@ -146,7 +146,7 @@ fn outline(rects: &[Box]) -> (f64, f64) {
 /// of area `diff` on the same metal. `plain` and `by_diff` are the
 /// rule's limit without and with diffusion, `factor` what the metal is
 /// multiplied by. `None` where the rule gives no limit that applies.
-fn against(
+pub(super) fn against(
     rule: &Antenna,
     metal: f64,
     gate: f64,
@@ -176,6 +176,18 @@ fn against(
 /// Measure the wires of a design against the antenna rules of its LEF
 /// files (see the module). A net without wires is not measured.
 pub fn check(design: &Design, lef: &Lef, wired: &Wired) -> Antennas {
+    check_nets(design, lef, &wired.vias, &wired.nets)
+}
+
+/// [`check`] of wires not yet a [`Wired`]: `vias` are the names of the
+/// vias the wires name by index, `nets` the wires per net of the design
+pub fn check_nets(
+    design: &Design,
+    lef: &Lef,
+    vias: &[String],
+    nets: &[Option<NetWiring>],
+) -> Antennas {
+    let via_names = vias;
     let mut found = Antennas {
         rules: lef
             .layers
@@ -201,8 +213,7 @@ pub fn check(design: &Design, lef: &Lef, wired: &Wired) -> Antennas {
         })
     };
     // Each via's shapes by level, relative to its middle
-    let vias: Vec<Vec<(usize, Box)>> = wired
-        .vias
+    let vias: Vec<Vec<(usize, Box)>> = via_names
         .iter()
         .map(|name| {
             lef.vias
@@ -228,7 +239,7 @@ pub fn check(design: &Design, lef: &Lef, wired: &Wired) -> Antennas {
         .collect();
 
     for (n, net) in design.nets.iter().enumerate() {
-        let Some(wiring) = wired.nets.get(n).and_then(|w| w.as_ref()) else {
+        let Some(wiring) = nets.get(n).and_then(|w| w.as_ref()) else {
             continue;
         };
         // The gate and the diffusion on each pin of the net

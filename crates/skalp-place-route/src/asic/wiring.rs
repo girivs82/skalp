@@ -162,6 +162,10 @@ pub struct WiringOptions {
     /// not both fit where they meet, and would take each other up in
     /// turn until each had been as often as there are rounds
     pub give_way: bool,
+    /// Whether the nets of gates that bear more of a layer's metal than
+    /// the antenna rules allow are routed again with a stretch of that
+    /// layer kept free of them (see [`antenna`](super::antenna))
+    pub antennas: bool,
 }
 
 impl Default for WiringOptions {
@@ -172,6 +176,7 @@ impl Default for WiringOptions {
             via: 2.0,
             hold: true,
             give_way: true,
+            antennas: true,
         }
     }
 }
@@ -340,6 +345,12 @@ pub struct Wired {
     pub in_part: usize,
     /// Nets whose wires are those of an earlier run ([`wire_keeping`])
     pub kept: usize,
+    /// How often a net was routed again with part of a layer kept free
+    /// of it, for a gate that bore too much of that layer's metal (see
+    /// [`antenna`](super::antenna)), and the nets that could not be
+    /// routed so and have their wires without
+    pub for_antennas: usize,
+    pub antennas_left: Vec<usize>,
     dbu: i64,
     layers: Vec<String>,
     /// Per via: the layer of its lower metal
@@ -779,6 +790,7 @@ pub struct DrawnUse {
 }
 
 /// One routing layer's tracks and the places on them
+#[derive(Clone)]
 struct Grid {
     /// Index of the layer in [`Lef::layers`]
     layer: usize,
@@ -834,6 +846,7 @@ impl Grid {
 }
 
 /// A via as the LEF defines it, in database units about its middle
+#[derive(Clone)]
 struct ViaKind {
     name: String,
     /// Slots of the metal below, the cut and the metal above
@@ -842,7 +855,7 @@ struct ViaKind {
 }
 
 /// A layer's spacing rule in database units
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Rule {
     lengths: Vec<i64>,
     rows: Vec<(i64, Vec<i64>)>,
@@ -872,6 +885,7 @@ impl Rule {
     }
 }
 
+#[derive(Clone)]
 struct Shape {
     rect: Box,
     net: u32,
@@ -879,6 +893,7 @@ struct Shape {
 }
 
 /// Every shape on every layer, findable by where it is
+#[derive(Clone)]
 struct Shapes {
     bin: i64,
     rules: Vec<Rule>,
@@ -1187,6 +1202,7 @@ struct Stub {
 const FROM_TREE: u32 = u32::MAX;
 const FROM_STUB: u32 = 1 << 31;
 
+#[derive(Clone)]
 struct Router<'a> {
     design: &'a Design,
     lef: &'a Lef,
@@ -1225,6 +1241,10 @@ struct Router<'a> {
     via_cost: i64,
     /// Other nets' wires block like fixed metal
     hard: bool,
+    /// Per net: where it may lay no wire along a layer's tracks (layer
+    /// and rectangle), so that a gate of it bears less of that layer's
+    /// metal (see [`antenna_bar`])
+    bars: Vec<Vec<(usize, Box)>>,
     // Search state, kept between searches
     best: Vec<i64>,
     from: Vec<u32>,
@@ -1641,6 +1661,7 @@ impl<'a> Router<'a> {
             pitch,
             via_cost: (options.via * pitch as f64).round() as i64,
             hard: false,
+            bars: vec![Vec::new(); design.nets.len()],
             best: vec![0; places],
             from: vec![0; places],
             stamp: vec![0; places],
@@ -2280,6 +2301,17 @@ impl Router<'_> {
             places: barred,
             stacks,
         } = off;
+        // Where the net keeps a layer free of its wires for its gates
+        let bars = self.bars[net as usize].clone();
+        let kept_free = |layer: usize, rect: Box| {
+            bars.iter().any(|(barred, bar)| {
+                *barred == layer
+                    && rect.0 < bar.2
+                    && bar.0 < rect.2
+                    && rect.1 < bar.3
+                    && bar.1 < rect.3
+            })
+        };
         self.now += 1;
         let now = self.now;
         let mut best = std::mem::take(&mut self.best);
@@ -2431,6 +2463,9 @@ impl Router<'_> {
                 if g == 0 && over_a_stack(rect) {
                     continue;
                 }
+                if kept_free(grid.layer, rect) {
+                    continue;
+                }
                 let Some(fill) = apart(self, grid.layer, rect) else {
                     continue;
                 };
@@ -2461,7 +2496,7 @@ impl Router<'_> {
                 {
                     let next = grid.place(t2, s);
                     let (slot, rect) = self.piece(id, next);
-                    if over_a_stack(rect) {
+                    if over_a_stack(rect) || kept_free(slot, rect) {
                         continue;
                     }
                     let Some(fill) = apart(self, slot, rect) else {
@@ -3749,6 +3784,57 @@ impl Router<'_> {
     }
 }
 
+/// How often the gates are measured against the antenna rules and the
+/// nets of those that bear too much routed again
+const ANTENNA_ROUNDS: usize = 6;
+
+/// Of the metal a gate may bear, what a net routed again for it is to
+/// come to: what is drawn later (patches for the least area) adds a
+/// little
+const ANTENNA_AIM: f64 = 0.9;
+
+/// Where a net is to lay no wire along the tracks of `layer`, so that a
+/// gate of it that bears too much of the layer's metal bears `share` of
+/// it (the limit over the ratio found) or less: a band across the
+/// layer's direction from the far end of the net's wires on the layer,
+/// as wide as holds the rest of them. What crosses the band has to do so
+/// on another layer, whose metal is measured by itself. `None` where
+/// the net has no wire along the layer's tracks.
+fn antenna_bar(wiring: &NetWiring, layer: usize, horizontal: bool, share: f64) -> Option<Box> {
+    // The stretches along the layer's direction
+    let runs: Vec<(i64, i64)> = wiring
+        .segments
+        .iter()
+        .filter(|segment| segment.layer == layer)
+        .map(|segment| match horizontal {
+            true => (segment.from.0, segment.to.0),
+            false => (segment.from.1, segment.to.1),
+        })
+        .map(|(a, b)| (a.min(b), a.max(b)))
+        .filter(|(a, b)| a < b)
+        .collect();
+    let total: i64 = runs.iter().map(|(a, b)| b - a).sum();
+    let end = runs.iter().map(|(_, b)| *b).max()?;
+    let start = runs.iter().map(|(a, _)| *a).min()?;
+    let wanted = (total as f64 * (1.0 - ANTENNA_AIM * share).clamp(0.0, 1.0)).ceil() as i64;
+    let beyond = |from: i64| -> i64 { runs.iter().map(|(a, b)| (b - (*a).max(from)).max(0)).sum() };
+    // The band's near edge: the farthest that leaves `wanted` beyond it
+    let (mut low, mut high) = (start, end);
+    while low < high {
+        let middle = low + (high - low + 1) / 2;
+        if beyond(middle) >= wanted {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    const FAR: i64 = i64::MAX / 4;
+    Some(match horizontal {
+        true => (low, -FAR, end, FAR),
+        false => (-FAR, low, FAR, end),
+    })
+}
+
 /// Draw the wires of a design whose nets have their global routes
 pub fn wire(design: &Design, lef: &Lef, routed: &Routed, options: &WiringOptions) -> Result<Wired> {
     wire_keeping(design, lef, routed, options, None)
@@ -3857,52 +3943,156 @@ pub fn wire_keeping(
     let mut queue: VecDeque<usize> = order.into();
     let mut reroutes = 0usize;
     let mut in_part = 0usize;
-    while let Some(net) = queue.pop_front() {
-        if reroutes >= budget && !router.hard {
-            // Wires block from now on, and what is only held must not
-            for other in 0..design.nets.len() {
-                router.release(other, None);
-            }
-        }
-        router.hard = reroutes >= budget;
-        // A net with no way near its global route may go anywhere. So
-        // may one that has been taken up as often as there are rounds:
-        // where more nets need a way than fit inside their plans, each
-        // finds one by taking up another, at any price, and none would
-        // ever leave. And so may one taken up by a net it took up: the
-        // two do not both fit where they meet, and would take turns
-        let planned = if (router.taken_up[net] as usize) < options.rounds && !turns[net] {
-            router.route_net(net, routed, false)
-        } else {
-            None
-        };
-        let way = planned.or_else(|| router.route_net(net, routed, true));
-        match way {
-            Some((wiring, victims, outside)) => {
-                nets[net] = Some(wiring);
-                astray[net] = outside;
-                let hit = std::mem::take(&mut router.hit);
-                for victim in victims {
-                    let victim = victim as usize;
-                    router.release(victim, Some(&hit));
-                    if router.owned[victim].is_empty() {
-                        // Not routed yet: only a way held for it was
-                        // in the way
-                        continue;
-                    }
-                    in_part += usize::from(router.take_up_for(victim, &hit));
-                    router.taken_up[victim] += 1;
-                    took.insert((net, victim));
-                    turns[victim] |= options.give_way && took.contains(&(victim, net));
-                    nets[victim] = None;
-                    kept[victim] = false;
-                    reroutes += 1;
-                    if !queue.contains(&victim) {
-                        queue.push_back(victim);
-                    }
+    // How often nets were routed again for the antenna rules, and the
+    // nets that found no way with a layer kept free
+    let mut for_antennas = 0usize;
+    let mut antenna_rounds = 0usize;
+    let mut no_bars = vec![false; design.nets.len()];
+    /// The wires as they lay before a round of routing for the antenna
+    /// rules
+    struct Before<'a> {
+        router: Router<'a>,
+        nets: Vec<Option<NetWiring>>,
+        unrouted: Vec<usize>,
+        astray: Vec<bool>,
+        kept: Vec<bool>,
+        reroutes: usize,
+        in_part: usize,
+        for_antennas: usize,
+    }
+    let mut before: Option<Before> = None;
+    loop {
+        while let Some(net) = queue.pop_front() {
+            if reroutes >= budget && !router.hard {
+                // Wires block from now on, and what is only held must not
+                for other in 0..design.nets.len() {
+                    router.release(other, None);
                 }
             }
-            None => unrouted.push(net),
+            router.hard = reroutes >= budget;
+            // A net with no way near its global route may go anywhere. So
+            // may one that has been taken up as often as there are rounds:
+            // where more nets need a way than fit inside their plans, each
+            // finds one by taking up another, at any price, and none would
+            // ever leave. And so may one taken up by a net it took up: the
+            // two do not both fit where they meet, and would take turns
+            let planned = if (router.taken_up[net] as usize) < options.rounds && !turns[net] {
+                router.route_net(net, routed, false)
+            } else {
+                None
+            };
+            let way = planned.or_else(|| router.route_net(net, routed, true));
+            match way {
+                Some((wiring, victims, outside)) => {
+                    nets[net] = Some(wiring);
+                    astray[net] = outside;
+                    let hit = std::mem::take(&mut router.hit);
+                    for victim in victims {
+                        let victim = victim as usize;
+                        router.release(victim, Some(&hit));
+                        if router.owned[victim].is_empty() {
+                            // Not routed yet: only a way held for it was
+                            // in the way
+                            continue;
+                        }
+                        in_part += usize::from(router.take_up_for(victim, &hit));
+                        router.taken_up[victim] += 1;
+                        took.insert((net, victim));
+                        turns[victim] |= options.give_way && took.contains(&(victim, net));
+                        nets[victim] = None;
+                        kept[victim] = false;
+                        reroutes += 1;
+                        if !queue.contains(&victim) {
+                            queue.push_back(victim);
+                        }
+                    }
+                }
+                // A net that had a way before part of a layer was kept
+                // free of it has it again without
+                None if !router.bars[net].is_empty() => {
+                    router.bars[net].clear();
+                    no_bars[net] = true;
+                    queue.push_back(net);
+                }
+                None => unrouted.push(net),
+            }
+        }
+        // Routing nets again for their gates must cost no net its way:
+        // where one is left without after a round, the wires are those
+        // of before the round, and its nets stay as they were
+        if let Some(before) = before.take() {
+            if unrouted.len() > before.unrouted.len() {
+                for (left, (now, then)) in no_bars
+                    .iter_mut()
+                    .zip(router.bars.iter().zip(&before.router.bars))
+                {
+                    *left |= now.len() > then.len();
+                }
+                router = before.router;
+                nets = before.nets;
+                unrouted = before.unrouted;
+                astray = before.astray;
+                kept = before.kept;
+                reroutes = before.reroutes;
+                in_part = before.in_part;
+                for_antennas = before.for_antennas;
+                break;
+            }
+        }
+        // The gates that bear too much of a layer's metal as the wires
+        // lie: their nets are routed again with a stretch of that layer
+        // kept free of them, until none is left or it stops helping
+        if !options.antennas || antenna_rounds >= ANTENNA_ROUNDS {
+            break;
+        }
+        antenna_rounds += 1;
+        let names: Vec<String> = router.vias.iter().map(|via| via.name.clone()).collect();
+        let found = super::antenna::check_nets(design, lef, &names, &nets);
+        let mut over: Vec<(usize, usize, f64)> = Vec::new();
+        for finding in &found.findings {
+            let Some(layer) = lef.layers.iter().position(|l| l.name == finding.layer) else {
+                // Too much cut area: no other layer takes that
+                continue;
+            };
+            let share = finding.limit / finding.ratio;
+            match over.iter_mut().find(|o| (o.0, o.1) == (finding.net, layer)) {
+                Some(known) => known.2 = known.2.min(share),
+                None => over.push((finding.net, layer, share)),
+            }
+        }
+        over.retain(|(net, _, _)| !no_bars[*net] && nets[*net].is_some());
+        if over.is_empty() {
+            break;
+        }
+        before = Some(Before {
+            router: router.clone(),
+            nets: nets.clone(),
+            unrouted: unrouted.clone(),
+            astray: astray.clone(),
+            kept: kept.clone(),
+            reroutes,
+            in_part,
+            for_antennas,
+        });
+        for (net, layer, share) in over {
+            let Some(wiring) = nets[net].as_ref() else {
+                continue;
+            };
+            let horizontal = lef.layers[layer].direction == super::lef::Direction::Horizontal;
+            let Some(bar) = antenna_bar(wiring, layer, horizontal, share) else {
+                continue;
+            };
+            router.bars[net].push((layer, bar));
+            if nets[net].is_some() {
+                router.take_up(net);
+                nets[net] = None;
+                kept[net] = false;
+                for_antennas += 1;
+                queue.push_back(net);
+            }
+        }
+        if queue.is_empty() {
+            break;
         }
     }
     unrouted.sort_unstable();
@@ -3938,6 +4128,8 @@ pub fn wire_keeping(
         reroutes,
         in_part,
         kept: kept.iter().filter(|kept| **kept).count(),
+        for_antennas,
+        antennas_left: (0..design.nets.len()).filter(|net| no_bars[*net]).collect(),
         dbu: design.dbu,
         layers: lef.layers.iter().map(|layer| layer.name.clone()).collect(),
         via_layers: router.vias.iter().map(|via| via.slots[0]).collect(),

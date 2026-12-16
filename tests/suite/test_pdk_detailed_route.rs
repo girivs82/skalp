@@ -2037,3 +2037,204 @@ fn a_way_that_begins_on_two_vias_does_not_come_back_under_them() {
     }
     assert!(stacks > 100, "{stacks} pins reached through two vias");
 }
+
+/// The fixture's LEF with antenna rules: every routing layer 0.35 um
+/// thick and allowed `limit` times a gate's area in the area of its
+/// wires' sides (far more once a diffusion is on the metal), every
+/// input pin a gate of 0.1 square microns and every output a diffusion
+fn with_antenna_rules(limit: f64) -> String {
+    LEF.replace(
+        "  TYPE ROUTING ;",
+        &format!(
+            "  TYPE ROUTING ;\n  THICKNESS 0.35 ;\n  ANTENNADIFFSIDEAREARATIO PWL ( ( 0 {limit} ) \
+             ( 0.01 {limit} ) ( 0.02 100000 ) ( 20 200000 ) ) ;"
+        ),
+    )
+    .replace(
+        "DIRECTION INPUT ;",
+        "DIRECTION INPUT ;\n    ANTENNAGATEAREA 0.1 ;",
+    )
+    .replace(
+        "DIRECTION OUTPUT ;",
+        "DIRECTION OUTPUT ;\n    ANTENNADIFFAREA 0.4 ;",
+    )
+}
+
+/// [`CHOICE`] wired on the fixture's library with antenna rules of
+/// `limit`, its nets routed again for their gates or not
+fn wired_under(limit: f64, antennas: bool) -> (Built, Wired) {
+    let mut lef = Lef::default();
+    lef.read_text(&with_antenna_rules(limit), "demo_sc.lef")
+        .expect("the LEF reads");
+    let lef = lef.finish().expect("the LEF is complete");
+    let liberty = parse_liberty(LIBERTY).expect("the library parses");
+    let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
+    let library = import_liberty_with(&liberty, &[], &clock_buffers, &[])
+        .expect("the library imports")
+        .0;
+    let built = build_on(library, lef, CHOICE, None);
+    let design = &built.placed.design;
+    let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
+    let options = WiringOptions {
+        antennas,
+        ..Default::default()
+    };
+    let wired = wire(design, &built.lef, &routed, &options).expect("the wires are drawn");
+    (built, wired)
+}
+
+#[test]
+fn a_gate_with_too_much_of_a_layers_metal_on_it_is_found() {
+    use skalp_place_route::asic::antenna;
+    // Wires drawn with no regard for the rules
+    let (built, wired) = wired_under(150.0, false);
+    let design = &built.placed.design;
+    assert_eq!((wired.for_antennas, &wired.antennas_left), (0, &Vec::new()));
+    let found = antenna::check(design, &built.lef, &wired);
+    assert!(found.rules);
+    // Every input pin of a cell is a gate
+    let gates = design
+        .nets
+        .iter()
+        .enumerate()
+        .filter(|(net, _)| wired.nets[*net].is_some())
+        .flat_map(|(_, net)| &net.pins)
+        .filter(|pin| match pin {
+            NetPin::Cell { component, pin } => {
+                let cell = &built.lef.macros[&design.components[*component].cell];
+                cell.pins.get(pin).is_some_and(|p| p.gate_area > 0.0)
+            }
+            NetPin::Port(_) => false,
+        })
+        .count();
+    assert_eq!(found.gates, gates);
+    assert!(!found.findings.is_empty());
+    for finding in &found.findings {
+        // The rule is one of the sides of a routing layer's metal, and
+        // is 150 only while no diffusion is on the metal. That is so on
+        // every layer for a net of an input port; a net a cell drives
+        // is found only on a layer below the one that joins the gate
+        // to its driver, whose output would allow a thousand times more
+        assert!(finding.sides, "{finding:?}");
+        assert_eq!(finding.limit, 150.0, "{finding:?}");
+        assert!(finding.ratio > finding.limit, "{finding:?}");
+        let net = &design.nets[finding.net];
+        assert_eq!(net.name, finding.name);
+        // The gate is a pin of the net
+        assert!(
+            net.pins
+                .iter()
+                .any(|pin| matches!(pin, NetPin::Cell { component, pin }
+                if design.components[*component].name == finding.component && *pin == finding.pin)),
+            "{finding:?}"
+        );
+        // and its net has wires on the layer
+        let layer = built
+            .lef
+            .layers
+            .iter()
+            .position(|layer| layer.name == finding.layer)
+            .expect("a routing layer");
+        let wiring = wired.nets[finding.net].as_ref().expect("it has wires");
+        assert!(
+            wiring.segments.iter().any(|segment| segment.layer == layer),
+            "{finding:?}"
+        );
+    }
+    // The clock's port is on nothing but gates
+    assert!(found.findings.iter().any(|finding| {
+        let pins = &design.nets[finding.net].pins;
+        finding.name == "clk" && pins.iter().any(|pin| matches!(pin, NetPin::Port(_)))
+    }));
+    // The furthest over first
+    assert!(found
+        .findings
+        .windows(2)
+        .all(|pair| pair[0].ratio / pair[0].limit >= pair[1].ratio / pair[1].limit));
+    // The report names each
+    let text = found.text();
+    for finding in &found.findings {
+        assert!(text.contains(&finding.name) && text.contains(&finding.component));
+    }
+}
+
+#[test]
+fn a_net_with_too_much_of_a_layer_on_a_gate_is_routed_again_over_others() {
+    use skalp_place_route::asic::antenna;
+    let (built, plain) = wired_under(150.0, false);
+    let design = &built.placed.design;
+    let before = antenna::check(design, &built.lef, &plain);
+    assert!(!before.findings.is_empty());
+    // The same design with the router minding the rules: no gate is
+    // left over, and the wires are as sound as before
+    let (again, wired) = wired_under(150.0, true);
+    let found = antenna::check(&again.placed.design, &again.lef, &wired);
+    assert_eq!(found.findings, Vec::new());
+    assert_eq!(found.gates, before.gates);
+    assert!(wired.for_antennas > 0);
+    assert_eq!(wired.antennas_left, Vec::<usize>::new());
+    assert!(wired.nets.iter().all(Option::is_some));
+    whole(&again, &wired);
+    assert_eq!(wired.violations, Vec::new());
+    // The nets found before have less of their layer now, and what was
+    // taken off it lies on another
+    let length = |wired: &Wired, net: usize, layer: usize| -> i64 {
+        wired.nets[net]
+            .as_ref()
+            .expect("it has wires")
+            .segments
+            .iter()
+            .filter(|segment| segment.layer == layer)
+            .map(|s| (s.to.0 - s.from.0).abs() + (s.to.1 - s.from.1).abs())
+            .sum()
+    };
+    let mut seen: Vec<(usize, usize)> = Vec::new();
+    for finding in &before.findings {
+        let layer = built
+            .lef
+            .layers
+            .iter()
+            .position(|layer| layer.name == finding.layer)
+            .expect("a routing layer");
+        if seen.contains(&(finding.net, layer)) {
+            continue;
+        }
+        seen.push((finding.net, layer));
+        assert!(
+            length(&wired, finding.net, layer) < length(&plain, finding.net, layer),
+            "{finding:?}"
+        );
+    }
+    // With rules that nothing breaks the router does nothing for them
+    let (_, loose) = wired_under(600.0, true);
+    let (_, unminded) = wired_under(600.0, false);
+    assert_eq!(loose.for_antennas, 0);
+    assert_eq!(loose.nets, unminded.nets);
+}
+
+#[test]
+fn routing_again_for_the_gates_costs_no_net_its_way() {
+    use skalp_place_route::asic::antenna;
+    // A rule tighter than every net can keep here: some find no way
+    // with a layer kept free of them where they are too long on it.
+    // Those have their wires without, and every net still has its own
+    let (plain_built, plain) = wired_under(90.0, false);
+    let before = antenna::check(&plain_built.placed.design, &plain_built.lef, &plain);
+    let (built, wired) = wired_under(90.0, true);
+    assert!(wired.for_antennas > 0);
+    assert!(!wired.antennas_left.is_empty());
+    assert!(wired.nets.iter().all(Option::is_some));
+    whole(&built, &wired);
+    assert_eq!(wired.violations, Vec::new());
+    // The nets left are measured as they lie (one may happen to keep
+    // the rule on its second way), and fewer gates are over
+    // than with wires drawn with no regard for the rule
+    let found = antenna::check(&built.placed.design, &built.lef, &wired);
+    assert!(!found.findings.is_empty());
+    assert!(
+        found.findings.len() < before.findings.len(),
+        "{} {}",
+        found.findings.len(),
+        before.findings.len()
+    );
+}

@@ -762,6 +762,12 @@ impl WiringPass {
         if self.unrouted > 0 {
             out.push_str(&format!(", {} not routed", self.unrouted));
         }
+        if self.for_antennas > 0 {
+            out.push_str(&format!(
+                ", {} routed again for the antenna rules",
+                self.for_antennas
+            ));
+        }
         out
     }
 }
@@ -781,6 +787,9 @@ pub struct WiringPass {
     pub in_part: usize,
     /// Nets it could not route
     pub unrouted: usize,
+    /// How often a net was routed again for the antenna rules (see
+    /// [`wiring::Wired::for_antennas`])
+    pub for_antennas: usize,
 }
 
 /// A design's wires as one routing left them: what [`lay`] returns
@@ -884,6 +893,7 @@ impl Laying<'_> {
                 reroutes: drawn.reroutes,
                 in_part: drawn.in_part,
                 unrouted: drawn.unrouted.len(),
+                for_antennas: drawn.for_antennas,
             });
             log::debug!(
                 "detailed routing: {wiring_seconds:.1} s, {} nets kept as drawn, {} routed again",

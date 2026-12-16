@@ -1115,7 +1115,9 @@ LEF's vias between them):
   (the pads of stacked vias) is lengthened along the layer's direction;
 - a space that a net's metal encloses on all sides and that is smaller
   than the layer's `MINENCLOSEDAREA` is filled with metal, and the
-  gaps that metal leaves to the net's own beside it are closed too.
+  gaps that metal leaves to the net's own beside it are closed too;
+- a gate bears no more of a layer's metal than the antenna rules of
+  the LEF files allow (see "Antenna rules" below).
 
 The finished wires are measured once more as a whole, and
 `design_wiring.rpt` lists what was found: nets not routed, shapes of
@@ -1124,10 +1126,52 @@ the rule, shapes below the least area, enclosed spaces below the
 least, nets in more than one piece. The rules known are width, spacing
 by width and by length side by side, cut spacing, least area and least
 enclosed area. End-of-line
-spacing, minimum step and antenna rules are not, so a
+spacing and minimum step are not, so a
 sign-off check of the PDK's own may still find what this one does not.
 Across its layer's direction a wire only steps from a track of the
 lowest routing layer to the one beside it.
+
+**Antenna rules.** While a chip is made, each layer of metal is etched
+with the layers above it not yet there. Metal that is joined to a
+transistor's gate at that moment, and to no diffusion (a cell's output,
+a diode) through which the charge of the etching could leave, can
+damage the gate when there is too much of it. The LEF files say how
+much is too much: per layer a ratio of the metal's area or of the area
+of its sides (the length around it times the layer's `THICKNESS`) to
+the area of the gates on it (`ANTENNAAREARATIO`,
+`ANTENNASIDEAREARATIO`), and what is allowed once a diffusion is on the
+same metal (`ANTENNADIFFAREARATIO`, `ANTENNADIFFSIDEAREARATIO`, as a
+number or a table by the diffusion's area, with `ANTENNAGATEPLUSDIFF`,
+`ANTENNAAREAMINUSDIFF`, `ANTENNAAREADIFFREDUCEPWL` and the factors);
+each pin of a cell gives its `ANTENNAGATEAREA` and `ANTENNADIFFAREA`.
+The cumulative ratios (`ANTENNACUM...`) are not read; neither sky130
+nor gf180mcu states any.
+
+The drawn wires are measured as OpenROAD's `check_antennas` measures
+them: layer by layer from the lowest, the metal of a net on that layer
+is taken in the pieces it is in while only that layer and those below
+exist, and each piece is held against the gates and diffusions joined
+to it so far. On sky130 the ratio is of the sides, 400 with no
+diffusion and several times that with a cell's output on the metal,
+so the nets at risk are those of the input ports: nothing but gates
+is on them.
+
+Where a gate bears too much of a layer, its net is routed again with a
+band of that layer kept free of it, from the far end of the net's wires
+on the layer and as wide as holds what is too much (the aim is nine
+tenths of the limit). What ran there has to cross the band on another
+layer, whose metal is measured by itself. The gates are then measured
+again, up to six times. A net that finds no way with the band has its
+wires without it, and a round that would leave any net without a way
+is undone as a whole; such gates stay in the report. No diode cell is
+added.
+
+`design_antenna.rpt` lists the gates that bear more than allowed (net,
+cell and pin, layer, ratio and limit), the furthest over first, and
+the build prints their number, or `No gate of N bears more metal than
+the antenna rules allow`, with how often a net was routed again for
+it. With LEF files that state no antenna rule nothing is measured and
+no report is written.
 
 Where a repair on the wires had them drawn again, every pass is printed
 (`pass 1`, `pass 2`, ...: its time, the nets that kept their wires, and
