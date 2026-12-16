@@ -565,6 +565,7 @@ impl Wired {
             joints: count - ends.len(),
             ends,
             links,
+            drawn: true,
         })
     }
 

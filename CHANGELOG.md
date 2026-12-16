@@ -203,9 +203,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   weighs as a wire alone. A cell's own metal beside a wire, which the
   extractor never sees, is no neighbour either. And a rail of the power
   grid adds to a wire two layers over it only where a net's wire runs
-  beside the rail. On gf180mcu's counter, whose layout is the same as
-  before, the wires together weigh 80.9 fF against OpenRCX's 81.6
-  (85.1 before)
+  beside the rail. And a drawn piece is weighed with what is drawn
+  around it where it is, not with how full its part of the chip is:
+  the nearest piece on each side at the distance between their edges
+  (a rail at its own width), and what is under and over it stretch by
+  stretch. On gf180mcu's counter, whose layout is the same as before,
+  the wires together weigh 81.6 fF, as OpenRCX's do (85.1 before), and
+  net by net the differences add up to 0.7 fF
 - **Detailed routing draws every net as a tree** — a pin is joined to
   what is drawn of its net on its own branch of the global route, and
   its way could run through a place of another branch on the way,

@@ -906,6 +906,16 @@ net's wire as its route lays it:
   What covers it from the layers under and over it is taken as before:
   the wires that cross it there, a whole track each, and the power
   grid;
+- once the wires are drawn, nothing of that is a chance any more.
+  Every piece is weighed with the pieces of its layer that run its way
+  where they are drawn: on each side the nearest one within ten
+  pitches, for as long as it runs beside, at the distance between the
+  two edges (a rail or strap at its own width and place). What is under
+  and over a piece is taken stretch by stretch along it: the first
+  layer down, and the first up, on which the power grid or a piece
+  crossing it holds the track there. So a short piece between a gate's
+  pins has no rail under it, and one that crosses a rail has it for the
+  rail's width; on average both had a quarter of one;
 - a wire also has capacitance to the wires that run the same way on
   the layers under it, as a met4 wire has to the met2 wires below: the
   rules' tables of diagonal coupling (`DIAGUNDER`), read at the sideways
