@@ -799,6 +799,7 @@ impl Routed {
                 ends,
                 joints,
                 links,
+                drawn: false,
             }));
         }
         wires

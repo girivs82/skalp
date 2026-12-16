@@ -104,11 +104,18 @@ impl RuleTable {
         self.rows.last().map_or(0.0, |row| row.distance)
     }
 
-    /// The value of a table of diagonal coupling at a sideways distance:
-    /// between its rows in proportion, the first row's nearer than that
-    /// and the last row's farther (how far apart two wires still count is
-    /// for the one who asks: see [`WireModel::ff_per_um_across`])
+    /// The value of a table of diagonal coupling at a sideways distance
+    /// (how far apart two wires still count is for the one who asks: see
+    /// [`WireModel::ff_per_um_across`])
     fn diagonal(&self, distance: f64) -> f64 {
+        self.fringe(distance)
+    }
+
+    /// Capacitance per micron of one side of a wire to everything but
+    /// the neighbour that is `distance` away on that side: between the
+    /// table's rows in proportion, the first row's nearer than that and
+    /// the last row's farther
+    fn fringe(&self, distance: f64) -> f64 {
         let Some(first) = self.rows.first() else {
             return 0.0;
         };
@@ -430,6 +437,11 @@ pub struct LaidWire {
     pub ends: Vec<usize>,
     pub joints: usize,
     pub links: Vec<Link>,
+    /// Whether the pieces lie where they are drawn (a detailed router's
+    /// wires), or where a global route has them for now, some yet to be
+    /// given their track. Drawn pieces are weighed with what is drawn
+    /// beside them, where it is ([`WireModel::beside`]).
+    pub drawn: bool,
 }
 
 /// The net's pin that drives it: a cell's output or an input port
@@ -923,6 +935,12 @@ struct Tracks {
     /// The same, of wires alone: the nets' and the power grid's, not the
     /// cells' own metal
     wires: Vec<Vec<f64>>,
+    /// The same, of the power grid alone
+    grid: Vec<Vec<f64>>,
+    /// How wide the power grid's metal on a track is (microns) and
+    /// where its middle lies across the tracks, by layer and by the
+    /// place of track and stretch
+    grid_width: HashMap<(usize, usize), (f64, i64)>,
     /// Per net with a routed wire: the track of each of its pieces, in
     /// the order of its connections
     taken: Vec<Vec<usize>>,
@@ -931,16 +949,68 @@ struct Tracks {
     /// they run: where across that way each lies, and from where to
     /// where
     steps: HashMap<(usize, i64), Vec<Step>>,
+    /// Every piece drawn, the nets' and the power grid's, by layer, by
+    /// the way it runs (horizontal or not) and by the stretch along
+    /// that way
+    pieces: HashMap<(usize, bool, i64), Vec<Piece>>,
+    /// For a drawn piece (by layer and direction), the stretches of it
+    /// that the pieces on its lower side have it nearest on their upper
+    /// side (from, to, the lower piece): see [`WireModel::drawn_ff`]
+    paired: Paired,
 }
 
-/// A piece across its layer's tracks: the coordinate it runs at, and its
-/// two ends, the lower first
-type Step = (i64, i64, i64);
+/// A piece across its layer's tracks: the coordinate it runs at, its
+/// two ends, the lower first, and its net
+type Step = (i64, i64, i64, usize);
+
+/// What a side of a wire keeps of the rules' figure to everything but
+/// its neighbour, where that neighbour is a piece of the wire's own net.
+/// The extractor the rules are written for books the figure once for the
+/// two pieces that face each other, not once for each: the field between
+/// two pieces at one voltage is no field, and what goes down and up from
+/// the gap they share is one gap's worth.
+const OWN_SHARE: f64 = 0.5;
+
+/// A piece of metal as it is drawn, for what lies beside it: its lower
+/// and upper edge across the way it runs, its two ends along it, and
+/// its net ([`NO_NET`] for the power grid)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Piece {
+    low: i64,
+    high: i64,
+    from: i64,
+    to: i64,
+    net: usize,
+}
+
+/// By a drawn piece (with its layer and direction), the stretches of it
+/// that pieces on its lower side are paired with (from, to, that piece)
+type Paired = HashMap<(usize, bool, Piece), Vec<(i64, i64, Piece)>>;
+
+/// The net of the power grid's metal among the [`Piece`]s
+const NO_NET: usize = usize::MAX;
+
+/// One side of a drawn piece: the stretches along it that have another
+/// piece nearest to them there (from, to, that piece), and the
+/// stretches that have none within reach
+type Side = (Vec<(i64, i64, Piece)>, Vec<(i64, i64)>);
+
+/// How many layers down and up a drawn piece is looked at for what is
+/// under and over it (see [`WireModel::cover_on`])
+const LAYERS_OF_COVER: usize = 5;
+
+/// A piece further than this many pitches from a wire's edge is no
+/// neighbour of it, whatever the rules' tables reach
+const PITCHES_BESIDE: i64 = 10;
 
 /// A step that has no other step of its layer this many pitches to its
 /// lower side weighs twice on the wire above it (see
 /// [`WireModel::ff_per_um_over_steps`])
 const STEP_ALONE: f64 = 10.0;
+
+/// The same reach for a wire along its tracks, in tracks (see
+/// [`WireModel::ff_per_um_across`])
+const WIRE_ALONE: i64 = 10;
 
 fn stretches_of(model: &WireModel, layer: usize) -> usize {
     model.tracks.as_ref().map_or(1, |t| t.size[layer].1)
@@ -1126,9 +1196,13 @@ impl<'a> WireModel<'a> {
                 stretch,
                 fill: size.iter().map(|&(t, n)| vec![0.0; t * n]).collect(),
                 wires: size.iter().map(|&(t, n)| vec![0.0; t * n]).collect(),
+                grid: size.iter().map(|&(t, n)| vec![0.0; t * n]).collect(),
+                grid_width: HashMap::default(),
                 size,
                 taken: vec![Vec::new(); design.nets.len()],
                 steps: HashMap::default(),
+                pieces: HashMap::default(),
+                paired: HashMap::default(),
             });
         }
         // Per track: the cells' and the power grid's metal, and the trees
@@ -1145,19 +1219,57 @@ impl<'a> WireModel<'a> {
         // A rail or strap takes up every track it covers, and is one
         // wire, on the track down its middle
         let mut grid = Laid::default();
-        for (layer, shape) in power_metal(design, lef) {
+        let mut grid_width: HashMap<(usize, usize), (f64, i64)> = HashMap::default();
+        let mut drawn: Vec<(usize, bool, Piece)> = Vec::new();
+        for (layer, shape, wire) in grid_metal(design, lef) {
             if let Some(&layer) = index_of.get(layer) {
                 model.lay_box(&mut laid, &mut on_tracks, layer, shape);
+                // The pad of a via between two wires of the grid is
+                // metal on the layer, and no more: it covers nothing
+                // and is beside nothing, as the extractor has it
+                if !wire {
+                    continue;
+                }
                 model.lay_area(&mut area, layer, model.whole_tracks(layer, shape));
                 let (x0, y0, x1, y1) = shape;
-                let (at, from, to) = if model.layers[layer].horizontal {
-                    ((y0 + y1) / 2, x0, x1)
+                let (at, from, to, wide) = if model.layers[layer].horizontal {
+                    ((y0 + y1) / 2, x0, x1, y1 - y0)
                 } else {
-                    ((x0 + x1) / 2, y0, y1)
+                    ((x0 + x1) / 2, y0, y1, x1 - x0)
                 };
+                let wide = wide as f64 / model.dbu;
                 model.on_track(layer, at, from, to, |slot, length| {
                     *grid.entry((layer, slot)).or_insert(0.0) += length;
+                    let widest = grid_width.entry((layer, slot)).or_insert((0.0, at));
+                    if wide > widest.0 {
+                        *widest = (wide, at);
+                    }
                 });
+                // As it is drawn, running the way it is longer
+                let piece = if x1 - x0 >= y1 - y0 {
+                    (
+                        true,
+                        Piece {
+                            low: y0,
+                            high: y1,
+                            from: x0,
+                            to: x1,
+                            net: NO_NET,
+                        },
+                    )
+                } else {
+                    (
+                        false,
+                        Piece {
+                            low: x0,
+                            high: x1,
+                            from: y0,
+                            to: y1,
+                            net: NO_NET,
+                        },
+                    )
+                };
+                drawn.push((layer, piece.0, piece.1));
             }
         }
         // Every net's tree: a wire of the layer's width on one track
@@ -1211,7 +1323,12 @@ impl<'a> WireModel<'a> {
             if let Some(tracks) = &mut model.tracks {
                 for ((layer, slot), length) in grid {
                     tracks.wires[layer][slot] += length;
+                    tracks.grid[layer][slot] += length;
                 }
+                tracks.grid_width = grid_width;
+            }
+            for (layer, horizontal, piece) in drawn {
+                model.draw(layer, horizontal, piece);
             }
             model.take_tracks(routed);
         }
@@ -1435,10 +1552,341 @@ impl<'a> WireModel<'a> {
         }
     }
 
-    /// How much of a stretch of a track holds metal other than `own`:
-    /// nothing beyond the layer's tracks; more than one where several
-    /// wires are laid on the one track
-    fn on_slot(&self, layer: usize, track: i64, stretch: usize, own: &Laid) -> f64 {
+    /// A net's drawn piece as the pieces around it see it: its edges
+    /// across the way it runs and its two ends
+    fn piece_of(&self, net: usize, run: &Run) -> Piece {
+        let half = (self.layers[run.layer].width * self.dbu / 2.0).round() as i64;
+        Piece {
+            low: run.at - half,
+            high: run.at + half,
+            from: run.from.min(run.to),
+            to: run.from.max(run.to),
+            net,
+        }
+    }
+
+    /// What a drawn piece has beside it on its lower side or on its
+    /// upper: the other pieces of its layer that run its way, the nets'
+    /// and the power grid's, each where it is and as wide as it is. The
+    /// stretches of the piece that have one nearest to them, within
+    /// [`PITCHES_BESIDE`] pitches of its edge, and the stretches that
+    /// have none. Of two as near, the one that begins first is the one
+    /// beside (two pieces of a net overlap where they meet, each drawn
+    /// half a width beyond its end).
+    ///
+    /// Pieces that run the other way are no neighbours: beside a step
+    /// across the tracks that leaves the steps of other wires, and not
+    /// the wires along the tracks, which meet it end on.
+    fn nearest(&self, layer: usize, horizontal: bool, piece: &Piece, upper: bool) -> Side {
+        let (from, to) = (piece.from, piece.to);
+        let Some(tracks) = &self.tracks else {
+            return (Vec::new(), vec![(from, to)]);
+        };
+        if to <= from {
+            return (Vec::new(), Vec::new());
+        }
+        let origin = if horizontal {
+            self.origin.0
+        } else {
+            self.origin.1
+        };
+        let reach = (PITCHES_BESIDE as f64 * self.layers[layer].pitch * self.dbu).round() as i64;
+        // Edge to edge, for the pieces wholly to this side
+        let gap = |other: &Piece| {
+            if upper {
+                other.low - piece.high
+            } else {
+                piece.low - other.high
+            }
+        };
+        let first = (from - origin).div_euclid(tracks.stretch);
+        let last = (to - 1 - origin).div_euclid(tracks.stretch);
+        let mut there: Vec<Piece> = (first..=last)
+            .filter_map(|stretch| tracks.pieces.get(&(layer, horizontal, stretch)))
+            .flatten()
+            .filter(|other| other.from < to && other.to > from)
+            .filter(|other| gap(other) > 0 && gap(other) < reach)
+            .copied()
+            .collect();
+        there.sort_unstable_by_key(|other| (gap(other), other.from, other.to, other.net));
+        there.dedup();
+        // What of the piece has nothing nearer yet
+        let mut met = Vec::new();
+        let mut open = vec![(from, to)];
+        for other in there {
+            let mut left = Vec::with_capacity(open.len() + 1);
+            for (lo, hi) in open {
+                let (a, b) = (lo.max(other.from), hi.min(other.to));
+                if b <= a {
+                    left.push((lo, hi));
+                    continue;
+                }
+                met.push((a, b, other));
+                if lo < a {
+                    left.push((lo, a));
+                }
+                if b < hi {
+                    left.push((b, hi));
+                }
+            }
+            open = left;
+            if open.is_empty() {
+                break;
+            }
+        }
+        (met, open)
+    }
+
+    /// Pair every drawn piece with what is nearest on its upper side,
+    /// and keep the pairs by the upper piece: a piece is weighed on its
+    /// lower side by the pieces that look up at it, as the extractor
+    /// the rules are written for goes through a layer (see
+    /// [`WireModel::drawn_ff`])
+    fn pair_pieces(&mut self) {
+        let Some(tracks) = &self.tracks else {
+            return;
+        };
+        let mut all: Vec<(usize, bool, Piece)> = tracks
+            .pieces
+            .iter()
+            .flat_map(|(&(layer, horizontal, _), pieces)| {
+                pieces.iter().map(move |&piece| (layer, horizontal, piece))
+            })
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        let mut paired = Paired::default();
+        for (layer, horizontal, lower) in all {
+            for (from, to, upper) in self.nearest(layer, horizontal, &lower, true).0 {
+                // The power grid's metal is weighed for no one
+                if upper.net != NO_NET {
+                    paired
+                        .entry((layer, horizontal, upper))
+                        .or_default()
+                        .push((from, to, lower));
+                }
+            }
+        }
+        if let Some(tracks) = &mut self.tracks {
+            tracks.paired = paired;
+        }
+    }
+
+    /// What a line along a layer has under and over it, stretch by
+    /// stretch (from, to, the layer under, the layer over), as the
+    /// extractor the rules are written for sees it: each layer in cells
+    /// a pitch wide across its tracks and a wire's width long, a cell
+    /// taken by any wire of the power grid that touches it and by any
+    /// net's piece that runs across the line; under the line is the
+    /// first layer going down with a taken cell on it, over it the
+    /// first going up, within [`LAYERS_OF_COVER`] layers. Pieces of
+    /// nets that run the same way are no cover (they are beside or they
+    /// are not), and a cell's own metal is none.
+    fn cover_on(
+        &self,
+        layer: usize,
+        horizontal: bool,
+        line: i64,
+        (from, to): (i64, i64),
+    ) -> Vec<(i64, i64, Option<usize>, Option<usize>)> {
+        let Some(tracks) = &self.tracks else {
+            return vec![(from, to, None, None)];
+        };
+        let origin = |horizontal: bool| {
+            if horizontal {
+                self.origin.0
+            } else {
+                self.origin.1
+            }
+        };
+        // A stretch of metal widened to the cells it touches
+        let cells = |lo: i64, hi: i64, size: i64, anchor: i64| {
+            if size <= 0 {
+                return (lo, hi);
+            }
+            (
+                anchor + (lo - anchor).div_euclid(size) * size,
+                anchor + ((hi - anchor).div_euclid(size) + 1) * size,
+            )
+        };
+        let low = layer.saturating_sub(LAYERS_OF_COVER);
+        let high = (layer + LAYERS_OF_COVER).min(self.layers.len() - 1);
+        let mut taken: Vec<Vec<(i64, i64)>> = vec![Vec::new(); self.layers.len()];
+        for other in (low..=high).filter(|&other| other != layer) {
+            let that = &self.layers[other];
+            let pitch = if that.track_step > 0 {
+                that.track_step
+            } else {
+                (that.pitch * self.dbu).round() as i64
+            };
+            let width = (that.width * self.dbu).round() as i64;
+            let edge = that.track_start - pitch / 2;
+            // Along the line and across it: a pitch across the other
+            // layer's tracks, a width along them
+            let (along, across) = if that.horizontal == horizontal {
+                ((width, 0), (pitch, edge))
+            } else {
+                ((pitch, edge), (width, 0))
+            };
+            let mut hit = |lo: i64, hi: i64, a: i64, b: i64| {
+                let (a, b) = cells(a, b, across.0, across.1);
+                if a <= line && line < b {
+                    let (lo, hi) = cells(lo, hi, along.0, along.1);
+                    if lo < to && hi > from {
+                        taken[other].push((lo.max(from), hi.min(to)));
+                    }
+                }
+            };
+            // Pieces that run across the line, the nets' and the
+            // grid's, are found by where it lies: there, and as far
+            // from there as a cell reaches beyond the metal in it
+            let beyond = pitch.max(width);
+            let stretch_of =
+                |at: i64, horizontal: bool| (at - origin(horizontal)).div_euclid(tracks.stretch);
+            for crossing in
+                stretch_of(line - beyond, !horizontal)..=stretch_of(line + beyond, !horizontal)
+            {
+                for piece in tracks
+                    .pieces
+                    .get(&(other, !horizontal, crossing))
+                    .into_iter()
+                    .flatten()
+                {
+                    hit(piece.low, piece.high, piece.from, piece.to);
+                }
+            }
+            // and the grid's that run its way, by where it runs
+            let first = stretch_of(from - beyond, horizontal);
+            let last = stretch_of(to - 1 + beyond, horizontal);
+            for stretch in first..=last {
+                for piece in tracks
+                    .pieces
+                    .get(&(other, horizontal, stretch))
+                    .into_iter()
+                    .flatten()
+                    .filter(|piece| piece.net == NO_NET)
+                {
+                    hit(piece.from, piece.to, piece.low, piece.high);
+                }
+            }
+        }
+        let mut cuts: Vec<i64> = taken
+            .iter()
+            .flatten()
+            .flat_map(|&(lo, hi)| [lo, hi])
+            .filter(|&cut| cut > from && cut < to)
+            .collect();
+        cuts.extend([from, to]);
+        cuts.sort_unstable();
+        cuts.dedup();
+        cuts.windows(2)
+            .map(|pair| {
+                let middle = (pair[0] + pair[1]) / 2;
+                let covered = |other: &usize| {
+                    taken[*other]
+                        .iter()
+                        .any(|&(lo, hi)| lo <= middle && middle < hi)
+                };
+                (
+                    pair[0],
+                    pair[1],
+                    (low..layer).rev().find(covered),
+                    (layer + 1..=high).find(covered),
+                )
+            })
+            .collect()
+    }
+
+    /// The capacitance of a drawn piece of a net, in femtofarads, as
+    /// the extractor the rules are written for comes to it. It goes
+    /// through the pieces of a layer that run one way and pairs each
+    /// with what is nearest on its upper side
+    /// ([`WireModel::nearest`]), stretch by stretch. Such a pair
+    /// weighs, on the upper side of the lower piece and on the lower
+    /// side of the upper one alike, what the rules give at the distance
+    /// between them with what is under and over the *lower* piece there
+    /// ([`WireModel::cover_on`] on the line of its lower edge):
+    ///
+    /// - two nets: the capacitance to the neighbour and to the rest;
+    /// - two pieces of one net: no neighbour to charge, only what the
+    ///   rules give to everything but a neighbour that near, once for
+    ///   the pair: half each under or over other metal, and all of it
+    ///   to the lower piece where there is none.
+    ///
+    /// A stretch of the upper side with nothing in reach weighs as a
+    /// wire alone. So does a stretch of the lower side with nothing in
+    /// reach. But a stretch of the lower side whose piece below is
+    /// paired with another (two pieces of a net that overlap where they
+    /// meet are both over it, and it is paired with one) weighs
+    /// nothing.
+    fn drawn_ff(&self, net: usize, run: &Run) -> f64 {
+        let length = (run.to - run.from).abs() as f64 / self.dbu;
+        let alone = self.layers[run.layer].alone_ff_per_um;
+        let (Some(rules), Some(tracks)) = (self.rules, &self.tracks) else {
+            return length * alone;
+        };
+        let (layer, horizontal) = (run.layer, run.horizontal);
+        let piece = self.piece_of(net, run);
+        let key = |layer: Option<usize>| layer.map_or(0, |layer| layer + 1);
+        // A stretch on a line, at what a table gives it (told whether
+        // anything is under or over); half a lone wire without a table
+        let weigh = |line: i64, stretch: (i64, i64), rate: &dyn Fn(&RuleTable, bool) -> f64| {
+            self.cover_on(layer, horizontal, line, stretch)
+                .into_iter()
+                .map(|(from, to, under, over)| {
+                    (to - from) as f64 / self.dbu
+                        * rules
+                            .table(layer, key(under), key(over))
+                            .map_or(alone / 2.0, |table| {
+                                rate(table, under.is_some() || over.is_some())
+                            })
+                })
+                .sum::<f64>()
+        };
+        let lone = |table: &RuleTable, _: bool| table.fringe(f64::INFINITY);
+        let um = |gap: i64| gap as f64 / self.dbu;
+        let mut total = 0.0;
+        // Its upper side: what it is paired with, and the rest alone
+        let (met, open) = self.nearest(layer, horizontal, &piece, true);
+        for (from, to, upper) in met {
+            let distance = um(upper.low - piece.high);
+            total += weigh(piece.low, (from, to), &|table, covered| {
+                if upper.net == net {
+                    table.fringe(distance) * if covered { OWN_SHARE } else { 1.0 }
+                } else {
+                    table.side(distance)
+                }
+            });
+        }
+        for stretch in open {
+            total += weigh(piece.low, stretch, &lone);
+        }
+        // Its lower side: the pieces paired with it, and alone where
+        // nothing is in reach
+        for &(from, to, lower) in tracks
+            .paired
+            .get(&(layer, horizontal, piece))
+            .into_iter()
+            .flatten()
+        {
+            let distance = um(piece.low - lower.high);
+            total += weigh(lower.low, (from, to), &|table, covered| {
+                if lower.net == net {
+                    table.fringe(distance) * if covered { OWN_SHARE } else { 0.0 }
+                } else {
+                    table.side(distance)
+                }
+            });
+        }
+        for stretch in self.nearest(layer, horizontal, &piece, false).1 {
+            total += weigh(piece.low, stretch, &lone);
+        }
+        total
+    }
+
+    /// How much of a stretch of a track holds the wire of the net that
+    /// `own` is of, up to all of it
+    fn own_on_slot(&self, layer: usize, track: i64, stretch: usize, own: &Laid) -> f64 {
         let Some(tracks) = &self.tracks else {
             return 0.0;
         };
@@ -1448,7 +1896,7 @@ impl<'a> WireModel<'a> {
         }
         let slot = track as usize * stretches + stretch;
         let own = own.get(&(layer, slot)).copied().unwrap_or(0.0);
-        ((tracks.fill[layer][slot] - own) / tracks.stretch as f64).max(0.0)
+        (own / tracks.stretch as f64).clamp(0.0, 1.0)
     }
 
     /// The connections of a spanning tree over points (Prim's algorithm,
@@ -1558,6 +2006,37 @@ impl<'a> WireModel<'a> {
         }
     }
 
+    /// Whether a piece of a net's wire lies where it says: one of a
+    /// drawn wire, not a stretch that is yet to be given its track, nor
+    /// half of a connection that may go either way round a corner
+    fn is_drawn(wire: &LaidWire, run: &Run) -> bool {
+        wire.drawn && run.within.is_none() && run.weight == 1.0
+    }
+
+    /// Keep a drawn piece for what lies beside it ([`WireModel::beside`])
+    fn draw(&mut self, layer: usize, horizontal: bool, piece: Piece) {
+        let origin = if horizontal {
+            self.origin.0
+        } else {
+            self.origin.1
+        };
+        let Some(tracks) = &mut self.tracks else {
+            return;
+        };
+        if piece.to <= piece.from {
+            return;
+        }
+        let first = (piece.from - origin).div_euclid(tracks.stretch);
+        let last = (piece.to - 1 - origin).div_euclid(tracks.stretch);
+        for stretch in first..=last {
+            tracks
+                .pieces
+                .entry((layer, horizontal, stretch))
+                .or_default()
+                .push(piece);
+        }
+    }
+
     fn fill(&mut self, layer: usize, slot: usize, length: f64) {
         if let Some(tracks) = &mut self.tracks {
             tracks.fill[layer][slot] += length;
@@ -1596,10 +2075,11 @@ impl<'a> WireModel<'a> {
         for (net, wire) in routed.iter().enumerate() {
             let runs = wire.iter().flat_map(|w| &w.links).flat_map(|l| &l.runs);
             for (index, run) in runs.enumerate() {
+                if wire.as_ref().is_some_and(|wire| Self::is_drawn(wire, run)) {
+                    self.draw(run.layer, run.horizontal, self.piece_of(net, run));
+                }
                 // A piece across its layer's tracks lies on none
                 if self.crosses(run) {
-                    // As drawn, half its width past each end
-                    let half = (self.layers[run.layer].width * self.dbu / 2.0).round() as i64;
                     let (from, to) = (run.from.min(run.to), run.from.max(run.to));
                     let origin = if run.horizontal {
                         self.origin.0
@@ -1607,14 +2087,14 @@ impl<'a> WireModel<'a> {
                         self.origin.1
                     };
                     if let Some(tracks) = &mut self.tracks {
-                        let first = (from - half - origin).div_euclid(tracks.stretch);
-                        let last = (to + half - origin).div_euclid(tracks.stretch);
+                        let first = (from - origin).div_euclid(tracks.stretch);
+                        let last = (to - origin).div_euclid(tracks.stretch);
                         for stretch in first..=last {
-                            tracks.steps.entry((run.layer, stretch)).or_default().push((
-                                run.at,
-                                from - half,
-                                to + half,
-                            ));
+                            tracks
+                                .steps
+                                .entry((run.layer, stretch))
+                                .or_default()
+                                .push((run.at, from, to, net));
                         }
                     }
                     continue;
@@ -1679,6 +2159,7 @@ impl<'a> WireModel<'a> {
         if let Some(tracks) = &mut self.tracks {
             tracks.taken = taken;
         }
+        self.pair_pieces();
     }
 
     /// Wires as they are laid, as resistors and capacitors: a branch for
@@ -1734,9 +2215,18 @@ impl<'a> WireModel<'a> {
                             piece += 1;
                             let um = run.weight * (run.to - run.from).abs() as f64 / self.dbu;
                             branch.resistance_ohm += um * self.layers[run.layer].ohm_per_um;
-                            // Without tracks, and for a piece that
-                            // lies across them, by what its square of
-                            // the chip holds
+                            // A drawn piece, by the pieces that run
+                            // its way beside it, where they are
+                            let drawn = self.tracks.is_some() && Self::is_drawn(wire, run);
+                            if drawn {
+                                branch.capacitance_ff += self.drawn_ff(net, run);
+                                if self.crosses(run) {
+                                    continue;
+                                }
+                            }
+                            // Without tracks, and for a piece across
+                            // them that is not drawn, by what its
+                            // square of the chip holds
                             if self.tracks.is_none() || self.crosses(run) {
                                 self.along(
                                     run.horizontal,
@@ -1781,10 +2271,11 @@ impl<'a> WireModel<'a> {
                                 // are in truth on the tracks next to it
                                 let same = self.on_slot(layer, track, stretch, &own_tracks);
                                 let beside = |side: i64, k: i64| {
-                                    let there =
-                                        self.on_slot(layer, track + side * k, stretch, &own_tracks);
+                                    let at = track + side * k;
+                                    let there = self.wire_on_slot(layer, at, stretch, &own_tracks);
                                     let pushed = if k == 1 { same / 2.0 } else { 0.0 };
-                                    (there + pushed).min(1.0)
+                                    let own = self.own_on_slot(layer, at, stretch, &own_tracks);
+                                    ((there + pushed).min(1.0), own)
                                 };
                                 let across = self.ff_per_um_across(
                                     layer,
@@ -1793,14 +2284,14 @@ impl<'a> WireModel<'a> {
                                     square,
                                     &own_tracks,
                                 );
-                                branch.capacitance_ff += run.weight * length / self.dbu
-                                    * (self.ff_per_um_beside(
-                                        layer,
-                                        run.horizontal,
-                                        square,
-                                        beside,
-                                    ) + across
-                                        + over_steps);
+                                // (a drawn piece has its sides already)
+                                let sides = if drawn {
+                                    0.0
+                                } else {
+                                    self.ff_per_um_beside(layer, run.horizontal, square, beside)
+                                };
+                                branch.capacitance_ff +=
+                                    run.weight * length / self.dbu * (sides + across + over_steps);
                             });
                         }
                         branch
@@ -1907,18 +2398,64 @@ impl<'a> WireModel<'a> {
         own: Option<&Footprint>,
     ) -> f64 {
         let beside = self.occupancy(layer, square, own);
-        self.ff_per_um_beside(layer, horizontal, square, |_, _| beside)
+        self.ff_per_um_beside(layer, horizontal, square, |_, _| (beside, 0.0))
     }
 
     /// As [`WireModel::ff_per_um`], with the chance that the track `k`
     /// tracks to one side (-1) or the other (1) holds metal given by
-    /// `beside`
+    /// `beside`: another net's (or a cell's, or the power grid's) first,
+    /// then the wire's own net's.
+    ///
+    /// A piece of the wire's own net beside it is no neighbour to charge:
+    /// the two are at one voltage. It is still metal: the field of that
+    /// side that would have ended further off ends on it, and what is
+    /// left goes down and up as it does beside any neighbour that near.
+    /// So that side weighs the table's figure to everything but the
+    /// neighbour, less what the neighbour takes of it ([`OWN_SHARE`]).
     fn ff_per_um_beside(
         &self,
         layer: usize,
         horizontal: bool,
         square: usize,
-        beside: impl Fn(i64, i64) -> f64,
+        beside: impl Fn(i64, i64) -> (f64, f64),
+    ) -> f64 {
+        let this = &self.layers[layer];
+        // The nearest neighbour on one side: k tracks away when the k-1
+        // nearer tracks are free and that one is not
+        self.ff_per_um_sides(layer, horizontal, square, |table, own_share, way| {
+            let mut side = 0.0;
+            let mut free = 1.0;
+            let mut k = 1;
+            loop {
+                let distance = k as f64 * this.pitch - this.width;
+                if distance >= table.reach() || free < 1e-9 {
+                    break;
+                }
+                let (others, own) = beside(way, k);
+                let others = others.clamp(0.0, 1.0);
+                let own = own.clamp(0.0, 1.0 - others);
+                let distance = distance.max(0.0);
+                side += free
+                    * (others * table.side(distance) + own * own_share * table.fringe(distance));
+                free *= 1.0 - others - own;
+                k += 1;
+            }
+            side + free * table.alone()
+        })
+    }
+
+    /// Capacitance per micron of a wire on a layer in a square, in
+    /// femtofarads: for each of what it can have under and over it there
+    /// (by [`WireModel::covered`]) the rules' table, and from `side` what
+    /// one side of the wire (-1 or 1) weighs by that table. `side` is
+    /// also given the share that a neighbour of the wire's own net
+    /// leaves of the table's figure (see [`WireModel::ff_per_um_beside`]).
+    fn ff_per_um_sides(
+        &self,
+        layer: usize,
+        horizontal: bool,
+        square: usize,
+        side: impl Fn(&RuleTable, f64, i64) -> f64,
     ) -> f64 {
         let Some(rules) = self.rules else {
             return self.layers[layer].alone_ff_per_um;
@@ -1943,33 +2480,20 @@ impl<'a> WireModel<'a> {
                     total += share * this.alone_ff_per_um;
                     continue;
                 };
-                // The nearest neighbour on one side: k tracks away when
-                // the k-1 nearer tracks are free and that one is not
                 for way in [-1, 1] {
-                    let mut side = 0.0;
-                    let mut free = 1.0;
-                    let mut k = 1;
-                    loop {
-                        let distance = k as f64 * this.pitch - this.width;
-                        if distance >= table.reach() || free < 1e-9 {
-                            break;
-                        }
-                        let taken = beside(way, k);
-                        side += free * taken * table.side(distance.max(0.0));
-                        free *= 1.0 - taken;
-                        k += 1;
-                    }
-                    side += free * table.alone();
-                    total += share * side;
+                    total += share * side(table, OWN_SHARE, way);
                 }
             }
         }
         total
     }
 
-    /// How much of a stretch of a track holds a wire other than `own`,
-    /// up to all of it: a net's or the power grid's, not a cell's metal
-    fn wire_on_slot(&self, layer: usize, track: i64, stretch: usize, own: &Laid) -> f64 {
+    /// How much of a stretch of a track holds wire other than `own`: a
+    /// net's or the power grid's, not a cell's metal, which the
+    /// extractor the rules are written for never sees. Nothing beyond
+    /// the layer's tracks; more than one where several wires are laid
+    /// on the one track.
+    fn on_slot(&self, layer: usize, track: i64, stretch: usize, own: &Laid) -> f64 {
         let Some(tracks) = &self.tracks else {
             return 0.0;
         };
@@ -1979,7 +2503,53 @@ impl<'a> WireModel<'a> {
         }
         let slot = track as usize * stretches + stretch;
         let own = own.get(&(layer, slot)).copied().unwrap_or(0.0);
-        ((tracks.wires[layer][slot] - own) / tracks.stretch as f64).clamp(0.0, 1.0)
+        ((tracks.wires[layer][slot] - own) / tracks.stretch as f64).max(0.0)
+    }
+
+    /// As [`WireModel::on_slot`], up to all of the stretch
+    fn wire_on_slot(&self, layer: usize, track: i64, stretch: usize, own: &Laid) -> f64 {
+        self.on_slot(layer, track, stretch, own).min(1.0)
+    }
+
+    /// How much of a stretch of a track the power grid holds, up to all
+    /// of it, how wide its metal there is (microns) and where its
+    /// middle lies across the tracks
+    fn grid_on_slot(&self, layer: usize, track: i64, stretch: usize) -> (f64, f64, i64) {
+        let this = &self.layers[layer];
+        let centre = this.track_start + track * this.track_step;
+        let Some(tracks) = &self.tracks else {
+            return (0.0, this.width, centre);
+        };
+        let (count, stretches) = tracks.size[layer];
+        if track < 0 || track >= count as i64 {
+            return (0.0, this.width, centre);
+        }
+        let slot = track as usize * stretches + stretch;
+        let (width, at) = tracks
+            .grid_width
+            .get(&(layer, slot))
+            .copied()
+            .unwrap_or((this.width, centre));
+        (
+            (tracks.grid[layer][slot] / tracks.stretch as f64).clamp(0.0, 1.0),
+            width,
+            at,
+        )
+    }
+
+    /// As [`WireModel::wire_on_slot`], of the nets' wires alone
+    fn net_on_slot(&self, layer: usize, track: i64, stretch: usize, own: &Laid) -> f64 {
+        let Some(tracks) = &self.tracks else {
+            return 0.0;
+        };
+        let (count, stretches) = tracks.size[layer];
+        if track < 0 || track >= count as i64 {
+            return 0.0;
+        }
+        let slot = track as usize * stretches + stretch;
+        let own = own.get(&(layer, slot)).copied().unwrap_or(0.0);
+        let nets = tracks.wires[layer][slot] - tracks.grid[layer][slot] - own;
+        (nets / tracks.stretch as f64).clamp(0.0, 1.0)
     }
 
     /// Capacitance per micron that a wire on a track gets from wires
@@ -2001,6 +2571,16 @@ impl<'a> WireModel<'a> {
     /// that ends on the wire above is field its own tables already
     /// count, as ending on whatever lies around it. With little else
     /// near it, the upper wire has no such field to give up.
+    ///
+    /// The extractor measures from the nets' wires, each with the wire
+    /// next to it on its upper side, and from what is left of a wire
+    /// that has none there or none on its lower side. Two things follow
+    /// that are its doing rather than the rules'. A wire with nothing
+    /// within [`WIRE_ALONE`] tracks of its lower side is measured twice
+    /// and counts twice. And the power grid's rails and straps, which
+    /// are only ever what a net's wire has beside it, count where they
+    /// are that: for the length a net's wire is the next thing on their
+    /// upper side, within the same reach, and not at all without one.
     fn ff_per_um_across(
         &self,
         layer: usize,
@@ -2043,18 +2623,41 @@ impl<'a> WireModel<'a> {
             if open <= 0.0 {
                 continue;
             }
-            let gap = |a: i64, b: i64| {
-                ((a - b).abs() as f64 / self.dbu - (this.width + that.width) / 2.0).max(0.0)
+            let gap = |a: i64, b: i64, wide: f64| {
+                ((a - b).abs() as f64 / self.dbu - (this.width + wide) / 2.0).max(0.0)
             };
+            let none = Laid::default();
             // Every wire below that meets this one first
             let mut term = 0.0;
             let reach = (TRACKS_ACROSS + 1) * this.track_step;
             for j in nearest(that, at - reach)..=nearest(that, at + reach) {
-                let wire = self.wire_on_slot(other, j, stretch, own);
-                if wire <= 0.0 {
+                let below = centre(that, j);
+                let net = self.net_on_slot(other, j, stretch, own);
+                // A net's wire with nothing on its layer within reach
+                // on its lower side counts twice (see
+                // [`WireModel::ff_per_um_over_steps`])
+                let lone: f64 = (1..=WIRE_ALONE)
+                    .map(|k| 1.0 - self.wire_on_slot(other, j - k, stretch, &none))
+                    .product();
+                // A rail or strap counts where the nearest wire on its
+                // upper side, within the same reach, is a net's
+                let (rail, rail_width, rail_at) = self.grid_on_slot(other, j, stretch);
+                let mut beside = 0.0;
+                if rail > 0.0 {
+                    let mut free = 1.0;
+                    for k in 1..=WIRE_ALONE {
+                        let wire = self.wire_on_slot(other, j + k, stretch, &none);
+                        let (grid, _, _) = self.grid_on_slot(other, j + k, stretch);
+                        let grid = grid.min(wire);
+                        beside += free * (wire - grid);
+                        free *= 1.0 - wire;
+                    }
+                }
+                let wire = net * (1.0 + lone);
+                let rail = rail * beside;
+                if wire + rail <= 0.0 {
                     continue;
                 }
-                let below = centre(that, j);
                 let mut free = 1.0;
                 let mut met = false;
                 for k in outward(this, below) {
@@ -2065,7 +2668,9 @@ impl<'a> WireModel<'a> {
                     free *= 1.0 - self.wire_on_slot(layer, k, stretch, own);
                 }
                 if met {
-                    term += wire * free * rules.diagonal(other, layer, gap(below, at));
+                    term += wire * free * rules.diagonal(other, layer, gap(below, at, that.width));
+                    term +=
+                        rail * free * rules.diagonal(other, layer, gap(rail_at, at, rail_width));
                 }
             }
             total += open * term;
@@ -2128,7 +2733,7 @@ impl<'a> WireModel<'a> {
                 continue;
             }
             let alone = (STEP_ALONE * that.pitch * self.dbu).round() as i64;
-            for &(across, from, to) in steps {
+            for &(across, from, to, _) in steps {
                 let (start, end) = (from.max(span.0), to.min(span.1));
                 if end <= start {
                     continue;
@@ -2151,7 +2756,7 @@ impl<'a> WireModel<'a> {
                 if !met {
                     continue;
                 }
-                let beside = steps.iter().any(|&(other_at, a, b)| {
+                let beside = steps.iter().any(|&(other_at, a, b, _)| {
                     other_at < across && across - other_at <= alone && a < end && b > start
                 });
                 let times = if beside { 1.0 } else { 2.0 };
@@ -2228,15 +2833,29 @@ pub(super) fn fixed_metal<'l>(design: &Design, lef: &'l Lef) -> Vec<Rail<'l>> {
 /// The wires of the power grid: the rows' rails and the straps and via
 /// pads over them
 pub(super) fn power_metal<'l>(design: &Design, lef: &'l Lef) -> Vec<Rail<'l>> {
-    let mut metal = WireModel::rails(design, lef);
+    grid_metal(design, lef)
+        .into_iter()
+        .map(|(layer, shape, _)| (layer, shape))
+        .collect()
+}
+
+/// The metal of the power grid, each piece with whether it is a wire of
+/// it (a rail or a strap) and not the pad of a via between two of them.
+/// The pads are metal to keep off, but an extractor sees the wires only.
+fn grid_metal<'l>(design: &Design, lef: &'l Lef) -> Vec<(&'l str, Box, bool)> {
+    let mut metal: Vec<(&str, Box, bool)> = WireModel::rails(design, lef)
+        .into_iter()
+        .map(|(layer, shape)| (layer, shape, true))
+        .collect();
     if let Some(grid) = &design.power {
-        for (layer, shape, rail) in grid.metal() {
+        let wires = grid.wires.len();
+        for (index, (layer, shape, rail)) in grid.metal().enumerate() {
             // The rails are there already, once each
             if rail {
                 continue;
             }
             if let Some(layer) = lef.layers.iter().find(|l| l.name == layer) {
-                metal.push((layer.name.as_str(), shape));
+                metal.push((layer.name.as_str(), shape, index < wires));
             }
         }
     }
@@ -2593,6 +3212,7 @@ mod tests {
     /// A wire of one straight piece on met2
     fn piece(at: i64, from: i64, to: i64, within: Option<(i64, i64)>) -> Option<LaidWire> {
         Some(LaidWire {
+            drawn: false,
             ends: vec![0, 1],
             joints: 0,
             links: vec![Link {
@@ -2746,6 +3366,7 @@ mod tests {
         let (middle, to) = (from + stretch, from + 2 * stretch);
         let run = |layer: usize, at: i64, from: i64, to: i64| {
             Some(LaidWire {
+                drawn: false,
                 ends: vec![0, 1],
                 joints: 0,
                 links: vec![Link {
@@ -2853,6 +3474,7 @@ mod tests {
     /// A wire of one straight piece
     fn straight(layer: usize, horizontal: bool, at: i64, from: i64, to: i64) -> Option<LaidWire> {
         Some(LaidWire {
+            drawn: false,
             ends: vec![0, 1],
             joints: 0,
             links: vec![Link {
@@ -2870,6 +3492,453 @@ mod tests {
                 via_ohm: 0.0,
             }],
         })
+    }
+
+    #[test]
+    fn a_piece_of_a_wires_own_net_beside_it_is_no_neighbour_to_charge() {
+        let lef = demo_lef();
+        let rules = rules();
+        let (mut design, _) = place(&mesh(12), &lef, &with_taps()).unwrap();
+        design.nets.truncate(4);
+        let terminals = Terminals::of(&design, &lef);
+        let empty = WireModel::new(&design, &lef, &terminals, Some(&rules)).unwrap();
+        let met2 = empty.layers[2].clone();
+        assert!(!met2.horizontal);
+        let (x0, y0, x1, y1) = design.core();
+        let k = ((x0 + x1) / 2 - met2.track_start) / met2.track_step;
+        let x = |track: i64| met2.track_start + track * met2.track_step;
+        let row = ((y0 + y1) / 2 - empty.origin.1) / empty.side;
+        let from = empty.origin.1 + row * empty.side;
+        let stretch =
+            ((PITCHES_PER_STRETCH * met2.pitch.max(empty.layers[1].pitch) * design.dbu as f64)
+                .round()) as i64;
+        let to = from + stretch;
+        let dbu = design.dbu as f64;
+        let link = |from: usize, to: usize, horizontal: bool, at: i64, a: i64, b: i64| Link {
+            from,
+            to,
+            runs: vec![Run {
+                layer: 2,
+                horizontal,
+                at,
+                from: a,
+                to: b,
+                weight: 1.0,
+                within: None,
+            }],
+            via_ohm: 0.0,
+        };
+        // Across the tracks, far from the wires along them: a step of
+        // one net with a step of another a little above it, and a net
+        // with two steps as far from each other
+        let (a, b) = (x(k + 20), x(k + 21));
+        let up = 3 * met2.track_step / 2;
+        let (low, high) = (from + stretch / 4, from + stretch / 4 + up);
+        let laid = [
+            // One net on two neighbouring tracks
+            Some(LaidWire {
+                drawn: true,
+                ends: vec![0, 1],
+                joints: 1,
+                links: vec![
+                    link(0, 1, false, x(k), from, to),
+                    link(1, 2, false, x(k + 1), from, to),
+                ],
+            }),
+            Some(LaidWire {
+                drawn: true,
+                ends: vec![0, 1],
+                joints: 0,
+                links: vec![link(0, 1, true, low, a, b)],
+            }),
+            Some(LaidWire {
+                drawn: true,
+                ends: vec![0, 1],
+                joints: 0,
+                links: vec![link(0, 1, true, high, a, b)],
+            }),
+            Some(LaidWire {
+                drawn: true,
+                ends: vec![0, 1],
+                joints: 1,
+                links: vec![
+                    link(
+                        0,
+                        1,
+                        true,
+                        low,
+                        a + 40 * met2.track_step,
+                        b + 40 * met2.track_step,
+                    ),
+                    link(
+                        1,
+                        2,
+                        true,
+                        high,
+                        a + 40 * met2.track_step,
+                        b + 40 * met2.track_step,
+                    ),
+                ],
+            }),
+        ];
+        let model = WireModel::with_wires(&design, &lef, &terminals, Some(&rules), &laid).unwrap();
+        let wires = model.laid_wires(&laid);
+        let capacitance = |net: usize| wires[net].as_ref().unwrap().capacitance_ff();
+        let branch =
+            |net: usize, piece: usize| wires[net].as_ref().unwrap().branches[piece].capacitance_ff;
+        // By hand: stretch by stretch of a line along the layer the
+        // table for what is under and over it there, at what one side
+        // of a piece has (told whether anything is under or over)
+        let half = (met2.width * dbu / 2.0).round() as i64;
+        let on = |line: i64,
+                  horizontal: bool,
+                  (start, end): (i64, i64),
+                  side: &dyn Fn(&RuleTable, bool) -> f64|
+         -> f64 {
+            let key = |layer: Option<usize>| layer.map_or(0, |layer| layer + 1);
+            let cover = model.cover_on(2, horizontal, line, (start, end));
+            assert_eq!(cover.first().unwrap().0, start);
+            assert_eq!(cover.last().unwrap().1, end);
+            cover
+                .iter()
+                .map(|&(a, b, under, over)| {
+                    let table = rules
+                        .table(2, key(under), key(over))
+                        .expect("met2 has tables");
+                    (b - a) as f64 / dbu * side(table, under.is_some() || over.is_some())
+                })
+                .sum()
+        };
+        let lone = |table: &RuleTable, _: bool| table.fringe(f64::INFINITY);
+
+        // Two pieces of one net side by side: between them the field
+        // to everything else, as beside any neighbour that near, once
+        // for the two, with what is under and over the lower of them:
+        // half each where there is any, all of it to the lower piece
+        // where there is none. No field from one to the other.
+        let near = met2.pitch - met2.width;
+        let (lower, upper) = (x(k) - half, x(k + 1) - half);
+        let shared = |table: &RuleTable, covered: bool| {
+            table.fringe(near) * if covered { OWN_SHARE } else { 1.0 }
+        };
+        let left = |table: &RuleTable, covered: bool| {
+            table.fringe(near) * if covered { OWN_SHARE } else { 0.0 }
+        };
+        let first = on(lower, false, (from, to), &lone) + on(lower, false, (from, to), &shared);
+        let second = on(lower, false, (from, to), &left) + on(upper, false, (from, to), &lone);
+        assert!(
+            close(branch(0, 0), first),
+            "{} against {first}",
+            branch(0, 0)
+        );
+        assert!(
+            close(branch(0, 1), second),
+            "{} against {second}",
+            branch(0, 1)
+        );
+        assert!(first > second);
+        let strangers = 2.0
+            * on(lower, false, (from, to), &|t, _| {
+                t.fringe(f64::INFINITY) + t.side(near)
+            });
+        assert!(capacitance(0) < strangers);
+
+        // A step has the steps beside it for neighbours, however far
+        // from the tracks they lie, and not the wires along the tracks.
+        // The two weigh the same from each other: what the rules give
+        // with what is under and over the lower one.
+        let apart = up as f64 / dbu - met2.width;
+        assert!(apart > 0.0 && apart < rules.table(2, 0, 0).unwrap().reach());
+        let facing = |table: &RuleTable, _: bool| table.side(apart);
+        let between = on(low - half, true, (a, b), &facing);
+        let step = on(low - half, true, (a, b), &lone) + between;
+        assert!(
+            close(capacitance(1), step),
+            "{} against {step}",
+            capacitance(1)
+        );
+        let step = between + on(high - half, true, (a, b), &lone);
+        assert!(
+            close(capacitance(2), step),
+            "{} against {step}",
+            capacitance(2)
+        );
+        // and two steps of one net are to each other what two pieces
+        // along the tracks are
+        let far = a + 40 * met2.track_step;
+        let there = (far, far + b - a);
+        let shared = |table: &RuleTable, covered: bool| {
+            table.fringe(apart) * if covered { OWN_SHARE } else { 1.0 }
+        };
+        let left = |table: &RuleTable, covered: bool| {
+            table.fringe(apart) * if covered { OWN_SHARE } else { 0.0 }
+        };
+        let own_steps = on(low - half, true, there, &lone)
+            + on(low - half, true, there, &shared)
+            + on(low - half, true, there, &left)
+            + on(high - half, true, there, &lone);
+        assert!(
+            close(capacitance(3), own_steps),
+            "{} against {own_steps}",
+            capacitance(3)
+        );
+    }
+
+    #[test]
+    fn a_piece_is_weighed_from_below_by_the_piece_that_looks_up_at_it() {
+        let lef = demo_lef();
+        let rules = rules();
+        let (mut design, _) = place(&mesh(12), &lef, &with_taps()).unwrap();
+        design.nets.truncate(3);
+        let terminals = Terminals::of(&design, &lef);
+        let empty = WireModel::new(&design, &lef, &terminals, Some(&rules)).unwrap();
+        let (met2, met3) = (empty.layers[2].clone(), empty.layers[3].clone());
+        assert!(!met2.horizontal && met3.horizontal);
+        let (x0, y0, x1, y1) = design.core();
+        let k = ((x0 + x1) / 2 - met2.track_start) / met2.track_step;
+        let x = |track: i64| met2.track_start + track * met2.track_step;
+        let row = ((y0 + y1) / 2 - empty.origin.1) / empty.side;
+        let from = empty.origin.1 + row * empty.side;
+        let stretch =
+            ((PITCHES_PER_STRETCH * met2.pitch.max(empty.layers[1].pitch) * design.dbu as f64)
+                .round()) as i64;
+        let to = from + 2 * stretch;
+        let dbu = design.dbu as f64;
+        let half = (met2.width * dbu / 2.0).round() as i64;
+        let middle = (from + to) / 2;
+        let piece = |layer: usize, horizontal: bool, at: i64, a: i64, b: i64| Run {
+            layer,
+            horizontal,
+            at,
+            from: a,
+            to: b,
+            weight: 1.0,
+            within: None,
+        };
+        let link = |from: usize, to: usize, run: Run| Link {
+            from,
+            to,
+            runs: vec![run],
+            via_ohm: 0.0,
+        };
+        // A wire on one track. On the next track up a wire of two
+        // pieces, each drawn half a width beyond where they meet. And a
+        // wire across over the first, which ends there.
+        let over = met3.track_start
+            + ((from + stretch / 2 - met3.track_start) / met3.track_step) * met3.track_step;
+        let laid = [
+            Some(LaidWire {
+                drawn: true,
+                ends: vec![0, 1],
+                joints: 0,
+                links: vec![link(0, 1, piece(2, false, x(k), from, to))],
+            }),
+            Some(LaidWire {
+                drawn: true,
+                ends: vec![0, 1],
+                joints: 1,
+                links: vec![
+                    link(0, 2, piece(2, false, x(k + 1), from, middle + half)),
+                    link(2, 1, piece(2, false, x(k + 1), middle - half, to)),
+                ],
+            }),
+            Some(LaidWire {
+                drawn: true,
+                ends: vec![0, 1],
+                joints: 0,
+                links: vec![link(0, 1, piece(3, true, over, x(k - 8), x(k)))],
+            }),
+        ];
+        let model = WireModel::with_wires(&design, &lef, &terminals, Some(&rules), &laid).unwrap();
+        let wires = model.laid_wires(&laid);
+        let branch =
+            |net: usize, piece: usize| wires[net].as_ref().unwrap().branches[piece].capacitance_ff;
+        let key = |layer: Option<usize>| layer.map_or(0, |layer| layer + 1);
+        let on = |line: i64, (start, end): (i64, i64), side: &dyn Fn(&RuleTable) -> f64| -> f64 {
+            model
+                .cover_on(2, false, line, (start, end))
+                .iter()
+                .map(|&(a, b, under, over)| {
+                    let table = rules
+                        .table(2, key(under), key(over))
+                        .expect("met2 has tables");
+                    (b - a) as f64 / dbu * side(table)
+                })
+                .sum()
+        };
+        let (lower, upper) = (x(k) - half, x(k + 1) - half);
+        // The wire across is over the lower wire's edge and not over
+        // the upper one's
+        let is_over = |line: i64| {
+            model
+                .cover_on(2, false, line, (from, to))
+                .iter()
+                .any(|&(_, _, _, over)| over == Some(3))
+        };
+        assert!(is_over(lower) && !is_over(upper));
+
+        let near = met2.pitch - met2.width;
+        let lone = |table: &RuleTable| table.fringe(f64::INFINITY);
+        let facing = |table: &RuleTable| table.side(near);
+        // The lower wire: alone on its lower side, the other net beside
+        // it on its upper side for all its length
+        let below = on(lower, (from, to), &lone) + on(lower, (from, to), &facing);
+        assert!(
+            close(branch(0, 0), below),
+            "{} against {below}",
+            branch(0, 0)
+        );
+        // The two pieces over it: each alone on its upper side for all
+        // it is drawn. From below each weighs what the lower wire
+        // weighs from it, with what is under and over the *lower* wire:
+        // and where the two overlap, the lower wire is paired with the
+        // one that begins first, and the other has nothing there.
+        let one =
+            on(upper, (from, middle + half), &lone) + on(lower, (from, middle + half), &facing);
+        let other = on(upper, (middle - half, to), &lone) + on(lower, (middle + half, to), &facing);
+        assert!(close(branch(1, 0), one), "{} against {one}", branch(1, 0));
+        assert!(
+            close(branch(1, 1), other),
+            "{} against {other}",
+            branch(1, 1)
+        );
+        // Not what its own edge has over it, nor the overlap twice
+        let own_edge =
+            on(upper, (from, middle + half), &lone) + on(upper, (from, middle + half), &facing);
+        assert!(!close(one, own_edge));
+        let twice = on(upper, (middle - half, to), &lone) + on(lower, (middle - half, to), &facing);
+        assert!(other < twice);
+        // What the two nets have from each other is the same
+        assert!(close(
+            on(lower, (from, to), &facing),
+            on(lower, (from, middle + half), &facing) + on(lower, (middle + half, to), &facing)
+        ));
+    }
+
+    #[test]
+    fn a_rail_weighs_on_the_wire_over_it_only_beside_a_nets_wire() {
+        let lef = demo_lef();
+        let rules = rules();
+        let (mut design, _) = place(&mesh(12), &lef, &with_taps()).unwrap();
+        design.nets.truncate(2);
+        let terminals = Terminals::of(&design, &lef);
+        let empty = WireModel::new(&design, &lef, &terminals, Some(&rules)).unwrap();
+        let (met1, met3) = (empty.layers[1].clone(), empty.layers[3].clone());
+        assert!(met1.horizontal && met3.horizontal);
+        let (x0, y0, x1, y1) = design.core();
+        let column = ((x0 + x1) / 2 - empty.origin.0) / empty.side;
+        let from = empty.origin.0 + column * empty.side;
+        let stretch =
+            ((PITCHES_PER_STRETCH * met1.pitch.max(empty.layers[2].pitch) * design.dbu as f64)
+                .round()) as i64;
+        let to = from + stretch;
+        let y1_of = |track: i64| met1.track_start + track * met1.track_step;
+        let y3 = |track: i64| met3.track_start + track * met3.track_step;
+        let over = |y: i64| ((y - met3.track_start) as f64 / met3.track_step as f64).round() as i64;
+        let run = |layer: usize, at: i64| straight(layer, true, at, from, to);
+        let none = Laid::default();
+        let dbu = design.dbu as f64;
+        let first = ((from - empty.origin.0) / stretch) as usize;
+
+        // A rail in the middle of the core, found on its track
+        let rail = {
+            let laid = [run(3, y3(over((y0 + y1) / 2)))];
+            let model =
+                WireModel::with_wires(&design, &lef, &terminals, Some(&rules), &laid).unwrap();
+            let middle = ((y0 + y1) / 2 - met1.track_start) / met1.track_step;
+            (middle..middle + 40)
+                .find(|&track| model.grid_on_slot(1, track, first).0 > 0.0)
+                .expect("a rail over the middle of the core")
+        };
+        let upper = over(y1_of(rail));
+        let gap = |below: i64, above: i64, wide: f64| {
+            ((below - y3(above)).abs() as f64 / dbu - (met3.width + wide) / 2.0).max(0.0)
+        };
+
+        // A met3 wire over the rail and nothing else: the rail adds
+        // nothing to it
+        let laid = [run(3, y3(upper))];
+        let model = WireModel::with_wires(&design, &lef, &terminals, Some(&rules), &laid).unwrap();
+        let square = model.square(from, y3(upper));
+        let (share, wide, middle) = model.grid_on_slot(1, rail, first);
+        assert!(close(share, 1.0) && wide > met1.width);
+        assert_eq!(model.ff_per_um_across(3, upper, first, square, &none), 0.0);
+
+        // With a net's wire on met1 two tracks up from the rail, the
+        // rail counts for as long as that wire runs beside it, at the
+        // distance from the rail's own edge where it lies (which need
+        // not be on a track), and the wire for itself,
+        // once: the rail is on its lower side
+        let laid = [run(3, y3(upper)), run(1, y1_of(rail + 2))];
+        let model = WireModel::with_wires(&design, &lef, &terminals, Some(&rules), &laid).unwrap();
+        let open = 1.0 - model.occupancy(2, square, None);
+        assert!(open > 0.0);
+        let by_hand = open
+            * (rules.diagonal(1, 3, gap(middle, upper, wide))
+                + rules.diagonal(1, 3, gap(y1_of(rail + 2), upper, met1.width)));
+        assert!(by_hand > 0.0);
+        let found = model.ff_per_um_across(3, upper, first, square, &none);
+        assert!(close(found, by_hand), "{found} against {by_hand}");
+
+        // On the rail's lower side the same wire leaves the rail out
+        let laid = [run(3, y3(upper)), run(1, y1_of(rail - 2))];
+        let model = WireModel::with_wires(&design, &lef, &terminals, Some(&rules), &laid).unwrap();
+        let found = model.ff_per_um_across(3, upper, first, square, &none);
+        // and, the nearest rail below it being more than a track or
+        // two away, counts as its own rows of the core have it
+        let lone: f64 = (1..=WIRE_ALONE)
+            .map(|k| 1.0 - model.wire_on_slot(1, rail - 2 - k, first, &none))
+            .product();
+        let by_hand =
+            open * (1.0 + lone) * rules.diagonal(1, 3, gap(y1_of(rail - 2), upper, met1.width));
+        assert!(close(found, by_hand), "{found} against {by_hand}");
+
+        // Below the lowest rail a wire has nothing on its lower side,
+        // and counts twice for the wire over it
+        let lowest = (0..rail)
+            .find(|&track| model.grid_on_slot(1, track, first).0 > 0.0)
+            .expect("the first row's rail");
+        let below = lowest - 2;
+        assert!(below >= 0);
+        let upper = over(y1_of(below));
+        let laid = [run(3, y3(upper)), run(1, y1_of(below))];
+        let model = WireModel::with_wires(&design, &lef, &terminals, Some(&rules), &laid).unwrap();
+        let square = model.square(from, y3(upper));
+        let open = 1.0 - model.occupancy(2, square, None);
+        let found = model.ff_per_um_across(3, upper, first, square, &none);
+        let by_hand = open * 2.0 * rules.diagonal(1, 3, gap(y1_of(below), upper, met1.width));
+        assert!(by_hand > 0.0);
+        assert!(close(found, by_hand), "{found} against {by_hand}");
+
+        // A drawn piece of met2 that crosses a rail has it under it for
+        // the whole of the met1 tracks the rail touches, and nothing
+        // under it before and after
+        let met2 = model.layers[2].clone();
+        let (_, (_, rail_low, _, rail_high)) = WireModel::rails(&design, &lef)
+            .into_iter()
+            .find(|(layer, shape)| *layer == met1.name && shape.1 > (y0 + y1) / 2)
+            .expect("a rail above the middle of the core");
+        let (_, down, _, up) = model.whole_tracks(1, (x0, rail_low, x1, rail_high));
+        assert!(down < rail_low && up > rail_high);
+        let reach = 2 * met1.track_step;
+        let line = met2.track_start
+            + ((from - met2.track_start) / met2.track_step) * met2.track_step
+            - (met2.width * dbu / 2.0).round() as i64;
+        let mut under: Vec<(i64, i64, Option<usize>)> = Vec::new();
+        for (a, b, below, _) in model.cover_on(2, false, line, (down - reach, up + reach)) {
+            match under.last_mut() {
+                Some(last) if last.2 == below => last.1 = b,
+                _ => under.push((a, b, below)),
+            }
+        }
+        assert_eq!(
+            under,
+            vec![
+                (down - reach, down, None),
+                (down, up, Some(1)),
+                (up, up + reach, None)
+            ]
+        );
     }
 
     #[test]
@@ -2970,7 +4039,6 @@ mod tests {
                 .round()) as i64;
         let to = from + 2 * stretch;
         let dbu = design.dbu as f64;
-        let half = (met2.width * dbu / 2.0).round() as i64;
         // One step, a pitch of met2 long, right under the first wire in
         // the first stretch; another as long under the second wire in
         // the second stretch, a little to the side of it
@@ -2993,13 +4061,13 @@ mod tests {
         assert!(tracks.wires[2].iter().all(|&metal| metal == 0.0));
         assert_eq!(tracks.steps.values().map(Vec::len).sum::<usize>(), 2);
 
-        // By hand: a step counts over its drawn length, half a width
-        // past each end, at the sideways distance between the edges,
-        // for the wire nearest over it, and twice with no other step
-        // beside it
+        // By hand: a step counts over its length (the ends it is drawn
+        // with are pieces of their own: see `Wired::wires`), at the
+        // sideways distance between the edges, for the wire nearest
+        // over it, and twice with no other step beside it
         let open = 1.0 - model.covered(3, square, true);
         assert!(open > 0.0);
-        let drawn = (b - a + 2 * half) as f64;
+        let drawn = (b - a) as f64;
         let gap = ((aside - y(upper + 1)) as f64 / dbu - (met2.width + met3.width) / 2.0).max(0.0);
         let first = ((from - model.origin.0) / stretch) as usize;
         let none = Laid::default();
@@ -3016,10 +4084,11 @@ mod tests {
         assert_eq!(over(upper + 1, first), 0.0);
         assert_eq!(over(upper, first + 1), 0.0);
         // and over part of a stretch, for what of the step is under it
-        let part = model.ff_per_um_over_steps(3, upper, first, square, (from, a), &none);
+        let some = (b - a) / 4;
+        let part = model.ff_per_um_over_steps(3, upper, first, square, (from, a + some), &none);
         assert!(close(
             part,
-            2.0 * open * half as f64 * rules.diagonal(2, 3, 0.0) / (a - from) as f64
+            2.0 * open * some as f64 * rules.diagonal(2, 3, 0.0) / (a + some - from) as f64
         ));
 
         // So the wires weigh, and the steps themselves no more for it
@@ -3421,5 +4490,122 @@ mod tests {
         // A table that does not feel the load has nothing behind its
         // ramp, and no wire reshapes it
         assert_eq!(source.slew_into(&load, 55.0, |_| 75.0), 75.0);
+    }
+
+    #[test]
+    fn a_piece_that_crosses_covers_to_the_end_of_its_cell_wherever_that_lies() {
+        let lef = demo_lef();
+        let rules = rules();
+        let (mut design, _) = place(&mesh(12), &lef, &with_taps()).unwrap();
+        design.nets.truncate(1);
+        let terminals = Terminals::of(&design, &lef);
+        let empty = WireModel::new(&design, &lef, &terminals, Some(&rules)).unwrap();
+        let (met2, met3) = (empty.layers[2].clone(), empty.layers[3].clone());
+        assert!(!met2.horizontal && met3.horizontal);
+        let (x0, y0, x1, y1) = design.core();
+        let stretch =
+            ((PITCHES_PER_STRETCH * met2.pitch.max(empty.layers[1].pitch) * design.dbu as f64)
+                .round()) as i64;
+        // A met3 wire that ends exactly where one stretch of the layers'
+        // lists of pieces ends and the next begins
+        let edge = empty.origin.0 + ((x0 + x1) / 2 - empty.origin.0) / stretch * stretch;
+        let y = met3.track_start
+            + (((y0 + y1) / 2 - met3.track_start) / met3.track_step) * met3.track_step;
+        let laid = [
+            straight(3, true, y, edge - 3 * stretch, edge).map(|wire| LaidWire {
+                drawn: true,
+                ..wire
+            }),
+        ];
+        let model = WireModel::with_wires(&design, &lef, &terminals, Some(&rules), &laid).unwrap();
+        // Its last cell, a wire's width long, reaches beyond its end:
+        // a line up met2 there has it over it, and one beyond the cell
+        // has not
+        let width = (met3.width * design.dbu as f64).round() as i64;
+        let end = (edge.div_euclid(width) + 1) * width;
+        assert!(end > edge);
+        let over = |line: i64| {
+            model
+                .cover_on(2, false, line, (y - 4 * width, y + 4 * width))
+                .iter()
+                .any(|&(_, _, _, over)| over == Some(3))
+        };
+        assert!(over(edge - 1) && over(edge) && over(end - 1));
+        assert!(!over(end));
+    }
+
+    #[test]
+    fn the_pad_of_a_via_of_the_power_grid_covers_nothing() {
+        let lef = demo_lef();
+        let rules = rules();
+        let options = FloorplanOptions {
+            power: Some(Default::default()),
+            ..with_taps()
+        };
+        let (mut design, _) = place(&mesh(12), &lef, &options).unwrap();
+        design.nets.truncate(1);
+        // Where a strap up the core meets one along it, with a pad on
+        // met2 made to reach four tracks beyond the strap on each side
+        let pitch = design.to_dbu(lef.layers[2].pitch.0);
+        let grid = design.power.as_mut().expect("a grid is laid");
+        let strap = grid
+            .wires
+            .iter()
+            .find(|wire| !wire.rail && wire.layer == "met2")
+            .expect("a strap on met2")
+            .shape;
+        let join = grid
+            .joins
+            .iter()
+            .find(|join| {
+                join.at.0 > strap.0
+                    && join.at.0 < strap.2
+                    && grid.vias[join.via]
+                        .shapes
+                        .iter()
+                        .any(|(layer, _)| layer == "met3")
+            })
+            .expect("the strap meets one on met3");
+        let join = *join;
+        for (layer, shape) in &mut grid.vias[join.via].shapes {
+            if layer == "met2" {
+                shape.0 -= 4 * pitch;
+                shape.2 += 4 * pitch;
+            }
+        }
+        let (wires, pads): (Vec<_>, Vec<_>) = grid_metal(&design, &lef)
+            .into_iter()
+            .partition(|&(_, _, wire)| wire);
+        let grid = design.power.as_ref().unwrap();
+        assert_eq!(wires.len(), grid.wires.len());
+        assert!(pads
+            .iter()
+            .any(|&(layer, shape, _)| layer == "met2" && shape.0 < strap.0 - 3 * pitch));
+        // The pads are still metal to keep off
+        assert_eq!(power_metal(&design, &lef).len(), wires.len() + pads.len());
+
+        let terminals = Terminals::of(&design, &lef);
+        let (x, y) = join.at;
+        let laid = [
+            straight(3, true, y + 20 * pitch, x - 8 * pitch, x + 8 * pitch).map(|wire| LaidWire {
+                drawn: true,
+                ..wire
+            }),
+        ];
+        let model = WireModel::with_wires(&design, &lef, &terminals, Some(&rules), &laid).unwrap();
+        // Over a line on met1 through the place, met2 is there for the
+        // tracks the strap touches and no further
+        let (left, _, right, _) = model.whole_tracks(2, strap);
+        assert!(left > x - 2 * pitch && right < x + 2 * pitch);
+        let mut over: Vec<(i64, i64)> = Vec::new();
+        for (a, b, _, above) in model.cover_on(1, true, y, (x - 6 * pitch, x + 6 * pitch)) {
+            if above == Some(2) {
+                match over.last_mut() {
+                    Some(last) if last.1 == a => last.1 = b,
+                    _ => over.push((a, b)),
+                }
+            }
+        }
+        assert_eq!(over, vec![(left, right)]);
     }
 }
