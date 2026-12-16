@@ -2,7 +2,7 @@
 //! the routing tracks, and where the pins sit on the chip's edge
 
 use super::design::{Component, Design, Orient, Row, Status, Terminals, Tracks};
-use super::lef::{Layer, Lef, MacroClass};
+use super::lef::{Layer, Lef, MacroClass, PinUse};
 use super::power::PowerOptions;
 use super::{AsicError, Result};
 use skalp_lir::pdk_netlist::PhysicalNetlist;
@@ -541,4 +541,98 @@ fn place_pins(design: &mut Design, lef: &Lef, wanted: &[(i64, i64)]) -> Result<(
         }
     }
     Ok(())
+}
+
+/// A design with fill cells on every site of its rows that no cell
+/// stands on, for the layout that goes to the mask: a process wants
+/// its wells and implants unbroken along a row (IHP's sg13g2: an
+/// n-well gap of one site between two cells is narrower than the rule
+/// allows). `cells` are the names to use, with `*` for any text; a gap
+/// takes the widest that fits first. How many were put in.
+///
+/// The cells go in after the wires are drawn, so they may bring no
+/// metal of their own: only cells of class `CORE SPACER` whose pins are
+/// power and ground and that have no obstruction are taken.
+pub fn fill(design: &Design, lef: &Lef, cells: &[String]) -> Result<(Design, usize)> {
+    let dbu = design.dbu as f64;
+    let mut fills: Vec<(&str, i64)> = Vec::new();
+    for cell in lef.macros.values() {
+        if !cells
+            .iter()
+            .any(|pattern| skalp_lir::glob::glob_matches(pattern, &cell.name))
+        {
+            continue;
+        }
+        let plain = cell.obstructions.is_empty()
+            && cell
+                .pins
+                .values()
+                .all(|pin| matches!(pin.pin_use, PinUse::Power | PinUse::Ground));
+        if cell.class != MacroClass::Spacer || !plain {
+            return Err(AsicError::Design(format!(
+                "`{}` cannot be a fill cell: it is put in after the wires are drawn, so it \
+                 must be of class CORE SPACER with no pin but power and ground and no \
+                 obstruction",
+                cell.name
+            )));
+        }
+        fills.push((&cell.name, (cell.width * dbu).round() as i64));
+    }
+    if fills.is_empty() {
+        return Err(AsicError::Design(format!(
+            "no cell of the LEF files is named {cells:?}: there is nothing to fill the rows with"
+        )));
+    }
+    // The widest first; of two as wide, by name
+    fills.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let mut filled = design.clone();
+    let mut count = 0;
+    for (index, row) in design.rows.iter().enumerate() {
+        let mut taken: Vec<(i64, i64)> = design
+            .components
+            .iter()
+            .filter(|c| c.y < row.y + row.height && c.y + c.height > row.y)
+            .map(|c| (c.x.max(row.x), (c.x + c.width).min(row.end())))
+            .filter(|(from, to)| from < to)
+            .collect();
+        taken.sort_unstable();
+        taken.push((row.end(), row.end()));
+        let mut at = row.x;
+        for (from, to) in taken {
+            while at < from {
+                // On the row's sites, however a cell before it stands
+                let start = row.x + (at - row.x + row.step - 1) / row.step * row.step;
+                let Some(&(cell, width)) = fills
+                    .iter()
+                    .find(|(_, width)| width % row.step == 0 && start + width <= from)
+                else {
+                    if start + row.step <= from {
+                        return Err(AsicError::Design(format!(
+                            "no fill cell is narrow enough for the {:.3} um left free at x = \
+                             {:.3} um in row `{}`",
+                            (from - start) as f64 / dbu,
+                            start as f64 / dbu,
+                            row.name
+                        )));
+                    }
+                    break;
+                };
+                filled.components.push(Component {
+                    name: format!("FILL_{index}_{count}"),
+                    cell: cell.to_string(),
+                    x: start,
+                    y: row.y,
+                    orient: row.orient,
+                    status: Status::Placed,
+                    width,
+                    height: row.height,
+                    physical_only: true,
+                });
+                count += 1;
+                at = start + width;
+            }
+            at = at.max(to);
+        }
+    }
+    Ok((filled, count))
 }

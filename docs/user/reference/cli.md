@@ -318,6 +318,7 @@ skalp build design.sk -t gates -o build/gates \
 | `--clock-buffer <cell>` | Cells of the library to build clock trees from; `*` matches any text (sky130: `'sky130_fd_sc_hd__clkbuf_*'`). Repeatable. They are read for clocks alone, even when a `--library-exclude` list names them. Without it the trees take the library's ordinary buffers. See "Clock trees" below |
 | `--max-clock-slew <ns>` | The slowest transition a clock net may have: the trees are built to it (default: the target of `--max-slew`) |
 | `--no-clock-tree` | Leave each clock as one net, and time the design with ideal clocks |
+| `--fill-cell <cell>` | Cells of the LEF files to fill the rows with once the wires are drawn; `*` matches any text (IHP: `'sg13g2_fill_*'`). Repeatable. Every site no cell stands on gets one in `design_routed.def`, the widest that fits first; the netlist does not name them. A fill cell must be of class `CORE SPACER` with no metal but its power and ground pins: it goes in after the wires |
 | `--hold-buffer <cell>` | Cells of the library to add delay with where data comes too early for a hold check; `*` matches any text (sky130: `'sky130_fd_sc_hd__dlygate4sd*'`). Repeatable. They are read for that alone, even when a `--library-exclude` list names them, and are used beside the library's ordinary buffers. See "Hold repair" below |
 | `--hold-margin <ns>` | How much later than its hold check asks the earliest data must come (default 0): delay is added to that, as room for what routing changes |
 | `--no-hold-repair` | Add no delay where data comes too early: hold violations are reported only |
@@ -497,7 +498,12 @@ estimate, nothing in it is fitted:
   tools read it.
 - *Loads and wires.* A net's load is the capacitance of the pins it
   reaches (the library's figure for a rising and for a falling net) plus
-  that of its wire, estimated as above. The wire's resistance comes from
+  that of its wire, estimated as above. Where the library gives a pin a
+  range (`rise_capacitance_range`, `fall_capacitance_range`: what the
+  pin takes moves with the state of the cell's other pins; IHP's sg13g2
+  does for every pin), the latest arrivals are timed with the most of
+  it and the earliest with the least, as OpenSTA times them, and the
+  limits on a net's load and transition are kept with the most. The wire's resistance comes from
   the LEF (sheet resistance over the wire's width). Each pin is one time
   constant from the driver (the Elmore sum over the tree: each
   connection's resistance times the capacitance beyond it), and an edge
@@ -839,6 +845,11 @@ it (`place-def`, `check-placement`). The grid is metal that is there
 before any net: global routing takes its straps and pads out of the
 tracks, and wire estimates count it among a wire's neighbours.
 
+A via at the end of a strap may reach beyond it with its pad. Where
+that pad is narrower than the layer allows any metal to be (IHP's
+TopMetal1: 1.26 um where 1.64 are wanted), the strap is drawn on to the
+pad's end.
+
 The straps are not sized by the current they carry: nothing estimates
 the design's power yet, so the pitch and the width are yours to choose
 where the defaults do not suit. There are no rings around the core, and
@@ -1119,6 +1130,10 @@ LEF's vias between them):
   its pieces would lie nearer than the spacing rule without touching
   (two via pads on neighbouring tracks, a pad beside a pad), the gap
   between them is closed with metal, written as a `RECT` on the net.
+  Two pieces that touch over less than the layer's least width
+  (a lengthened pad that overlaps another pad of its net at a corner)
+  would leave the metal too narrow between them, and are joined by a
+  bar in the same way.
   One piece lies across each such gap: where other pieces of the net
   cover it only together, a checker that measures piece by piece
   (OpenROAD's `drt::check_drc`) would report the two edges;
@@ -1140,7 +1155,8 @@ LEF's vias between them):
 The finished wires are measured once more as a whole, and
 `design_wiring.rpt` lists what was found: nets not routed, shapes of
 two nets touching or too near, gaps in one net's metal narrower than
-the rule, shapes below the least area, enclosed spaces below the
+the rule, two pieces of a net joined over less than the layer's least
+width, shapes below the least area, enclosed spaces below the
 least, nets in more than one piece. The rules known are width, spacing
 by width and by length side by side, cut spacing, least area and least
 enclosed area. End-of-line
@@ -1177,7 +1193,10 @@ exist, and each piece is held against the gates and diffusions joined
 to it so far. On sky130 the ratio is of the sides, 400 with no
 diffusion and several times that with a cell's output on the metal,
 so the nets at risk are those of the input ports: nothing but gates
-is on them.
+is on them. The metal of a net's own pins is the cell's and is left
+out, also where a wire's shape lies on it: a via's pad inside the pin
+it comes down on adds nothing, one that reaches beyond the pin adds
+what reaches beyond.
 
 Where a gate bears too much of a layer, its net is routed again with a
 band of that layer kept free of it, from the far end of the net's wires
@@ -1289,12 +1308,14 @@ skalp build design.sk -t gates -o build/gates --library-frequency 100 \
     --lef $PDK/libs.ref/$LIB/lef/sg13g2_tech.lef \
     --lef $PDK/libs.ref/$LIB/lef/$LIB.lef \
     --tracks $PDK/libs.tech/librelane/$LIB/tracks.info \
-    --clock-buffer "sg13g2_buf_*" \
+    --clock-buffer "sg13g2_buf_*" --max-clock-slew 0.15 \
+    --fill-cell "sg13g2_fill_*" \
     --extraction-rules $PDK/libs.tech/librelane/openrcx/IHP_rcx_patterns.rules
 ```
 
-It has no tap cells, so no `--tap-cell`. What it needs that the other
-two do not:
+It has no tap cells, so no `--tap-cell`; 0.15 ns is the clock
+transition LibreLane builds this PDK's trees to. What it needs that the
+other two do not:
 
 - its only flip-flops have a reset (`sg13g2_dfrbpq_1`, reset when
   `RESET_B` is low): a register without one is that cell with the pin
@@ -1308,12 +1329,21 @@ two do not:
   it;
 - many pins are too small for a via's pad: see the ways onto a pin
   under "Detailed routing" above;
-- its antenna rules are cumulative: see "Antenna rules" above.
+- its antenna rules are cumulative: see "Antenna rules" above;
+- its library gives every pin a range of capacitance, which timing
+  follows (see "Loads and wires" above): with the one figure between,
+  setup slack on the ALU was 0.45 ns better than OpenSTA's on the same
+  wires;
+- its n-well may not be left open for one site between two cells:
+  `--fill-cell` fills the rows;
+- TopMetal1 is wide (1.64 um at least): see the straps' ends under
+  "The power grid".
 
 At 100 MHz the five example designs are routed with every net drawn
 and nothing for this flow's own checker to report, no gate over an
-antenna limit by this flow's own measure, and meet setup and hold on
-their drawn wires (the ALU with 1.3 ns of setup slack).
+antenna limit, every clock within 0.12 ns at its flip-flops, and meet
+setup and hold on their drawn wires (the ALU with 0.7 ns of setup
+slack).
 
 Two commands work on DEF files directly, with the same `--lef` options:
 

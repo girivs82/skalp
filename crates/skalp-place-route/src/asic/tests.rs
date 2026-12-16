@@ -1189,6 +1189,36 @@ fn the_lef_reader_takes_a_technology_file_written_ihps_way() {
     assert_eq!(gate.pins["Y"].diff_area, 0.6324);
 }
 
+// OpenROAD takes the metal of a net's own pins out of its wires before
+// it measures them: a via's pad that lies inside the pin it comes down
+// on adds nothing, one that reaches beyond the pin adds what reaches
+// beyond. On IHP's sg13g2, whose rules add up over the layers, the pad
+// counted in full made every sum higher than OpenROAD's by that pad.
+#[test]
+fn metal_on_a_nets_own_pin_is_none_of_its_wire() {
+    use super::antenna::{outline, outside};
+    let pad = (0, 0, 290, 210);
+    // Inside the pin: nothing is left
+    assert!(outside(&[pad], &[(-50, -50, 400, 300)]).is_empty());
+    // A pin narrower than the pad, through its middle: a strip on each
+    // side, 65 by 210 each
+    let left = outside(&[pad], &[(65, -100, 225, 400)]);
+    assert_eq!(
+        outline(&left),
+        (2.0 * 65.0 * 210.0, 2.0 * 2.0 * (65.0 + 210.0))
+    );
+    // A pin over one corner: an L of the rest
+    let left = outside(&[pad], &[(200, 100, 500, 500)]);
+    assert_eq!(outline(&left).0, 290.0 * 210.0 - 90.0 * 110.0);
+    assert_eq!(outline(&left).1, 2.0 * (290.0 + 210.0));
+    // Two pins, and metal that touches neither
+    let both = outside(
+        &[pad, (1000, 0, 1100, 100)],
+        &[(0, 0, 100, 210), (190, 0, 290, 210)],
+    );
+    assert_eq!(outline(&both).0, 90.0 * 210.0 + 100.0 * 100.0);
+}
+
 #[test]
 fn what_a_gate_has_borne_adds_up_over_the_layers() {
     use super::antenna::{added_up, ratios};

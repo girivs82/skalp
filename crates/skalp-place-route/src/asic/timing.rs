@@ -343,11 +343,14 @@ struct Analysis<'a> {
     clocks_at: HashMap<usize, Vec<(usize, bool)>>,
     /// Pins in an order that has every pin after those it depends on
     order: Vec<usize>,
-    /// Per net: what a rising and a falling driver sees of it
-    load: Vec<[PiLoad; 2]>,
-    /// Per pin: the wire's time constant from the net's driver (its
-    /// Elmore delay), picoseconds
-    wire_ps: Vec<[f64; 2]>,
+    /// Per late/early, per net: what a rising and a falling driver sees
+    /// of it. The two differ where the library gives the pins on the
+    /// net a range of capacitance: the latest arrivals are timed with
+    /// the most, the earliest with the least
+    load: [Vec<[PiLoad; 2]>; 2],
+    /// Per late/early, per pin: the wire's time constant from the net's
+    /// driver (its Elmore delay), picoseconds
+    wire_ps: [Vec<[f64; 2]>; 2],
     /// Per late/early, per pin, per rise/fall: transition time
     slew: Times,
     /// How the library states a transition time
@@ -509,8 +512,15 @@ impl<'a> Analysis<'a> {
     /// stretch of the edge that decides it: up to its middle for the
     /// delay, between the slew thresholds for the transition time (which
     /// is itself read from the arc's table at that load).
-    fn seen(&self, net: usize, arc: &DelayArc, edge: usize, input_slew: f64) -> (f64, f64) {
-        let load = &self.load[net][edge];
+    fn seen(
+        &self,
+        which: usize,
+        net: usize,
+        arc: &DelayArc,
+        edge: usize,
+        input_slew: f64,
+    ) -> (f64, f64) {
+        let load = &self.load[which][net][edge];
         let Some(table) = slew_table(arc, edge) else {
             return (load.total_ff, load.total_ff);
         };
@@ -537,6 +547,7 @@ impl<'a> Analysis<'a> {
     /// [`Source`])
     fn leaves(
         &self,
+        which: usize,
         net: usize,
         arc: &DelayArc,
         edge: usize,
@@ -544,16 +555,16 @@ impl<'a> Analysis<'a> {
         table: &LookupTable,
     ) -> f64 {
         self.source.slew_into(
-            &self.load[net][edge],
-            self.seen(net, arc, edge, input_slew).1,
+            &self.load[which][net][edge],
+            self.seen(which, net, arc, edge, input_slew).1,
             |load_ff| table.at(input_slew, load_ff),
         )
     }
 
     /// The delay a wire adds to an edge on its way to a pin, and the
     /// edge's transition time there
-    fn through_wire(&self, pin: usize, edge: usize, slew: f64) -> (f64, f64) {
-        ramp_through(self.wire_ps[pin][edge], slew, self.swing)
+    fn through_wire(&self, which: usize, pin: usize, edge: usize, slew: f64) -> (f64, f64) {
+        ramp_through(self.wire_ps[which][pin][edge], slew, self.swing)
     }
 
     /// When a clock's edge comes, after its rising edge
@@ -604,7 +615,8 @@ impl<'a> Analysis<'a> {
                 let at_driver = arrival[which][driver][edge];
                 let slew = self.slew[which][driver][edge];
                 if at_driver.is_finite() && slew.is_finite() {
-                    arrival[which][pin][edge] = at_driver + self.through_wire(pin, edge, slew).0;
+                    arrival[which][pin][edge] =
+                        at_driver + self.through_wire(which, pin, edge, slew).0;
                     if let Some(before) = before.as_deref_mut() {
                         before[which][pin][edge] = (driver as u32, edge as u8);
                     }
@@ -629,7 +641,8 @@ impl<'a> Analysis<'a> {
                         let Some(table) = delay_table(arc, edge) else {
                             continue;
                         };
-                        let arrives = at_input + table.at(slew, self.seen(net, arc, edge, slew).0);
+                        let arrives =
+                            at_input + table.at(slew, self.seen(which, net, arc, edge, slew).0);
                         if takes(which, arrives, arrival[which][pin][edge]) {
                             arrival[which][pin][edge] = arrives;
                             if let Some(before) = before.as_deref_mut() {
@@ -687,8 +700,8 @@ impl<'a> Analysis<'a> {
                                     let Some(table) = delay_table(arc, edge) else {
                                         continue;
                                     };
-                                    let out =
-                                        at_pin + table.at(slew, self.seen(net, arc, edge, slew).0);
+                                    let out = at_pin
+                                        + table.at(slew, self.seen(which, net, arc, edge, slew).0);
                                     if takes(which, out, time[which][source][edge]) {
                                         time[which][source][edge] = out;
                                     }
@@ -734,7 +747,8 @@ impl<'a> Analysis<'a> {
                     for edge in [RISE, FALL] {
                         let at_driver = self.slew[which][driver][edge];
                         if at_driver.is_finite() {
-                            self.slew[which][pin][edge] = self.through_wire(pin, edge, at_driver).1;
+                            self.slew[which][pin][edge] =
+                                self.through_wire(which, pin, edge, at_driver).1;
                         }
                     }
                 }
@@ -742,22 +756,25 @@ impl<'a> Analysis<'a> {
             }
             if let On::Port(port) = self.pins[pin].on {
                 // Where nothing says how sharp an input is: a clean step
-                let mut slew = [0.0; 2];
+                let mut slew = [[0.0; 2]; 2];
                 match self.port_drive.get(&port) {
                     None => {}
-                    Some(Drive::Transition(picoseconds)) => slew = [*picoseconds; 2],
+                    Some(Drive::Transition(picoseconds)) => slew = [[*picoseconds; 2]; 2],
                     // The cell outside the design is itself driven by a
                     // clean step, and has this net for its load
                     Some(Drive::Cell(arc)) => {
-                        for edge in [RISE, FALL] {
-                            if let Some(table) = slew_table(arc, edge) {
-                                slew[edge] = self.leaves(net, arc, edge, 0.0, table);
+                        for which in [LATE, EARLY] {
+                            for edge in [RISE, FALL] {
+                                if let Some(table) = slew_table(arc, edge) {
+                                    slew[which][edge] =
+                                        self.leaves(which, net, arc, edge, 0.0, table);
+                                }
                             }
                         }
                     }
                 }
-                self.slew[LATE][pin] = slew;
-                self.slew[EARLY][pin] = slew;
+                self.slew[LATE][pin] = slew[LATE];
+                self.slew[EARLY][pin] = slew[EARLY];
                 continue;
             }
             for which in [LATE, EARLY] {
@@ -768,7 +785,7 @@ impl<'a> Analysis<'a> {
                         self.clock_slew(which, *clock_pin, active(arc.clock_rising == Some(true)));
                     for edge in [RISE, FALL] {
                         if let Some(table) = slew_table(arc, edge) {
-                            let slew = self.leaves(net, arc, edge, clock_slew, table);
+                            let slew = self.leaves(which, net, arc, edge, clock_slew, table);
                             if takes(which, slew, found[edge]) {
                                 found[edge] = slew;
                             }
@@ -786,7 +803,7 @@ impl<'a> Analysis<'a> {
                                 continue;
                             }
                             if let Some(table) = slew_table(arc, edge) {
-                                let slew = self.leaves(net, arc, edge, at_input, table);
+                                let slew = self.leaves(which, net, arc, edge, at_input, table);
                                 if takes(which, slew, found[edge]) {
                                     found[edge] = slew;
                                 }
@@ -827,20 +844,25 @@ impl<'a> Analysis<'a> {
                     // A driving cell's own delay is part of the delay
                     // the port declares; what this net adds to it by
                     // loading the cell is not
-                    let mut loaded = [0.0; 2];
+                    let mut loaded = [[0.0; 2]; 2];
                     if let Some(Drive::Cell(arc)) = self.port_drive.get(&port) {
-                        for edge in [RISE, FALL] {
-                            if let Some(table) = delay_table(arc, edge) {
-                                loaded[edge] = table.at(0.0, self.seen(net, arc, edge, 0.0).0)
-                                    - table.at(0.0, 0.0);
+                        for which in [LATE, EARLY] {
+                            for edge in [RISE, FALL] {
+                                if let Some(table) = delay_table(arc, edge) {
+                                    loaded[which][edge] = table
+                                        .at(0.0, self.seen(which, net, arc, edge, 0.0).0)
+                                        - table.at(0.0, 0.0);
+                                }
                             }
                         }
                     }
-                    pass.arrival[LATE][pin] =
-                        [latest as f64 + loaded[RISE], latest as f64 + loaded[FALL]];
+                    pass.arrival[LATE][pin] = [
+                        latest as f64 + loaded[LATE][RISE],
+                        latest as f64 + loaded[LATE][FALL],
+                    ];
                     pass.arrival[EARLY][pin] = [
-                        earliest as f64 + loaded[RISE],
-                        earliest as f64 + loaded[FALL],
+                        earliest as f64 + loaded[EARLY][RISE],
+                        earliest as f64 + loaded[EARLY][FALL],
                     ];
                 }
                 continue;
@@ -875,7 +897,7 @@ impl<'a> Analysis<'a> {
                     };
                     for which in [LATE, EARLY] {
                         let (at_pin, slew) = self.clock_edge(tag.clock, which, *clock_pin, edge_in);
-                        let out = at_pin + table.at(slew, self.seen(net, arc, edge, slew).0);
+                        let out = at_pin + table.at(slew, self.seen(which, net, arc, edge, slew).0);
                         if takes(which, out, pass.arrival[which][pin][edge]) {
                             pass.arrival[which][pin][edge] = out;
                             pass.before[which][pin][edge] = (*clock_pin as u32, edge_in as u8);
@@ -969,19 +991,25 @@ impl<'a> Analysis<'a> {
                 (model, wires)
             }
         };
-        let pin_load = |pin: &PinNode| -> [f64; 2] {
+        // Per late/early, per rise/fall: where the library gives a
+        // range, the most for the latest and the least for the earliest
+        let pin_load = |pin: &PinNode| -> [[f64; 2]; 2] {
             let On::Cell(component) = pin.on else {
-                return [0.0; 2];
+                return [[0.0; 2]; 2];
             };
             let Some(entry) = entry_of(component) else {
-                return [0.0; 2];
+                return [[0.0; 2]; 2];
             };
-            let by_edge = entry
-                .tables
-                .as_ref()
+            let tables = entry.tables.as_ref();
+            if let Some(&[rise, fall]) =
+                tables.and_then(|t| t.pin_capacitance_range_ff.get(pin.name))
+            {
+                return [[rise.1, fall.1], [rise.0, fall.0]];
+            }
+            let by_edge = tables
                 .and_then(|t| t.pin_capacitance_ff.get(pin.name))
                 .map(|&(rise, fall)| [rise, fall]);
-            by_edge.unwrap_or_else(|| {
+            [by_edge.unwrap_or_else(|| {
                 let both = entry
                     .drive
                     .as_ref()
@@ -989,35 +1017,52 @@ impl<'a> Analysis<'a> {
                     .copied()
                     .unwrap_or(0.0);
                 [both; 2]
-            })
+            }); 2]
         };
         let mut driver = vec![None; design.nets.len()];
-        let mut load = vec![[PiLoad::default(); 2]; design.nets.len()];
-        let mut wire_ps = vec![[0.0; 2]; count];
+        let mut load = [
+            vec![[PiLoad::default(); 2]; design.nets.len()],
+            vec![[PiLoad::default(); 2]; design.nets.len()],
+        ];
+        let mut wire_ps = [vec![[0.0; 2]; count], vec![[0.0; 2]; count]];
         for (n, wire) in wires.iter().enumerate() {
             let Some(wire) = wire else {
                 continue;
             };
             let ids: Vec<usize> = wire.ends.iter().map(|&i| net_pins[n].start + i).collect();
             driver[n] = Some(ids[0]);
-            for edge in [RISE, FALL] {
-                // The driver's own pin is no load on it, and a joint of
-                // the wire is no pin
-                let at_ends: Vec<f64> = ids
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &id)| {
-                        if i == 0 {
-                            0.0
-                        } else {
-                            pin_load(&pins[id])[edge]
+            // The driver's own pin is no load on it, and a joint of the
+            // wire is no pin
+            let of_pins: Vec<[[f64; 2]; 2]> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| {
+                    if i == 0 {
+                        [[0.0; 2]; 2]
+                    } else {
+                        pin_load(&pins[id])
+                    }
+                })
+                .collect();
+            for which in [LATE, EARLY] {
+                for edge in [RISE, FALL] {
+                    if which == EARLY && of_pins.iter().all(|of| of[EARLY][edge] == of[LATE][edge])
+                    {
+                        load[EARLY][n][edge] = load[LATE][n][edge];
+                        for id in &ids {
+                            wire_ps[EARLY][*id][edge] = wire_ps[LATE][*id][edge];
                         }
-                    })
-                    .chain(std::iter::repeat_n(0.0, wire.joints))
-                    .collect();
-                load[n][edge] = pi_load(&wire.branches, &at_ends);
-                for (id, delay) in ids.iter().zip(elmore_ps(&wire.branches, &at_ends)) {
-                    wire_ps[*id][edge] = delay;
+                        continue;
+                    }
+                    let at_ends: Vec<f64> = of_pins
+                        .iter()
+                        .map(|of| of[which][edge])
+                        .chain(std::iter::repeat_n(0.0, wire.joints))
+                        .collect();
+                    load[which][n][edge] = pi_load(&wire.branches, &at_ends);
+                    for (id, delay) in ids.iter().zip(elmore_ps(&wire.branches, &at_ends)) {
+                        wire_ps[which][*id][edge] = delay;
+                    }
                 }
             }
         }
@@ -1416,7 +1461,7 @@ impl<'a> Analysis<'a> {
                     let slew = self.slew[LATE][driver][edge];
                     if needed.is_finite() && slew.is_finite() {
                         let at = &mut pass.required[driver][edge];
-                        *at = at.min(needed - self.through_wire(pin, edge, slew).0);
+                        *at = at.min(needed - self.through_wire(LATE, pin, edge, slew).0);
                     }
                 }
                 continue;
@@ -1433,7 +1478,7 @@ impl<'a> Analysis<'a> {
                         else {
                             continue;
                         };
-                        let delay = table.at(slew, self.seen(net, arc, edge, slew).0);
+                        let delay = table.at(slew, self.seen(LATE, net, arc, edge, slew).0);
                         let at = &mut pass.required[*from][input];
                         *at = at.min(needed - delay);
                     }
@@ -1588,7 +1633,10 @@ impl<'a> Analysis<'a> {
                                         .flatten()?;
                                     (at_input.is_finite() && slew.is_finite()).then(|| {
                                         at_input
-                                            + table.at(slew, self.seen(node.net, arc, edge, slew).0)
+                                            + table.at(
+                                                slew,
+                                                self.seen(EARLY, node.net, arc, edge, slew).0,
+                                            )
                                     })
                                 })
                             })

@@ -181,7 +181,7 @@ pub struct CellDrive {
     /// The largest load the library allows on the output, in femtofarads
     pub max_capacitance_ff: Option<f64>,
     /// Capacitance of each input pin (clock and reset pins too), in
-    /// femtofarads
+    /// femtofarads: the most it can be where the library gives a range
     pub pin_capacitance_ff: IndexMap<String, f64>,
 }
 
@@ -332,6 +332,13 @@ pub struct CellTables {
     /// a net that rises and of one that falls, in femtofarads
     #[serde(default)]
     pub pin_capacitance_ff: IndexMap<String, (f64, f64)>,
+    /// Where the library gives a range for it (`rise_capacitance_range`,
+    /// `fall_capacitance_range`: the pin's capacitance moves with the
+    /// state of the cell's other pins): the least and the most a pin
+    /// adds to a net that rises, and to one that falls. The latest
+    /// arrivals are timed with the most, the earliest with the least
+    #[serde(default)]
+    pub pin_capacitance_range_ff: IndexMap<String, [(f64, f64); 2]>,
 }
 
 /// The pins of a physical library cell, for an entry read from a PDK

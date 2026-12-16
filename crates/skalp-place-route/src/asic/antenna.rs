@@ -32,7 +32,7 @@
 
 use super::design::{Design, NetPin};
 use super::lef::{Antenna, Lef};
-use super::wiring::{Box, NetWiring, Wired};
+use super::wiring::{placed, Box, NetWiring, Wired};
 
 /// A gate that bears more metal than a rule allows
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +94,40 @@ fn touch(a: &Box, b: &Box) -> bool {
 
 /// The area of rectangles taken together, and the length around them
 /// (around their holes too), in database units
+/// What is left of rectangles outside others, as rectangles that do
+/// not overlap the others (they may each other, as `rects` may)
+pub(super) fn outside(rects: &[Box], others: &[Box]) -> Vec<Box> {
+    let mut left: Vec<Box> = rects.to_vec();
+    for other in others {
+        let mut next = Vec::with_capacity(left.len());
+        for r in left {
+            let (x0, y0, x1, y1) = (
+                r.0.max(other.0),
+                r.1.max(other.1),
+                r.2.min(other.2),
+                r.3.min(other.3),
+            );
+            if x0 >= x1 || y0 >= y1 {
+                next.push(r);
+                continue;
+            }
+            // Below and above over the whole width, then the two sides
+            for part in [
+                (r.0, r.1, r.2, y0),
+                (r.0, y1, r.2, r.3),
+                (r.0, y0, x0, y1),
+                (x1, y0, r.2, y1),
+            ] {
+                if part.0 < part.2 && part.1 < part.3 {
+                    next.push(part);
+                }
+            }
+        }
+        left = next;
+    }
+    left
+}
+
 pub(super) fn outline(rects: &[Box]) -> (f64, f64) {
     let mut xs: Vec<i64> = rects.iter().flat_map(|r| [r.0, r.2]).collect();
     let mut ys: Vec<i64> = rects.iter().flat_map(|r| [r.1, r.3]).collect();
@@ -333,6 +367,26 @@ pub fn check_nets(
         for (layer, rect) in &wiring.patches {
             shapes.push((2 * layer, *rect));
         }
+        // The metal of the net's cell pins themselves, by level: it is
+        // the cell's, and no wire where a wire's shape lies on it
+        let mut of_pins: Vec<(usize, Box)> = Vec::new();
+        for pin in &net.pins {
+            let NetPin::Cell { component, pin } = pin else {
+                continue;
+            };
+            let Some(pin) = lef
+                .macros
+                .get(&design.components[*component].cell)
+                .and_then(|cell| cell.pins.get(pin))
+            else {
+                continue;
+            };
+            for (layer, rect) in &pin.shapes {
+                if let Some(level) = level_of(layer).filter(|level| level % 2 == 0) {
+                    of_pins.push((level, placed(design, *component, rect)));
+                }
+            }
+        }
         let first_pin = shapes.len();
         // One more element for each pin of the net: its own metal
         let mut joined = Joined {
@@ -398,6 +452,18 @@ pub fn check_nets(
                     .filter(|s| joined.find(**s) == piece)
                     .map(|s| shapes[*s].1)
                     .collect();
+                // Less what lies on the net's pins (a via's pad inside
+                // the pin it comes down on is no metal added to it)
+                let pins_here: Vec<Box> = of_pins
+                    .iter()
+                    .filter(|(at, _)| *at == level)
+                    .map(|(_, rect)| *rect)
+                    .collect();
+                let rects = if pins_here.is_empty() {
+                    rects
+                } else {
+                    outside(&rects, &pins_here)
+                };
                 let (area, around) = outline(&rects);
                 let area = area / (dbu * dbu);
                 let sides = around / dbu * thickness;

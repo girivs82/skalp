@@ -832,6 +832,56 @@ pub fn build(design: &Design, lef: &Lef, options: &PowerOptions) -> Result<Power
             }
         }
     }
+    // A via at the end of a strap may reach beyond it with its pad, and
+    // a pad is narrower than its strap. Where it is narrower than the
+    // layer's least width (IHP's TopMetal1: a pad of 1.26 um where 1.64
+    // are wanted), what stands out would be metal too narrow by
+    // itself: the strap is drawn on to the pad's end
+    for wire in wires.iter_mut().filter(|wire| !wire.rail) {
+        let Some(layer) = lef.layers.iter().position(|l| l.name == wire.layer) else {
+            continue;
+        };
+        let vertical = lef.layers[layer].direction == Direction::Vertical;
+        let was = wire.shape;
+        for join in joins.iter().filter(|join| join.net == wire.net) {
+            for (_, (a, b, c, d)) in vias.vias[join.via]
+                .shapes
+                .iter()
+                .filter(|(name, _)| *name == wire.layer)
+            {
+                let pad = (join.at.0 + a, join.at.1 + b, join.at.0 + c, join.at.1 + d);
+                // (across the strap, then along it)
+                let (pad_across, pad_along, across) = if vertical {
+                    ((pad.0, pad.2), (pad.1, pad.3), (was.0, was.2))
+                } else {
+                    ((pad.1, pad.3), (pad.0, pad.2), (was.1, was.3))
+                };
+                let on_it = pad_across.0 >= across.0 && pad_across.1 <= across.1;
+                let touches = if vertical {
+                    pad.1 <= was.3 && pad.3 >= was.1
+                } else {
+                    pad.0 <= was.2 && pad.2 >= was.0
+                };
+                if !on_it || !touches || pad_across.1 - pad_across.0 >= least(layer) {
+                    continue;
+                }
+                if vertical {
+                    wire.shape.1 = wire.shape.1.min(pad_along.0);
+                    wire.shape.3 = wire.shape.3.max(pad_along.1);
+                } else {
+                    wire.shape.0 = wire.shape.0.min(pad_along.0);
+                    wire.shape.2 = wire.shape.2.max(pad_along.1);
+                }
+            }
+        }
+        if wire.shape != was {
+            for (net, layer, shape) in pins.iter_mut() {
+                if *net == wire.net && *layer == wire.layer && *shape == was {
+                    *shape = wire.shape;
+                }
+            }
+        }
+    }
     // Net by net, as a DEF lists them
     pins.sort_by_key(|(net, ..)| *net);
     wires.sort_by_key(|wire| wire.net);
@@ -1207,5 +1257,86 @@ mod tests {
         for pair in power.windows(2) {
             assert!((pair[1] - pair[0] - stretch).abs() <= 460, "{power:?}");
         }
+    }
+
+    // A via at a strap's end reaches beyond it with its pad, which is
+    // narrower than the strap. Where the layer allows no metal that
+    // narrow (IHP's TopMetal1 wants 1.64 um, and a TopVia1's pad is 1.26:
+    // KLayout's TM1.a at one end of every strap), the strap covers it.
+    #[test]
+    fn a_strap_covers_a_pad_at_its_end_that_is_too_narrow_to_stand_out() {
+        let straps_and_pads = |lef: &Lef| {
+            let design = floorplan(&mesh(12), lef, &with_grid()).expect("the mesh has a floorplan");
+            let grid = design.power.clone().expect("a grid is laid");
+            let straps: Vec<PowerWire> = grid
+                .wires
+                .iter()
+                .filter(|w| !w.rail && w.layer == "met2")
+                .cloned()
+                .collect();
+            let pads: Vec<(usize, Box)> = grid
+                .joins
+                .iter()
+                .flat_map(|join| {
+                    grid.vias[join.via]
+                        .shapes
+                        .iter()
+                        .filter(|(layer, _)| layer == "met2")
+                        .map(|(_, (a, b, c, d))| {
+                            (
+                                join.net,
+                                (join.at.0 + a, join.at.1 + b, join.at.0 + c, join.at.1 + d),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            (straps, pads)
+        };
+        let standing_out = |straps: &[PowerWire], pads: &[(usize, Box)]| -> usize {
+            pads.iter()
+                .filter(|(net, pad)| {
+                    !straps
+                        .iter()
+                        .any(|strap| strap.net == *net && inside(*pad, strap.shape))
+                })
+                .count()
+        };
+        // The demo, with metal reaching 0.3 um beyond a cut onto met2:
+        // a pad taller than a rail
+        let tall = || {
+            let mut lef = demo_lef();
+            let below = lef
+                .layers
+                .iter_mut()
+                .find(|layer| layer.name == "met1")
+                .expect("the demo has met1");
+            below.cut_above.as_mut().expect("with cuts over it").above = (0.3, 0.3);
+            lef
+        };
+        // Its met2 may be as narrow as any pad: the pads at the straps'
+        // ends stand out, and the straps end with the rails
+        let (plain, pads) = straps_and_pads(&tall());
+        assert!(standing_out(&plain, &pads) > 0);
+        // With a least width no pad has, every pad lies in its strap,
+        // and the straps are as many
+        let mut wide = tall();
+        let met2 = wide
+            .layers
+            .iter_mut()
+            .find(|layer| layer.name == "met2")
+            .expect("the demo has met2");
+        let widest = pads.iter().map(|(_, pad)| pad.2 - pad.0).max().unwrap();
+        met2.width = (widest + 20) as f64 / 1000.0;
+        let (covering, pads) = straps_and_pads(&wide);
+        assert!(pads.iter().all(|(_, pad)| pad.2 - pad.0 <= widest));
+        assert_eq!(standing_out(&covering, &pads), 0);
+        assert_eq!(covering.len(), plain.len());
+        let longer = covering
+            .iter()
+            .zip(&plain)
+            .filter(|(now, before)| now.shape.3 - now.shape.1 > before.shape.3 - before.shape.1)
+            .count();
+        assert!(longer > 0);
     }
 }

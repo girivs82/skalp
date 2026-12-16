@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -165,6 +166,222 @@ impl Counter {
 /// LEF that marks no pin as a clock: a register that is never reset is
 /// built from the reset flip-flop with a tie cell of its own holding the
 /// reset off, and the clock is known from the library
+// A process wants the wells unbroken along a row, and the sites no cell
+// stands on are filled with cells made for it once the wires are drawn
+// (IHP's sg13g2: KLayout reports the n-well gap of one free site
+// between two cells). `--fill-cell` names them.
+#[test]
+fn test_build_fills_the_free_sites_of_the_rows() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = temp_dir.path().join("counter.sk");
+    fs::write(
+        &source,
+        r#"
+entity Counter {
+    in clk: clock
+    in rst: reset
+    out count: bit[4]
+}
+
+impl Counter {
+    signal c: bit[4] = 0
+    on(clk.rise) {
+        if (rst) {
+            c = 0
+        } else {
+            c = c + 1
+        }
+    }
+    count = c
+}
+"#,
+    )
+    .unwrap();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdk");
+    // The fixture's cells and two fill cells, one site and four wide
+    let fill = |sites: usize| {
+        let width = 0.46 * sites as f64;
+        format!(
+            "MACRO demo_sc__fill_{sites}\n  CLASS CORE SPACER ;\n  FOREIGN demo_sc__fill_{sites} ;\n  \
+             ORIGIN 0.000 0.000 ;\n  SIZE {width:.3} BY 2.720 ;\n  SYMMETRY X Y R90 ;\n  SITE \
+             demo_core ;\n  PIN VGND\n    DIRECTION INOUT ;\n    USE GROUND ;\n    SHAPE ABUTMENT \
+             ;\n    PORT\n      LAYER met1 ;\n        RECT 0.000 -0.240 {width:.3} 0.240 ;\n    \
+             END\n  END VGND\n  PIN VPWR\n    DIRECTION INOUT ;\n    USE POWER ;\n    SHAPE \
+             ABUTMENT ;\n    PORT\n      LAYER met1 ;\n        RECT 0.000 2.480 {width:.3} 2.960 \
+             ;\n    END\n  END VPWR\nEND demo_sc__fill_{sites}\n\n"
+        )
+    };
+    let cells = fs::read_to_string(fixtures.join("demo_sc.lef")).unwrap();
+    let end = cells.rfind("END LIBRARY").expect("the fixture ends");
+    let lef = temp_dir.path().join("with_fill.lef");
+    fs::write(
+        &lef,
+        format!("{}{}{}{}", &cells[..end], fill(1), fill(4), &cells[end..]),
+    )
+    .unwrap();
+    let build = |out: &std::path::Path, fill: Option<&str>| {
+        let mut command = Command::new(skalp_binary());
+        command
+            .arg("build")
+            .arg(&source)
+            .args(["-t", "gates", "--library-frequency", "50", "-o"])
+            .arg(out)
+            .arg("--library")
+            .arg(fixtures.join("demo_sc.lib"))
+            .arg("--lef")
+            .arg(&lef)
+            .args(["--utilization", "40"])
+            .args(["--tap-cell", "demo_sc__tap_1", "--tap-distance", "13"]);
+        if let Some(fill) = fill {
+            command.args(["--fill-cell", fill]);
+        }
+        command.output().expect("Failed to execute command")
+    };
+    // What a DEF has in its rows: per row (its y) the sites, and the
+    // stretches of x its cells stand on
+    let widths: HashMap<String, i64> = {
+        let text = fs::read_to_string(&lef).unwrap();
+        let mut widths = HashMap::new();
+        let mut name = String::new();
+        for line in text.lines() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            match words[..] {
+                ["MACRO", cell] => name = cell.to_string(),
+                ["SIZE", width, "BY", _, ";"] if !name.is_empty() => {
+                    let width: f64 = width.parse().unwrap();
+                    widths.insert(name.clone(), (width * 1000.0).round() as i64);
+                }
+                _ => {}
+            }
+        }
+        widths
+    };
+    type Rows = Vec<((i64, i64, i64), Vec<(i64, i64, String)>)>;
+    let rows_of = |def: &str| -> Rows {
+        assert!(def.contains("UNITS DISTANCE MICRONS 1000 ;"), "{def}");
+        let mut rows: Rows = Vec::new();
+        for line in def.lines() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            if let ["ROW", _, _, x, y, _, "DO", sites, "BY", "1", "STEP", step, ..] = words[..] {
+                let number = |text: &str| text.parse::<i64>().unwrap();
+                let (x, sites, step) = (number(x), number(sites), number(step));
+                rows.push(((number(y), x, x + sites * step), Vec::new()));
+            }
+        }
+        for line in def.lines() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            // (`+ SOURCE DIST` comes first on a cell the netlist does
+            // not name)
+            let placed = words
+                .iter()
+                .position(|word| matches!(*word, "PLACED" | "FIXED"));
+            if let (["-", _, cell, "+", ..], Some(placed)) = (&words[..], placed) {
+                let (x, y): (i64, i64) = (
+                    words[placed + 2].parse().unwrap(),
+                    words[placed + 3].parse().unwrap(),
+                );
+                let row = rows
+                    .iter_mut()
+                    .find(|((at, _, _), _)| *at == y)
+                    .expect("a cell stands in a row");
+                row.1.push((x, x + widths[*cell], cell.to_string()));
+            }
+        }
+        for (_, cells) in &mut rows {
+            cells.sort();
+        }
+        rows
+    };
+
+    let plain = temp_dir.path().join("plain");
+    let output = build(&plain, None);
+    assert!(output.status.success());
+    let before = fs::read_to_string(plain.join("design_routed.def")).unwrap();
+    let gates_before = fs::read_to_string(plain.join("design_gates.v")).unwrap();
+    let free: i64 = rows_of(&before)
+        .iter()
+        .map(|((_, from, to), cells)| {
+            (to - from) - cells.iter().map(|(a, b, _)| b - a).sum::<i64>()
+        })
+        .sum();
+    assert!(free > 0 && !before.contains("demo_sc__fill_"), "{free}");
+
+    let out = temp_dir.path().join("filled");
+    let output = build(&out, Some("demo_sc__fill_*"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let def = fs::read_to_string(out.join("design_routed.def")).unwrap();
+    // Every row is covered from end to end, each site once
+    let rows = rows_of(&def);
+    let mut ones = 0;
+    let mut fours = 0;
+    for ((y, from, to), cells) in &rows {
+        let mut at = *from;
+        for (a, b, cell) in cells {
+            assert_eq!(*a, at, "row at {y}: {cell} at {a}");
+            at = *b;
+            ones += usize::from(cell == "demo_sc__fill_1");
+            fours += usize::from(cell == "demo_sc__fill_4");
+        }
+        assert_eq!(at, *to, "row at {y}");
+    }
+    // by as few cells as do it: what is free is the fill cells' sites
+    assert!(ones > 0 && fours > 0, "{ones} and {fours}");
+    assert_eq!((ones + 4 * fours) as i64 * 460, free);
+    assert!(
+        stdout.contains(&format!(
+            "{} fill cells on the sites left free",
+            ones + fours
+        )),
+        "{stdout}"
+    );
+    // The components are counted with them, and nothing else changed:
+    // the wires and the cells of the netlist are those of the build
+    // without
+    let count: usize = def
+        .lines()
+        .find_map(|line| line.strip_prefix("COMPONENTS "))
+        .and_then(|rest| rest.trim_end_matches(';').trim().parse().ok())
+        .expect("the DEF counts its components");
+    assert_eq!(
+        count,
+        rows.iter().map(|(_, cells)| cells.len()).sum::<usize>()
+    );
+    let without: String = def
+        .lines()
+        .filter(|line| !line.contains("demo_sc__fill_") && !line.starts_with("COMPONENTS "))
+        .collect();
+    let plain: String = before
+        .lines()
+        .filter(|line| !line.starts_with("COMPONENTS "))
+        .collect();
+    assert_eq!(without, plain);
+    assert_eq!(
+        fs::read_to_string(out.join("design_gates.v")).unwrap(),
+        gates_before
+    );
+
+    // A cell with a use of its own is no fill cell
+    let output = build(&temp_dir.path().join("refused"), Some("demo_sc__tap_1"));
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("`demo_sc__tap_1` cannot be a fill cell"),
+        "{stderr}"
+    );
+    let output = build(&temp_dir.path().join("unknown"), Some("no_such_cell"));
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("there is nothing to fill the rows with"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn test_build_on_a_library_with_no_flip_flop_without_a_reset() {
     let temp_dir = TempDir::new().unwrap();

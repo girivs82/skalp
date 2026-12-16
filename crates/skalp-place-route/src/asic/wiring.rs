@@ -298,6 +298,9 @@ pub enum ViolationKind {
     Short,
     /// Shapes of two nets are nearer than the layer's rule allows
     Spacing,
+    /// A net's metal is narrower than the layer allows where two of
+    /// its pieces touch
+    Width,
     /// A shape is smaller than the layer allows
     Area,
     /// A space wholly enclosed by a net's metal is smaller than the
@@ -863,6 +866,8 @@ struct Rule {
     reach: i64,
     /// A cut layer: cuts of one net keep the distance too
     cut: bool,
+    /// The least width of metal on the layer
+    least: i64,
 }
 
 impl Rule {
@@ -1014,9 +1019,15 @@ impl Shapes {
     /// a gap is left in it, the gap is measured like any other. Corner
     /// to corner, the space counts as closed when the net's metal
     /// covers it, in however many pieces.
+    ///
+    /// Two pieces that do touch can leave the net's metal too narrow
+    /// between them instead: see [`Shapes::necked`].
     fn open_between(&self, slot: usize, a: Box, b: Box, own: &[Box]) -> bool {
         let (dx, dy) = gaps(a, b);
-        if (dx <= 0 && dy <= 0) || self.too_near(slot, a, b).is_none() {
+        if dx <= 0 && dy <= 0 {
+            return self.necked(slot, a, b, own);
+        }
+        if self.too_near(slot, a, b).is_none() {
             return false;
         }
         let (x0, y0, x1, y1) = between(a, b);
@@ -1054,6 +1065,42 @@ impl Shapes {
         // measures piece by piece (OpenROAD's) reports the space, so
         // such a gap counts as open and gets one piece across it.
         !clipped.contains(&(x0, y0, x1, y1))
+    }
+
+    /// Whether two pieces of one net's metal that touch are joined
+    /// over less than the layer's least width: each stands out past the
+    /// other both ways (they overlap at a corner, or meet along part of
+    /// an edge), the outline turns inward at the two far corners of
+    /// what they share, and from one of those to the other is less
+    /// than the least width (and more than nothing). The metal is one shape there, and too
+    /// narrow a one (IHP's M2.a on a pad lengthened beside another pad
+    /// of its net: joined over 0.16 um where 0.20 are wanted). Not so
+    /// where other metal of the net (`own`) lies in either corner.
+    fn necked(&self, slot: usize, a: Box, b: Box, own: &[Box]) -> bool {
+        let least = self.rules[slot].least;
+        let past =
+            |a0: i64, a1: i64, b0: i64, b1: i64| (a0 < b0 && a1 < b1) || (b0 < a0 && b1 < a1);
+        if least <= 0 || !past(a.0, a.2, b.0, b.2) || !past(a.1, a.3, b.1, b.3) {
+            return false;
+        }
+        // What the two share: a box, or a stretch of an edge, or a point
+        let (x0, y0, x1, y1) = (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3));
+        // (two that meet in a point only share nothing)
+        let (across, along) = (x1 - x0, y1 - y0);
+        if (across == 0 && along == 0) || across * across + along * along >= least * least {
+            return false;
+        }
+        // The one to the left is the lower one, or the upper
+        let rising = (a.0 < b.0) == (a.1 < b.1);
+        let corners = if rising {
+            [(x0 - 1, y1, x0, y1 + 1), (x1, y0 - 1, x1 + 1, y0)]
+        } else {
+            [(x0 - 1, y0 - 1, x0, y0), (x1, y1, x1 + 1, y1 + 1)]
+        };
+        corners.iter().all(|c| {
+            !own.iter()
+                .any(|r| r.0 <= c.0 && r.1 <= c.1 && r.2 >= c.2 && r.3 >= c.3)
+        })
     }
 
     /// A net's metal on a slot that reaches into a neighbourhood
@@ -1261,7 +1308,7 @@ struct Router<'a> {
 }
 
 /// A cell's shape as placed
-fn placed(design: &Design, component: usize, rect: &Rect) -> Box {
+pub(super) fn placed(design: &Design, component: usize, rect: &Rect) -> Box {
     let c = &design.components[component];
     let (mut a, mut b) = (design.to_dbu(rect.x0), design.to_dbu(rect.x1));
     let (mut lo, mut hi) = (design.to_dbu(rect.y0), design.to_dbu(rect.y1));
@@ -1557,6 +1604,7 @@ impl<'a> Router<'a> {
                     .unwrap_or(0),
                 rows,
                 cut: false,
+                least: dbu(layer.width),
             });
         }
         for layer in &lef.layers {
@@ -1566,6 +1614,7 @@ impl<'a> Router<'a> {
                 rows: vec![(0, vec![spacing])],
                 reach: spacing,
                 cut: true,
+                least: 0,
             });
         }
         let pitch_of = |index: usize| {
@@ -2739,10 +2788,11 @@ impl Router<'_> {
                 // layer's least width, the space between is too narrow
                 // a piece of metal by itself: like two that lie corner
                 // to corner, they are joined by a bar
+                // (and so are two that touch over less than that)
                 let (dx, dy) = gaps(shape, other);
                 let facing = if dx > 0 { -dy } else { -dx };
                 let least = self.design.to_dbu(self.lef.layers[slot].width);
-                let fill = if (dx > 0 && dy > 0) || facing < least {
+                let fill = if (dx > 0 && dy > 0) || (dx <= 0 && dy <= 0) || facing < least {
                     self.bar(slot, shape, other)
                 } else {
                     between(shape, other)
@@ -3680,8 +3730,13 @@ impl Router<'_> {
                 for (i, a) in own.iter().enumerate().take(wires) {
                     for b in &own[i + 1..] {
                         if self.shapes.open_between(slot, *a, *b, own) {
+                            let (dx, dy) = gaps(*a, *b);
                             violations.push(Violation {
-                                kind: ViolationKind::Spacing,
+                                kind: if dx <= 0 && dy <= 0 {
+                                    ViolationKind::Width
+                                } else {
+                                    ViolationKind::Spacing
+                                },
                                 layer: name_of(slot),
                                 at: (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)),
                                 nets: vec![net_name(net as u32), net_name(net as u32)],
@@ -4330,6 +4385,7 @@ mod tests {
                 rows: vec![(0, vec![140])],
                 reach: 140,
                 cut: false,
+                least: 140,
             }],
             bins: vec![Vec::new()],
             corner: (0, 0),
@@ -4361,5 +4417,25 @@ mod tests {
         // Far enough apart, nothing is asked
         let far = (140, -200, 370, 60);
         assert!(!shapes.open_between(0, wire, far, &[wire, far]));
+        // Two pads that overlap at a corner over 100 by 50: from one
+        // inward corner of the outline to the other is 112, less than
+        // the least width of 140. Not so where they share 130 by 60
+        // (143), where one reaches past the other one way only, or
+        // where other metal of the net lies in one of the corners
+        let pad = (0, 0, 200, 300);
+        let other = (100, 250, 300, 550);
+        assert!(shapes.open_between(0, pad, other, &[pad, other]));
+        assert!(shapes.open_between(0, other, pad, &[pad, other]));
+        let more = (70, 240, 270, 540);
+        assert!(!shapes.open_between(0, pad, more, &[pad, more]));
+        let over = (0, 250, 300, 550);
+        assert!(!shapes.open_between(0, pad, over, &[pad, over]));
+        let corner = (0, 250, 150, 400);
+        assert!(!shapes.open_between(0, pad, other, &[pad, other, corner]));
+        // The same turned over, and two that meet along 100 of an edge
+        let turned = (100, -250, 300, 50);
+        assert!(shapes.open_between(0, pad, turned, &[pad, turned]));
+        let meets = (100, 300, 300, 600);
+        assert!(shapes.open_between(0, pad, meets, &[pad, meets]));
     }
 }
