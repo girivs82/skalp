@@ -1738,19 +1738,26 @@ impl<'a> WireModel<'a> {
                 }
             };
             // Pieces that run across the line, the nets' and the
-            // grid's, are found by where it lies
-            let crossing = (line - origin(!horizontal)).div_euclid(tracks.stretch);
-            for piece in tracks
-                .pieces
-                .get(&(other, !horizontal, crossing))
-                .into_iter()
-                .flatten()
+            // grid's, are found by where it lies: there, and as far
+            // from there as a cell reaches beyond the metal in it
+            let beyond = pitch.max(width);
+            let stretch_of =
+                |at: i64, horizontal: bool| (at - origin(horizontal)).div_euclid(tracks.stretch);
+            for crossing in
+                stretch_of(line - beyond, !horizontal)..=stretch_of(line + beyond, !horizontal)
             {
-                hit(piece.low, piece.high, piece.from, piece.to);
+                for piece in tracks
+                    .pieces
+                    .get(&(other, !horizontal, crossing))
+                    .into_iter()
+                    .flatten()
+                {
+                    hit(piece.low, piece.high, piece.from, piece.to);
+                }
             }
             // and the grid's that run its way, by where it runs
-            let first = (from - origin(horizontal)).div_euclid(tracks.stretch);
-            let last = (to - 1 - origin(horizontal)).div_euclid(tracks.stretch);
+            let first = stretch_of(from - beyond, horizontal);
+            let last = stretch_of(to - 1 + beyond, horizontal);
             for stretch in first..=last {
                 for piece in tracks
                     .pieces
@@ -4483,6 +4490,48 @@ mod tests {
         // A table that does not feel the load has nothing behind its
         // ramp, and no wire reshapes it
         assert_eq!(source.slew_into(&load, 55.0, |_| 75.0), 75.0);
+    }
+
+    #[test]
+    fn a_piece_that_crosses_covers_to_the_end_of_its_cell_wherever_that_lies() {
+        let lef = demo_lef();
+        let rules = rules();
+        let (mut design, _) = place(&mesh(12), &lef, &with_taps()).unwrap();
+        design.nets.truncate(1);
+        let terminals = Terminals::of(&design, &lef);
+        let empty = WireModel::new(&design, &lef, &terminals, Some(&rules)).unwrap();
+        let (met2, met3) = (empty.layers[2].clone(), empty.layers[3].clone());
+        assert!(!met2.horizontal && met3.horizontal);
+        let (x0, y0, x1, y1) = design.core();
+        let stretch =
+            ((PITCHES_PER_STRETCH * met2.pitch.max(empty.layers[1].pitch) * design.dbu as f64)
+                .round()) as i64;
+        // A met3 wire that ends exactly where one stretch of the layers'
+        // lists of pieces ends and the next begins
+        let edge = empty.origin.0 + ((x0 + x1) / 2 - empty.origin.0) / stretch * stretch;
+        let y = met3.track_start
+            + (((y0 + y1) / 2 - met3.track_start) / met3.track_step) * met3.track_step;
+        let laid = [
+            straight(3, true, y, edge - 3 * stretch, edge).map(|wire| LaidWire {
+                drawn: true,
+                ..wire
+            }),
+        ];
+        let model = WireModel::with_wires(&design, &lef, &terminals, Some(&rules), &laid).unwrap();
+        // Its last cell, a wire's width long, reaches beyond its end:
+        // a line up met2 there has it over it, and one beyond the cell
+        // has not
+        let width = (met3.width * design.dbu as f64).round() as i64;
+        let end = (edge.div_euclid(width) + 1) * width;
+        assert!(end > edge);
+        let over = |line: i64| {
+            model
+                .cover_on(2, false, line, (y - 4 * width, y + 4 * width))
+                .iter()
+                .any(|&(_, _, _, over)| over == Some(3))
+        };
+        assert!(over(edge - 1) && over(edge) && over(end - 1));
+        assert!(!over(end));
     }
 
     #[test]

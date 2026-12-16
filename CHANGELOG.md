@@ -213,10 +213,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ends, a wire beside them is paired with one of them. The pads of the
   power grid's vias cover nothing. And the metal a piece is drawn
   beyond its ends is in the way from one point of the net to the next,
-  with its resistance, not a spur beside it. On gf180mcu's counter,
-  whose layout is the same as before, the wires together weigh
-  81.4 fF against OpenRCX's 81.6 (85.1 before), and net by net the
-  differences add up to 0.3 fF
+  with its resistance, not a spur beside it. Against OpenRCX and
+  OpenSTA on 20 builds of both PDKs, the wires together weigh 0.998 to
+  1.003 of the extracted (1.01 to 1.09 before), and the worst setup
+  slack is within 5 ps of the one after extraction (one build 10 ps
+  better than extracted; it was 2 to 34 ps worse than extracted
+  before). What still differs is the capacitance between a wire and
+  one on another layer that is not over it
 - **Detailed routing draws every net as a tree** — a pin is joined to
   what is drawn of its net on its own branch of the global route, and
   its way could run through a place of another branch on the way,
