@@ -454,11 +454,21 @@ const MAX_MEASURED_ROUNDS: usize = 4;
 /// somewhere along them, clock nets apart (their trees are built to a
 /// limit of their own): name and slowest transition, the slowest first
 fn slow_nets(design: &Design, timing: &TimingReport, slew_ps: f64) -> Vec<(String, f64)> {
+    slow_among(design, timing, slew_ps, false)
+}
+
+/// The same of the clock nets (`clocks`), or of all the others
+fn slow_among(
+    design: &Design,
+    timing: &TimingReport,
+    slew_ps: f64,
+    clocks: bool,
+) -> Vec<(String, f64)> {
     let mut slow: Vec<(String, f64)> = design
         .nets
         .iter()
         .zip(&timing.net_slew_ps)
-        .filter(|(net, _)| !net.is_clock)
+        .filter(|(net, _)| net.is_clock == clocks)
         .filter_map(|(net, slew)| Some((net, (*slew)?)))
         .filter(|(_, slew)| slew.over(slew_ps))
         .map(|(net, slew)| (net.name.clone(), slew.slowest_ps))
@@ -520,6 +530,54 @@ fn measured_round(
         if clock.contains(net.name.as_str()) {
             net.is_clock = true;
         }
+    }
+    Ok(Some((candidate, next, round)))
+}
+
+/// One round of mending the clock trees against what `timing` measured
+/// on the wires of `design` (see [`clock_tree::mend`]), with the changed
+/// netlist carried onto the placement, where every cell stays as it is.
+/// `None` when the round found nothing it could change, or
+/// (`Err(AsicError::Full)`) no room for what it wanted.
+fn clock_round(
+    netlist: &skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    design: &Design,
+    timing: &TimingReport,
+    repair_options: &RepairOptions,
+    aim_ps: f64,
+) -> Result<Option<(skalp_lir::GateNetlist, Design, clock_tree::Mended)>> {
+    let mut candidate = netlist.clone();
+    let view = view_of(netlist, library)?;
+    let round = clock_tree::mend(
+        &mut candidate,
+        library,
+        &view,
+        design,
+        lef,
+        aim_ps,
+        &timing.net_slew_ps,
+        repair_options.rules.as_ref(),
+    )?;
+    if !round.changed() {
+        return Ok(None);
+    }
+    let view = view_of(&candidate, library)?;
+    let clocks: Vec<&str> = round.nets.iter().map(String::as_str).collect();
+    let next = carry_over(&view, lef, design, &round.hints, &clocks, true)?;
+    let violations = check::check(&next, lef);
+    if !violations.is_empty() {
+        return Err(AsicError::Design(format!(
+            "the placement is not legal after the clock trees were mended (a defect in the \
+             placer): {}",
+            violations
+                .iter()
+                .take(5)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )));
     }
     Ok(Some((candidate, next, round)))
 }
@@ -644,6 +702,37 @@ pub struct Wires {
     /// With hold options and a timed design: what hold repair did where
     /// data came too early on these wires
     pub hold: Option<HoldReport>,
+    /// With `repair_options`, clock trees and a timed design: what was
+    /// done where a net of a tree was slower on these wires than the
+    /// trees were built to
+    pub clocks: Option<ClockRepair>,
+}
+
+/// What mending the clock trees on their wires did (see
+/// [`clock_tree::mend`])
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClockRepair {
+    /// The slowest transition the trees were built to, in picoseconds,
+    /// and what their nets are mended to (that less the margin of
+    /// [`RepairOptions::margin`])
+    pub max_slew_ps: f64,
+    pub repaired_to_ps: f64,
+    /// Clock nets measured slower than they are mended to before anything
+    /// was changed
+    pub slow: usize,
+    /// Buffers changed for a stronger cell, copies put beside buffers,
+    /// and buffers added over the copies of a clock's first buffer
+    pub resized: usize,
+    pub copies: usize,
+    pub added: usize,
+    /// Rounds that changed the netlist: each is followed by routing what
+    /// it touched and measuring again
+    pub rounds: usize,
+    /// Clock nets still slower than the trees were built to at the end,
+    /// with their slowest transition in picoseconds, the slowest first
+    pub still_slow: Vec<(String, f64)>,
+    /// The rows had no room for the cells a round wanted
+    pub no_room: bool,
 }
 
 impl Wires {
@@ -874,8 +963,17 @@ impl Laying<'_> {
 /// ([`route::route_keeping`]) and, where their pins stand as they did,
 /// their wires ([`wiring::wire_keeping`]).
 ///
+/// The clock trees are built on estimated wires too. With the loads as
+/// they will be, each net of a tree that is slower on its wires than
+/// the trees were built to, less the margin of the repair options, is
+/// mended as [`clock_tree::mend`] does it (a stronger cell for its whole
+/// level, or the level split once more), routed and measured again the
+/// same way, for up to four rounds, and the trees' report is of the
+/// trees as they are then.
+///
 /// The hold checks are estimates until then just the same, and a repair
-/// of the loads after routing moves what [`repair_hold`] decided on.
+/// of the loads or the trees after routing moves what [`repair_hold`]
+/// decided on.
 /// With `hold`, the ends whose data comes too early on the wires get
 /// delay as [`repair_hold`] adds it, each round routed (the same way:
 /// only what it touched) and timed on its wires before it is kept, for
@@ -917,7 +1015,17 @@ pub fn route_and_repair(
         )),
         None => None,
     };
+    // The same for the nets of the clock trees, against the limit the
+    // trees were built to
+    let clock_slew_ps = match (repair_options, placed.clock_trees.as_ref()) {
+        (Some(repair_options), Some(trees)) => Some((
+            trees.max_slew_ps,
+            trees.max_slew_ps * (1.0 - repair_options.margin),
+        )),
+        _ => None,
+    };
     let mut report: Option<MeasuredRepair> = None;
+    let mut clocks: Option<ClockRepair> = None;
     let mut laid = laying.lay(netlist, &placed.design, None, &options)?;
     loop {
         // Whether anything is slower than the target on these wires, and
@@ -955,15 +1063,72 @@ pub fn route_and_repair(
                 so_far.still_slow = slow_nets(&placed.design, now, slew_ps);
             }
         }
-        let Some((candidate, design, round)) = round else {
+        let mut next = None;
+        if let Some((candidate, design, round)) = round {
+            if let Some(so_far) = report.as_mut() {
+                so_far.rounds += 1;
+                so_far.resized += round.resized;
+                so_far.buffers += round.buffers;
+                so_far.copies += round.copies;
+            }
+            next = Some((candidate, design));
+        } else if let (Some(repair_options), Some((limit_ps, aim_ps)), Some(now)) =
+            (repair_options, clock_slew_ps, laid.timing.as_ref())
+        {
+            // With the loads as they will be, the clock trees: a net of
+            // one that is slower on its wires than the tree was built to
+            let slow = slow_among(&placed.design, now, aim_ps, true);
+            let so_far = clocks.get_or_insert_with(|| ClockRepair {
+                max_slew_ps: limit_ps,
+                repaired_to_ps: aim_ps,
+                slow: slow.len(),
+                ..Default::default()
+            });
+            let mut round = None;
+            if !slow.is_empty() && so_far.rounds < CLOCK_TREE_ROUNDS {
+                round = match clock_round(
+                    netlist,
+                    library,
+                    lef,
+                    &placed.design,
+                    now,
+                    repair_options,
+                    aim_ps,
+                ) {
+                    Ok(round) => round,
+                    Err(AsicError::Full(_)) => {
+                        so_far.no_room = true;
+                        None
+                    }
+                    Err(other) => return Err(other),
+                };
+            }
+            match round {
+                Some((candidate, design, round)) => {
+                    so_far.rounds += 1;
+                    so_far.resized += round.resized;
+                    so_far.copies += round.copies;
+                    so_far.added += round.added;
+                    if let Some(trees) = placed.clock_trees.as_mut() {
+                        for (clock, level, cell, count) in round.levels {
+                            let Some(tree) = trees.trees.iter_mut().find(|t| t.net == clock) else {
+                                continue;
+                            };
+                            if level < tree.levels.len() {
+                                tree.levels[level] = (cell, count);
+                            } else if level == tree.levels.len() {
+                                tree.levels.push((cell, count));
+                            }
+                        }
+                    }
+                    next = Some((candidate, design));
+                }
+                None => so_far.still_slow = slow_among(&placed.design, now, limit_ps, true),
+            }
+        }
+        let Some((candidate, design)) = next else {
             break;
         };
-        if let Some(so_far) = report.as_mut() {
-            so_far.rounds += 1;
-            so_far.resized += round.resized;
-            so_far.buffers += round.buffers;
-            so_far.copies += round.copies;
-        }
         *netlist = candidate;
         let before = std::mem::replace(&mut placed.design, design);
         finish_report(&mut placed.placement, &placed.design, lef);
@@ -990,6 +1155,10 @@ pub fn route_and_repair(
                 if let (Some(report), Some((slew_ps, _))) = (report.as_mut(), slew_ps) {
                     report.still_slow = slow_nets(&placed.design, &timed, slew_ps);
                 }
+                if let Some(clocks) = clocks.as_mut() {
+                    clocks.still_slow =
+                        slow_among(&placed.design, &timed, clocks.max_slew_ps, true);
+                }
                 laid.timing = Some(timed);
             }
             held = Some(done);
@@ -1003,6 +1172,7 @@ pub fn route_and_repair(
         global_slack_ps: laid.global_slack_ps,
         repair: report,
         hold: held,
+        clocks,
     })
 }
 

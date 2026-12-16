@@ -25,7 +25,8 @@
 //! buffers: later rounds see both with real positions.
 //!
 //! Clock nets are left alone: a clock tree is built for them once the
-//! placement is settled (see `clock_tree`).
+//! placement is settled, and mended on its routed wires by rules of its
+//! own (see `clock_tree`).
 
 use super::design::{Design, Terminals};
 use super::lef::{Lef, PinDirection};

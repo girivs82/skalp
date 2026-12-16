@@ -574,3 +574,256 @@ fn trees_are_built_tighter_only_when_a_check_fails_with_them() {
     assert_eq!(report.tightened, None);
     assert_eq!(report.trees[0].buffers(), 1);
 }
+
+/// The slowest transition on a net of the clock trees, with the net
+fn slowest_clock_net(design: &asic::Design, timing: &asic::TimingReport) -> (String, f64) {
+    design
+        .nets
+        .iter()
+        .zip(&timing.net_slew_ps)
+        .filter(|(net, _)| net.is_clock)
+        .filter_map(|(net, slew)| Some((net.name.clone(), (*slew)?.slowest_ps)))
+        .fold((String::new(), 0.0), |slowest, net| {
+            if net.1 > slowest.1 {
+                net
+            } else {
+                slowest
+            }
+        })
+}
+
+/// A design with its trees routed, the wires drawn, and the trees mended
+/// on them to `aim_ps` (not at all without one): the netlist and the
+/// placement as they are then, and the wires
+fn on_wires(built: &Built, aim_ps: Option<f64>) -> (GateNetlist, Placed, asic::Wires) {
+    let options = TimingOptions {
+        rules: Some(&built.rules),
+        paths: usize::MAX,
+        propagated: false,
+        hold_short_of_ps: None,
+    };
+    let limit_ps = built.placed.clock_trees.as_ref().unwrap().max_slew_ps;
+    let repair = aim_ps.map(|aim_ps| asic::RepairOptions {
+        rules: Some(built.rules.clone()),
+        margin: 1.0 - aim_ps / limit_ps,
+        ..Default::default()
+    });
+    let (mut netlist, mut placed) = (built.netlist.clone(), built.placed.clone());
+    let wires = asic::route_and_repair(
+        &mut netlist,
+        &built.library,
+        &built.lef,
+        &mut placed,
+        repair.as_ref(),
+        None,
+        &built.constraints,
+        &options,
+        true,
+    )
+    .expect("the design routes");
+    (netlist, placed, wires)
+}
+
+/// What every mended tree must still be: each flip-flop behind the cells
+/// of the report's levels, the clock's port on one buffer, every net of
+/// the tree a clock net with wires, the placement legal, and no cell
+/// that was there before moved
+fn assert_a_sound_tree(built: &Built, netlist: &GateNetlist, placed: &Placed, wires: &asic::Wires) {
+    let tree = &placed.clock_trees.as_ref().unwrap().trees[0];
+    let levels: Vec<String> = tree.levels.iter().map(|(cell, _)| cell.clone()).collect();
+    let mut flip_flops = 0;
+    for cell in &netlist.cells {
+        let Some(clock) = cell.clock else {
+            continue;
+        };
+        flip_flops += 1;
+        assert_eq!(buffers_above(netlist, clock), levels, "{}", cell.path);
+    }
+    assert_eq!(flip_flops, tree.sinks);
+    let buffers: Vec<&skalp_lir::gate_netlist::Cell> = netlist
+        .cells
+        .iter()
+        .filter(|cell| cell.function == Some(CellFunction::ClkBuf))
+        .collect();
+    assert_eq!(buffers.len(), tree.buffers(), "{:?}", tree.levels);
+    // As many buffers of each cell as the report says
+    for (cell, _) in &tree.levels {
+        let reported: usize = tree
+            .levels
+            .iter()
+            .filter(|(other, _)| other == cell)
+            .map(|(_, count)| count)
+            .sum();
+        let there = buffers.iter().filter(|b| b.cell_type == *cell).count();
+        assert_eq!(there, reported, "{cell}: {:?}", tree.levels);
+    }
+    let port = netlist
+        .nets
+        .iter()
+        .find(|net| net.name == tree.net)
+        .expect("the clock's own net");
+    assert_eq!(
+        netlist
+            .cells
+            .iter()
+            .filter(|cell| cell.inputs.contains(&port.id) || cell.clock == Some(port.id))
+            .count(),
+        1
+    );
+    for cell in &buffers {
+        let name = &netlist.nets[cell.outputs[0].0 as usize].name;
+        let net = placed
+            .design
+            .nets
+            .iter()
+            .find(|net| net.name == *name)
+            .unwrap_or_else(|| panic!("{name} is in the design"));
+        assert!(net.is_clock, "{name}");
+    }
+    let wired = wires.wired.as_ref().expect("the wires were drawn");
+    assert_eq!(wired.nets.len(), placed.design.nets.len());
+    assert_eq!(wired.unrouted, Vec::<usize>::new());
+    assert_eq!(
+        asic::check::check(&placed.design, &built.lef),
+        Vec::<String>::new()
+    );
+    let now = placed.design.component_index();
+    for before in &built.placed.design.components {
+        let after = &placed.design.components[now[before.name.as_str()]];
+        if after.cell == before.cell {
+            assert_eq!(
+                (after.x, after.y, after.orient),
+                (before.x, before.y, before.orient),
+                "{}",
+                before.name
+            );
+        }
+    }
+}
+
+#[test]
+fn a_tree_slower_on_its_wires_than_built_to_gets_a_stronger_buffer() {
+    // One buffer for a pipeline of seventy-two flip-flops, the smaller
+    // of the two: its net is slower on the wires as drawn than on those
+    // the tree was built on
+    let built = build_of(&PIPELINE.replace("bit[32]", "bit[24]"), Some(2000.0));
+    let tree = built.placed.clock_trees.as_ref().unwrap().trees[0].clone();
+    assert_eq!(tree.sinks, 72);
+    assert_eq!(tree.levels, [("demo_sc__buf_4".to_string(), 1)]);
+    let estimated = slowest_clock_net(&built.placed.design, built.placed.timing.as_ref().unwrap());
+    let (_, placed, wires) = on_wires(&built, None);
+    assert_eq!(wires.clocks, None);
+    let drawn = slowest_clock_net(&placed.design, wires.timing.as_ref().unwrap());
+    assert_eq!(
+        (estimated.0.as_str(), drawn.0.as_str()),
+        ("clk_tree0", "clk_tree0")
+    );
+    assert!(drawn.1 > estimated.1, "{drawn:?} after {estimated:?}");
+
+    // Mended to no less than it has there, the tree is left as it is
+    let (netlist, placed, wires) = on_wires(&built, Some(drawn.1 + 1.0));
+    let mended = wires.clocks.clone().expect("the trees were measured");
+    assert_eq!(
+        (mended.slow, mended.rounds, mended.resized, mended.copies),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(mended.still_slow, Vec::new());
+    assert_eq!(netlist.cells.len(), built.netlist.cells.len());
+    assert_eq!(placed.clock_trees.as_ref().unwrap().trees[0], tree);
+
+    // To a little less, the buffer is changed for the stronger one where
+    // it stands, the two nets on it are routed again, and the clock is
+    // within the aim on the new wires
+    let aim = (estimated.1 + drawn.1) / 2.0;
+    let (netlist, placed, wires) = on_wires(&built, Some(aim));
+    let mended = wires.clocks.clone().expect("the trees were measured");
+    assert_eq!(
+        (
+            mended.slow,
+            mended.rounds,
+            mended.resized,
+            mended.copies,
+            mended.added
+        ),
+        (1, 1, 1, 0, 0),
+        "{mended:?}"
+    );
+    assert!((mended.repaired_to_ps - aim).abs() < 1e-6 && mended.max_slew_ps == 2000.0);
+    assert_eq!(mended.still_slow, Vec::new());
+    assert_eq!(netlist.cells.len(), built.netlist.cells.len());
+    let after = &placed.clock_trees.as_ref().unwrap().trees[0];
+    assert_eq!(after.levels, [("demo_sc__buf_8".to_string(), 1)]);
+    let timing = wires.timing.as_ref().expect("the design is timed");
+    assert!(timing.drawn && timing.propagated);
+    let now = slowest_clock_net(&placed.design, timing);
+    assert!(now.1 <= aim, "{now:?} against {aim}");
+    assert_eq!(wires.passes.len(), 2);
+    assert_eq!(
+        wires.passes[1].kept,
+        wires.passes[1].nets - 2,
+        "{:?}",
+        wires.passes
+    );
+    assert_a_sound_tree(&built, &netlist, &placed, &wires);
+    // The estimate that comes back is of the same design
+    assert_eq!(
+        placed.timing.as_ref().unwrap().net_slew_ps.len(),
+        placed.design.nets.len()
+    );
+}
+
+#[test]
+fn a_tree_with_no_stronger_buffer_is_split_once_more_where_it_is_slow() {
+    // Eight of the strongest buffer under one more: no cell is stronger
+    let built = build(Some(300.0));
+    let tree = built.placed.clock_trees.as_ref().unwrap().trees[0].clone();
+    let strongest = "demo_sc__buf_8".to_string();
+    assert_eq!(
+        tree.levels,
+        [(strongest.clone(), 8), (strongest.clone(), 1)]
+    );
+    let (_, placed, wires) = on_wires(&built, None);
+    let drawn = slowest_clock_net(&placed.design, wires.timing.as_ref().unwrap());
+
+    // Slower by a hundredth than it may be, on one of the eight nets or
+    // more: each of the eight buffers gets a copy that takes half of its
+    // flip-flops. The buffer over them would be too slow with sixteen to
+    // drive and is split the same way in the same round, and since it is
+    // the clock's first, it and its copy get one buffer over them: the
+    // port drives one pin as before
+    let aim = 0.99 * drawn.1;
+    let (netlist, placed, wires) = on_wires(&built, Some(aim));
+    let mended = wires.clocks.clone().expect("the trees were measured");
+    assert!(mended.slow >= 1 && mended.slow <= 8, "{mended:?}");
+    assert_eq!(
+        (mended.rounds, mended.resized, mended.copies, mended.added),
+        (1, 0, 9, 1),
+        "{mended:?}"
+    );
+    assert_eq!(mended.still_slow, Vec::new());
+    assert_eq!(netlist.cells.len(), built.netlist.cells.len() + 10);
+    let after = &placed.clock_trees.as_ref().unwrap().trees[0];
+    assert_eq!(after.levels.len(), 3);
+    assert_eq!(after.levels[0], (strongest.clone(), 16));
+    assert_eq!(after.levels[1], (strongest, 2));
+    assert_eq!(after.levels[2].1, 1);
+    let now = slowest_clock_net(&placed.design, wires.timing.as_ref().unwrap());
+    assert!(now.1 <= aim, "{now:?} against {aim}");
+    assert_a_sound_tree(&built, &netlist, &placed, &wires);
+    // Sixteen groups of six flip-flops, eight buffers under each of two
+    let mut driven: std::collections::HashMap<GateNetId, usize> = Default::default();
+    for cell in &netlist.cells {
+        if let Some(clock) = cell.clock {
+            *driven.entry(clock).or_default() += 1;
+        }
+        if cell.function == Some(CellFunction::ClkBuf) {
+            *driven.entry(cell.inputs[0]).or_default() += 1;
+        }
+    }
+    let mut counts: Vec<usize> = driven.into_values().collect();
+    counts.sort_unstable();
+    let mut wanted = vec![1, 2, 8, 8];
+    wanted.resize(20, 6);
+    wanted.sort_unstable();
+    assert_eq!(counts, wanted);
+}
