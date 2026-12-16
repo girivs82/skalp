@@ -207,9 +207,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   around it where it is, not with how full its part of the chip is:
   the nearest piece on each side at the distance between their edges
   (a rail at its own width), and what is under and over it stretch by
-  stretch. On gf180mcu's counter, whose layout is the same as before,
-  the wires together weigh 81.6 fF, as OpenRCX's do (85.1 before), and
-  net by net the differences add up to 0.7 fF
+  stretch. Two pieces that face each other are paired as the
+  extractor pairs them, from the lower one upward, with what is under
+  and over the lower one; where two pieces of a net overlap at their
+  ends, a wire beside them is paired with one of them. The pads of the
+  power grid's vias cover nothing. And the metal a piece is drawn
+  beyond its ends is in the way from one point of the net to the next,
+  with its resistance, not a spur beside it. On gf180mcu's counter,
+  whose layout is the same as before, the wires together weigh
+  81.4 fF against OpenRCX's 81.6 (85.1 before), and net by net the
+  differences add up to 0.3 fF
 - **Detailed routing draws every net as a tree** — a pin is joined to
   what is drawn of its net on its own branch of the global route, and
   its way could run through a place of another branch on the way,

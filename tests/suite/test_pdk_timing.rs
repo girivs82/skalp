@@ -1187,6 +1187,16 @@ fn a_design_with_drawn_wires_is_timed_with_them() {
         let on_the_way: f64 = laid.links.iter().map(|link| link.via_ohm).sum();
         assert!(on_the_way <= all_cuts + 1e-9, "{}", net.name);
         assert!(on_the_way > 0.0, "{}", net.name);
+        // Nothing hangs on the tree that leads nowhere: every point that
+        // is no pin is on the way to another (a piece's metal beyond its
+        // ends is the piece's, and its resistance is on the way)
+        for point in laid.ends.len()..points {
+            assert!(
+                laid.links.iter().any(|link| link.from == point),
+                "{}: point {point} leads nowhere",
+                net.name
+            );
+        }
         // The wire the pieces drawn cover on their tracks, and for every
         // piece between two points what it is drawn beyond its ends:
         // half its layer's width at each. Nothing for the vias' pads
@@ -1217,12 +1227,9 @@ fn a_design_with_drawn_wires_is_timed_with_them() {
         }
         let pieces = || laid.links.iter().flat_map(|link| &link.runs);
         let weighed: i64 = pieces().map(|piece| (piece.to - piece.from).abs()).sum();
-        // A piece and its two ends are three pieces of one layer
-        assert_eq!(pieces().count() % 3, 0, "{}", net.name);
         let ends: i64 = pieces()
             .map(|piece| 2 * (run.design.to_dbu(run.lef.layers[piece.layer].width) / 2))
-            .sum::<i64>()
-            / 3;
+            .sum();
         assert!(ends > 0, "{}", net.name);
         assert_eq!(
             weighed,

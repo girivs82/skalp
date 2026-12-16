@@ -526,41 +526,25 @@ impl Wired {
             link.to = number[link.to];
         }
         // A piece of wire is drawn half its width beyond each of its
-        // ends, and that metal weighs as the rest of the piece does: it
-        // hangs on the end as a piece of its own. So it does for every
-        // piece between two points, although the metal of two pieces
-        // that meet lies there twice: that is how an extractor weighs
-        // a net (it cuts the DEF's pieces where a via stands on them or
-        // another piece ends, and takes each part as it would be drawn),
-        // and the rules the wires are weighed by are its own. The vias'
-        // pads and the patches, which reach a little further still, it
-        // gives no weight, and so they have none here.
-        let mut stubs = Vec::new();
-        for link in &links {
-            for run in &link.runs {
-                let half = design.to_dbu(lef.layers[run.layer].width) / 2;
-                if half == 0 || run.from == run.to {
-                    continue;
-                }
-                let outward = if run.to > run.from { half } else { -half };
-                for (point, along, reach) in
-                    [(link.from, run.from, -outward), (link.to, run.to, outward)]
-                {
-                    stubs.push(Link {
-                        from: point,
-                        to: count,
-                        runs: vec![Run {
-                            from: along,
-                            to: along + reach,
-                            ..*run
-                        }],
-                        via_ohm: 0.0,
-                    });
-                    count += 1;
-                }
+        // ends, and that metal is the piece's as the rest of it is: it
+        // weighs with it and is in the way from one point to the next.
+        // So it is for every piece between two points, although the
+        // metal of two pieces that meet lies there twice: that is how
+        // an extractor takes a net apart (it cuts the DEF's pieces
+        // where a via stands on them or another piece ends, and takes
+        // each part as it would be drawn), and the rules the wires are
+        // weighed by are its own. The vias' pads and the patches, which
+        // reach a little further still, it gives no weight, and so they
+        // have none here.
+        for run in links.iter_mut().flat_map(|link| &mut link.runs) {
+            let half = design.to_dbu(lef.layers[run.layer].width) / 2;
+            if run.from == run.to {
+                continue;
             }
+            let outward = if run.to > run.from { half } else { -half };
+            run.from -= outward;
+            run.to += outward;
         }
-        links.extend(stubs);
         Some(LaidWire {
             joints: count - ends.len(),
             ends,

@@ -912,10 +912,21 @@ net's wire as its route lays it:
   pitches, for as long as it runs beside, at the distance between the
   two edges (a rail or strap at its own width and place). What is under
   and over a piece is taken stretch by stretch along it: the first
-  layer down, and the first up, on which the power grid or a piece
-  crossing it holds the track there. So a short piece between a gate's
-  pins has no rail under it, and one that crosses a rail has it for the
-  rail's width; on average both had a quarter of one;
+  layer down, and the first up, on which a rail or strap of the power
+  grid or a piece crossing it holds the track there (the pads of the
+  grid's vias hold none: the extractor does not see them). So a short
+  piece between a gate's pins has no rail under it, and one that
+  crosses a rail has it for the rail's width; on average both had a
+  quarter of one. Two pieces that face each other weigh the same from
+  each other, as the extractor has it, which goes through a layer
+  pairing each piece with what is nearest on its upper side: what the
+  rules give with what is under and over the lower of the two. Two
+  pieces of one net share what one gap gives to everything else half
+  each under or over other metal, and the lower one has it all where
+  there is none. And where two pieces of a net meet, each drawn half a
+  width beyond its end, a wire beside them is paired with one of them
+  there (the one that begins first), and the other has nothing from
+  that side for the overlap;
 - a wire also has capacitance to the wires that run the same way on
   the layers under it, as a met4 wire has to the met2 wires below: the
   rules' tables of diagonal coupling (`DIAGUNDER`), read at the sideways
@@ -1098,7 +1109,8 @@ the tracks beside it, and every via with its cut's resistance. A piece
 is weighed as it is drawn, half its width beyond each end, and so is
 every part of it between two places where a via stands on it or
 another piece of its net ends: where two pieces meet, their ends lie
-over each other and are both weighed. That is how the extractor the
+over each other and are both weighed, and both are in the way from one
+point of the net to the next, with their resistance. That is how the extractor the
 rules are written for takes a net apart, and its tables are fitted to
 it. The vias' pads and the patches, which reach a little further than
 the wires' ends, have no weight, as they have none there. (On

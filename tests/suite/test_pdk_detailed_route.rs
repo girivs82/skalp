@@ -1490,15 +1490,27 @@ fn a_net_taken_up_by_one_it_took_up_may_leave_its_plan_at_once() {
 }
 
 /// How far along its wire each pin of a net is from the net's driver
-/// (the first of `ends`), in database units
-fn along(wire: &skalp_place_route::asic::wires::LaidWire) -> Vec<f64> {
+/// (the first of `ends`), in database units: from point to point, so
+/// without the half width a drawn piece reaches beyond each of its ends
+/// (`beyond` gives the two together for a layer)
+fn along(
+    wire: &skalp_place_route::asic::wires::LaidWire,
+    beyond: impl Fn(usize) -> i64,
+) -> Vec<f64> {
     let mut far = vec![f64::NAN; wire.ends.len() + wire.joints];
     far[0] = 0.0;
     for link in &wire.links {
         let length: f64 = link
             .runs
             .iter()
-            .map(|run| run.weight * (run.to - run.from).abs() as f64)
+            .map(|run| {
+                let ends = if wire.drawn && run.to != run.from {
+                    beyond(run.layer)
+                } else {
+                    0
+                };
+                run.weight * ((run.to - run.from).abs() - ends) as f64
+            })
             .sum();
         far[link.to] = far[link.from] + length;
     }
@@ -1552,7 +1564,8 @@ fn a_pin_is_as_far_from_its_driver_along_the_wire_as_its_global_route_has_it() {
             continue;
         };
         assert_eq!(planned.ends, drawn.ends);
-        let (planned, drawn) = (along(planned), along(drawn));
+        let beyond = |layer: usize| 2 * (design.to_dbu(lef.layers[layer].width) / 2);
+        let (planned, drawn) = (along(planned, beyond), along(drawn, beyond));
         for k in 1..planned.len() {
             pins += 1;
             sum = (sum.0 + planned[k], sum.1 + drawn[k]);
