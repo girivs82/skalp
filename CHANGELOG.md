@@ -188,6 +188,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   3.0 ns hold margin, 0.17 um of met2). A way now keeps off the spots
   where its net has two vias on each other, the pair it began on
   included
+- **The capacitance between layers is taken from the drawn pieces** —
+  what a wire has to the wires that run its way on other layers and
+  are not over it (the rules' `DIAGUNDER` tables) was the last part of
+  a drawn wire's weight still estimated from how full the tracks are,
+  and all that was left of the difference to extraction: 7 to 10% low
+  between neighbouring layers on gf180mcu, up to 54% high two layers
+  apart on sky130. It is now paired piece by piece as OpenRCX pairs
+  them (its code, checked piece by piece), with one difference kept on
+  purpose: OpenRCX walks each upper track with an index that only
+  moves forward and misses wires behind it, so that a wire's weight
+  depends on unrelated wires along the same line. Skalp counts every
+  wire that is there, which puts this term 5 to 12% over OpenRCX's.
+  On the 19 layouts measured before, unchanged, the worst setup slack
+  is now within 3 ps of the one after extraction (gf180mcu FIFO 8.988
+  against 8.986 ns, 8.996 before)
 - **A drawn wire is weighed piece by piece as extraction takes it
   apart** — what was over against OpenRCX after the last change was
   not only the metal of via pads and patches. That metal stood in for

@@ -949,7 +949,24 @@ net's wire as its route lays it:
   Metal3 wire on gf180mcu. It counts over its drawn length (half a width
   past each end), for the wire nearest over it, and twice where no other
   step of its layer is within ten pitches on its lower side. On
-  gf180mcu's ALU that is about 100 fF of 7,900. What a step weighs
+  gf180mcu's ALU that is about 100 fF of 7,900. Once the wires are
+  drawn, this too goes piece by piece and not by how full the tracks
+  are: every stretch of a piece (with a piece beside it on its upper
+  side, with none there, and again with none on its lower side) is
+  paired on each of the three layers above with the pieces that run
+  its way there, first those on the track over its lower edge, then
+  for what they leave those one track up, one down, and so on to three
+  tracks either side, wherever no layer from the one above it up to
+  that one has a wire crossing or the power grid over it. A pair has
+  the table's figure at the sideways gap between the two, for the
+  length they share. It weighs on the upper piece; from 0.1 fF on,
+  between two nets, it is a capacitance between them and weighs on
+  both. Every wire that is there counts. (OpenRCX itself walks each
+  upper track with an index that only moves forward along a line of the
+  lower layer, and misses wires behind where an earlier stretch ended;
+  its figure for this term is 5 to 12% less than Skalp's on the
+  designs compared, and which wires it misses depends on what else
+  lies along the line. Skalp does not copy that.) What a step weighs
   itself goes by the pieces beside it that run its way, which are the
   steps of other wires: the wires along the tracks meet it end on and
   are no neighbours of it. Most steps have none and weigh as a wire
