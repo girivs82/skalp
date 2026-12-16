@@ -33,6 +33,7 @@
 //! [`place`] runs the placement steps in order; [`place_and_repair`] also
 //! repairs the netlist and places what repair adds.
 
+pub mod antenna;
 pub mod check;
 pub mod clock_tree;
 pub mod def;

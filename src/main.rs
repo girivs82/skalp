@@ -3427,6 +3427,32 @@ fn place_on_pdk(
                 0 => println!("   No rule this router checks is broken"),
                 count => println!("⚠️  {count} violations (see design_wiring.rpt)"),
             }
+            // What the gates bear of their nets' metal while each
+            // layer is made
+            let antennas = asic::antenna::check(&design, &lef, wired);
+            if antennas.rules {
+                fs::write(output_dir.join("design_antenna.rpt"), antennas.text())?;
+                match antennas.findings.len() {
+                    0 => println!(
+                        "   No gate of {} bears more metal than the antenna rules allow",
+                        antennas.gates
+                    ),
+                    count => {
+                        let worst = &antennas.findings[0];
+                        println!(
+                            "⚠️  {count} gates bear more metal than the antenna rules allow \
+                             (see design_antenna.rpt); the furthest over: net {} at {}/{} on \
+                             {}, ratio {:.0} of {:.0}",
+                            worst.name,
+                            worst.component,
+                            worst.pin,
+                            worst.layer,
+                            worst.ratio,
+                            worst.limit
+                        );
+                    }
+                }
+            }
             println!("   Wires written to {routed_def:?}");
             global_timing = wires.global_slack_ps;
         }
