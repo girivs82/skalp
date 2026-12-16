@@ -212,6 +212,88 @@ fn the_lef_reader_takes_a_class_in_either_case() {
 }
 
 #[test]
+fn the_lef_reader_keeps_the_antenna_rules_of_layers_and_pins() {
+    use super::lef::Antenna;
+    // The two ways PDKs state them: sky130 with tables by the area of
+    // the diffusion, gf180mcu with plain numbers
+    let text = r#"
+        VERSION 5.8 ;
+        UNITS DATABASE MICRONS 1000 ; END UNITS
+        SITE unit SYMMETRY Y ; CLASS CORE ; SIZE 0.46 BY 2.72 ; END unit
+        LAYER met1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.34 ; WIDTH 0.14 ;
+          THICKNESS 0.35 ;
+          ANTENNAMODEL OXIDE1 ;
+          ANTENNADIFFSIDEAREARATIO PWL ( ( 0 400 ) ( 0.0125 400 ) ( 0.0225 2609 ) ( 22.5 11600 ) ) ;
+        END met1
+        LAYER via TYPE CUT ; WIDTH 0.15 ; SPACING 0.17 ;
+          ANTENNADIFFAREARATIO PWL ( ( 0 6 ) ( 0.0125 6 ) ( 0.0225 6.81 ) ( 22.5 816 ) ) ;
+        END via
+        LAYER met2 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.46 ; WIDTH 0.14 ;
+          THICKNESS 0.54 ;
+          ANTENNASIDEAREARATIO 400 ;
+          ANTENNADIFFSIDEAREARATIO 450 ;
+          ANTENNAGATEPLUSDIFF 2 ;
+          ANTENNASIDEAREAFACTOR 1.5 DIFFUSEONLY ;
+        END met2
+        MACRO gate CLASS CORE ; SIZE 0.92 BY 2.72 ; SITE unit ;
+          PIN A DIRECTION INPUT ; ANTENNAGATEAREA 0.126 ;
+            PORT LAYER met1 ; RECT 0.1 0.1 0.2 0.2 ; END END A
+          PIN Y DIRECTION OUTPUT ; ANTENNADIFFAREA 0.4347 ; ANTENNADIFFAREA 0.2 LAYER met1 ;
+            PORT LAYER met1 ; RECT 0.5 0.1 0.6 0.2 ; END END Y
+        END gate
+        END LIBRARY
+    "#;
+    let mut lef = Lef::default();
+    lef.read_text(text, "antenna.lef").unwrap();
+    let lef = lef.finish().unwrap();
+    let (met1, met2) = (&lef.layers[0], &lef.layers[1]);
+    assert_eq!((met1.thickness, met2.thickness), (0.35, 0.54));
+    assert_eq!(met1.antenna.side_ratio, None);
+    assert_eq!(
+        met1.antenna.diff_side_ratio,
+        [
+            (0.0, 400.0),
+            (0.0125, 400.0),
+            (0.0225, 2609.0),
+            (22.5, 11600.0)
+        ]
+    );
+    assert!(met1.antenna.any() && met1.antenna.diff_area_ratio.is_empty());
+    assert_eq!(met1.antenna.side_factor, (1.0, false));
+    let cut = met1.cut_above.as_ref().expect("the cut layer is read");
+    assert_eq!(cut.antenna.diff_area_ratio.len(), 4);
+    assert_eq!(cut.antenna.diff_side_ratio, Vec::new());
+    assert_eq!(met2.antenna.side_ratio, Some(400.0));
+    assert_eq!(met2.antenna.diff_side_ratio, [(0.0, 450.0)]);
+    assert_eq!(met2.antenna.gate_plus_diff, 2.0);
+    assert_eq!(met2.antenna.side_factor, (1.5, true));
+    let gate = &lef.macros["gate"];
+    assert_eq!(
+        (gate.pins["A"].gate_area, gate.pins["A"].diff_area),
+        (0.126, 0.0)
+    );
+    assert_eq!(
+        (gate.pins["Y"].gate_area, gate.pins["Y"].diff_area),
+        (0.0, 0.4347)
+    );
+
+    // A table is read along its lines: level to its first point, and
+    // on along its last line beyond the last
+    let table = &met1.antenna.diff_side_ratio;
+    assert_eq!(Antenna::at(table, 0.0), Some(400.0));
+    assert_eq!(Antenna::at(table, 0.0125), Some(400.0));
+    let middle = Antenna::at(table, 0.0175).unwrap();
+    assert!((middle - 1504.5).abs() < 1e-6, "{middle}");
+    let diode = Antenna::at(table, 0.4347).unwrap();
+    let expected = 2609.0 + (11600.0 - 2609.0) * (0.4347 - 0.0225) / (22.5 - 0.0225);
+    assert!((diode - expected).abs() < 1e-6, "{diode}");
+    let beyond = Antenna::at(table, 45.0).unwrap();
+    assert!(beyond > 20000.0 && beyond < 21000.0, "{beyond}");
+    assert_eq!(Antenna::at(&met2.antenna.diff_side_ratio, 3.0), Some(450.0));
+    assert_eq!(Antenna::at(&[], 3.0), None);
+}
+
+#[test]
 fn a_tracks_file_says_where_the_tracks_of_a_layer_lie() {
     let mut lef = Lef::default();
     lef.read_text(LEF, "demo_sc.lef").unwrap();

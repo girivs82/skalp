@@ -72,6 +72,93 @@ pub struct Layer {
     pub cut_above: Option<Cut>,
     /// How far apart two shapes on the layer must be
     pub spacing: Spacing,
+    /// How thick a wire of the layer is, in microns (`THICKNESS`; 0 when
+    /// the LEF gives none): its sides are that high
+    pub thickness: f64,
+    /// What a gate bears of the layer's metal while the layer is made
+    pub antenna: Antenna,
+}
+
+/// A layer's antenna rule (the `ANTENNA...` statements of its `LAYER`
+/// block). While a layer is etched, the metal of it that is joined to a
+/// transistor's gate through the layers made so far collects charge,
+/// and the gate's thin oxide bears only so much: so much metal area
+/// (top, or the sides, which is what the etch works on) for the area
+/// of the gate. A diffusion joined to the same metal (a driver's
+/// output, a diode) lets the charge go, and the rule allows more with
+/// it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Antenna {
+    /// The most metal area (a cut layer: cut area) for the gate area on
+    /// it, with no diffusion (`ANTENNAAREARATIO`)
+    pub area_ratio: Option<f64>,
+    /// The same for the area of the metal's sides
+    /// (`ANTENNASIDEAREARATIO`)
+    pub side_ratio: Option<f64>,
+    /// The same with a diffusion on the metal, by the diffusion's area
+    /// in square microns (`ANTENNADIFFAREARATIO`,
+    /// `ANTENNADIFFSIDEAREARATIO`; a plain number is one point at area
+    /// 0; empty when the LEF gives none). See [`Antenna::at`].
+    pub diff_area_ratio: Vec<(f64, f64)>,
+    pub diff_side_ratio: Vec<(f64, f64)>,
+    /// What the metal's area and its sides' area are multiplied by
+    /// (`ANTENNAAREAFACTOR`, `ANTENNASIDEAREAFACTOR`; 1 by default),
+    /// and whether only where there is a diffusion (`DIFFUSEONLY`)
+    pub area_factor: (f64, bool),
+    pub side_factor: (f64, bool),
+    /// With a diffusion: its area times this is taken off the metal's
+    /// (`ANTENNAAREAMINUSDIFF`), and its area times this added to the
+    /// gate's (`ANTENNAGATEPLUSDIFF`)
+    pub area_minus_diff: f64,
+    pub gate_plus_diff: f64,
+    /// With a diffusion: what the metal's area is multiplied by, by the
+    /// diffusion's area (`ANTENNAAREADIFFREDUCEPWL`; empty: 1)
+    pub area_diff_reduce: Vec<(f64, f64)>,
+}
+
+impl Default for Antenna {
+    fn default() -> Self {
+        Antenna {
+            area_ratio: None,
+            side_ratio: None,
+            diff_area_ratio: Vec::new(),
+            diff_side_ratio: Vec::new(),
+            area_factor: (1.0, false),
+            side_factor: (1.0, false),
+            area_minus_diff: 0.0,
+            gate_plus_diff: 0.0,
+            area_diff_reduce: Vec::new(),
+        }
+    }
+}
+
+impl Antenna {
+    /// A table of the rule read at a diffusion area: straight lines
+    /// between its points, the last line carried on beyond them, the
+    /// first point's value before it. `None` for an empty table.
+    pub fn at(points: &[(f64, f64)], area: f64) -> Option<f64> {
+        let (first, last) = (points.first()?, points.last()?);
+        if points.len() == 1 || area <= first.0 {
+            return Some(first.1);
+        }
+        let k = points
+            .windows(2)
+            .position(|pair| area <= pair[1].0)
+            .unwrap_or(points.len() - 2);
+        let (a, b) = (points[k], points[k + 1]);
+        if b.0 == a.0 {
+            return Some(last.1);
+        }
+        Some(a.1 + (b.1 - a.1) * (area - a.0) / (b.0 - a.0))
+    }
+
+    /// Whether the LEF gives the layer any ratio to keep
+    pub fn any(&self) -> bool {
+        self.area_ratio.is_some()
+            || self.side_ratio.is_some()
+            || !self.diff_area_ratio.is_empty()
+            || !self.diff_side_ratio.is_empty()
+    }
 }
 
 /// A routing layer's spacing rule: the least distance between two
@@ -156,6 +243,8 @@ pub struct Cut {
     pub above: (f64, f64),
     /// Resistance of one cut, in ohms (0 when the LEF gives none)
     pub resistance_ohm: f64,
+    /// What a gate bears of the layer's cuts while they are made
+    pub antenna: Antenna,
 }
 
 /// What a cell is for, from its `CLASS`
@@ -204,6 +293,11 @@ pub struct MacroPin {
     /// The pin's shapes: layer and rectangle. A polygon is kept as the
     /// rectangle around it.
     pub shapes: Vec<(String, Rect)>,
+    /// The area of the gates on the pin, in square microns
+    /// (`ANTENNAGATEAREA`; of several, the largest), and of the
+    /// diffusion on it (`ANTENNADIFFAREA`, likewise): 0 without
+    pub gate_area: f64,
+    pub diff_area: f64,
 }
 
 impl MacroPin {
@@ -428,8 +522,8 @@ impl Lef {
 
 /// What a `LAYER` block describes
 enum LayerRead {
-    Routing(Layer),
-    Cut(Cut),
+    Routing(Box<Layer>),
+    Cut(Box<Cut>),
 }
 
 /// One token and the line it is on
@@ -560,13 +654,13 @@ impl<'a> Parser<'a> {
                 "LAYER" => match self.layer()? {
                     Some(LayerRead::Routing(layer)) => {
                         lef.layers.retain(|l| l.name != layer.name);
-                        lef.layers.push(layer);
+                        lef.layers.push(*layer);
                     }
                     // Layers are listed from the lowest up: a cut layer
                     // joins the routing layer before it to the next
                     Some(LayerRead::Cut(cut)) => {
                         if let Some(below) = lef.layers.last_mut() {
-                            below.cut_above = Some(cut);
+                            below.cut_above = Some(*cut);
                         }
                     }
                     None => {}
@@ -743,11 +837,74 @@ impl<'a> Parser<'a> {
         let (mut area_capacitance, mut edge_capacitance, mut sheet_resistance) = (0.0, 0.0, 0.0);
         let mut plain_spacing: Option<f64> = None;
         let mut table = Spacing::default();
+        let mut thickness = 0.0;
+        let mut antenna = Antenna::default();
         loop {
             match self.next()? {
                 "END" if self.peek() == Some(name) => {
                     self.at += 1;
                     break;
+                }
+                "THICKNESS" => {
+                    thickness = self.number()?;
+                    self.statement()?;
+                }
+                "ANTENNAAREARATIO" => {
+                    antenna.area_ratio = Some(self.number()?);
+                    self.statement()?;
+                }
+                "ANTENNASIDEAREARATIO" => {
+                    antenna.side_ratio = Some(self.number()?);
+                    self.statement()?;
+                }
+                // A plain number, or `PWL ( ( d1 r1 ) ( d2 r2 ) ... )`
+                keyword @ ("ANTENNADIFFAREARATIO"
+                | "ANTENNADIFFSIDEAREARATIO"
+                | "ANTENNAAREADIFFREDUCEPWL") => {
+                    let words = self.statement()?;
+                    let numbers: Vec<f64> = words
+                        .iter()
+                        .filter(|word| !matches!(**word, "PWL" | "(" | ")"))
+                        .map(|word| word.trim_matches(|c| c == '(' || c == ')'))
+                        .filter(|word| !word.is_empty())
+                        .map(|word| word.parse::<f64>())
+                        .collect::<std::result::Result<_, _>>()
+                        .or_else(|_| {
+                            self.error(format!("layer `{name}`: expected numbers in {keyword}"))
+                        })?;
+                    let points: Vec<(f64, f64)> = match numbers.as_slice() {
+                        [ratio] => vec![(0.0, *ratio)],
+                        pairs if !pairs.is_empty() && pairs.len() % 2 == 0 => {
+                            pairs.chunks(2).map(|pair| (pair[0], pair[1])).collect()
+                        }
+                        _ => {
+                            return self.error(format!(
+                                "layer `{name}`: {keyword} takes a number or pairs of numbers"
+                            ))
+                        }
+                    };
+                    match keyword {
+                        "ANTENNADIFFAREARATIO" => antenna.diff_area_ratio = points,
+                        "ANTENNADIFFSIDEAREARATIO" => antenna.diff_side_ratio = points,
+                        _ => antenna.area_diff_reduce = points,
+                    }
+                }
+                keyword @ ("ANTENNAAREAFACTOR" | "ANTENNASIDEAREAFACTOR") => {
+                    let factor = self.number()?;
+                    let only = self.statement()?.first() == Some(&"DIFFUSEONLY");
+                    if keyword == "ANTENNAAREAFACTOR" {
+                        antenna.area_factor = (factor, only);
+                    } else {
+                        antenna.side_factor = (factor, only);
+                    }
+                }
+                "ANTENNAAREAMINUSDIFF" => {
+                    antenna.area_minus_diff = self.number()?;
+                    self.statement()?;
+                }
+                "ANTENNAGATEPLUSDIFF" => {
+                    antenna.gate_plus_diff = self.number()?;
+                    self.statement()?;
                 }
                 "AREA" => {
                     min_area = Some(self.number()?);
@@ -885,14 +1042,15 @@ impl<'a> Parser<'a> {
         }
         if cut {
             return Ok(match spacing {
-                Some(spacing) if width > 0.0 => Some(LayerRead::Cut(Cut {
+                Some(spacing) if width > 0.0 => Some(LayerRead::Cut(Box::new(Cut {
                     name: name.to_string(),
                     width,
                     spacing,
                     below: below.unwrap_or((0.0, 0.0)),
                     above: above.unwrap_or((0.0, 0.0)),
                     resistance_ohm: cut_resistance,
-                })),
+                    antenna,
+                }))),
                 _ => None,
             });
         }
@@ -904,7 +1062,7 @@ impl<'a> Parser<'a> {
                 "routing layer `{name}` lacks a DIRECTION or a PITCH"
             ));
         };
-        Ok(Some(LayerRead::Routing(Layer {
+        Ok(Some(LayerRead::Routing(Box::new(Layer {
             name: name.to_string(),
             direction,
             pitch,
@@ -925,7 +1083,9 @@ impl<'a> Parser<'a> {
                 },
                 None => table,
             },
-        })))
+            thickness,
+            antenna,
+        }))))
     }
 
     fn cell(&mut self) -> Result<Macro> {
@@ -1003,12 +1163,22 @@ impl<'a> Parser<'a> {
             direction: PinDirection::Input,
             pin_use: PinUse::Signal,
             shapes: Vec::new(),
+            gate_area: 0.0,
+            diff_area: 0.0,
         };
         loop {
             match self.next()? {
                 "END" if self.peek() == Some(name) => {
                     self.at += 1;
                     break;
+                }
+                "ANTENNAGATEAREA" => {
+                    pin.gate_area = pin.gate_area.max(self.number()?);
+                    self.statement()?;
+                }
+                "ANTENNADIFFAREA" => {
+                    pin.diff_area = pin.diff_area.max(self.number()?);
+                    self.statement()?;
                 }
                 "DIRECTION" => {
                     pin.direction = match self.statement()?.first() {
