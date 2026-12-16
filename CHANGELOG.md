@@ -205,7 +205,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sky130 and 5 gf180mcu builds no gate is over a limit; the wires of
   the two builds that had findings change (a net was routed again
   three times in one and once in the other), the other 17 layouts are
-  the same byte for byte. No diode
+  the same byte for byte. OpenROAD's `check_antennas` finds nothing
+  on any of the 20 builds measured (the three gates are at 105, 347
+  and 57 or less, the nearest to the limit anywhere on the two builds
+  at 368); with the limits divided by 8 and by 40, where not
+  everything can be kept, it and Skalp's check list the same 1762
+  gates, 1753 at the same ratio and 9 within 1.5%. Slack after
+  extraction moves by under 1 ps. No diode
   cell is added where no other layer has room; such gates are reported
 - **Clock trees are mended on their routed wires** — a tree is built
   on an estimate of its wires, and nothing looked at it again once the
