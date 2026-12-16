@@ -82,6 +82,7 @@ pub(super) fn mesh(side: usize) -> PhysicalNetlist {
                     ("B".to_string(), b),
                     ("Y".to_string(), out[row][column]),
                 ],
+                clock: None,
             });
         }
     }
@@ -1090,4 +1091,172 @@ fn a_gates_metal_is_held_against_the_rule_that_applies_to_it() {
         against(&Antenna::default(), 50.0, 0.1, 0.0, None, &[], one),
         None
     );
+}
+
+#[test]
+fn the_lef_reader_takes_a_technology_file_written_ihps_way() {
+    // What IHP's sg13g2 does that sky130 and gf180mcu do not: keywords
+    // in mixed case, a cut layer that leaves the cuts' size to the vias,
+    // and antenna ratios for what adds up over the layers
+    let text = r#"
+        VERSION 5.8 ;
+        UNITS DATABASE MICRONS 1000 ; END UNITS
+        SITE CoreSite CLASS CORE ; SYMMETRY Y ; SIZE 0.48 BY 3.78 ; END CoreSite
+        LAYER Metal1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.48 0.42 ; WIDTH 0.16 ;
+          THICKNESS 0.40 ;
+          ANTENNACUMAREARATIO 200 ;
+          ANTENNACUMDIFFAREARATIO PWL ( ( 0 200 ) ( 0.159 200 ) ( 0.16 3200 ) ( 100 2000000 ) ) ;
+        END Metal1
+        LAYER Via1 TYPE CUT ; SPACING 0.22 ;
+          ENCLOSURE BELOW 0.010 0.05 ; ENCLOSURE ABOVE 0.005 0.05 ;
+          ANTENNAAREARATIO 20 ;
+        END Via1
+        LAYER Metal2 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.48 0.42 ; WIDTH 0.20 ;
+          THICKNESS 0.45 ;
+          ANTENNACUMSIDEAREARATIO 300 ;
+          ANTENNACUMDIFFSIDEAREARATIO 500 ;
+        END Metal2
+        LAYER Via2 TYPE CUT ; SPACING 0.22 ; END Via2
+        LAYER Metal3 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.48 0.42 ; WIDTH 0.20 ;
+        END Metal3
+        Via  Via1_XX DEFAULT
+          LAYER Metal1 ; RECT -0.145 -0.105 0.145 0.105 ;
+          LAYER Via1 ; RECT -0.095 -0.095 0.095 0.095 ;
+          LAYER Metal2 ; RECT -0.145 -0.1 0.145 0.1 ;
+        END Via1_XX
+        Via  Via1_DC DEFAULT
+          LAYER Metal1 ; RECT -0.145 -0.345 0.145 0.345 ;
+          LAYER Via1 ; RECT -0.095 -0.335 0.095 0.335 ;
+          LAYER Metal2 ; RECT -0.145 -0.34 0.145 0.34 ;
+        END Via1_DC
+        ViaRULE via1Array GENERATE
+          LAYER Metal1 ; ENCLOSURE 0.010 0.050 ;
+          LAYER Metal2 ; ENCLOSURE 0.005 0.050 ;
+          LAYER Via1 ; RECT -0.095 -0.095 0.095 0.095 ; SPACING 0.48 BY 0.48 ;
+        END via1Array
+        MACRO gate CLASS CORE ; SIZE 0.96 BY 3.78 ; SITE CoreSite ;
+          PIN A DIRECTION INPUT ; USE SIGNAL ;
+            ANTENNAMODEL OXIDE1 ; ANTENNAGATEAREA 0.2418 LAYER Metal1 ;
+            PORT LAYER Metal1 ; RECT 0.1 0.1 0.26 0.8 ; END END A
+          PIN Y DIRECTION OUTPUT ; USE SIGNAL ; ANTENNADIFFAREA 0.6324 LAYER Metal1 ;
+            PORT LAYER Metal1 ; RECT 0.5 0.1 0.66 0.8 ; END END Y
+        END gate
+        END LIBRARY
+    "#;
+    let mut lef = Lef::default();
+    lef.read_text(text, "ihp.lef").unwrap();
+    let lef = lef.finish().unwrap();
+    let names: Vec<&str> = lef.layers.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["Metal1", "Metal2", "Metal3"]);
+    // The vias are read, and nothing after the rule that generates
+    // them is lost
+    assert!(lef.vias.contains_key("Via1_XX") && lef.vias["Via1_XX"].default);
+    assert!(lef.macros.contains_key("gate"));
+    // A cut of Via1 is as large as the smallest cut of the vias through
+    // it; the layer's own statements are kept
+    let cut = lef.layers[0].cut_above.as_ref().expect("Via1 is a layer");
+    assert!((cut.width - 0.19).abs() < 1e-9, "{}", cut.width);
+    assert_eq!(cut.spacing, 0.22);
+    assert_eq!((cut.below, cut.above), ((0.010, 0.05), (0.005, 0.05)));
+    assert_eq!(cut.antenna.area_ratio, Some(20.0));
+    // No via tells the size of a Via2 cut: there is no cutting through
+    assert!(lef.layers[1].cut_above.is_none());
+    // What adds up over the layers
+    let (m1, m2, m3) = (
+        &lef.layers[0].antenna,
+        &lef.layers[1].antenna,
+        &lef.layers[2].antenna,
+    );
+    assert_eq!(m1.cum_area_ratio, Some(200.0));
+    assert_eq!(
+        m1.cum_diff_area_ratio,
+        [
+            (0.0, 200.0),
+            (0.159, 200.0),
+            (0.16, 3200.0),
+            (100.0, 2_000_000.0)
+        ]
+    );
+    assert_eq!((m1.area_ratio, m1.side_ratio), (None, None));
+    assert!(m1.any() && m1.cumulative());
+    assert_eq!(m2.cum_side_ratio, Some(300.0));
+    assert_eq!(m2.cum_diff_side_ratio, [(0.0, 500.0)]);
+    assert!(!m3.any() && !m3.cumulative());
+    assert!(!cut.antenna.cumulative());
+    // A pin's areas are read with a layer named after them
+    let gate = &lef.macros["gate"];
+    assert_eq!(gate.pins["A"].gate_area, 0.2418);
+    assert_eq!(gate.pins["Y"].diff_area, 0.6324);
+}
+
+#[test]
+fn what_a_gate_has_borne_adds_up_over_the_layers() {
+    use super::antenna::{added_up, ratios};
+    use super::lef::Antenna;
+    let one = (1.0, false);
+    let plain = Antenna::default();
+    // No diffusion: both ratios are the metal over the gate
+    assert_eq!(ratios(&plain, 30.0, 0.25, 0.0, one), (120.0, 120.0));
+    // With one, the second counts it as the rule says: its area times
+    // `gate_plus_diff` with the gate, times `area_minus_diff` off the
+    // metal
+    let rule = Antenna {
+        gate_plus_diff: 2.0,
+        area_minus_diff: 10.0,
+        ..Default::default()
+    };
+    let (without, with) = ratios(&rule, 30.0, 0.25, 0.5, one);
+    assert_eq!(without, 120.0);
+    assert!((with - (30.0 - 5.0) / 1.25).abs() < 1e-9, "{with}");
+    // A factor for diffusions only is 1 without one
+    assert_eq!(ratios(&plain, 30.0, 0.25, 0.0, (3.0, true)), (120.0, 120.0));
+    assert_eq!(ratios(&plain, 30.0, 0.25, 0.5, (3.0, true)).0, 360.0);
+
+    // The sums against IHP's rule: 200 with no diffusion, by the table
+    // with one
+    let table = [
+        (0.0, 200.0),
+        (0.159, 200.0),
+        (0.16, 3200.0),
+        (100.0, 2_000_000.0),
+    ];
+    assert_eq!(
+        added_up((250.0, 260.0), 0.0, Some(200.0), &table),
+        Some((250.0, 200.0))
+    );
+    let (ratio, limit) = added_up((250.0, 260.0), 0.6324, Some(200.0), &table).unwrap();
+    assert_eq!(ratio, 260.0);
+    assert!(limit > 3200.0 && limit < 20000.0, "{limit}");
+    // Only a table: it serves a gate with no diffusion at its first point
+    assert_eq!(
+        added_up((250.0, 260.0), 0.0, None, &table),
+        Some((260.0, 200.0))
+    );
+    // No rule for what adds up
+    assert_eq!(added_up((250.0, 260.0), 0.0, None, &[]), None);
+}
+
+#[test]
+fn a_net_is_a_clock_where_the_library_says_a_cell_is_clocked_on_it() {
+    // IHP's LEF gives every pin `USE SIGNAL`: the clock pin is known
+    // from the library alone
+    let lef = demo_lef();
+    let mut netlist = mesh(2);
+    assert_eq!(
+        lef.macros["demo_sc__nand2_1"].pins["A"].pin_use,
+        PinUse::Signal
+    );
+    let plain = Design::from_netlist(&netlist, &lef).unwrap();
+    assert!(plain.nets.iter().all(|net| !net.is_clock));
+    netlist.instances[3].clock = Some("A".to_string());
+    let clocked = netlist.instances[3]
+        .connections
+        .iter()
+        .find(|(pin, _)| pin == "A")
+        .unwrap()
+        .1;
+    let design = Design::from_netlist(&netlist, &lef).unwrap();
+    for (index, net) in design.nets.iter().enumerate() {
+        assert_eq!(net.is_clock, index == clocked, "{}", net.name);
+    }
 }

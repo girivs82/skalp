@@ -13,6 +13,7 @@ use skalp_place_route::asic::lef::Direction;
 use skalp_place_route::asic::route::{route, RouteOptions, Routed};
 use skalp_place_route::asic::wiring::{wire, ViolationKind, Wired, WiringOptions};
 use skalp_place_route::asic::{def, Lef};
+use std::collections::HashMap;
 
 type Box = (i64, i64, i64, i64);
 
@@ -130,6 +131,8 @@ fn placed(design: &Design, component: usize, r: &skalp_place_route::asic::lef::R
 struct Metal {
     shapes: Vec<(String, Box)>,
     joins: Vec<(usize, usize)>,
+    /// Of a via's two pads (by their place in `shapes`): its cuts
+    cuts: HashMap<usize, Vec<Box>>,
 }
 
 fn metal_of(built: &Built, wired: &Wired, net: usize) -> Metal {
@@ -139,6 +142,7 @@ fn metal_of(built: &Built, wired: &Wired, net: usize) -> Metal {
     let mut metal = Metal {
         shapes: Vec::new(),
         joins: Vec::new(),
+        cuts: HashMap::new(),
     };
     for s in &wiring.segments {
         let layer = &lef.layers[s.layer];
@@ -175,9 +179,24 @@ fn metal_of(built: &Built, wired: &Wired, net: usize) -> Metal {
             })
             .collect();
         assert_eq!(routing.len(), 2, "a via joins two routing layers");
+        let cuts: Vec<Box> = kind
+            .shapes
+            .iter()
+            .filter(|(layer, _)| !lef.layers.iter().any(|l| l.name == *layer))
+            .map(|(_, r)| {
+                (
+                    via.at.0 + design.to_dbu(r.x0),
+                    via.at.1 + design.to_dbu(r.y0),
+                    via.at.0 + design.to_dbu(r.x1),
+                    via.at.1 + design.to_dbu(r.y1),
+                )
+            })
+            .collect();
         let first = metal.shapes.len();
         metal.shapes.extend(routing);
         metal.joins.push((first, first + 1));
+        metal.cuts.insert(first, cuts.clone());
+        metal.cuts.insert(first + 1, cuts);
     }
     metal
 }
@@ -373,13 +392,18 @@ fn in_one_piece(built: &Built, wired: &Wired) -> usize {
                 let (layer, rect) = &metal.shapes[i];
                 if built.lef.layers[0].name == *layer {
                     // On the cells' own layer: all of it on the pin's
-                    // metal, which may be several rectangles
+                    // metal, which may be several rectangles; of a
+                    // via whose pad reaches beyond a pin too small
+                    // for it, every cut
                     let of_pin: Vec<Box> = shapes
                         .iter()
                         .filter(|(pin_layer, _)| pin_layer == layer)
                         .map(|(_, pin_rect)| *pin_rect)
                         .collect();
                     covered(*rect, &of_pin)
+                        || metal.cuts.get(&i).is_some_and(|cuts| {
+                            !cuts.is_empty() && cuts.iter().all(|cut| covered(*cut, &of_pin))
+                        })
                 } else {
                     shapes.iter().any(|(pin_layer, pin_rect)| {
                         pin_layer == layer && overlap(*rect, *pin_rect)
@@ -1823,20 +1847,88 @@ fn a_pin_too_small_for_one_via_takes_another() {
             "{pad:?} {metal:?}"
         );
     }
+}
 
-    // With that via alone no pin can be reached: it is the one that does
-    // not fit, not one the router passes over
+// A pin may be too small for the pad of any via (IHP's sg13g2 draws pins
+// 0.16 um wide, narrower than a cut's 0.19 um, and others 0.275 by 0.26
+// um for a pad of 0.29 by 0.21). The cut then stands inside the pin and
+// the pad reaches beyond it, as metal of the net that keeps its distance
+// from everything else on the cells' layer.
+#[test]
+fn a_pin_too_small_for_any_pad_is_met_by_a_via_whose_pad_reaches_beyond_it() {
+    // The fixture's via replaced by one whose pad on the cells' layer is
+    // longer than any pin (0.80 um; the pins are 0.68 um long): it is
+    // the only way onto them
+    let tall = "VIA L1M1_A DEFAULT\n  LAYER li1 ;\n    RECT -0.085 -0.4 0.085 0.4 ;\n  LAYER mcon ;\n    \
+                RECT -0.085 -0.085 0.085 0.085 ;\n  LAYER met1 ;\n    RECT -0.145 -0.115 0.145 0.115 ;\n\
+                END L1M1_A";
+    let at = LEF.find("VIA L1M1_PR DEFAULT").expect("the fixture's via");
     let end = LEF[at..].find("END L1M1_PR").expect("the via ends") + at + "END L1M1_PR".len();
-    let alone = format!("{}{}{}", &LEF[..at], tall.trim_end(), &LEF[end..]);
+    let alone = format!("{}{tall}{}", &LEF[..at], &LEF[end..]);
     let (built, wired) = wired_on(&alone, SHIFT);
-    let nets = built
-        .placed
-        .design
-        .nets
-        .iter()
-        .filter(|net| net.pins.len() >= 2)
-        .count();
-    assert_eq!(wired.unrouted.len(), nets);
+    sound(&built, &wired);
+    let design = &built.placed.design;
+    let pads = pads_on_pins(&built, &wired);
+    assert!(pads.len() > 300, "{} pins", pads.len());
+    // The metal of every cell's pin on the cells' layer, with its net
+    let mut metal: Vec<(usize, Box)> = Vec::new();
+    for (net, wires) in design.nets.iter().enumerate() {
+        for (pin, of) in wires.pins.iter().enumerate() {
+            if matches!(of, NetPin::Cell { .. }) {
+                metal.extend(pin_metal(&built, net, pin).into_iter().map(|r| (net, r)));
+            }
+        }
+    }
+    // (the fixture's SPACING on that layer)
+    let spacing = design.to_dbu(0.17);
+    let cut = design.to_dbu(0.085);
+    for (net, pin, via, pad) in &pads {
+        assert_eq!(via, "L1M1_A");
+        let own = pin_metal(&built, *net, *pin);
+        // The pad fits in no rectangle of the pin; the cut lies in one
+        assert!(!own.iter().any(|rect| inside(*pad, *rect)), "{pad:?}");
+        let middle = ((pad.0 + pad.2) / 2, (pad.1 + pad.3) / 2);
+        let hole = (
+            middle.0 - cut,
+            middle.1 - cut,
+            middle.0 + cut,
+            middle.1 + cut,
+        );
+        assert!(
+            own.iter().any(|rect| inside(hole, *rect)),
+            "{hole:?} {own:?}"
+        );
+        // and what reaches beyond keeps the layer's spacing from the
+        // pins of every other net
+        for (other, rect) in &metal {
+            if other == net {
+                continue;
+            }
+            let apart = (rect.0 - pad.2)
+                .max(pad.0 - rect.2)
+                .max(rect.1 - pad.3)
+                .max(pad.1 - rect.3);
+            assert!(
+                apart >= spacing,
+                "{} at {pad:?}: {} at {rect:?}",
+                design.nets[*net].name,
+                design.nets[*other].name
+            );
+        }
+    }
+    // from one another too
+    for (a, (net, _, _, pad)) in pads.iter().enumerate() {
+        for (other, _, _, rect) in &pads[a + 1..] {
+            if other == net {
+                continue;
+            }
+            let apart = (rect.0 - pad.2)
+                .max(pad.0 - rect.2)
+                .max(rect.1 - pad.3)
+                .max(pad.1 - rect.3);
+            assert!(apart >= spacing, "{pad:?} {rect:?}");
+        }
+    }
 }
 
 // A pin drawn as a polygon comes as several rectangles in the LEF, and
@@ -2063,8 +2155,13 @@ fn with_antenna_rules(limit: f64) -> String {
 /// [`CHOICE`] wired on the fixture's library with antenna rules of
 /// `limit`, its nets routed again for their gates or not
 fn wired_under(limit: f64, antennas: bool) -> (Built, Wired) {
+    wired_with_rules(&with_antenna_rules(limit), antennas)
+}
+
+/// [`CHOICE`] wired on a LEF text with antenna rules
+fn wired_with_rules(lef_text: &str, antennas: bool) -> (Built, Wired) {
     let mut lef = Lef::default();
-    lef.read_text(&with_antenna_rules(limit), "demo_sc.lef")
+    lef.read_text(lef_text, "demo_sc.lef")
         .expect("the LEF reads");
     let lef = lef.finish().expect("the LEF is complete");
     let liberty = parse_liberty(LIBERTY).expect("the library parses");
@@ -2237,4 +2334,80 @@ fn routing_again_for_the_gates_costs_no_net_its_way() {
         found.findings.len(),
         before.findings.len()
     );
+}
+
+/// The fixture's LEF with rules for the area of a gate's metal: every
+/// routing layer allowed `limit` times the gate's area with no diffusion
+/// on the metal, either of each layer by itself (`ANTENNAAREARATIO`) or
+/// of all the layers so far added up (`ANTENNACUMAREARATIO`, IHP's way)
+fn with_area_rules(limit: f64, added_up: bool) -> String {
+    let cum = if added_up { "CUM" } else { "" };
+    LEF.replace(
+        "  TYPE ROUTING ;",
+        &format!(
+            "  TYPE ROUTING ;\n  THICKNESS 0.35 ;\n  ANTENNA{cum}AREARATIO {limit} ;\n  \
+             ANTENNA{cum}DIFFAREARATIO PWL ( ( 0 {limit} ) ( 0.01 {limit} ) ( 0.02 100000 ) \
+             ( 20 200000 ) ) ;"
+        ),
+    )
+    .replace(
+        "DIRECTION INPUT ;",
+        "DIRECTION INPUT ;\n    ANTENNAGATEAREA 0.1 ;",
+    )
+    .replace(
+        "DIRECTION OUTPUT ;",
+        "DIRECTION OUTPUT ;\n    ANTENNADIFFAREA 0.4 ;",
+    )
+}
+
+#[test]
+fn what_a_gate_bears_is_added_up_over_the_layers_where_the_rule_says_so() {
+    use skalp_place_route::asic::antenna;
+    const LIMIT: f64 = 20.0;
+    // The same wires measured layer by layer, and with the layers added
+    // up (the router moves no stretch for either here)
+    let (built, wired) = wired_with_rules(&with_area_rules(LIMIT, false), false);
+    let each = antenna::check(&built.placed.design, &built.lef, &wired);
+    let (summed, again) = wired_with_rules(&with_area_rules(LIMIT, true), false);
+    assert_eq!(again.nets, wired.nets);
+    let sums = antenna::check(&summed.placed.design, &summed.lef, &again);
+    assert!(!each.findings.is_empty() && !sums.findings.is_empty());
+    assert!(each.findings.iter().all(|f| !f.cumulative && !f.sides));
+    assert!(sums.findings.iter().all(|f| f.cumulative && !f.sides));
+    assert_eq!(each.gates, sums.gates);
+    // A gate over on one layer by itself is over there with the layers
+    // below added, by no less
+    for one in &each.findings {
+        let all = sums
+            .findings
+            .iter()
+            .find(|f| {
+                (f.net, &f.component, &f.pin, &f.layer)
+                    == (one.net, &one.component, &one.pin, &one.layer)
+            })
+            .unwrap_or_else(|| panic!("{one:?}"));
+        assert!(all.ratio >= one.ratio - 1e-9, "{one:?} {all:?}");
+    }
+    // and some gate is over only once its layers are added up
+    assert!(sums.findings.len() > each.findings.len());
+    // On a gate's lowest layer of wires there is nothing to add: up a
+    // net's layers the sum never falls
+    let level = |name: &str| built.lef.layers.iter().position(|l| l.name == name);
+    for a in &sums.findings {
+        for b in &sums.findings {
+            if (a.net, &a.component, &a.pin) == (b.net, &b.component, &b.pin)
+                && level(&a.layer) < level(&b.layer)
+            {
+                assert!(a.ratio <= b.ratio + 1e-9, "{a:?} {b:?}");
+            }
+        }
+    }
+    // The report says which kind
+    assert!(sums.text().contains("cumulative area ratio"));
+    assert!(!each.text().contains("cumulative"));
+    // Moving a stretch to another layer lowers no sum: the router does
+    // not try, and reports the gates
+    let (_, minded) = wired_with_rules(&with_area_rules(LIMIT, true), true);
+    assert_eq!(minded.for_antennas, 0);
+    assert_eq!(minded.nets, again.nets);
 }

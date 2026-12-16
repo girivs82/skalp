@@ -1195,6 +1195,10 @@ struct Stub {
     /// Metal that makes a pad between two stacked vias as large as its
     /// layer wants a shape: the layer and the rectangle
     pad: Option<(usize, Box)>,
+    /// The first via's metal on the pin's layer, where the pin is too
+    /// small to hold it and it reaches beyond: it is measured for room
+    /// like any other metal of the way
+    below: Option<(usize, Box)>,
     cost: i64,
 }
 
@@ -1245,6 +1249,10 @@ struct Router<'a> {
     /// and rectangle), so that a gate of it bears less of that layer's
     /// metal (see [`antenna_bar`])
     bars: Vec<Vec<(usize, Box)>>,
+    /// Per net: whether its vias onto pins may reach beyond them on the
+    /// pins' layer, because it found no way with every pad inside its
+    /// pin (see [`Router::access_with`])
+    reach: Vec<bool>,
     // Search state, kept between searches
     best: Vec<i64>,
     from: Vec<u32>,
@@ -1662,6 +1670,7 @@ impl<'a> Router<'a> {
             via_cost: (options.via * pitch as f64).round() as i64,
             hard: false,
             bars: vec![Vec::new(); design.nets.len()],
+            reach: vec![false; design.nets.len()],
             best: vec![0; places],
             from: vec![0; places],
             stamp: vec![0; places],
@@ -1770,6 +1779,7 @@ impl<'a> Router<'a> {
             shapes.push((grid.layer, grid.wire(across, a, b)));
         }
         shapes.extend(stub.pad);
+        shapes.extend(stub.below);
         shapes
     }
 
@@ -1783,6 +1793,13 @@ impl<'a> Router<'a> {
 
     /// The ways onto the tracks from one end of a net
     fn access(&self, pin: &NetPin) -> Vec<Stub> {
+        self.access_with(pin, false)
+    }
+
+    /// [`Router::access`], with `reach` also where a via's metal has to
+    /// reach beyond the pin for it (see `beyond` below): for a net that
+    /// found no way without
+    fn access_with(&self, pin: &NetPin, reach: bool) -> Vec<Stub> {
         let mut shapes: Vec<(usize, Box)> = Vec::new();
         match pin {
             NetPin::Port(index) => {
@@ -1828,6 +1845,34 @@ impl<'a> Router<'a> {
                     .map(|rect| (layer, rect)),
             );
         }
+        // A pin with no room for any via's pad, wherever its rectangles
+        // lie together (IHP's sg13g2 draws pins 0.16 um wide, narrower
+        // than a cut): the cut stands inside the pin, and the via's metal
+        // on the pin's layer reaches beyond it. Every via that can is a
+        // way of its own there, since what lies around the pin decides
+        // which pad has room.
+        let cut_fits = |rect: &Box| {
+            self.pin_vias.iter().any(|&via| {
+                let (bx0, by0, bx1, by1) = self.vias[via].shapes[1];
+                rect.0 - bx0 <= rect.2 - bx1 && rect.1 - by0 <= rect.3 - by1
+            })
+        };
+        let beyond = !below.is_empty()
+            && (reach
+                || !shapes
+                    .iter()
+                    .any(|(layer, rect)| layer + 1 == self.lowest && fits(rect)));
+        if beyond && below.len() > 1 && !below.iter().any(cut_fits) {
+            let layer = self.lowest - 1;
+            shapes.extend(
+                largest_within(&below)
+                    .into_iter()
+                    .filter(cut_fits)
+                    .map(|rect| (layer, rect)),
+            );
+        }
+        // Which of a via's shapes has to lie inside the pin
+        let inside = usize::from(beyond);
         let mut stubs: Vec<Stub> = Vec::new();
         let within = |list: &[i64], lo: i64, hi: i64| {
             let first = list.partition_point(|v| *v < lo);
@@ -1858,6 +1903,7 @@ impl<'a> Router<'a> {
                             vias: Vec::new(),
                             wire: None,
                             pad: None,
+                            below: None,
                             cost: 0,
                         });
                     }
@@ -1875,7 +1921,7 @@ impl<'a> Router<'a> {
                 .pin_vias
                 .iter()
                 .filter_map(|&via| {
-                    let (bx0, by0, bx1, by1) = self.vias[via].shapes[0];
+                    let (bx0, by0, bx1, by1) = self.vias[via].shapes[inside];
                     let window = (rect.0 - bx0, rect.1 - by0, rect.2 - bx1, rect.3 - by1);
                     (window.0 <= window.2 && window.1 <= window.3).then_some((via, window))
                 })
@@ -1886,153 +1932,172 @@ impl<'a> Router<'a> {
                 let (hi, _) = grid.split((window.2, window.3));
                 !within(&grid.tracks, lo, hi).is_empty()
             };
-            let Some(&(via, (wx0, wy0, wx1, wy1))) = windows
-                .iter()
-                .find(|(_, window)| on_a_track(window))
-                .or(windows.first())
-            else {
-                continue;
-            };
-            let grid = &self.grids[0];
-            let (lo, a) = grid.split((wx0, wy0));
-            let (hi, b) = grid.split((wx1, wy1));
-            let snap = |v: i64, lo: i64, hi: i64| {
-                let s = (v + self.grain / 2).div_euclid(self.grain) * self.grain;
-                if s < lo {
-                    s + self.grain
-                } else if s > hi {
-                    s - self.grain
-                } else {
-                    s
-                }
-            };
-            let join = |across: i64, along: i64| {
-                if grid.horizontal {
-                    (along, across)
-                } else {
-                    (across, along)
-                }
-            };
-            // On a track of the lowest layer that passes over the pin
-            let tracks = within(&grid.tracks, lo, hi);
-            for t in tracks.clone() {
-                let across = grid.tracks[t];
-                let stops = within(&grid.stops, a, b);
-                if !stops.is_empty() {
-                    for s in stops {
-                        stubs.push(Stub {
-                            place: grid.place(t, s),
-                            vias: vec![(via, join(across, grid.stops[s]))],
-                            wire: None,
-                            pad: None,
-                            cost: self.via_cost,
-                        });
-                    }
-                    continue;
-                }
-                // Between two stops: a piece of wire to either
-                let along = snap((a + b) / 2, a, b);
-                if along < a || along > b {
-                    continue;
-                }
-                let next = grid.stops.partition_point(|v| *v < along);
-                for s in [
-                    next.checked_sub(1),
-                    (next < grid.stops.len()).then_some(next),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    stubs.push(Stub {
-                        place: grid.place(t, s),
-                        vias: vec![(via, join(across, along))],
-                        wire: Some((0, join(across, along), join(across, grid.stops[s]))),
-                        pad: None,
-                        cost: self.via_cost + (grid.stops[s] - along).abs(),
-                    });
-                }
-            }
-            // No track of the lowest layer passes over it: straight up
-            // through a second via to a track of the next layer that
-            // does
-            let (Some(second), true) = (self.up[0], tracks.is_empty()) else {
-                continue;
-            };
-            let upper = &self.grids[1];
-            let across = snap((lo + hi) / 2, lo, hi);
-            if across < lo || across > hi {
-                continue;
-            }
-            // Between the two vias nothing lies on the lowest layer but
-            // their pads. Where those are less than the layer wants a
-            // shape to be, the way carries the metal that makes them
-            // enough, along the layer's direction to either side or to
-            // both: it is measured for room with the way itself, and a
-            // way with no room for it is not taken (when the net is
-            // drawn there may be none left; see [`Router::fill_out`])
-            let pads = |at: (i64, i64)| -> Vec<Option<(usize, Box)>> {
-                let slot = grid.layer;
-                let dbu = self.design.dbu as f64;
-                let Some(least) = self.lef.layers[slot]
-                    .min_area
-                    .map(|a| (a * dbu * dbu).ceil() as i64)
-                else {
-                    return vec![None];
-                };
-                let here = |r: Box| (r.0 + at.0, r.1 + at.1, r.2 + at.0, r.3 + at.1);
-                let own = [
-                    here(self.vias[via].shapes[2]),
-                    here(self.vias[second].shapes[0]),
-                ];
-                if area_of(&own) >= least {
-                    return vec![None];
-                }
-                let seed = *own
+            let chosen: Vec<(usize, Box)> = if beyond {
+                windows.clone()
+            } else {
+                windows
                     .iter()
-                    .max_by_key(|r| ((r.2 - r.0) * (r.3 - r.1), std::cmp::Reverse(**r)))
-                    .expect("two pads");
-                let (lo, hi, wide) = if grid.horizontal {
-                    (seed.0, seed.2, seed.3 - seed.1)
-                } else {
-                    (seed.1, seed.3, seed.2 - seed.0)
-                };
-                let grain = self.grain;
-                let length = ((least + wide - 1) / wide.max(1) + grain - 1) / grain * grain;
-                let more = (length - (hi - lo)).max(0);
-                let half = (more / 2 + grain - 1) / grain * grain;
-                [(half, more - half.min(more)), (more, 0), (0, more)]
+                    .find(|(_, window)| on_a_track(window))
+                    .or(windows.first())
                     .into_iter()
-                    .map(|(before, after)| {
-                        Some((
-                            slot,
-                            if grid.horizontal {
-                                (lo - before, seed.1, hi + after, seed.3)
-                            } else {
-                                (seed.0, lo - before, seed.2, hi + after)
-                            },
-                        ))
-                    })
+                    .copied()
                     .collect()
             };
-            for t in within(&upper.tracks, a, b) {
-                let along = upper.tracks[t];
-                let at = join(across, along);
-                let next = upper.stops.partition_point(|v| *v < across);
-                for s in [
-                    next.checked_sub(1),
-                    (next < upper.stops.len()).then_some(next),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    for pad in pads(at) {
+            for (via, (wx0, wy0, wx1, wy1)) in chosen {
+                // The via's metal on the pin's layer, where it reaches beyond
+                let reach = |at: (i64, i64)| {
+                    beyond.then(|| {
+                        let (a, b, c, d) = self.vias[via].shapes[0];
+                        (
+                            self.vias[via].slots[0],
+                            (at.0 + a, at.1 + b, at.0 + c, at.1 + d),
+                        )
+                    })
+                };
+                let grid = &self.grids[0];
+                let (lo, a) = grid.split((wx0, wy0));
+                let (hi, b) = grid.split((wx1, wy1));
+                let snap = |v: i64, lo: i64, hi: i64| {
+                    let s = (v + self.grain / 2).div_euclid(self.grain) * self.grain;
+                    if s < lo {
+                        s + self.grain
+                    } else if s > hi {
+                        s - self.grain
+                    } else {
+                        s
+                    }
+                };
+                let join = |across: i64, along: i64| {
+                    if grid.horizontal {
+                        (along, across)
+                    } else {
+                        (across, along)
+                    }
+                };
+                // On a track of the lowest layer that passes over the pin
+                let tracks = within(&grid.tracks, lo, hi);
+                for t in tracks.clone() {
+                    let across = grid.tracks[t];
+                    let stops = within(&grid.stops, a, b);
+                    if !stops.is_empty() {
+                        for s in stops {
+                            stubs.push(Stub {
+                                place: grid.place(t, s),
+                                vias: vec![(via, join(across, grid.stops[s]))],
+                                wire: None,
+                                pad: None,
+                                below: reach(join(across, grid.stops[s])),
+                                cost: self.via_cost,
+                            });
+                        }
+                        continue;
+                    }
+                    // Between two stops: a piece of wire to either
+                    let along = snap((a + b) / 2, a, b);
+                    if along < a || along > b {
+                        continue;
+                    }
+                    let next = grid.stops.partition_point(|v| *v < along);
+                    for s in [
+                        next.checked_sub(1),
+                        (next < grid.stops.len()).then_some(next),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
                         stubs.push(Stub {
-                            place: upper.place(t, s),
-                            vias: vec![(via, at), (second, at)],
-                            wire: Some((1, at, upper.point(t, s))),
-                            pad,
-                            cost: 2 * self.via_cost + (upper.stops[s] - across).abs(),
+                            place: grid.place(t, s),
+                            vias: vec![(via, join(across, along))],
+                            wire: Some((0, join(across, along), join(across, grid.stops[s]))),
+                            pad: None,
+                            below: reach(join(across, along)),
+                            cost: self.via_cost + (grid.stops[s] - along).abs(),
                         });
+                    }
+                }
+                // No track of the lowest layer passes over it: straight up
+                // through a second via to a track of the next layer that
+                // does
+                let (Some(second), true) = (self.up[0], tracks.is_empty()) else {
+                    continue;
+                };
+                let upper = &self.grids[1];
+                let across = snap((lo + hi) / 2, lo, hi);
+                if across < lo || across > hi {
+                    continue;
+                }
+                // Between the two vias nothing lies on the lowest layer but
+                // their pads. Where those are less than the layer wants a
+                // shape to be, the way carries the metal that makes them
+                // enough, along the layer's direction to either side or to
+                // both: it is measured for room with the way itself, and a
+                // way with no room for it is not taken (when the net is
+                // drawn there may be none left; see [`Router::fill_out`])
+                let pads = |at: (i64, i64)| -> Vec<Option<(usize, Box)>> {
+                    let slot = grid.layer;
+                    let dbu = self.design.dbu as f64;
+                    let Some(least) = self.lef.layers[slot]
+                        .min_area
+                        .map(|a| (a * dbu * dbu).ceil() as i64)
+                    else {
+                        return vec![None];
+                    };
+                    let here = |r: Box| (r.0 + at.0, r.1 + at.1, r.2 + at.0, r.3 + at.1);
+                    let own = [
+                        here(self.vias[via].shapes[2]),
+                        here(self.vias[second].shapes[0]),
+                    ];
+                    if area_of(&own) >= least {
+                        return vec![None];
+                    }
+                    let seed = *own
+                        .iter()
+                        .max_by_key(|r| ((r.2 - r.0) * (r.3 - r.1), std::cmp::Reverse(**r)))
+                        .expect("two pads");
+                    let (lo, hi, wide) = if grid.horizontal {
+                        (seed.0, seed.2, seed.3 - seed.1)
+                    } else {
+                        (seed.1, seed.3, seed.2 - seed.0)
+                    };
+                    let grain = self.grain;
+                    let length = ((least + wide - 1) / wide.max(1) + grain - 1) / grain * grain;
+                    let more = (length - (hi - lo)).max(0);
+                    let half = (more / 2 + grain - 1) / grain * grain;
+                    [(half, more - half.min(more)), (more, 0), (0, more)]
+                        .into_iter()
+                        .map(|(before, after)| {
+                            Some((
+                                slot,
+                                if grid.horizontal {
+                                    (lo - before, seed.1, hi + after, seed.3)
+                                } else {
+                                    (seed.0, lo - before, seed.2, hi + after)
+                                },
+                            ))
+                        })
+                        .collect()
+                };
+                for t in within(&upper.tracks, a, b) {
+                    let along = upper.tracks[t];
+                    let at = join(across, along);
+                    let next = upper.stops.partition_point(|v| *v < across);
+                    for s in [
+                        next.checked_sub(1),
+                        (next < upper.stops.len()).then_some(next),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        for pad in pads(at) {
+                            stubs.push(Stub {
+                                place: upper.place(t, s),
+                                vias: vec![(via, at), (second, at)],
+                                wire: Some((1, at, upper.point(t, s))),
+                                pad,
+                                below: reach(at),
+                                cost: 2 * self.via_cost + (upper.stops[s] - across).abs(),
+                            });
+                        }
                     }
                 }
             }
@@ -2819,7 +2884,11 @@ impl Router<'_> {
         // where no wire of it ends
         self.release(net, None);
         let pins = &self.design.nets[net].pins;
-        let stubs: Vec<Vec<Stub>> = pins.iter().map(|pin| self.access(pin)).collect();
+        let reach = self.reach[net];
+        let stubs: Vec<Vec<Stub>> = pins
+            .iter()
+            .map(|pin| self.access_with(pin, reach))
+            .collect();
         if stubs.iter().any(|s| s.is_empty()) {
             return None;
         }
@@ -3461,7 +3530,22 @@ impl Router<'_> {
                 let more = (length - (hi - lo)).max(0);
                 let half = (more / 2 + grain - 1) / grain * grain;
                 let mut scratch = Vec::new();
-                let laid = [(half, more - half.min(more)), (more, 0), (0, more)]
+                // In the middle, to one side, to the other, and then
+                // every split between, the evenest first: where metal
+                // lies near on both sides only one of them may have room
+                let mut splits = vec![(half, more - half.min(more)), (more, 0), (0, more)];
+                let mut step = grain;
+                while step < more {
+                    for before in [half.saturating_sub(step), half + step] {
+                        if (0..=more).contains(&before)
+                            && !splits.contains(&(before, more - before))
+                        {
+                            splits.push((before, more - before));
+                        }
+                    }
+                    step += grain;
+                }
+                let laid = splits
                     .into_iter()
                     .map(|(before, after)| {
                         if horizontal {
@@ -3685,7 +3769,7 @@ pub struct Keep {
 impl Router<'_> {
     /// The shapes of wires as an earlier run noted them: `None` where
     /// they name a layer or via this run does not have
-    fn shapes_of(&self, wiring: &NetWiring) -> Option<Vec<(usize, Box)>> {
+    fn shapes_of(&self, net: usize, wiring: &NetWiring) -> Option<Vec<(usize, Box)>> {
         let mut shapes: Vec<(usize, Box)> = Vec::new();
         for segment in &wiring.segments {
             let grid = self.grids.iter().find(|g| g.layer == segment.layer)?;
@@ -3707,11 +3791,43 @@ impl Router<'_> {
             shapes.extend(
                 self.via_shapes(via.via, via.at)
                     .into_iter()
-                    .filter(|(slot, _)| *slot >= self.lowest),
+                    .filter(|(slot, rect)| {
+                        *slot >= self.lowest || self.beyond_its_pin(net, *slot, *rect)
+                    }),
             );
         }
         shapes.extend(wiring.patches.iter().copied());
         Some(shapes)
+    }
+
+    /// Whether a via's metal on the layer of the cells' pins reaches
+    /// beyond the pin of `net` it stands on (see [`Router::access`]):
+    /// only then is it metal of its own
+    fn beyond_its_pin(&self, net: usize, slot: usize, rect: Box) -> bool {
+        let name = &self.lef.layers[slot].name;
+        let mut under: Vec<Box> = Vec::new();
+        for pin in &self.design.nets[net].pins {
+            let NetPin::Cell { component, pin } = pin else {
+                continue;
+            };
+            let cell = self
+                .lef
+                .macros
+                .get(&self.design.components[*component].cell);
+            let Some(pin) = cell.and_then(|cell| cell.pins.get(pin)) else {
+                continue;
+            };
+            under.extend(
+                pin.shapes
+                    .iter()
+                    .filter(|(layer, _)| layer == name)
+                    .map(|(_, shape)| placed(self.design, *component, shape))
+                    .filter(|r| r.0 < rect.2 && rect.0 < r.2 && r.1 < rect.3 && rect.1 < r.3),
+            );
+        }
+        !largest_within(&under)
+            .iter()
+            .any(|r| r.0 <= rect.0 && r.1 <= rect.1 && rect.2 <= r.2 && rect.3 <= r.3)
     }
 
     /// Lay a net's wires as an earlier run drew them, if every piece of
@@ -3720,7 +3836,7 @@ impl Router<'_> {
     /// `parts` they were drawn in, where those are the same wires, the
     /// net can later be taken up part by part.
     fn keep(&mut self, net: usize, wiring: &NetWiring, parts: Option<&[Part]>) -> bool {
-        let Some(shapes) = self.shapes_of(wiring) else {
+        let Some(shapes) = self.shapes_of(net, wiring) else {
             return false;
         };
         let mut near = Vec::new();
@@ -3766,7 +3882,7 @@ impl Router<'_> {
         let mut finished = 0;
         for part in parts {
             let begun = self.shapes.all.len() as u32;
-            for (slot, rect) in self.shapes_of(&part.wiring).unwrap_or_default() {
+            for (slot, rect) in self.shapes_of(net, &part.wiring).unwrap_or_default() {
                 self.lay(net, slot, rect);
             }
             finished += part.wiring.patches.len();
@@ -4014,6 +4130,12 @@ pub fn wire_keeping(
                     no_bars[net] = true;
                     queue.push_back(net);
                 }
+                // A net with no way while every via's pad lies inside
+                // its pin tries once more with pads that reach beyond
+                None if !router.reach[net] => {
+                    router.reach[net] = true;
+                    queue.push_back(net);
+                }
                 None => unrouted.push(net),
             }
         }
@@ -4050,6 +4172,11 @@ pub fn wire_keeping(
         let found = super::antenna::check_nets(design, lef, &names, &nets);
         let mut over: Vec<(usize, usize, f64)> = Vec::new();
         for finding in &found.findings {
+            // What has added up over the layers is no less with a
+            // stretch on another of them
+            if finding.cumulative {
+                continue;
+            }
             let Some(layer) = lef.layers.iter().position(|l| l.name == finding.layer) else {
                 // Too much cut area: no other layer takes that
                 continue;

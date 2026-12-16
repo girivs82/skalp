@@ -274,6 +274,14 @@ is read only on the subtraction's side is that adder's carry out. This holds
 for `+` and `-` from the standard library too: its adder, written with a
 carry in, is built as the plain addition or subtraction it computes.
 
+A library whose every flip-flop has a reset (IHP's sg13g2 has no
+other) still builds registers without one: such a register is a
+flip-flop with a reset whose reset pin is held off by a tie cell of its
+own (tie-high for a pin that resets when low), on a net named
+`<register>.reset_off`. A library with neither a plain flip-flop nor
+the tie cell for that is refused, and a netlist in which a reset pin
+is left open does not pass the check before it is written.
+
 Things a standard-cell library cannot build are reported as errors, not
 approximated: a register that loads on the falling clock edge is one today.
 A standard cell powers up holding an unknown value, so a register's start
@@ -1072,12 +1080,22 @@ LEF's vias between them):
   else the first that fits in it at all. A pin drawn as a polygon
   comes as strips, none of which may take a pad: the pad may then
   stand in the largest rectangles that lie inside the strips together;
+- a pin too small for the pad of any via (IHP's sg13g2 draws pins
+  0.16 um wide, narrower than a cut of 0.19 um, and others of 0.275 by
+  0.26 um under a pad of 0.29 by 0.21) is met by a via whose cut
+  stands inside the pin and whose pad reaches beyond it. What reaches
+  beyond is metal of the net on the cells' layer: it keeps the
+  layer's spacing from the cells' other pins and metal and from other
+  such pads, and a way for which it has no room is not taken. A net
+  that finds no way onto a pin where a pad does fit somewhere is tried
+  once more with such pads on all its pins;
 - two vias on each other leave nothing on the layer between them but
   their two pads. Where those are less than the layer's least area
   (gf180mcu's Metal2: 0.106 um2 of the 0.1444 wanted), the way carries
   the metal that makes them enough, along the layer's direction to
-  either side or to both, and is priced with it: a way with no room
-  for that metal is not taken;
+  either side, to both, or shared between the two sides in any way
+  the manufacturing grid allows, and is priced with it: a way with no
+  room for that metal is not taken;
 - a way that ends through two vias on each other cannot follow one
   that came through a via whose cut lies beside theirs. The search
   keeps the cheapest way to each place; where that left a pin with no
@@ -1144,8 +1162,13 @@ same metal (`ANTENNADIFFAREARATIO`, `ANTENNADIFFSIDEAREARATIO`, as a
 number or a table by the diffusion's area, with `ANTENNAGATEPLUSDIFF`,
 `ANTENNAAREAMINUSDIFF`, `ANTENNAAREADIFFREDUCEPWL` and the factors);
 each pin of a cell gives its `ANTENNAGATEAREA` and `ANTENNADIFFAREA`.
-The cumulative ratios (`ANTENNACUM...`) are not read; neither sky130
-nor gf180mcu states any.
+Where a layer states a cumulative ratio (`ANTENNACUMAREARATIO`,
+`ANTENNACUMSIDEAREARATIO`, `ANTENNACUMDIFFAREARATIO`,
+`ANTENNACUMDIFFSIDEAREARATIO`; IHP's sg13g2 does, sky130 and gf180mcu
+do not), what a gate bears is added up: the ratio on each routing
+layer is added to those of the layers below it and the sum is held
+against the cumulative limit, and the cuts' layers add up among
+themselves likewise.
 
 The drawn wires are measured as OpenROAD's `check_antennas` measures
 them: layer by layer from the lowest, the metal of a net on that layer
@@ -1164,10 +1187,12 @@ layer, whose metal is measured by itself. The gates are then measured
 again, up to six times. A net that finds no way with the band has its
 wires without it, and a round that would leave any net without a way
 is undone as a whole; such gates stay in the report. No diode cell is
-added.
+added. A gate that is over a cumulative limit is reported and not
+repaired: moving a stretch to another layer leaves the sum as it is.
 
 `design_antenna.rpt` lists the gates that bear more than allowed (net,
-cell and pin, layer, ratio and limit), the furthest over first, and
+cell and pin, layer, ratio and limit, and whether the ratio is the
+layer's own or added up), the furthest over first, and
 the build prints their number, or `No gate of N bears more metal than
 the antenna rules allow`, with how often a net was routed again for
 it. With LEF files that state no antenna rule nothing is measured and
@@ -1250,6 +1275,45 @@ asynchronous FIFO, and the ALU flat and hierarchical) are routed with
 every net drawn and nothing for this flow's own checker to report, and
 meet setup and hold on their drawn wires. At 100 MHz the two ALUs miss
 setup by 4.4 to 5.2 ns: these cells are slower than sky130's.
+
+**A third PDK: IHP SG13G2.** The same flow runs on IHP's 130 nm open
+PDK (`ihp-sg13g2`, the `sg13g2_stdcell` cells at 1.2 V):
+
+```bash
+PDK=<IHP-Open-PDK>/ihp-sg13g2
+LIB=sg13g2_stdcell
+skalp build design.sk -t gates -o build/gates --library-frequency 100 \
+    --library $PDK/libs.ref/$LIB/lib/${LIB}_typ_1p20V_25C.lib \
+    --library-exclude $PDK/libs.tech/librelane/$LIB/synth_exclude.cells \
+    --library-exclude $PDK/libs.tech/librelane/$LIB/pnr_exclude.cells \
+    --lef $PDK/libs.ref/$LIB/lef/sg13g2_tech.lef \
+    --lef $PDK/libs.ref/$LIB/lef/$LIB.lef \
+    --tracks $PDK/libs.tech/librelane/$LIB/tracks.info \
+    --clock-buffer "sg13g2_buf_*" \
+    --extraction-rules $PDK/libs.tech/librelane/openrcx/IHP_rcx_patterns.rules
+```
+
+It has no tap cells, so no `--tap-cell`. What it needs that the other
+two do not:
+
+- its only flip-flops have a reset (`sg13g2_dfrbpq_1`, reset when
+  `RESET_B` is low): a register without one is that cell with the pin
+  held high by a `sg13g2_tiehi` of its own (see "Mapping onto an Open
+  PDK's Cells"). `sg13g2_dfrbp_1`, with two outputs, is left out;
+- its cell LEF marks no pin `USE CLOCK`: the nets of a clock are found
+  from the library's clock pins as well;
+- its technology LEF writes keywords in mixed case (`ViaRULE`, `Via`)
+  and gives the cut layers no `WIDTH`: keywords are read in any case,
+  and a cut layer's width is that of the smallest cut of the vias on
+  it;
+- many pins are too small for a via's pad: see the ways onto a pin
+  under "Detailed routing" above;
+- its antenna rules are cumulative: see "Antenna rules" above.
+
+At 100 MHz the five example designs are routed with every net drawn
+and nothing for this flow's own checker to report, no gate over an
+antenna limit by this flow's own measure, and meet setup and hold on
+their drawn wires (the ALU with 1.3 ns of setup slack).
 
 Two commands work on DEF files directly, with the same `--lef` options:
 

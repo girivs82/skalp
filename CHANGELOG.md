@@ -188,6 +188,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   3.0 ns hold margin, 0.17 um of met2). A way now keeps off the spots
   where its net has two vias on each other, the pair it began on
   included
+- **IHP SG13G2** — the ASIC flow runs on a third open PDK, IHP's
+  130 nm `sg13g2_stdcell`. What it lacked: (1) the library has no
+  flip-flop without a reset, and its import was refused; a register
+  without a reset is now a flip-flop with one whose reset pin is held
+  off by a tie cell of its own, and a reset pin left open fails the
+  netlist check. (2) The technology LEF writes keywords in mixed case
+  and gives cut layers no `WIDTH` (taken from the vias' cuts now).
+  (3) The cell LEF marks no pin `USE CLOCK`, so a clock net was
+  repaired as a data net; clock nets are found from the library's
+  clock pins too. (4) Many pins are smaller than any via's pad (0.16
+  um wide under a cut of 0.19): the cut now stands inside such a pin
+  and the pad reaches beyond it, as metal of the net that keeps the
+  layer's spacing; lone pads between stacked vias are lengthened to
+  the least area in any split the manufacturing grid allows. (5) Its
+  antenna rules are cumulative (`ANTENNACUM...`): they are read, and
+  a gate's ratios are added up over the layers as OpenROAD adds them;
+  a gate over a cumulative limit is reported, not repaired. At 100 MHz
+  the five example designs route every net with nothing for the
+  flow's own checker to report and no gate over an antenna limit;
+  setup / hold slack on the drawn wires: counter 7.598 / 0.317 ns,
+  clock domain crossing 6.581 / 0.283, FIFO 5.675 / 0.281,
+  hierarchical ALU 2.112 / 1.576, ALU 1.307 / 1.604. The layouts of
+  the 14 sky130 and 5 gf180mcu builds are the same byte for byte
+- **A load repair before routing that ran out of rounds lost its
+  design** — when the last round still changed the netlist, the
+  placement was not carried over to it and the build stopped with
+  `the placement is not of this netlist: their cells differ` (seen
+  first on IHP's FIFO; possible on any PDK)
 - **The router keeps the antenna rules** — the LEF files' antenna
   figures were not read, and OpenROAD's `check_antennas` found three
   gates on sky130's ALU behind a driving cell with more metal on them

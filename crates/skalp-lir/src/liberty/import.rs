@@ -239,12 +239,16 @@ pub fn import_liberty_with(
             .push((entry.name.clone(), entry.function.clone()));
         tech.add_cell(entry);
     }
-    for required in [CellFunction::Inv, CellFunction::Dff] {
-        if !tech.has_function(&required) {
-            return Err(LibertyImportError::Library(format!(
-                "no usable {required:?} cell: the mapper needs an inverter and a flip-flop"
-            )));
-        }
+    if !tech.has_function(&CellFunction::Inv) {
+        return Err(LibertyImportError::Library(
+            "no usable Inv cell: the mapper needs an inverter and a flip-flop".to_string(),
+        ));
+    }
+    // A flip-flop without a reset, or one with a reset to hold off
+    if !tech.has_function(&CellFunction::Dff) && !tech.has_function(&CellFunction::DffR) {
+        return Err(LibertyImportError::Library(
+            "no usable Dff cell: the mapper needs an inverter and a flip-flop".to_string(),
+        ));
     }
     Ok((tech, report))
 }
@@ -1681,5 +1685,39 @@ mod tests {
         .unwrap();
         let err = import_liberty(&lib, &[]).unwrap_err();
         assert!(err.to_string().contains("Inv"), "{err}");
+
+        // An inverter and no flip-flop of any kind
+        let lib = parse_liberty(
+            r#"library (tiny) { cell (inv) {
+                pin (A) { direction : input; }
+                pin (Y) { direction : output; function : "!A"; } } }"#,
+        )
+        .unwrap();
+        let err = import_liberty(&lib, &[]).unwrap_err();
+        assert!(err.to_string().contains("Dff"), "{err}");
+    }
+
+    #[test]
+    fn a_library_whose_every_flip_flop_has_a_reset_is_taken() {
+        // IHP's sg13g2 has no flip-flop without a reset pin: the mapper
+        // builds a plain one from this with the reset held off
+        let lib = parse_liberty(
+            r#"library (tiny) {
+              cell (inv) {
+                pin (A) { direction : input; }
+                pin (Y) { direction : output; function : "!A"; } }
+              cell (dfrbpq) {
+                ff (IQ, IQN) { clear : "!RESET_B"; clocked_on : "CLK"; next_state : "D"; }
+                pin (CLK) { direction : input; }
+                pin (D) { direction : input; }
+                pin (RESET_B) { direction : input; }
+                pin (Q) { direction : output; function : "IQ"; } } }"#,
+        )
+        .unwrap();
+        let (tech, _) = import_liberty(&lib, &[]).unwrap();
+        assert!(!tech.has_function(&CellFunction::Dff));
+        let with_reset = tech.find_cells_by_function(&CellFunction::DffR);
+        assert_eq!(with_reset.len(), 1);
+        assert!(with_reset[0].pins.as_ref().unwrap().reset_active_low);
     }
 }

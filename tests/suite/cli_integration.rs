@@ -161,6 +161,108 @@ impl Counter {
     );
 }
 
+/// A library whose every flip-flop has a reset pin (IHP's sg13g2), and a
+/// LEF that marks no pin as a clock: a register that is never reset is
+/// built from the reset flip-flop with a tie cell of its own holding the
+/// reset off, and the clock is known from the library
+#[test]
+fn test_build_on_a_library_with_no_flip_flop_without_a_reset() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = temp_dir.path().join("counter.sk");
+    fs::write(
+        &source,
+        r#"
+entity Counter {
+    in clk: clock
+    in rst: reset
+    out count: bit[4]
+}
+
+impl Counter {
+    signal c: bit[4] = 0
+    on(clk.rise) {
+        if (rst) {
+            c = 0
+        } else {
+            c = c + 1
+        }
+    }
+    count = c
+}
+"#,
+    )
+    .unwrap();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdk");
+    let exclude = temp_dir.path().join("exclude.cells");
+    fs::write(&exclude, "demo_sc__edfxtp_*\ndemo_sc__dfxtp_*\n").unwrap();
+    let lef = temp_dir.path().join("unmarked.lef");
+    let marked = fs::read_to_string(fixtures.join("demo_sc.lef")).unwrap();
+    assert!(marked.contains("USE CLOCK"));
+    fs::write(&lef, marked.replace("USE CLOCK", "USE SIGNAL")).unwrap();
+    let out = temp_dir.path().join("out");
+    let output = Command::new(skalp_binary())
+        .arg("build")
+        .arg(&source)
+        .args(["-t", "gates", "--library-frequency", "50", "-o"])
+        .arg(&out)
+        .arg("--library")
+        .arg(fixtures.join("demo_sc.lib"))
+        .arg("--library-exclude")
+        .arg(&exclude)
+        .arg("--lef")
+        .arg(&lef)
+        .args(["--utilization", "40"])
+        .output()
+        .expect("Failed to execute command");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Four reset flip-flops, each with its reset on a tie cell's output
+    // of its own
+    let verilog = fs::read_to_string(out.join("design_gates.v")).unwrap();
+    assert!(!verilog.contains("demo_sc__dfxtp"), "{verilog}");
+    assert_eq!(
+        verilog.matches("demo_sc__dfrtp_1 U").count(),
+        4,
+        "{verilog}"
+    );
+    assert_eq!(verilog.matches("demo_sc__conb_1 U").count(), 4, "{verilog}");
+    let mut held: Vec<&str> = verilog
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(".RESET_B("))
+        .collect();
+    assert_eq!(held.len(), 4, "{verilog}");
+    assert!(held.iter().all(|net| net.contains("reset_off")), "{held:?}");
+    for net in &held {
+        let net = net.trim_end_matches([')', ',']);
+        assert!(verilog.contains(&format!(".HI({net})")), "{net}\n{verilog}");
+    }
+    held.sort_unstable();
+    held.dedup();
+    assert_eq!(held.len(), 4);
+
+    // The clock is a clock all the same: its tree is built and timed,
+    // and the design is placed and routed with the tie cells in it
+    assert!(
+        stdout.contains("Clock clk: reaches 4 flip-flops"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("No rule this router checks is broken"),
+        "{stdout}"
+    );
+    let def = fs::read_to_string(out.join("design_routed.def")).unwrap();
+    assert_eq!(def.matches(" demo_sc__conb_1 ").count(), 4, "{def}");
+    assert!(
+        def.contains("- clk ") && def.contains("+ USE CLOCK"),
+        "{def}"
+    );
+}
+
 /// With `--lef` the placed loads are repaired, and every file written
 /// describes the repaired netlist
 #[test]

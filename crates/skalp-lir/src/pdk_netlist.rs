@@ -18,7 +18,7 @@
 
 use crate::gate_netlist::{
     ff_timing_exception, Cell, CellId, GateNet, GateNetId, GateNetlist, TimingException,
-    FF_CLOCK_EDGE_PARAM, FF_CLOCK_FALLING, FF_INIT_PARAM,
+    FF_CLOCK_EDGE_PARAM, FF_CLOCK_FALLING, FF_INIT_PARAM, FF_RESET_HELD_PARAM,
 };
 use crate::tech_library::{CellFunction, LibraryCell, TechLibrary};
 use crate::timing_constraints::{default_io_delay, TimingConstraints};
@@ -90,6 +90,67 @@ pub fn fit_to_library(
             "{power_up_high} register bits start at 1, and a standard cell has no power-up \
              value: they (like every register) hold an unknown value until reset"
         ));
+    }
+
+    // A flip-flop that is never reset, built from a cell with a reset
+    // pin: the pin gets a tie cell of its own at the level that keeps the
+    // reset off. One for each, so that none has a wire across the design
+    // and the load of every other on it.
+    let held: Vec<usize> = (0..netlist.cells.len())
+        .filter(|index| {
+            netlist.cells[*index]
+                .parameters
+                .contains_key(FF_RESET_HELD_PARAM)
+        })
+        .collect();
+    for &index in &held {
+        let cell = &netlist.cells[index];
+        let low = library
+            .get_cell(&cell.cell_type)
+            .and_then(|entry| entry.pins.as_ref())
+            .is_some_and(|pins| pins.reset_active_low);
+        let level = if low {
+            CellFunction::TieHigh
+        } else {
+            CellFunction::TieLow
+        };
+        let Some(tie) = library.find_best_cell(&level) else {
+            return Err(vec![format!(
+                "library `{}` has no flip-flop without a reset and no {} cell to hold the \
+                 reset of `{}` off",
+                library.name,
+                if low { "tie-high" } else { "tie-low" },
+                cell.cell_type
+            )]);
+        };
+        let (tie_name, tie_fit) = (tie.name.clone(), tie.fit);
+        let path = cell.path.clone();
+        let name = unused_net_name(netlist, &format!("{path}.reset_off"));
+        let off = netlist.add_net(GateNet::new(GateNetId(0), name));
+        let mut tie = Cell::new_comb(
+            CellId(0),
+            tie_name,
+            library.name.clone(),
+            tie_fit,
+            format!("{path}.reset_tie"),
+            Vec::new(),
+            vec![off],
+        )
+        .with_function(level);
+        tie.source_op = Some("ResetHeldOff".to_string());
+        netlist.add_cell(tie);
+        let cell = &mut netlist.cells[index];
+        cell.reset = Some(off);
+        if low {
+            cell.parameters
+                .insert(FF_RESET_ACTIVE_LOW_PARAM.to_string(), "1".to_string());
+        }
+    }
+    if !held.is_empty() {
+        // The constant they were on may have no other reader
+        netlist.rebuild_net_connectivity();
+        netlist.remove_dead_cells();
+        netlist.rebuild_net_connectivity();
     }
 
     // Resets: a netlist cell's reset net is active high. Give each cell on
@@ -197,6 +258,11 @@ fn check_cell(cell: &Cell, entry: &LibraryCell, problems: &mut Problems) {
     }
     if cell.reset.is_some() && pins.and_then(|p| p.reset.as_ref()).is_none() {
         problems.add(format!("`{kind}` is reset, but the cell has no reset pin"));
+    }
+    if cell.reset.is_none() && pins.and_then(|p| p.reset.as_ref()).is_some() {
+        problems.add(format!(
+            "`{kind}` has a reset pin, and nothing is connected to it"
+        ));
     }
     if cell.parameters.get(FF_CLOCK_EDGE_PARAM).map(String::as_str) == Some(FF_CLOCK_FALLING) {
         problems.add(format!(
@@ -580,6 +646,9 @@ pub struct PhysicalInstance {
     pub cell: String,
     /// Signal pins and the net each connects to
     pub connections: Vec<(String, usize)>,
+    /// The pin the cell is clocked on, as its library says (a LEF need
+    /// not mark it: IHP's sg13g2 gives every pin `USE SIGNAL`)
+    pub clock: Option<String>,
 }
 
 /// A name as a placement file (DEF) and the tools that read Verilog into
@@ -677,6 +746,10 @@ pub fn physical_netlist(
             name: instance_name(cell),
             cell: entry.physical_name().to_string(),
             connections,
+            clock: cell
+                .clock
+                .and(entry.pins.as_ref())
+                .and_then(|pins| pins.clock.clone()),
         });
     }
 
@@ -1526,6 +1599,149 @@ mod tests {
         let cells = n.cells.len();
         fit_to_library(&mut n, &lib).unwrap();
         assert_eq!(n.cells.len(), cells);
+    }
+
+    /// [`design`] with two more flip-flops that are never reset, built
+    /// from the cell with a reset pin as the mapper builds them for a
+    /// library with no other: their reset on the constant that keeps it
+    /// off, and marked
+    fn held() -> (GateNetlist, [CellId; 2]) {
+        let mut n = design();
+        let (clk, d) = (n.get_net_id("clk").unwrap(), n.get_net_id("d").unwrap());
+        let zero = n.add_net(GateNet::new(GateNetId(0), "const_0".into()));
+        let tie = Cell::new_comb(
+            CellId(0),
+            "demo__conb_1:LO".into(),
+            "demo".into(),
+            0.0,
+            "tie_low".into(),
+            vec![],
+            vec![zero],
+        )
+        .with_function(CellFunction::TieLow);
+        n.add_cell(tie);
+        let mut ids = Vec::new();
+        for name in ["plain[0]", "plain[1]"] {
+            let q = n.add_output(name.into());
+            let id = flop(
+                &mut n,
+                "demo__dfrtp_1",
+                CellFunction::DffR,
+                d,
+                q,
+                clk,
+                Some(zero),
+            );
+            n.cells[id.0 as usize]
+                .parameters
+                .insert(FF_RESET_HELD_PARAM.into(), "1".into());
+            ids.push(id);
+        }
+        (n, [ids[0], ids[1]])
+    }
+
+    #[test]
+    fn a_reset_pin_held_off_gets_a_tie_cell_of_its_own() {
+        let lib = library();
+        let (mut n, _) = held();
+        fit_to_library(&mut n, &lib).unwrap();
+        // The cells were renumbered when the constant's cell went: find
+        // the two by their outputs
+        let flops: Vec<&Cell> = ["plain[0]", "plain[1]"]
+            .iter()
+            .map(|name| {
+                let q = n.get_net_id(name).unwrap();
+                n.cells.iter().find(|c| c.outputs == [q]).unwrap()
+            })
+            .collect();
+        let mut nets = Vec::new();
+        for flop in &flops {
+            // An active-low pin: held off by a tie-high cell, and marked
+            // so that nothing inverts it again
+            let reset = flop.reset.expect("the pin is connected");
+            let driver = n.nets[reset.0 as usize]
+                .driver
+                .expect("something drives it");
+            let tie = &n.cells[driver.0 as usize];
+            assert_eq!(tie.function, Some(CellFunction::TieHigh));
+            assert_eq!(tie.cell_type, "demo__conb_1:HI");
+            assert_eq!(
+                flop.parameters
+                    .get(FF_RESET_ACTIVE_LOW_PARAM)
+                    .map(String::as_str),
+                Some("1")
+            );
+            // Nothing else reads it
+            let readers = n
+                .cells
+                .iter()
+                .filter(|c| c.inputs.contains(&reset) || c.reset == Some(reset))
+                .count();
+            assert_eq!(readers, 1);
+            nets.push(reset);
+        }
+        // One tie cell for each
+        assert_ne!(nets[0], nets[1]);
+        // The constant they were on has no reader left, and its cell is
+        // gone; the design's own reset still gets its one inverter
+        assert!(!n
+            .cells
+            .iter()
+            .any(|c| c.function == Some(CellFunction::TieLow)));
+        let inverters = n
+            .cells
+            .iter()
+            .filter(|c| c.function == Some(CellFunction::Inv))
+            .count();
+        assert_eq!(inverters, 1);
+    }
+
+    #[test]
+    fn a_reset_pin_cannot_be_held_off_without_a_tie_cell_or_left_open() {
+        // The library without its tie cell
+        let lib = import_liberty(
+            &parse_liberty(LIBRARY).unwrap(),
+            &["demo__conb_1".to_string()],
+        )
+        .unwrap()
+        .0;
+        let mut n = GateNetlist::new("top".into(), "demo".into());
+        let (clk, d) = (n.add_clock("clk".into()), n.add_input("d".into()));
+        let q = n.add_output("q".into());
+        let zero = n.add_net(GateNet::new(GateNetId(0), "const_0".into()));
+        let id = flop(
+            &mut n,
+            "demo__dfrtp_1",
+            CellFunction::DffR,
+            d,
+            q,
+            clk,
+            Some(zero),
+        );
+        n.cells[id.0 as usize]
+            .parameters
+            .insert(FF_RESET_HELD_PARAM.into(), "1".into());
+        let errors = fit_to_library(&mut n, &lib).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("no flip-flop without a reset and no tie-high cell")),
+            "{errors:?}"
+        );
+
+        // A cell with a reset pin and nothing on it
+        let lib = library();
+        let mut n = design();
+        let (clk, d) = (n.get_net_id("clk").unwrap(), n.get_net_id("d").unwrap());
+        let q = n.add_output("extra".into());
+        flop(&mut n, "demo__dfrtp_1", CellFunction::DffR, d, q, clk, None);
+        let errors = fit_to_library(&mut n, &lib).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("has a reset pin, and nothing is connected to it")),
+            "{errors:?}"
+        );
     }
 
     #[test]

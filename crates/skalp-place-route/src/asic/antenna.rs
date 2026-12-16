@@ -47,6 +47,9 @@ pub struct Finding {
     pub layer: String,
     /// Which ratio: of the metal's sides, or of its (or the cuts') area
     pub sides: bool,
+    /// Whether it is what the gate has borne of this layer and those
+    /// like it below, added up, and not of this layer alone
+    pub cumulative: bool,
     /// The ratio found and the most allowed
     pub ratio: f64,
     pub limit: f64,
@@ -177,6 +180,49 @@ pub(super) fn against(
     }
 }
 
+/// The two ratios a gate's metal comes to, whatever the rule allows:
+/// as counted with no diffusion on the metal, and as counted with the
+/// diffusions of area `diff` that are on it (see [`against`])
+pub(super) fn ratios(
+    rule: &Antenna,
+    metal: f64,
+    gate: f64,
+    diff: f64,
+    factor: (f64, bool),
+) -> (f64, f64) {
+    let reduce = Antenna::at(&rule.area_diff_reduce, diff).unwrap_or(1.0);
+    let plain_factor = if factor.1 { 1.0 } else { factor.0 };
+    if diff != 0.0 {
+        (
+            factor.0 * metal / gate,
+            (factor.0 * metal * reduce - rule.area_minus_diff * diff)
+                / (gate + rule.gate_plus_diff * diff),
+        )
+    } else {
+        (
+            plain_factor * metal / gate,
+            plain_factor * metal * reduce / gate,
+        )
+    }
+}
+
+/// What has added up against its rule: `sums` are the two sums of
+/// [`ratios`] over the layers so far, `plain` and `by_diff` the rule's
+/// limit without and with diffusion. `None` where the rule gives no
+/// limit that applies.
+pub(super) fn added_up(
+    sums: (f64, f64),
+    diff: f64,
+    plain: Option<f64>,
+    by_diff: &[(f64, f64)],
+) -> Option<(f64, f64)> {
+    if diff != 0.0 || plain.is_none() {
+        Some((sums.1, Antenna::at(by_diff, diff)?))
+    } else {
+        Some((sums.0, plain?))
+    }
+}
+
 /// Measure the wires of a design against the antenna rules of its LEF
 /// files (see the module). A net without wires is not measured.
 pub fn check(design: &Design, lef: &Lef, wired: &Wired) -> Antennas {
@@ -294,6 +340,10 @@ pub fn check_nets(
         };
         let top = shapes.iter().map(|(level, _)| *level).max().unwrap_or(0);
         let mut there: Vec<usize> = Vec::new();
+        // Per pin what has added up over the layers so far: of the
+        // routing layers and of the cut layers, each the areas' two sums
+        // and the sides' two
+        let mut sums = vec![[[(0.0f64, 0.0f64); 2]; 2]; net.pins.len()];
         for level in 0..=top {
             let new: Vec<usize> = (0..first_pin).filter(|s| shapes[*s].0 == level).collect();
             for &a in &new {
@@ -330,9 +380,6 @@ pub fn check_nets(
                     None => continue,
                 },
             };
-            if !rule.any() {
-                continue;
-            }
             // Each piece with metal of this level and a gate on it
             let mut pieces: Vec<usize> = new.iter().map(|s| joined.find(*s)).collect();
             pieces.sort_unstable();
@@ -380,6 +427,25 @@ pub fn check_nets(
                         ),
                     ),
                 ];
+                let mut find =
+                    |pin: usize, sides: bool, cumulative: bool, ratio: f64, limit: f64| {
+                        if pins[pin].0 == 0.0 {
+                            return;
+                        }
+                        if let NetPin::Cell { component, pin } = &net.pins[pin] {
+                            found.findings.push(Finding {
+                                net: n,
+                                name: net.name.clone(),
+                                component: design.components[*component].name.clone(),
+                                pin: pin.clone(),
+                                layer: name.clone(),
+                                sides,
+                                cumulative,
+                                ratio,
+                                limit,
+                            });
+                        }
+                    };
                 for (sides, measured) in checks {
                     let Some((ratio, limit)) = measured else {
                         continue;
@@ -388,21 +454,36 @@ pub fn check_nets(
                         continue;
                     }
                     for pin in &on {
-                        if pins[*pin].0 == 0.0 {
+                        find(*pin, sides, false, ratio, limit);
+                    }
+                }
+                // What each gate on the piece has borne so far, with this
+                // layer's share: the routing layers add up among
+                // themselves, and the cut layers among themselves
+                let of_area = ratios(rule, area, gate, diff, rule.area_factor);
+                let of_sides = ratios(rule, sides, gate, diff, rule.side_factor);
+                for pin in &on {
+                    let sum = &mut sums[*pin][level % 2];
+                    sum[0] = (sum[0].0 + of_area.0, sum[0].1 + of_area.1);
+                    sum[1] = (sum[1].0 + of_sides.0, sum[1].1 + of_sides.1);
+                    let checks = [
+                        (
+                            false,
+                            added_up(sum[0], diff, rule.cum_area_ratio, &rule.cum_diff_area_ratio),
+                        ),
+                        (
+                            true,
+                            added_up(sum[1], diff, rule.cum_side_ratio, &rule.cum_diff_side_ratio),
+                        ),
+                    ];
+                    for (sides, measured) in checks {
+                        let Some((ratio, limit)) = measured else {
+                            continue;
+                        };
+                        if sides && level % 2 == 1 || ratio <= limit {
                             continue;
                         }
-                        if let NetPin::Cell { component, pin } = &net.pins[*pin] {
-                            found.findings.push(Finding {
-                                net: n,
-                                name: net.name.clone(),
-                                component: design.components[*component].name.clone(),
-                                pin: pin.clone(),
-                                layer: name.clone(),
-                                sides,
-                                ratio,
-                                limit,
-                            });
-                        }
+                        find(*pin, sides, true, ratio, limit);
                     }
                 }
             }
@@ -433,11 +514,12 @@ impl Antennas {
         for f in &self.findings {
             let _ = writeln!(
                 out,
-                "  net {} at {}/{}: {} {} ratio {:.2}, allowed {:.2}",
+                "  net {} at {}/{}: {} {}{} ratio {:.2}, allowed {:.2}",
                 f.name,
                 f.component,
                 f.pin,
                 f.layer,
+                if f.cumulative { "cumulative " } else { "" },
                 if f.sides { "side area" } else { "area" },
                 f.ratio,
                 f.limit

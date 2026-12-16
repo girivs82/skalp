@@ -396,7 +396,7 @@ impl Design {
             for (pin, net) in &instance.connections {
                 match cell.pins.get(pin) {
                     Some(p) => {
-                        if p.pin_use == PinUse::Clock {
+                        if p.pin_use == PinUse::Clock || instance.clock.as_ref() == Some(pin) {
                             nets[*net].is_clock = true;
                         }
                     }
