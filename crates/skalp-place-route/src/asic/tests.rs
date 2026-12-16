@@ -212,6 +212,88 @@ fn the_lef_reader_takes_a_class_in_either_case() {
 }
 
 #[test]
+fn the_lef_reader_keeps_the_antenna_rules_of_layers_and_pins() {
+    use super::lef::Antenna;
+    // The two ways PDKs state them: sky130 with tables by the area of
+    // the diffusion, gf180mcu with plain numbers
+    let text = r#"
+        VERSION 5.8 ;
+        UNITS DATABASE MICRONS 1000 ; END UNITS
+        SITE unit SYMMETRY Y ; CLASS CORE ; SIZE 0.46 BY 2.72 ; END unit
+        LAYER met1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.34 ; WIDTH 0.14 ;
+          THICKNESS 0.35 ;
+          ANTENNAMODEL OXIDE1 ;
+          ANTENNADIFFSIDEAREARATIO PWL ( ( 0 400 ) ( 0.0125 400 ) ( 0.0225 2609 ) ( 22.5 11600 ) ) ;
+        END met1
+        LAYER via TYPE CUT ; WIDTH 0.15 ; SPACING 0.17 ;
+          ANTENNADIFFAREARATIO PWL ( ( 0 6 ) ( 0.0125 6 ) ( 0.0225 6.81 ) ( 22.5 816 ) ) ;
+        END via
+        LAYER met2 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.46 ; WIDTH 0.14 ;
+          THICKNESS 0.54 ;
+          ANTENNASIDEAREARATIO 400 ;
+          ANTENNADIFFSIDEAREARATIO 450 ;
+          ANTENNAGATEPLUSDIFF 2 ;
+          ANTENNASIDEAREAFACTOR 1.5 DIFFUSEONLY ;
+        END met2
+        MACRO gate CLASS CORE ; SIZE 0.92 BY 2.72 ; SITE unit ;
+          PIN A DIRECTION INPUT ; ANTENNAGATEAREA 0.126 ;
+            PORT LAYER met1 ; RECT 0.1 0.1 0.2 0.2 ; END END A
+          PIN Y DIRECTION OUTPUT ; ANTENNADIFFAREA 0.4347 ; ANTENNADIFFAREA 0.2 LAYER met1 ;
+            PORT LAYER met1 ; RECT 0.5 0.1 0.6 0.2 ; END END Y
+        END gate
+        END LIBRARY
+    "#;
+    let mut lef = Lef::default();
+    lef.read_text(text, "antenna.lef").unwrap();
+    let lef = lef.finish().unwrap();
+    let (met1, met2) = (&lef.layers[0], &lef.layers[1]);
+    assert_eq!((met1.thickness, met2.thickness), (0.35, 0.54));
+    assert_eq!(met1.antenna.side_ratio, None);
+    assert_eq!(
+        met1.antenna.diff_side_ratio,
+        [
+            (0.0, 400.0),
+            (0.0125, 400.0),
+            (0.0225, 2609.0),
+            (22.5, 11600.0)
+        ]
+    );
+    assert!(met1.antenna.any() && met1.antenna.diff_area_ratio.is_empty());
+    assert_eq!(met1.antenna.side_factor, (1.0, false));
+    let cut = met1.cut_above.as_ref().expect("the cut layer is read");
+    assert_eq!(cut.antenna.diff_area_ratio.len(), 4);
+    assert_eq!(cut.antenna.diff_side_ratio, Vec::new());
+    assert_eq!(met2.antenna.side_ratio, Some(400.0));
+    assert_eq!(met2.antenna.diff_side_ratio, [(0.0, 450.0)]);
+    assert_eq!(met2.antenna.gate_plus_diff, 2.0);
+    assert_eq!(met2.antenna.side_factor, (1.5, true));
+    let gate = &lef.macros["gate"];
+    assert_eq!(
+        (gate.pins["A"].gate_area, gate.pins["A"].diff_area),
+        (0.126, 0.0)
+    );
+    assert_eq!(
+        (gate.pins["Y"].gate_area, gate.pins["Y"].diff_area),
+        (0.0, 0.4347)
+    );
+
+    // A table is read along its lines: level to its first point, and
+    // on along its last line beyond the last
+    let table = &met1.antenna.diff_side_ratio;
+    assert_eq!(Antenna::at(table, 0.0), Some(400.0));
+    assert_eq!(Antenna::at(table, 0.0125), Some(400.0));
+    let middle = Antenna::at(table, 0.0175).unwrap();
+    assert!((middle - 1504.5).abs() < 1e-6, "{middle}");
+    let diode = Antenna::at(table, 0.4347).unwrap();
+    let expected = 2609.0 + (11600.0 - 2609.0) * (0.4347 - 0.0225) / (22.5 - 0.0225);
+    assert!((diode - expected).abs() < 1e-6, "{diode}");
+    let beyond = Antenna::at(table, 45.0).unwrap();
+    assert!(beyond > 20000.0 && beyond < 21000.0, "{beyond}");
+    assert_eq!(Antenna::at(&met2.antenna.diff_side_ratio, 3.0), Some(450.0));
+    assert_eq!(Antenna::at(&[], 3.0), None);
+}
+
+#[test]
 fn a_tracks_file_says_where_the_tracks_of_a_layer_lie() {
     let mut lef = Lef::default();
     lef.read_text(LEF, "demo_sc.lef").unwrap();
@@ -894,5 +976,118 @@ fn a_placement_carried_over_keeps_its_weights() {
         "{} against {}",
         length(&refined, heavy),
         length(&carried, heavy)
+    );
+}
+
+#[test]
+fn the_metal_on_a_gate_is_measured_around_its_pieces_taken_together() {
+    use super::antenna::outline;
+    // One piece: its area and the length around it
+    assert_eq!(outline(&[(0, 0, 1000, 140)]), (140_000.0, 2280.0));
+    // Two that overlap at a corner are one shape (an L): what lies
+    // inside the other counts neither as area nor as side
+    let bend = [(0, 0, 1000, 140), (860, 0, 1000, 800)];
+    assert_eq!(outline(&bend), (232_400.0, 3600.0));
+    // The same piece twice is the piece once
+    assert_eq!(outline(&[bend[0], bend[0]]), outline(&bend[..1]));
+    // Two that only touch along an edge have no side between them
+    assert_eq!(
+        outline(&[(0, 0, 500, 140), (500, 0, 1000, 140)]),
+        (140_000.0, 2280.0)
+    );
+    // A ring has a side inside too
+    let ring = [
+        (0, 0, 1000, 100),
+        (0, 900, 1000, 1000),
+        (0, 0, 100, 1000),
+        (900, 0, 1000, 1000),
+    ];
+    assert_eq!(outline(&ring), (360_000.0, 4000.0 + 3200.0));
+    // Pieces apart add up
+    assert_eq!(
+        outline(&[(0, 0, 100, 100), (500, 500, 600, 600)]),
+        (20_000.0, 800.0)
+    );
+}
+
+#[test]
+fn a_gates_metal_is_held_against_the_rule_that_applies_to_it() {
+    use super::antenna::against;
+    use super::lef::Antenna;
+    // sky130's way: a table by the diffusion's area, which serves a
+    // gate with no diffusion at its first point
+    let table = vec![
+        (0.0, 400.0),
+        (0.0125, 400.0),
+        (0.0225, 2609.0),
+        (22.5, 11600.0),
+    ];
+    let rule = Antenna {
+        diff_side_ratio: table.clone(),
+        ..Default::default()
+    };
+    let one = (1.0, false);
+    assert_eq!(
+        against(&rule, 50.0, 0.1, 0.0, None, &table, one),
+        Some((500.0, 400.0))
+    );
+    // A diode's diffusion on the same metal: the same ratio, allowed
+    // far more (between the table's last two points)
+    let (ratio, limit) = against(&rule, 50.0, 0.1, 0.4347, None, &table, one).unwrap();
+    assert_eq!(ratio, 500.0);
+    let between = 2609.0 + (0.4347 - 0.0225) / (22.5 - 0.0225) * (11600.0 - 2609.0);
+    assert!((limit - between).abs() < 1e-9, "{limit} {between}");
+    // gf180mcu's way: a plain number without a diffusion; with one the
+    // diffusion counts as gate, twice its area
+    let rule = Antenna {
+        side_ratio: Some(400.0),
+        diff_side_ratio: vec![(0.0, 400.0)],
+        gate_plus_diff: 2.0,
+        ..Default::default()
+    };
+    assert_eq!(
+        against(
+            &rule,
+            50.0,
+            0.1,
+            0.0,
+            rule.side_ratio,
+            &rule.diff_side_ratio,
+            one
+        ),
+        Some((500.0, 400.0))
+    );
+    let (ratio, limit) = against(
+        &rule,
+        50.0,
+        0.1,
+        0.2,
+        rule.side_ratio,
+        &rule.diff_side_ratio,
+        one,
+    )
+    .unwrap();
+    assert!(
+        (ratio - 100.0).abs() < 1e-9 && limit == 400.0,
+        "{ratio} {limit}"
+    );
+    // A factor for diffusions only is 1 without one, and the
+    // diffusion's area times `area_minus_diff` comes off the metal
+    let rule = Antenna {
+        diff_area_ratio: vec![(0.0, 20.0)],
+        area_minus_diff: 10.0,
+        ..Default::default()
+    };
+    let only = (3.0, true);
+    assert_eq!(
+        against(&rule, 2.0, 0.1, 0.0, None, &rule.diff_area_ratio, only),
+        Some((20.0, 20.0))
+    );
+    let (ratio, _) = against(&rule, 2.0, 0.1, 0.5, None, &rule.diff_area_ratio, only).unwrap();
+    assert!((ratio - 10.0).abs() < 1e-9, "{ratio}");
+    // No rule that applies: nothing to hold it against
+    assert_eq!(
+        against(&Antenna::default(), 50.0, 0.1, 0.0, None, &[], one),
+        None
     );
 }
