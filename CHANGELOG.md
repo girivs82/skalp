@@ -216,17 +216,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of every single free site between two cells (rule NW.b). (8) A
   power strap is drawn on over a via's pad that reaches beyond its
   end where the pad is narrower than the layer's least width (rule
-  TM1.a on TopMetal1, at one end of every strap). Measured with the
-  open tools on the first version: all five example designs
-  equivalent to their RTL (Yosys), no opens or shorts (Magic),
-  OpenROAD's placement and antenna checks clean, capacitance within
-  0.8% of OpenRCX in total. At 100 MHz with clocks built to 0.15 ns
-  the five designs route every net with nothing for the flow's own
-  checker to report and no gate over an antenna limit; setup / hold
-  slack on the drawn wires: counter 7.651 / 0.291 ns, clock domain
-  crossing 6.708 / 0.256, FIFO 6.046 / 0.247, hierarchical ALU
-  1.370 / 2.046, ALU 0.705 / 2.020. The layouts of the 14 sky130 and
-  5 gf180mcu builds are the same byte for byte
+  TM1.a on TopMetal1, at one end of every strap). At 100 MHz with
+  clocks built to 0.15 ns and the rows filled, measured with the open
+  tools: all five example designs are equivalent to their RTL (Yosys)
+  with no opens or shorts (Magic); KLayout's main, minimal, maximal
+  and antenna decks, Magic's rules and OpenROAD's router and placement
+  checks leave no mark on any of them (the density rules aside, which
+  want metal fill that this flow does not add); OpenROAD's
+  `check_antennas` finds nothing, and with the limits divided by 4,
+  16 and 64 it and this flow's check list the same 20, 737 and 4401
+  gates at the same ratios. Setup / hold slack on the drawn wires,
+  and after OpenRCX and OpenSTA: counter 7.651 / 0.291 ns (7.651 /
+  0.297), clock domain crossing 6.708 / 0.256 (6.709 / 0.262), FIFO
+  6.046 / 0.247 (6.046 / 0.262), hierarchical ALU 1.370 / 2.046
+  (1.359 / 2.044), ALU 0.705 / 2.020 (0.693 / 2.020): setup within
+  12 ps, capacitance within 0.9% in total, every clock within 0.12 ns
+  at its flip-flops. The layouts of the 14 sky130 and 5 gf180mcu
+  builds are the same byte for byte
 - **Two pieces of a net's metal joined over less than the least
   width** — a pad lengthened to the layer's least area could overlap
   another pad of its net at a corner only, 0.16 um wide where IHP's
