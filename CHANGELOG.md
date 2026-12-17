@@ -267,6 +267,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with its default delay calculator (468.1 against 468.0 ps), and 40
   ps less than OpenSTA with `arnoldi`, which the measurements here
   use. All layouts are unchanged.
+- **The end of an edge, as a transistor makes it** — on the heaviest
+  nets a rising edge at its driver came out 2% to 4% shorter than a
+  circuit simulation has it (the known limit of the entry below). New
+  simulations of the same IHP stages say where that comes from: not
+  from the readers (plain capacitors there give the same) and not
+  from the net being reduced to three elements (the whole extracted
+  net gives the same edge to half a picosecond), but from the cell.
+  Into a plain capacitor the cell's tables and its simulation agree
+  (transition within 1.4%, the delay's growth beside the transition's
+  within 0.002), and yet the second half of the simulated rising edge
+  takes 1.33 times as long as the first where a current that falls off
+  by a power gives 1.29; a wire draws that difference out. The tables
+  give one figure for how the current falls off, and a power is one
+  reading of it. A second is now kept beside it: a transistor's own
+  current, steady while it is saturated and from there on down
+  `z (2 - z)` of that with the share `z` left of the reach it
+  saturates at, the reach read from the same figure (IHP: 0.65 of the
+  swing rising, 0.49 falling). An edge at its latest (setup, and the
+  transition limits) takes the slower transition time of the two, at
+  the driver and at every reader; the delay a wire adds and an edge
+  at its earliest stay the first reading's. Transition at the driver,
+  simulated / before / now, in ps: ALU `n67_inv` 894.7 / 865.9 /
+  884.6 rising and 661.9 / 645.9 / 656.9 falling; hierarchical ALU
+  956.9 / 941.9 / 954.7 rising. Of the 24 builds 18 keep their layout
+  byte for byte and 6 are repaired differently (sky130: both ALUs and
+  both hierarchical ALUs with a driven input, the FIFO with a 0.7 ns
+  hold margin; gf180mcu: the hierarchical ALU); all 24 route clean
+  and pass the antenna check. Worst setup slack moves by 3 ps or less
+  where the layout is kept, and from 0.927 to 0.907 ns (sky130
+  hierarchical ALU) and 1.596 to 1.792 ns (gf180mcu's) where it is
+  not
 - **An edge as its cell makes it, through the wire** — the delay a
   wire adds was the answer of one time constant (the Elmore sum) to a
   straight ramp. Against a circuit simulation of IHP stages (ngspice,
