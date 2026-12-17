@@ -233,6 +233,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   12 ps, capacitance within 0.9% in total, every clock within 0.12 ns
   at its flip-flops. The layouts of the 14 sky130 and 5 gf180mcu
   builds are the same byte for byte
+- **Antenna diodes** — `--diode-cell` names the library's antenna
+  diodes (`sky130_fd_sc_hd__diode_2`, gf180mcu's `__antenna`, IHP's
+  `sg13g2_antennanp`): a gate that still bears more of its net's metal
+  than the antenna rules allow once the wires are drawn, and the
+  router has drawn its net another way where that helps, gets one on
+  its net beside it, on free sites. This is what relieves a gate over
+  a rule that adds up over the layers (IHP), which no other layer for
+  a stretch does. A diode helps only from the layer on that joins it
+  to the gate: hung on the net by a wire of the third layer it left
+  a gate over on the second as it was (first try: five diodes on one
+  net, the gate still over), so the router joins a diode right after
+  its gate, to the gate's own wire and on the lowest routing layer
+  where there is a way. The library import reads a cell named so as a
+  diode (one input pin, no output; a load in timing, a cell of the
+  written netlist). With the PDKs' limits no example design has a
+  gate over and nothing changes; with the limits lowered: IHP at a
+  quarter, FIFO 2 gates over, hierarchical ALU 4, ALU 14, none left
+  with 2, 3 and 8 diodes; gf180mcu ALU at an eighth 1, none left with
+  1; sky130 ALU at an eighth 145, 2 left with 118. Without the option
+  the layouts of all 24 builds on the three PDKs are the same byte
+  for byte
 - **Fill for the density rules is left to the chip** — IHP's density
   rules are held over a whole chip (and any 800 um square of it), its
   filler fills only inside a seal ring and LibreLane fills in its

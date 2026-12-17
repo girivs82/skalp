@@ -319,6 +319,7 @@ skalp build design.sk -t gates -o build/gates \
 | `--max-clock-slew <ns>` | The slowest transition a clock net may have: the trees are built to it (default: the target of `--max-slew`) |
 | `--no-clock-tree` | Leave each clock as one net, and time the design with ideal clocks |
 | `--fill-cell <cell>` | Cells of the LEF files to fill the rows with once the wires are drawn; `*` matches any text (IHP: `'sg13g2_fill_*'`). Repeatable. Every site no cell stands on gets one in `design_routed.def`, the widest that fits first; the netlist does not name them. A fill cell must be of class `CORE SPACER` with no metal but its power and ground pins: it goes in after the wires |
+| `--diode-cell <cell>` | Antenna diodes of the library; `*` matches any text (sky130: `sky130_fd_sc_hd__diode_2`, gf180mcu: `'*__antenna'`, IHP: `sg13g2_antennanp`). Repeatable. A gate that still bears more of its net's metal than the antenna rules allow once the wires are drawn gets one on its net, beside it. They are read for that alone, even when a `--library-exclude` list names them or the library marks them not to be used. Without the option no diode is added. See "Antenna rules" below |
 | `--hold-buffer <cell>` | Cells of the library to add delay with where data comes too early for a hold check; `*` matches any text (sky130: `'sky130_fd_sc_hd__dlygate4sd*'`). Repeatable. They are read for that alone, even when a `--library-exclude` list names them, and are used beside the library's ordinary buffers. See "Hold repair" below |
 | `--hold-margin <ns>` | How much later than its hold check asks the earliest data must come (default 0): delay is added to that, as room for what routing changes |
 | `--no-hold-repair` | Add no delay where data comes too early: hold violations are reported only |
@@ -1205,9 +1206,40 @@ tenths of the limit). What ran there has to cross the band on another
 layer, whose metal is measured by itself. The gates are then measured
 again, up to six times. A net that finds no way with the band has its
 wires without it, and a round that would leave any net without a way
-is undone as a whole; such gates stay in the report. No diode cell is
-added. A gate that is over a cumulative limit is reported and not
-repaired: moving a stretch to another layer leaves the sum as it is.
+is undone as a whole; such gates stay in the report. A gate that is
+over a cumulative limit is not helped this way: moving a stretch to
+another layer leaves the sum as it is.
+
+With `--diode-cell`, the gates that are still over a limit after that
+get an antenna diode: a cell with one pin on a diffusion and no
+output, through which the charge leaves as it would through a
+driver's output, and the rules allow the gate many times more (IHP's
+`sg13g2_antennanp`: 200 times the limit without). One diode goes on
+the net of each such gate, or one for the gates that are on the same
+piece of metal, in the gate's row on the side its pin is nearer, on
+the nearest free sites; no cell is moved for it. It only helps from
+the layer on that joins it to the gate (a diode that hangs on its net
+by a wire of the third layer leaves the gate alone with its metal
+while the first two are made), so the router joins a diode right
+after its gate and to the gate's own wire, where that still runs on
+the lowest routing layer and by a way on that layer alone; where
+there is no such way, with the second layer as well, and failing that
+as any pin is joined. Its pin is met by any via whose cut stands on
+it, also one whose pad reaches beyond the pin. The nets with a new
+diode are routed again and the gates measured again, up to four
+times, and once more after the hold repair has drawn its wires; a
+gate still over then gets another. The diodes
+are cells of the netlist (`design_gates.v`) and loads on their nets
+in the timing. The build prints `N gates bore more metal than the
+antenna rules allow on the wires as first drawn: M diodes put beside
+them`, and the gates left over as before.
+
+With the PDKs' own limits no example design has a gate over, and the
+option changes nothing. With the limits lowered to try it: on IHP at
+a quarter, the FIFO's 2 gates over, the hierarchical ALU's 4 and the
+ALU's 14 are relieved by 2, 3 and 8 diodes; on gf180mcu at an eighth
+the ALU's one by one; on sky130 at an eighth, of the ALU's 145 (after
+the router's own rounds) 2 are left with 118 diodes.
 
 `design_antenna.rpt` lists the gates that bear more than allowed (net,
 cell and pin, layer, ratio and limit, and whether the ratio is the
@@ -1309,7 +1341,7 @@ skalp build design.sk -t gates -o build/gates --library-frequency 100 \
     --lef $PDK/libs.ref/$LIB/lef/$LIB.lef \
     --tracks $PDK/libs.tech/librelane/$LIB/tracks.info \
     --clock-buffer "sg13g2_buf_*" --max-clock-slew 0.15 \
-    --fill-cell "sg13g2_fill_*" \
+    --fill-cell "sg13g2_fill_*" --diode-cell sg13g2_antennanp \
     --extraction-rules $PDK/libs.tech/librelane/openrcx/IHP_rcx_patterns.rules
 ```
 
@@ -1329,7 +1361,8 @@ other two do not:
   it;
 - many pins are too small for a via's pad: see the ways onto a pin
   under "Detailed routing" above;
-- its antenna rules are cumulative: see "Antenna rules" above;
+- its antenna rules are cumulative: see "Antenna rules" above, also
+  for the diode;
 - its library gives every pin a range of capacitance, which timing
   follows (see "Loads and wires" above): with the one figure between,
   setup slack on the ALU was 0.45 ns better than OpenSTA's on the same

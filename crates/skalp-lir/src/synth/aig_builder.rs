@@ -979,6 +979,12 @@ impl<'a> AigBuilder<'a> {
                      Delay cells are added after placement, as buffers."
                 )
             }
+            CellFunction::Diode => {
+                panic!(
+                    "Cannot convert an antenna diode to AIG. \
+                     Diodes are added after routing and have no output."
+                )
+            }
             CellFunction::Pll => {
                 panic!(
                     "Cannot convert PLL cell to AIG. \

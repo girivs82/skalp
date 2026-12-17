@@ -712,6 +712,92 @@ pub struct Wires {
     /// done where a net of a tree was slower on these wires than the
     /// trees were built to
     pub clocks: Option<ClockRepair>,
+    /// With drawn wires and an antenna diode in the library: what was
+    /// done where a gate bore more metal than the antenna rules allow
+    /// after the router had done what it could
+    pub antennas: Option<AntennaRepair>,
+}
+
+/// What putting antenna diodes beside gates did (see
+/// [`antenna::add_diodes`])
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AntennaRepair {
+    /// Gates over a limit on the wires as first drawn
+    pub over: usize,
+    /// Diodes added, and the rounds that added them: each is followed
+    /// by routing the nets it touched and measuring again
+    pub diodes: usize,
+    pub rounds: usize,
+    /// The rows had no room for the diodes a round wanted
+    pub no_room: bool,
+}
+
+/// Rounds of putting diodes beside the gates that bear too much metal,
+/// each followed by routing their nets and measuring again
+const ANTENNA_DIODE_ROUNDS: usize = 4;
+
+/// One round of antenna diodes against what the wires of `design` come
+/// to (see [`antenna::add_diodes`]), with the changed netlist carried
+/// onto the placement, where every cell stays as it is. `None` when
+/// there is nothing to do or nothing to do it with: no wires drawn, no
+/// diode in the library, no gate over a limit, the rounds used up, or no
+/// room in the rows.
+fn antenna_round(
+    netlist: &skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    design: &Design,
+    laid: &Laid,
+    so_far: &mut Option<AntennaRepair>,
+) -> Result<Option<(skalp_lir::GateNetlist, Design)>> {
+    let Some(wired) = &laid.wired else {
+        return Ok(None);
+    };
+    if library
+        .find_cells_by_function(&skalp_lir::tech_library::CellFunction::Diode)
+        .is_empty()
+    {
+        return Ok(None);
+    }
+    let found = antenna::check(design, lef, wired);
+    let so_far = so_far.get_or_insert_with(|| AntennaRepair {
+        over: found.findings.len(),
+        ..Default::default()
+    });
+    if found.findings.is_empty() || so_far.rounds >= ANTENNA_DIODE_ROUNDS || so_far.no_room {
+        return Ok(None);
+    }
+    let mut candidate = netlist.clone();
+    let view = view_of(netlist, library)?;
+    let round = antenna::add_diodes(&mut candidate, library, &view, design, lef, &found.findings);
+    if round.added == 0 {
+        return Ok(None);
+    }
+    let view = view_of(&candidate, library)?;
+    let next = match carry_over(&view, lef, design, &round.hints, &[], true) {
+        Ok(next) => next,
+        Err(AsicError::Full(_)) => {
+            so_far.no_room = true;
+            return Ok(None);
+        }
+        Err(other) => return Err(other),
+    };
+    let violations = check::check(&next, lef);
+    if !violations.is_empty() {
+        return Err(AsicError::Design(format!(
+            "the placement is not legal after antenna diodes were added (a defect in the \
+             placer): {}",
+            violations
+                .iter()
+                .take(5)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )));
+    }
+    so_far.rounds += 1;
+    so_far.diodes += round.added;
+    Ok(Some((candidate, next)))
 }
 
 /// What mending the clock trees on their wires did (see
@@ -1042,6 +1128,7 @@ pub fn route_and_repair(
     };
     let mut report: Option<MeasuredRepair> = None;
     let mut clocks: Option<ClockRepair> = None;
+    let mut antennas: Option<AntennaRepair> = None;
     let mut laid = laying.lay(netlist, &placed.design, None, &options)?;
     loop {
         // Whether anything is slower than the target on these wires, and
@@ -1142,6 +1229,11 @@ pub fn route_and_repair(
                 None => so_far.still_slow = slow_among(&placed.design, now, limit_ps, true),
             }
         }
+        // With loads and trees as they will be, the gates that bear
+        // more metal than the antenna rules allow
+        if next.is_none() {
+            next = antenna_round(netlist, library, lef, &placed.design, &laid, &mut antennas)?;
+        }
         let Some((candidate, design)) = next else {
             break;
         };
@@ -1180,7 +1272,29 @@ pub fn route_and_repair(
             held = Some(done);
         }
     }
+    // The delay cells have wires too, and their nets gates: the same
+    // once more for what the hold repair drew
+    let mut after_hold = false;
+    while let Some((candidate, design)) =
+        antenna_round(netlist, library, lef, &placed.design, &laid, &mut antennas)?
+    {
+        *netlist = candidate;
+        let before = std::mem::replace(&mut placed.design, design);
+        finish_report(&mut placed.placement, &placed.design, lef);
+        placed.timing = time_placed(netlist, library, lef, &placed.design, constraints, &options)?;
+        laid = laying.lay(netlist, &placed.design, Some((&before, &laid)), &options)?;
+        after_hold = true;
+    }
+    if let (true, Some(timed)) = (after_hold, laid.timing.as_ref()) {
+        if let (Some(report), Some((slew_ps, _))) = (report.as_mut(), slew_ps) {
+            report.still_slow = slow_nets(&placed.design, timed, slew_ps);
+        }
+        if let Some(clocks) = clocks.as_mut() {
+            clocks.still_slow = slow_among(&placed.design, timed, clocks.max_slew_ps, true);
+        }
+    }
     Ok(Wires {
+        antennas,
         routed: laid.routed,
         wired: laid.wired,
         passes: laying.passes.into_inner(),

@@ -117,10 +117,45 @@ pub fn import_liberty_file_with(
     clock_buffers: &[String],
     delay_buffers: &[String],
 ) -> Result<(TechLibrary, ImportReport), LibertyImportError> {
+    import_liberty_file_keeping(
+        path,
+        exclude,
+        &Kept {
+            clock_buffers,
+            delay_buffers,
+            diodes: &[],
+        },
+    )
+}
+
+/// The cells of a library that are kept for one purpose each, by
+/// cell-name patterns (`*` matches any text). Logic is never mapped onto
+/// them, and they are imported whether or not the list of cells to leave
+/// out names them (a flow's list of cells not to synthesize with usually
+/// does) and whatever the library says of using them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Kept<'a> {
+    /// Buffers for clock trees ([`CellFunction::ClkBuf`])
+    pub clock_buffers: &'a [String],
+    /// Buffers for adding delay where data comes too early for a hold
+    /// check ([`CellFunction::DelayBuf`])
+    pub delay_buffers: &'a [String],
+    /// Antenna diodes ([`CellFunction::Diode`]): cells with one input pin
+    /// and nothing else
+    pub diodes: &'a [String],
+}
+
+/// [`import_liberty_file`], with the cells kept for a purpose (see
+/// [`Kept`])
+pub fn import_liberty_file_keeping(
+    path: &Path,
+    exclude: &[String],
+    kept: &Kept,
+) -> Result<(TechLibrary, ImportReport), LibertyImportError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| LibertyImportError::Io(format!("{}: {e}", path.display())))?;
     let library = parse_liberty(&text)?;
-    import_liberty_with(&library, exclude, clock_buffers, delay_buffers)
+    import_liberty_keeping(&library, exclude, kept)
 }
 
 /// Build the library the mapper targets from a parsed Liberty `library`
@@ -140,6 +175,24 @@ pub fn import_liberty_with(
     clock_buffers: &[String],
     delay_buffers: &[String],
 ) -> Result<(TechLibrary, ImportReport), LibertyImportError> {
+    import_liberty_keeping(
+        library,
+        exclude,
+        &Kept {
+            clock_buffers,
+            delay_buffers,
+            diodes: &[],
+        },
+    )
+}
+
+/// [`import_liberty`], with the cells kept for a purpose (see [`Kept`])
+pub fn import_liberty_keeping(
+    library: &Group,
+    exclude: &[String],
+    kept: &Kept,
+) -> Result<(TechLibrary, ImportReport), LibertyImportError> {
+    let (clock_buffers, delay_buffers) = (kept.clock_buffers, kept.delay_buffers);
     if library.kind != "library" {
         return Err(LibertyImportError::Library(format!(
             "the top-level group is `{}`, not `library`",
@@ -158,13 +211,13 @@ pub fn import_liberty_with(
         let name = cell.name();
         // Kept for clock trees or for adding delay: a buffer, and no
         // cell for logic
-        let kept = [
+        let buffer = [
             (clock_buffers, CellFunction::ClkBuf, "clock"),
             (delay_buffers, CellFunction::DelayBuf, "delay"),
         ]
         .into_iter()
         .find(|(patterns, ..)| patterns.iter().any(|pattern| glob_matches(pattern, name)));
-        if let Some((_, function, what)) = kept {
+        if let Some((_, function, what)) = buffer {
             let buffers: Vec<View> = recognise(cell)
                 .unwrap_or_default()
                 .into_iter()
@@ -180,6 +233,20 @@ pub fn import_liberty_with(
                 let mut entry = view.into_library_cell(cell, &units, &templates);
                 entry.function = function.clone();
                 entries.push(entry);
+            }
+            continue;
+        }
+        if kept
+            .diodes
+            .iter()
+            .any(|pattern| glob_matches(pattern, name))
+        {
+            match diode(cell) {
+                Ok(view) => entries.push(view.into_library_cell(cell, &units, &templates)),
+                Err(reason) => report.skipped.push((
+                    name.to_string(),
+                    format!("named as an antenna diode, but {reason}"),
+                )),
             }
             continue;
         }
@@ -356,6 +423,29 @@ const COMBINATIONAL: &[CellFunction] = &[
 ];
 
 /// Work out what a Liberty cell is, or say why the mapper cannot use it
+/// A cell named as an antenna diode: its one pin, an input
+fn diode(cell: &Group) -> Result<View, String> {
+    let mut pins = cell.groups_of("pin");
+    let (Some(pin), None) = (pins.next(), pins.next()) else {
+        return Err("has not one pin".to_string());
+    };
+    if pin.simple("direction") != Some("input") {
+        return Err(format!("its pin `{}` is no input", pin.name()));
+    }
+    if cell.groups_of("bus").next().is_some() || cell.groups_of("bundle").next().is_some() {
+        return Err("has bus pins".to_string());
+    }
+    Ok(View {
+        entry: cell.name().to_string(),
+        function: CellFunction::Diode,
+        inputs: vec![pin.name().to_string()],
+        outputs: Vec::new(),
+        clock: None,
+        reset: None,
+        reset_active_low: false,
+    })
+}
+
 fn recognise(cell: &Group) -> Result<Vec<View>, String> {
     let name = cell.name();
     if cell.group("statetable").is_some() {
@@ -884,7 +974,8 @@ impl View {
                 }
             }
         }
-        if characterized {
+        // A diode drives nothing; its pin is a load like any other
+        if characterized || self.function == CellFunction::Diode {
             entry.drive = Some(drive);
         }
 
@@ -1751,5 +1842,76 @@ mod tests {
         let with_reset = tech.find_cells_by_function(&CellFunction::DffR);
         assert_eq!(with_reset.len(), 1);
         assert!(with_reset[0].pins.as_ref().unwrap().reset_active_low);
+    }
+
+    #[test]
+    fn a_cell_named_as_an_antenna_diode_is_one_pin_and_a_load() {
+        // As the PDKs write theirs: one input pin, marked not to be
+        // used, with a range of capacitance on IHP
+        let text = r#"library (tiny) {
+              time_unit : "1ns";
+              capacitive_load_unit(1.0, "pf");
+              cell (inv) {
+                pin (A) { direction : input; capacitance : 0.002; }
+                pin (Y) { direction : output; function : "!A"; } }
+              cell (dff) {
+                ff (IQ, IQN) { clocked_on : "CLK"; next_state : "D"; }
+                pin (CLK) { direction : input; }
+                pin (D) { direction : input; }
+                pin (Q) { direction : output; function : "IQ"; } }
+              cell (antennanp) {
+                area : 5.4;
+                dont_use : true;
+                pin (A) {
+                  direction : input;
+                  capacitance : 0.0010804;
+                  rise_capacitance_range (0.00025, 0.00167);
+                  fall_capacitance_range (0.00025, 0.00177);
+                } }
+              cell (buf) {
+                pin (A) { direction : input; }
+                pin (X) { direction : output; function : "A"; } } }"#;
+        let lib = parse_liberty(text).unwrap();
+        // Not named: left out, as a cell with no output
+        let (tech, report) = import_liberty(&lib, &[]).unwrap();
+        assert!(tech.find_cells_by_function(&CellFunction::Diode).is_empty());
+        assert!(report.skipped.iter().any(|(cell, _)| cell == "antennanp"));
+
+        // Named: kept, whatever the list of cells to leave out says
+        let (exclude, diodes) = (vec!["antenna*".to_string()], vec!["antenna*".to_string()]);
+        let kept = Kept {
+            diodes: &diodes,
+            ..Default::default()
+        };
+        let (tech, report) = import_liberty_keeping(&lib, &exclude, &kept).unwrap();
+        let found = tech.find_cells_by_function(&CellFunction::Diode);
+        assert_eq!(found.len(), 1);
+        let diode = found[0];
+        assert_eq!((diode.name.as_str(), diode.area), ("antennanp", Some(5.4)));
+        assert_eq!(
+            (&diode.inputs, diode.outputs.len()),
+            (&vec!["A".to_string()], 0)
+        );
+        // Its pin loads the net it is on: the top of the range
+        let load = diode.drive.as_ref().unwrap().pin_capacitance_ff["A"];
+        assert!((load - 1.77).abs() < 1e-9, "{load}");
+        assert!(!report.skipped.iter().any(|(cell, _)| cell == "antennanp"));
+        // No logic is mapped onto it
+        assert!(!CellFunction::Diode.is_aig_compatible());
+
+        // A cell with an output is no diode, whatever it is called
+        let diodes = vec!["buf".to_string()];
+        let kept = Kept {
+            diodes: &diodes,
+            ..Default::default()
+        };
+        let (tech, report) = import_liberty_keeping(&lib, &[], &kept).unwrap();
+        assert!(tech.find_cells_by_function(&CellFunction::Diode).is_empty());
+        let (_, reason) = report
+            .skipped
+            .iter()
+            .find(|(cell, _)| cell == "buf")
+            .expect("the buffer is left out");
+        assert_eq!(reason, "named as an antenna diode, but has not one pin");
     }
 }

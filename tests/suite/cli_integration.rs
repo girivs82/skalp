@@ -1922,3 +1922,187 @@ impl Top {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+// A gate that still bears more of its net's metal than the antenna
+// rules allow once the wires are drawn (rules that add up over the
+// layers, as IHP's sg13g2 has them, are not helped by drawing a net
+// another way) gets an antenna diode of the library on its net, beside
+// it. `--diode-cell` names the diodes.
+#[test]
+fn test_build_puts_a_diode_beside_a_gate_that_bears_too_much_metal() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = temp_dir.path().join("counter.sk");
+    fs::write(
+        &source,
+        r#"
+entity Counter {
+    in clk: clock
+    in rst: reset
+    out count: bit[8]
+}
+
+impl Counter {
+    signal c: bit[8] = 0
+    on(clk.rise) {
+        if (rst) {
+            c = 0
+        } else {
+            c = c + 1
+        }
+    }
+    count = c
+}
+"#,
+    )
+    .unwrap();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdk");
+    // The fixture's layers with a rule that adds up over them, every
+    // input pin a gate and every output a diffusion, and a diode cell
+    let cells = fs::read_to_string(fixtures.join("demo_sc.lef"))
+        .unwrap()
+        .replace(
+            "  TYPE ROUTING ;",
+            "  TYPE ROUTING ;\n  THICKNESS 0.35 ;\n  ANTENNACUMAREARATIO 12 ;\n  \
+             ANTENNACUMDIFFAREARATIO PWL ( ( 0 12 ) ( 0.01 12 ) ( 0.02 100000 ) ( 20 200000 ) ) ;",
+        )
+        .replace(
+            "DIRECTION INPUT ;",
+            "DIRECTION INPUT ;\n    ANTENNAGATEAREA 0.1 ;",
+        )
+        .replace(
+            "DIRECTION OUTPUT ;",
+            "DIRECTION OUTPUT ;\n    ANTENNADIFFAREA 0.4 ;",
+        );
+    let diode = "MACRO demo_sc__diode_2\n  CLASS CORE ANTENNACELL ;\n  FOREIGN demo_sc__diode_2 \
+                 ;\n  ORIGIN 0.000 0.000 ;\n  SIZE 0.920 BY 2.720 ;\n  SYMMETRY X Y R90 ;\n  SITE \
+                 demo_core ;\n  PIN DIODE\n    DIRECTION INPUT ;\n    USE SIGNAL ;\n    \
+                 ANTENNADIFFAREA 0.4 ;\n    PORT\n      LAYER li1 ;\n        RECT 0.145 0.650 \
+                 0.315 1.330 ;\n    END\n  END DIODE\n  PIN VGND\n    DIRECTION INOUT ;\n    USE \
+                 GROUND ;\n    SHAPE ABUTMENT ;\n    PORT\n      LAYER met1 ;\n        RECT 0.000 \
+                 -0.240 0.920 0.240 ;\n    END\n  END VGND\n  PIN VPWR\n    DIRECTION INOUT ;\n    \
+                 USE POWER ;\n    SHAPE ABUTMENT ;\n    PORT\n      LAYER met1 ;\n        RECT \
+                 0.000 2.480 0.920 2.960 ;\n    END\n  END VPWR\nEND demo_sc__diode_2\n\n";
+    let end = cells.rfind("END LIBRARY").expect("the fixture ends");
+    let lef = temp_dir.path().join("with_diode.lef");
+    fs::write(&lef, format!("{}{diode}{}", &cells[..end], &cells[end..])).unwrap();
+    let cells = fs::read_to_string(fixtures.join("demo_sc.lib")).unwrap();
+    let before = cells
+        .find("    cell (\"demo_sc__conb_1\")")
+        .expect("the fixture has its tie cell");
+    let library = temp_dir.path().join("with_diode.lib");
+    fs::write(
+        &library,
+        format!(
+            "{}    cell (\"demo_sc__diode_2\") {{\n        area : 2.5;\n        dont_use : \
+             true;\n        pin (\"DIODE\") {{ direction : \"input\"; capacitance : 0.0009; \
+             }}\n    }}\n{}",
+            &cells[..before],
+            &cells[before..]
+        ),
+    )
+    .unwrap();
+    let build = |out: &std::path::Path, diode: Option<&str>| {
+        let mut command = Command::new(skalp_binary());
+        command
+            .arg("build")
+            .arg(&source)
+            .args(["-t", "gates", "--library-frequency", "50", "-o"])
+            .arg(out)
+            .arg("--library")
+            .arg(&library)
+            .arg("--lef")
+            .arg(&lef)
+            .args(["--utilization", "40"])
+            .args(["--tap-cell", "demo_sc__tap_1", "--tap-distance", "13"]);
+        if let Some(diode) = diode {
+            command.args(["--diode-cell", diode]);
+        }
+        command.output().expect("Failed to execute command")
+    };
+    let over = |report: &str| -> usize {
+        report
+            .lines()
+            .next()
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|count| count.parse().ok())
+            .expect("the report begins with its counts")
+    };
+    let diodes_in = |text: &str| text.matches("demo_sc__diode_2").count();
+
+    // Without the option: the gates are reported, and no cell is added
+    let out = temp_dir.path().join("plain");
+    let output = build(&out, None);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let before = over(&fs::read_to_string(out.join("design_antenna.rpt")).unwrap());
+    assert!(before > 0, "{stdout}");
+    assert!(
+        stdout.contains("gates bear more metal than the antenna rules allow"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("diodes put beside them"), "{stdout}");
+    for file in ["design_routed.def", "design_gates.v"] {
+        assert_eq!(diodes_in(&fs::read_to_string(out.join(file)).unwrap()), 0);
+    }
+    let left_out = fs::read_to_string(out.join("liberty_cells_left_out.txt")).unwrap();
+    assert!(left_out.contains("demo_sc__diode_2"), "{left_out}");
+
+    // With it: a diode beside each, in the netlist and in the layout
+    let out = temp_dir.path().join("diodes");
+    let output = build(&out, Some("demo_sc__diode_*"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let line = stdout
+        .lines()
+        .find(|line| line.contains("diodes put beside them"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(
+        line.contains(&format!(
+            "{before} gates bore more metal than the antenna rules allow on the wires as first \
+             drawn"
+        )),
+        "{line}"
+    );
+    let added: usize = line
+        .split(": ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("{line}"));
+    assert!(added >= 1, "{line}");
+    assert_eq!(
+        over(&fs::read_to_string(out.join("design_antenna.rpt")).unwrap()),
+        0,
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("bears more metal than the antenna rules allow"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("No rule this router checks is broken"),
+        "{stdout}"
+    );
+    // Each is a component of the layout on a net of it, and an instance
+    // of the netlist written for other tools
+    let def = fs::read_to_string(out.join("design_routed.def")).unwrap();
+    let placed = def
+        .lines()
+        .filter(|line| line.contains(" demo_sc__diode_2 ") && line.contains("PLACED"))
+        .count();
+    assert_eq!(placed, added, "{def}");
+    assert_eq!(def.matches(" DIODE )").count(), added);
+    let verilog = fs::read_to_string(out.join("design_gates.v")).unwrap();
+    assert_eq!(diodes_in(&verilog), added, "{verilog}");
+    assert!(verilog.contains(".DIODE("), "{verilog}");
+    let left_out = fs::read_to_string(out.join("liberty_cells_left_out.txt")).unwrap();
+    assert!(!left_out.contains("demo_sc__diode_2"), "{left_out}");
+}

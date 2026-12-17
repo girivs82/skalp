@@ -7,7 +7,7 @@
 //! track, and no two nets' metal nearer than the layer's rule.
 
 use super::test_pdk_clock_tree::{build_on, Built, LEF, LIBERTY, SHIFT};
-use skalp_lir::liberty::{import_liberty_with, parse_liberty};
+use skalp_lir::liberty::{import_liberty_keeping, import_liberty_with, parse_liberty, Kept};
 use skalp_place_route::asic::design::{Design, NetPin};
 use skalp_place_route::asic::lef::Direction;
 use skalp_place_route::asic::route::{route, RouteOptions, Routed};
@@ -2410,4 +2410,190 @@ fn what_a_gate_bears_is_added_up_over_the_layers_where_the_rule_says_so() {
     let (_, minded) = wired_with_rules(&with_area_rules(LIMIT, true), true);
     assert_eq!(minded.for_antennas, 0);
     assert_eq!(minded.nets, again.nets);
+}
+
+/// The fixture's LEF with rules that add up over the layers (see
+/// [`with_area_rules`]) and an antenna diode two sites wide, and the
+/// fixture's library with the diode's cell
+fn with_a_diode(limit: f64) -> (String, String) {
+    const MACRO: &str = "MACRO demo_sc__diode_2\n  CLASS CORE ANTENNACELL ;\n  FOREIGN \
+        demo_sc__diode_2 ;\n  ORIGIN 0.000 0.000 ;\n  SIZE 0.920 BY 2.720 ;\n  SYMMETRY X Y R90 \
+        ;\n  SITE demo_core ;\n  PIN DIODE\n    DIRECTION INPUT ;\n    USE SIGNAL ;\n    \
+        ANTENNADIFFAREA 0.4 ;\n    PORT\n      LAYER li1 ;\n        RECT 0.145 0.650 0.315 1.330 \
+        ;\n    END\n  END DIODE\n  PIN VGND\n    DIRECTION INOUT ;\n    USE GROUND ;\n    SHAPE \
+        ABUTMENT ;\n    PORT\n      LAYER met1 ;\n        RECT 0.000 -0.240 0.920 0.240 ;\n    \
+        END\n  END VGND\n  PIN VPWR\n    DIRECTION INOUT ;\n    USE POWER ;\n    SHAPE ABUTMENT \
+        ;\n    PORT\n      LAYER met1 ;\n        RECT 0.000 2.480 0.920 2.960 ;\n    END\n  END \
+        VPWR\nEND demo_sc__diode_2\n\n";
+    const CELL: &str = "    cell (\"demo_sc__diode_2\") {\n        area : 2.5;\n        pin \
+        (\"DIODE\") { direction : \"input\"; capacitance : 0.0009; }\n    }\n";
+    let lef = with_area_rules(limit, true).replace("END LIBRARY", &format!("{MACRO}END LIBRARY"));
+    let before = LIBERTY
+        .find("    cell (\"demo_sc__conb_1\")")
+        .expect("the fixture has its tie cell");
+    let liberty = format!("{}{CELL}{}", &LIBERTY[..before], &LIBERTY[before..]);
+    (lef, liberty)
+}
+
+/// [`CHOICE`] placed, routed and repaired on [`with_a_diode`]'s files,
+/// the diode's cell read as one or not
+fn routed_with_a_diode(limit: f64, named: bool) -> (Built, skalp_place_route::asic::Wires) {
+    use skalp_place_route::asic::{self, TimingOptions};
+    let (lef_text, liberty_text) = with_a_diode(limit);
+    let mut lef = Lef::default();
+    lef.read_text(&lef_text, "demo_sc.lef")
+        .expect("the LEF reads");
+    let lef = lef.finish().expect("the LEF is complete");
+    let liberty = parse_liberty(&liberty_text).expect("the library parses");
+    let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
+    let diodes = vec!["demo_sc__diode_*".to_string()];
+    let kept = Kept {
+        clock_buffers: &clock_buffers,
+        delay_buffers: &[],
+        diodes: if named { &diodes } else { &[] },
+    };
+    let library = import_liberty_keeping(&liberty, &[], &kept)
+        .expect("the library imports")
+        .0;
+    let mut built = build_on(library, lef, CHOICE, None);
+    let options = TimingOptions {
+        rules: Some(&built.rules),
+        paths: 1,
+        propagated: true,
+        hold_short_of_ps: None,
+    };
+    let wires = asic::route_and_repair(
+        &mut built.netlist,
+        &built.library,
+        &built.lef,
+        &mut built.placed,
+        None,
+        None,
+        &built.constraints,
+        &options,
+        true,
+    )
+    .expect("the design routes");
+    (built, wires)
+}
+
+#[test]
+fn a_gate_no_other_way_relieves_gets_a_diode_beside_it() {
+    use skalp_lir::tech_library::CellFunction;
+    use skalp_place_route::asic::{antenna, check};
+    const LIMIT: f64 = 20.0;
+    // With no diode to put there, the gates that have borne too much
+    // over the layers are found and stay (see
+    // `what_a_gate_bears_is_added_up_over_the_layers_where_the_rule_says_so`)
+    let (plain, wires) = routed_with_a_diode(LIMIT, false);
+    assert_eq!(wires.antennas, None);
+    let wired = wires.wired.as_ref().expect("the wires were drawn");
+    let over = antenna::check(&plain.placed.design, &plain.lef, wired);
+    assert!(over.findings.len() > 3, "{}", over.text());
+    assert!(over.findings.iter().all(|f| f.cumulative));
+    let cells = plain.netlist.cells.len();
+
+    // With the library's diode: one beside each gate, or one for the
+    // gates that are on the same metal
+    let (built, wires) = routed_with_a_diode(LIMIT, true);
+    let done = wires.antennas.as_ref().expect("the gates were measured");
+    assert_eq!(done.over, over.findings.len());
+    assert!(done.rounds >= 1 && !done.no_room, "{done:?}");
+    assert!(
+        done.diodes >= 1 && done.diodes <= done.rounds * done.over,
+        "{done:?}"
+    );
+    let design = &built.placed.design;
+    let diodes: Vec<&skalp_lir::gate_netlist::Cell> = built
+        .netlist
+        .cells
+        .iter()
+        .filter(|cell| cell.function == Some(CellFunction::Diode))
+        .collect();
+    assert_eq!(diodes.len(), done.diodes);
+    assert_eq!(built.netlist.cells.len(), cells + done.diodes);
+    for diode in &diodes {
+        // On a net, and on nothing else
+        assert_eq!(
+            (diode.inputs.len(), diode.outputs.len(), diode.clock),
+            (1, 0, None)
+        );
+        assert_eq!(diode.cell_type, "demo_sc__diode_2");
+    }
+    // They stand in the rows like any cell, and the wires meet them
+    assert_eq!(check::check(design, &built.lef), Vec::<String>::new());
+    let wired = wires.wired.as_ref().expect("the wires were drawn");
+    sound(&built, wired);
+    let on_diodes: Vec<usize> = design
+        .nets
+        .iter()
+        .enumerate()
+        .filter(|(_, net)| {
+            net.pins.iter().any(|pin| match pin {
+                NetPin::Cell { component, .. } => {
+                    design.components[*component].cell == "demo_sc__diode_2"
+                }
+                NetPin::Port(_) => false,
+            })
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert!(!on_diodes.is_empty() && on_diodes.len() <= done.diodes);
+    // After each round the nets with a new diode were routed again,
+    // and what they pushed aside: most wires stayed as they lay
+    assert_eq!(wires.passes.len(), 1 + done.rounds);
+    for pass in &wires.passes[1..] {
+        assert!(2 * pass.kept > pass.nets, "{pass:?}");
+    }
+    // No gate is over now: the diffusion is on each gate's metal from
+    // the lowest layer of wires on
+    let now = antenna::check(design, &built.lef, wired);
+    assert_eq!(now.findings, [], "{}", now.text());
+    // which it is not when the diode hangs on the net like any pin: a
+    // diode is joined to its gate's wire on the first routing layer,
+    // or where there is no way there with the second as well
+    let lowest = built
+        .lef
+        .layers
+        .iter()
+        .position(|layer| layer.name == "met1")
+        .expect("the fixture has met1");
+    let (mut on_the_first, mut joined) = (0, 0);
+    for &net in &on_diodes {
+        let wiring = wired.nets[net].as_ref().expect("the net has wires");
+        for (pin, end) in design.nets[net].pins.iter().enumerate() {
+            let NetPin::Cell { component, .. } = end else {
+                continue;
+            };
+            if design.components[*component].cell != "demo_sc__diode_2" {
+                continue;
+            }
+            let part = wired.parts[net]
+                .as_ref()
+                .expect("its parts are known")
+                .iter()
+                .find(|part| part.pin == pin)
+                .expect("the diode is joined");
+            let highest = part
+                .wiring
+                .segments
+                .iter()
+                .map(|segment| segment.layer)
+                .max()
+                .unwrap_or(lowest);
+            assert!(
+                highest <= lowest + 1,
+                "{} {:?}",
+                design.nets[net].name,
+                part.wiring.segments
+            );
+            on_the_first += usize::from(highest == lowest);
+            joined += 1;
+            assert!(wiring.pins.iter().any(|met| met.pin == pin));
+        }
+    }
+    assert_eq!(joined, done.diodes);
+    assert!(2 * on_the_first > joined, "{on_the_first} of {joined}");
+    // The design is timed with them: a diode is a load on its net
+    assert!(wires.timing.is_some());
 }
