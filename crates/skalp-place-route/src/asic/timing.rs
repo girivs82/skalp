@@ -674,12 +674,24 @@ impl<'a> Analysis<'a> {
         input_slew: f64,
         table: &LookupTable,
     ) -> Transition {
-        self.source.edge_into(
-            &self.load[which][net][edge],
-            self.seen(which, net, arc, edge, input_slew).1,
-            |load_ff| table.at(input_slew, load_ff),
-            delay_table(arc, edge).map(|delay| move |load_ff| delay.at(input_slew, load_ff)),
-        )
+        let load = &self.load[which][net][edge];
+        let at_ff = self.seen(which, net, arc, edge, input_slew).1;
+        let slew_at = |load_ff| table.at(input_slew, load_ff);
+        match delay_table(arc, edge) {
+            // At its latest an edge ends as the slower reading of its
+            // cell's tables has it
+            Some(delay) if which == LATE => {
+                self.source.latest_into(load, at_ff, slew_at, |load_ff| {
+                    delay.at(input_slew, load_ff)
+                })
+            }
+            delay => self.source.edge_into(
+                load,
+                at_ff,
+                slew_at,
+                delay.map(|delay| move |load_ff| delay.at(input_slew, load_ff)),
+            ),
+        }
     }
 
     /// Settle what an edge that leaves a net's driver as `shape` is at

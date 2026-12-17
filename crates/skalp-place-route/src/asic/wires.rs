@@ -801,15 +801,131 @@ pub struct Source {
     /// What a source of each power and ramp length does into a
     /// capacitor
     fit: std::sync::Arc<Fit>,
+    /// The same for a source of each knee: the other reading of a
+    /// cell's tables ([`Law`]), for an edge at its latest
+    knee: std::sync::Arc<Fit>,
 }
 
-/// Into a capacitor, by the power of the source's current (rows, rising)
-/// and its ramp's length in time constants (rising along a row): the
-/// transition in time constants, how much it grows when the capacitor
-/// grows by [`Source::STEP`], and how much the delay grows for each unit
-/// the transition does
+/// How a source's current falls off as its output nears the rail: what
+/// it is, as a share of the most, with `left` of the swing still between
+/// the source's ramp and the output.
+///
+/// A library's tables give one figure for this (how the delay grows
+/// beside the transition), and one figure leaves the edge's shape open.
+/// Two readings stand for what a transistor does, each with that one
+/// figure:
+///
+/// - the current is what is left to a power, smoothly less all the way
+///   (a resistor's power is one);
+/// - the current stays at its most until a share of the swing is done
+///   (the transistor saturated), and falls off as a resistor's over the
+///   rest (a resistor's knee is at nothing done).
+///
+/// Against circuit simulation the first has the edge right about its
+/// middle (and so the delay a wire adds), the second has its tail right
+/// (and so a rising edge's upper threshold on a heavy net).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Law {
+    Power(f64),
+    Knee(f64),
+}
+
+impl Law {
+    fn share(self, left: f64) -> f64 {
+        let left = left.max(0.0);
+        match self {
+            Law::Power(power) => left.powf(power),
+            Law::Knee(knee) => (left / (1.0 - knee)).min(1.0),
+        }
+    }
+
+    /// What is left where the current is the share `rate` of its most:
+    /// all of the swing where it never is
+    fn pace(self, rate: f64) -> f64 {
+        if rate >= 1.0 {
+            return 1.0;
+        }
+        match self {
+            Law::Power(power) => rate.powf(1.0 / power),
+            Law::Knee(knee) => rate * (1.0 - knee),
+        }
+    }
+
+    /// How long what is left takes to run down from `from` to `to` once
+    /// the ramp is over, in time constants
+    fn runs_down(self, from: f64, to: f64) -> f64 {
+        let (from, to) = (from.max(1e-300), to.max(1e-300));
+        if from <= to {
+            return 0.0;
+        }
+        match self {
+            Law::Power(power) => {
+                let rest = 1.0 - power;
+                if rest < 1e-9 {
+                    (from / to).ln()
+                } else {
+                    (from.powf(rest) - to.powf(rest)) / rest
+                }
+            }
+            Law::Knee(knee) => {
+                let resistor = 1.0 - knee;
+                (from - to.max(resistor)).max(0.0)
+                    + if to < resistor {
+                        resistor * (from.min(resistor) / to).ln()
+                    } else {
+                        0.0
+                    }
+            }
+        }
+    }
+
+    /// The current's share of its most at the end of a step that leaves
+    /// `left` with `left + weight x share = room` (`room` above nothing)
+    fn settles(self, weight: f64, room: f64) -> f64 {
+        match self {
+            Law::Power(power) => {
+                // By the share itself, share^(1/power) + weight x share
+                // = room: that rises and bends upward, so that Newton's
+                // steps from above come down onto it
+                let inverse = 1.0 / power;
+                let mut share = (room / weight).min(room.powf(power)).min(1.0);
+                for _ in 0..40 {
+                    let left = share.powf(inverse);
+                    let over = left + weight * share - room;
+                    let slope = inverse * left / share + weight;
+                    let next = share - over / slope;
+                    if next <= 0.0 || next.is_nan() {
+                        return 0.0;
+                    }
+                    let settled = (share - next).abs() <= 1e-13 * share;
+                    share = next;
+                    if settled {
+                        break;
+                    }
+                }
+                share
+            }
+            Law::Knee(knee) => {
+                let resistor = 1.0 - knee;
+                if room - weight >= resistor {
+                    1.0
+                } else {
+                    room / (resistor + weight)
+                }
+            }
+        }
+    }
+}
+
+/// Into a capacitor, by the figure of the source's law (rows: powers, or
+/// knees) and its ramp's length in time constants (rising along a row):
+/// the transition in time constants, how much it grows when the
+/// capacitor grows by [`Source::STEP`], and how much the delay grows for
+/// each unit the transition does
 #[derive(Debug)]
 struct Fit {
+    /// The rows are knees, not powers
+    knees: bool,
     powers: Vec<f64>,
     lengths: Vec<f64>,
     shapes: Vec<Vec<f64>>,
@@ -819,23 +935,23 @@ struct Fit {
 
 /// The tabulated sources, by how a transition time is stated: filling
 /// one takes a moment, and every analysis of a run wants the same
-type Fits = std::sync::Mutex<Vec<([u64; 3], std::sync::Arc<Fit>)>>;
+type Fits = std::sync::Mutex<Vec<([u64; 4], std::sync::Arc<Fit>)>>;
 static FITS: std::sync::OnceLock<Fits> = std::sync::OnceLock::new();
 
 /// When a source's output into a capacitor is at each of `levels`
 /// (rising shares of the swing), in time constants: the source's current
-/// is what is left between its ramp (`length` time constants from rail
-/// to rail) and the output, to the power `power`. Exact enough to
-/// tabulate: the ramp's part by small steps, the rest in closed form.
-fn into_capacitor(power: f64, length: f64, levels: [f64; 3]) -> [f64; 3] {
+/// is by `law` what is left between its ramp (`length` time constants
+/// from rail to rail) and the output. Exact enough to tabulate: the
+/// ramp's part by small steps, the rest in closed form.
+fn into_capacitor(law: Law, length: f64, levels: [f64; 3]) -> [f64; 3] {
     const STEPS: usize = 256;
     let mut found = [f64::NAN; 3];
     // How far the output is behind the ramp: nothing at the start, and
     // never more than where the current keeps pace with the ramp
     let mut behind = 0.0_f64;
     if length > 0.0 {
-        let most = (1.0 / length).powf(1.0 / power).min(1.0);
-        let slope = |behind: f64| 1.0 / length - behind.max(0.0).powf(power);
+        let most = law.pace(1.0 / length);
+        let slope = |behind: f64| 1.0 / length - law.share(behind);
         let step = |behind: f64, h: f64| -> f64 {
             let k1 = slope(behind);
             let k2 = slope(behind + h / 2.0 * k1);
@@ -868,19 +984,10 @@ fn into_capacitor(power: f64, length: f64, levels: [f64; 3]) -> [f64; 3] {
     } else {
         behind = 1.0;
     }
-    // The ramp is over: what is left runs down by its own power
-    let rest = 1.0 - power;
+    // The ramp is over: what is left runs down by the law alone
     for (level, found) in levels.iter().zip(&mut found) {
         if found.is_nan() {
-            let (from, to) = (behind.max(1e-300), (1.0 - level).max(1e-300));
-            *found = length
-                + if from <= to {
-                    0.0
-                } else if rest < 1e-9 {
-                    (from / to).ln()
-                } else {
-                    (from.powf(rest) - to.powf(rest)) / rest
-                };
+            *found = length + law.runs_down(behind, 1.0 - level);
         }
     }
     found
@@ -895,31 +1002,44 @@ impl Fit {
     const SHORTEST: f64 = 1e-3;
     const LONGEST: f64 = 1e4;
 
-    fn of(swing: Swing) -> std::sync::Arc<Fit> {
+    fn of(swing: Swing, knees: bool) -> std::sync::Arc<Fit> {
         let key = [
             swing.lower.to_bits(),
             swing.upper.to_bits(),
             swing.derate.to_bits(),
+            knees as u64,
         ];
         let fits = FITS.get_or_init(Default::default);
         let mut fits = fits.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((_, fit)) = fits.iter().find(|(of, _)| *of == key) {
             return fit.clone();
         }
-        let fit = std::sync::Arc::new(Fit::new(swing));
+        let fit = std::sync::Arc::new(Fit::new(swing, knees));
         fits.push((key, fit.clone()));
         fit
     }
 
-    fn new(swing: Swing) -> Self {
+    /// The law of a row's figure
+    fn law(&self, figure: f64) -> Law {
+        if self.knees {
+            Law::Knee(figure)
+        } else {
+            Law::Power(figure)
+        }
+    }
+
+    fn new(swing: Swing, knees: bool) -> Self {
+        // The resistor's row last: a power of one, a knee at nothing
         let powers: Vec<f64> = (1..=Self::POWERS)
             .map(|row| row as f64 / Self::POWERS as f64)
+            .map(|power| if knees { 1.0 - power } else { power })
             .collect();
         let by = (Self::LONGEST / Self::SHORTEST).ln() / (Self::POINTS - 1) as f64;
         let lengths: Vec<f64> = (0..Self::POINTS)
             .map(|point| Self::SHORTEST * (by * point as f64).exp())
             .collect();
         let mut fit = Fit {
+            knees,
             powers,
             lengths,
             shapes: Vec::new(),
@@ -928,13 +1048,14 @@ impl Fit {
         };
         // The transition as stated and the middle of the edge, in time
         // constants
-        let measured = |power: f64, length: f64| -> (f64, f64) {
+        let measured = |law: Law, length: f64| -> (f64, f64) {
             let [lower, middle, upper] =
-                into_capacitor(power, length, [swing.lower, 0.5, swing.upper]);
+                into_capacitor(law, length, [swing.lower, 0.5, swing.upper]);
             (swing.stated(upper - lower), middle)
         };
         let more = 1.0 + Source::STEP;
         for &power in &fit.powers {
+            let power = fit.law(power);
             let (mut shapes, mut growths, mut ratios) = (Vec::new(), Vec::new(), Vec::new());
             for &length in &fit.lengths {
                 // A capacitor larger by the step is a time constant
@@ -996,10 +1117,10 @@ impl Fit {
     /// ramp's length in time constants, and about what its transition is
     /// in those. None where the table does not feel the load: a ramp
     /// with nothing behind it, which no wire reshapes.
-    fn source(&self, growth: f64, ratio: Option<f64>) -> Option<(f64, f64, f64)> {
+    fn source(&self, growth: f64, ratio: Option<f64>) -> Option<(Law, f64, f64)> {
         let last = self.powers.len() - 1;
         let (length, shape, least) = self.along(last, growth)?;
-        let resistor = Some((1.0, length, shape));
+        let resistor = Some((self.law(self.powers[last]), length, shape));
         let Some(ratio) = ratio.filter(|ratio| ratio.is_finite()) else {
             return resistor;
         };
@@ -1007,28 +1128,35 @@ impl Fit {
             return resistor;
         }
         // Down the powers: the delay's share rises as the power falls
-        let mut upper = (1.0, length, shape, least);
+        let mut upper = (self.powers[last], length, shape, least);
         for row in (0..last).rev() {
             let Some((length, shape, share)) = self.along(row, growth) else {
                 break;
             };
             let lower = (self.powers[row], length, shape, share);
             if share <= upper.3 || share.is_nan() {
+                if self.knees && !share.is_nan() {
+                    // A knee early in the swing is past before the edge
+                    // is measured, and tells nothing: on to the first
+                    // that does
+                    upper = lower;
+                    continue;
+                }
                 // No telling the powers apart here
                 break;
             }
             if ratio <= share {
-                let part = (ratio - upper.3) / (share - upper.3);
+                let part = ((ratio - upper.3) / (share - upper.3)).clamp(0.0, 1.0);
                 let between = |a: f64, b: f64| a + part * (b - a);
                 return Some((
-                    between(upper.0, lower.0),
+                    self.law(between(upper.0, lower.0)),
                     between(upper.1, lower.1),
                     between(upper.2, lower.2),
                 ));
             }
             upper = lower;
         }
-        Some((upper.0, upper.1, upper.2))
+        Some((self.law(upper.0), upper.1, upper.2))
     }
 }
 
@@ -1036,8 +1164,8 @@ impl Fit {
 /// far, as a share of the swing
 #[derive(Debug, Clone)]
 struct Driven {
-    /// The power of what is left by which the current falls off
-    power: f64,
+    /// How the current falls off with what is left
+    law: Law,
     /// The source's ramp, rail to rail, in picoseconds
     ramp: f64,
     /// The current with all of the swing left, in femtofarads times the
@@ -1070,7 +1198,7 @@ impl Driven {
     /// No edge is followed further than this many steps
     const MOST_STEPS: usize = 1 << 16;
 
-    fn new(power: f64, ramp: f64, most: f64, load: &PiLoad, step: f64) -> Self {
+    fn new(law: Law, ramp: f64, most: f64, load: &PiLoad, step: f64) -> Self {
         let total = load.near_ff + load.far_ff;
         let follows = if load.near_ff > 0.0 {
             load.ohm * 1e-3 * load.near_ff * load.far_ff / total
@@ -1078,7 +1206,7 @@ impl Driven {
             0.0
         };
         let mut driven = Driven {
-            power,
+            law,
             ramp,
             most,
             total,
@@ -1134,27 +1262,7 @@ impl Driven {
             // ramp: no more than gets it there
             (0.0, ((ramp - still) / per).max(0.0))
         } else {
-            // By the current as a share of the most, `share` =
-            // left^power: share^(1/power) + weight * share = room, which
-            // rises and bends upward, so that Newton's steps from above
-            // come down onto it
-            let inverse = 1.0 / self.power;
-            let mut share = (room / weight).min(room.powf(self.power)).min(1.0);
-            for _ in 0..40 {
-                let left = share.powf(inverse);
-                let over = left + weight * share - room;
-                let slope = inverse * left / share + weight;
-                let next = share - over / slope;
-                if next <= 0.0 || next.is_nan() {
-                    share = 0.0;
-                    break;
-                }
-                let settled = (share - next).abs() <= 1e-13 * share;
-                share = next;
-                if settled {
-                    break;
-                }
-            }
+            let share = self.law.settles(weight, room);
             let current = self.most * share;
             (current, (self.current + current) / 2.0)
         };
@@ -1177,6 +1285,37 @@ impl Driven {
             self.on();
         }
         self.pin[sample.min(self.pin.len() - 1)]
+    }
+
+    /// When the edge is at the lower threshold, the middle and the upper
+    /// threshold behind one time constant of `spread` picoseconds, after
+    /// the ramp's start: the pin's samples through the time constant,
+    /// each stretch between two of them a straight line, which is exact
+    /// for that. None where it never gets there in all the steps.
+    fn behind(&mut self, spread: f64, swing: Swing) -> Option<[f64; 3]> {
+        let h = self.step;
+        let keeps = (-h / spread).exp();
+        let levels = [swing.lower, 0.5, swing.upper];
+        let mut found = [f64::NAN; 3];
+        let mut next = 0;
+        let (mut there, mut sample) = (0.0, 0);
+        while next < levels.len() && sample + 1 < Self::MOST_STEPS {
+            let (from, to) = (self.at(sample), self.at(sample + 1));
+            let rise = (to - from) / h * spread;
+            let after = to - rise + (there - from + rise) * keeps;
+            while next < levels.len() && after >= levels[next] {
+                let part = if after > there {
+                    ((levels[next] - there) / (after - there)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                found[next] = (sample as f64 + part) * h;
+                next += 1;
+            }
+            there = after;
+            sample += 1;
+        }
+        found.iter().all(|at| !at.is_nan()).then_some(found)
     }
 
     /// When the pin is at `level`, in picoseconds after the ramp's start
@@ -1203,7 +1342,8 @@ impl Source {
     pub fn new(swing: Swing) -> Self {
         Source {
             swing,
-            fit: Fit::of(swing),
+            fit: Fit::of(swing, false),
+            knee: Fit::of(swing, true),
         }
     }
 
@@ -1240,9 +1380,71 @@ impl Source {
             return straight;
         }
         let ratio = delay_at.map(|delay_at| (delay_at(more) - delay_at(at_ff)) / grown);
-        let Some((power, length, about)) = self.fit.source(1.0 + grown / table, ratio) else {
+        let growth = 1.0 + grown / table;
+        let Some((slew_ps, driven)) = self.read(&self.fit, load, at_ff, table, growth, ratio)
+        else {
             return straight;
         };
+        Transition {
+            slew_ps,
+            driven: Some(driven),
+            tail: None,
+        }
+    }
+
+    /// [`Source::edge_into`]'s edge at its latest: the tables leave open
+    /// how the cell's current falls off ([`Law`]), and of the two
+    /// readings the one that ends its edge later says how slow the edge
+    /// can be, at the pin and at every reader. The delay a wire adds is
+    /// the first reading's, which has the middle of the edge right.
+    ///
+    /// On the heaviest nets with resistance the first reading alone ends
+    /// a rising edge 2% to 4% too soon against a circuit simulation (the
+    /// transistor ends as a resistor, with a longer tail than a smooth
+    /// falling off gives); the later of the two is within 1.5% of it.
+    pub fn latest_into(
+        &self,
+        load: &PiLoad,
+        at_ff: f64,
+        slew_at: impl Fn(f64) -> f64,
+        delay_at: impl Fn(f64) -> f64,
+    ) -> Transition {
+        let mut edge = self.edge_into(load, at_ff, &slew_at, Some(&delay_at));
+        if edge.driven.is_none() {
+            return edge;
+        }
+        let table = slew_at(at_ff);
+        let more = at_ff * (1.0 + Self::STEP);
+        let grown = slew_at(more) - table;
+        let ratio = (delay_at(more) - delay_at(at_ff)) / grown;
+        let read = self.read(
+            &self.knee,
+            load,
+            at_ff,
+            table,
+            1.0 + grown / table,
+            Some(ratio),
+        );
+        if let Some((slew_ps, driven)) = read {
+            edge.slew_ps = edge.slew_ps.max(slew_ps);
+            edge.tail = Some(driven);
+        }
+        edge
+    }
+
+    /// A cell's tables read as one family of sources (`fit`), and that
+    /// source at work on the net: the transition at the pin, and the
+    /// edge. None where the family has no source for the tables.
+    fn read(
+        &self,
+        fit: &Fit,
+        load: &PiLoad,
+        at_ff: f64,
+        table: f64,
+        growth: f64,
+        ratio: Option<f64>,
+    ) -> Option<(f64, Driven)> {
+        let (law, length, about) = fit.source(growth, ratio)?;
         // In the source's own time constants first, into the capacitor
         // the table was read at: what the transition comes to by the
         // very steps the net is then followed in, so that with no wire
@@ -1254,23 +1456,20 @@ impl Source {
             far_ff: 0.0,
             ohm: 0.0,
         };
-        let mut alone = Driven::new(power, length, 1.0, &plain, step);
+        let mut alone = Driven::new(law, length, 1.0, &plain, step);
         let shape = self
             .swing
             .stated(alone.crossing(self.swing.upper) - alone.crossing(self.swing.lower));
         if shape <= 0.0 || shape.is_nan() {
-            return straight;
+            return None;
         }
         // In picoseconds: the time constant into `at_ff`
         let tau = table / shape;
-        let mut driven = Driven::new(power, length * tau, at_ff / tau, load, step * tau);
+        let mut driven = Driven::new(law, length * tau, at_ff / tau, load, step * tau);
         let slew_ps = self
             .swing
             .stated(driven.crossing(self.swing.upper) - driven.crossing(self.swing.lower));
-        Transition {
-            slew_ps,
-            driven: Some(driven),
-        }
+        Some((slew_ps, driven))
     }
 }
 
@@ -1288,6 +1487,9 @@ pub struct Transition {
     pub slew_ps: f64,
     /// The edge as its source makes it, where it is no straight line
     driven: Option<Driven>,
+    /// The same edge by the other reading of its cell's tables, where
+    /// the edge is wanted at its latest ([`Source::latest_into`])
+    tail: Option<Driven>,
 }
 
 impl Transition {
@@ -1297,6 +1499,7 @@ impl Transition {
         Transition {
             slew_ps,
             driven: None,
+            tail: None,
         }
     }
 
@@ -1327,36 +1530,19 @@ impl Transition {
         if spread <= 0.0 {
             return (wait, self.slew_ps);
         }
-        // The pin's samples through the time constant, each stretch
-        // between two of them a straight line: exact for that
-        let h = driven.step;
-        let keeps = (-h / spread).exp();
-        let levels = [swing.lower, 0.5, swing.upper];
-        let mut found = [f64::NAN; 3];
-        let mut next = 0;
-        let (mut there, mut sample) = (0.0, 0);
-        while next < levels.len() && sample + 1 < Driven::MOST_STEPS {
-            let (from, to) = (driven.at(sample), driven.at(sample + 1));
-            let rise = (to - from) / h * spread;
-            let after = to - rise + (there - from + rise) * keeps;
-            while next < levels.len() && after >= levels[next] {
-                let part = if after > there {
-                    ((levels[next] - there) / (after - there)).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                found[next] = (sample as f64 + part) * h;
-                next += 1;
-            }
-            there = after;
-            sample += 1;
-        }
-        if found.iter().any(|at| at.is_nan()) {
+        let Some(found) = driven.behind(spread, swing) else {
             // Never got there in all the steps: as a straight line would
             let (delay, slew) = ramp_through(spread, self.slew_ps, swing);
             return (wait + delay, slew);
-        }
-        (wait + found[1] - middle, swing.stated(found[2] - found[0]))
+        };
+        let slew = swing.stated(found[2] - found[0]);
+        // At its latest, the edge ends as the later of its two readings
+        let tail = self
+            .tail
+            .as_mut()
+            .and_then(|tail| tail.behind(spread, swing))
+            .map_or(slew, |found| slew.max(swing.stated(found[2] - found[0])));
+        (wait + found[1] - middle, tail)
     }
 }
 
@@ -5515,11 +5701,17 @@ mod tests {
     fn a_source_into_a_capacitor_is_tabulated_as_it_can_be_worked_out() {
         let levels = [0.2, 0.5, 0.8];
         // A resistor behind a step: the logarithms
-        for (found, level) in into_capacitor(1.0, 0.0, levels).iter().zip(levels) {
+        for (found, level) in into_capacitor(Law::Power(1.0), 0.0, levels)
+            .iter()
+            .zip(levels)
+        {
             assert!((found + (1.0 - level).ln()).abs() < 1e-9, "{found}");
         }
         // The square root of what is left: 2 (1 - sqrt(left))
-        for (found, level) in into_capacitor(0.5, 0.0, levels).iter().zip(levels) {
+        for (found, level) in into_capacitor(Law::Power(0.5), 0.0, levels)
+            .iter()
+            .zip(levels)
+        {
             assert!(
                 (found - 2.0 * (1.0 - (1.0 - level).sqrt())).abs() < 1e-9,
                 "{found}"
@@ -5528,14 +5720,14 @@ mod tests {
         // A resistor behind a ramp: as a ramp through one time constant
         let swing = Swing::between(0.2, 0.8);
         for length in [0.3, 2.0, 30.0] {
-            let [lower, middle, upper] = into_capacitor(1.0, length, levels);
+            let [lower, middle, upper] = into_capacitor(Law::Power(1.0), length, levels);
             let (delay, slew) = ramp_through(1.0, length * 0.6, swing);
             assert!((upper - lower - slew).abs() < 1e-6 * slew, "{length}");
             assert!((middle - length / 2.0 - delay).abs() < 1e-6, "{length}");
         }
         // A ramp far longer than the time constant comes out as it went
         // in, whatever the power
-        let [lower, _, upper] = into_capacitor(0.3, 1e3, levels);
+        let [lower, _, upper] = into_capacitor(Law::Power(0.3), 1e3, levels);
         assert!((upper - lower - 600.0).abs() < 0.01, "{}", upper - lower);
     }
 
