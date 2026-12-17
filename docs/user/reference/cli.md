@@ -1345,6 +1345,29 @@ antenna limit, every clock within 0.12 ns at its flip-flops, and meet
 setup and hold on their drawn wires (the ALU with 0.7 ns of setup
 slack).
 
+What a block built this way does not pass are the PDK's density rules
+(35 to 60% of each of Metal1 to Metal5, 25 to 70% of the TopMetals,
+35 to 55% of the diffusion), and no fill of metal or diffusion is
+added for them. They are rules of the whole chip: the PDK holds them
+over the chip's area and over any 800 um square of it, its own filler
+(`filler.py`, run on the GDS with KLayout) fills only inside a chip's
+seal ring, and LibreLane runs filler and density check in its chip
+flow, not on a block. A block of 60 to 150 um is one part of such an
+area. What to expect when the chip is filled later, measured by
+running the PDK's filler on the five routed blocks (a ring around
+each for the purpose): the other rule decks stay clean; the fill
+comes to 0.42 um of the wires and floats; by Magic's extraction the
+wire capacitance grows by 4 to 18% (most on the smallest block; the
+Metal4 fill over Metal3 wires is the largest part), which takes an
+estimated 5 to 85 ps of setup slack (the ALU 0.69 to 0.61 ns), leaves
+hold no worse, and moves the slowest transition from 1.19 to 1.21 ns.
+OpenRCX does not see fill in a DEF, so these are estimates from a
+ratio, not sign-off figures; a block with little slack should keep
+about 0.1 ns for it. On the routed blocks the filler alone does not
+reach every minimum either (Metal2 21 to 29%, Metal3 17 to 29%): the
+free area between wires is in pieces too small for its squares, so a
+chip of such blocks needs its fill tuned per layer.
+
 Two commands work on DEF files directly, with the same `--lef` options:
 
 ```bash

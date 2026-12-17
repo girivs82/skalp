@@ -233,6 +233,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   12 ps, capacitance within 0.9% in total, every clock within 0.12 ns
   at its flip-flops. The layouts of the 14 sky130 and 5 gf180mcu
   builds are the same byte for byte
+- **Fill for the density rules is left to the chip** — IHP's density
+  rules are held over a whole chip (and any 800 um square of it), its
+  filler fills only inside a seal ring and LibreLane fills in its
+  chip flow only, so a block from this flow carries no metal or
+  diffusion fill. Measured with the PDK's filler on the five routed
+  blocks for what a later fill costs: the other rule decks stay
+  clean, wire capacitance grows by 4 to 18% (Magic, fill floating),
+  an estimated 5 to 85 ps of setup slack, hold no worse; the filler
+  alone leaves Metal2 at 21 to 29% and Metal3 at 17 to 29% of a
+  routed block where 35% is wanted. Documented under the IHP section
+  of the CLI reference
 - **Two pieces of a net's metal joined over less than the least
   width** — a pad lengthened to the layer's least area could overlap
   another pad of its net at a corner only, 0.16 um wide where IHP's
