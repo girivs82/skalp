@@ -269,10 +269,9 @@ fn close(found: f64, expected: f64, what: &str) {
     );
 }
 
-#[test]
-fn a_path_is_timed_from_the_tables_and_the_wires() {
-    // clk -> r0 -> inverter -> r1 -> q
-    let library = library();
+/// clk -> r0 -> inverter -> r1 -> q on a library's cells: the netlist
+/// and its two flip-flops
+fn pair(library: &TechLibrary) -> (GateNetlist, CellId, CellId) {
     let mut netlist = GateNetlist::new("Pair".to_string(), library.name.clone());
     let clk = netlist.add_input("clk".to_string());
     netlist.clocks.push(clk);
@@ -306,7 +305,15 @@ fn a_path_is_timed_from_the_tables_and_the_wires() {
     ));
     let r1 = flop(&mut netlist, "pair.r1", b, q);
     netlist.rebuild_net_connectivity();
-    fit_to_library(&mut netlist, &library).expect("the netlist fits the library");
+    fit_to_library(&mut netlist, library).expect("the netlist fits the library");
+    (netlist, r0, r1)
+}
+
+#[test]
+fn a_path_is_timed_from_the_tables_and_the_wires() {
+    // clk -> r0 -> inverter -> r1 -> q
+    let library = library();
+    let (netlist, r0, r1) = pair(&library);
     let run = time(netlist, library, &TimingConstraints::uniform(10_000.0));
 
     // The wires of nets `a` and `b`: one branch each, driver to reader
@@ -447,6 +454,73 @@ fn a_path_is_timed_from_the_tables_and_the_wires() {
     assert_eq!(
         run.report.ends_csv().lines().count(),
         1 + run.report.setup.ends.len() + run.report.hold.ends.len()
+    );
+}
+
+// A cell is taken as the ramp behind a resistor only where its tables
+// say no more. A resistor's delay grows half as fast with its load as
+// its transition (20% to 80%); a transistor that stays saturated for
+// most of the edge has a delay that grows nearly as fast as the
+// transition (0.83 of it for a steady current), and ends its edge
+// sooner behind a wire than a resistor would. The library says which
+// its cell is, by the two tables side by side.
+#[test]
+fn a_cell_whose_delay_grows_with_its_transition_is_no_resistor() {
+    const Q_RISE_SLEW: [[f64; 3]; 3] = [
+        [0.060, 0.360, 0.660],
+        [0.070, 0.370, 0.670],
+        [0.270, 0.570, 0.870],
+    ];
+    // The fixture's flip-flop: 0.04 ns more delay for 10 fF more, where
+    // its transition has 0.30 ns more. Less than half: a resistor
+    let fixture = library();
+    // The same cell with 0.21 ns more delay for those 10 fF: 0.7 of what
+    // its transition grows by
+    let grown = LIBERTY.replacen(
+        r#"values("0.30, 0.34, 0.38", "0.31, 0.35, 0.39", "0.4, 0.5, 0.6");"#,
+        r#"values("0.30, 0.51, 0.72", "0.31, 0.52, 0.73", "0.4, 0.61, 0.82");"#,
+        1,
+    );
+    assert_ne!(grown, LIBERTY);
+    let saturated = import_liberty(&parse_liberty(&grown).expect("the library parses"), &[])
+        .expect("the library imports")
+        .0;
+
+    // What r0's output is on net `a`, and the table's own value where
+    // the net loads it (the delay table has no part in that)
+    let on_a = |library: TechLibrary| {
+        let (netlist, ..) = pair(&library);
+        let run = time(netlist, library, &TimingConstraints::uniform(10_000.0));
+        let net = run.design.nets.iter().position(|n| n.name == "a").unwrap();
+        let terminals = Terminals::of(&run.design, &run.lef);
+        let rules = rules();
+        let model = WireModel::new(&run.design, &run.lef, &terminals, Some(&rules)).unwrap();
+        let wires = net_wires(&run.design, &run.lef, &terminals, &model);
+        let wire = wires[net].as_ref().expect("the net has a driver");
+        let (ohm, pf) = (
+            wire.branches[0].resistance_ohm,
+            wire.branches[0].capacitance_ff / 1e3,
+        );
+        let slew = run.report.net_slew_ps[net].expect("the net has an edge");
+        (slew.driver_ps, (ohm, pf))
+    };
+    let (as_resistor, wire) = on_a(fixture);
+    let (as_it_is, same) = on_a(saturated);
+    assert_eq!(wire, same, "the placement is the same");
+    let (ohm, pf) = wire;
+    let transition = |load: f64| table(SLEWS, LOADS, Q_RISE_SLEW, 0.0, load);
+    let load = seen(pf / 2.0, pf / 2.0 + 0.002, ohm, transition);
+    let at_table = transition(load.1) * 1e3;
+    // The resistor's edge is the one worked out by hand
+    let by_hand = leaves(pf / 2.0, pf / 2.0 + 0.002, ohm, load.1, transition) * 1e3;
+    close(as_resistor, by_hand, "as a resistor");
+    // Both are slower than the table says, for the tail the wire draws
+    // out of the edge; the cell that is no resistor by less
+    let (long_tail, short_tail) = (as_resistor - at_table, as_it_is - at_table);
+    assert!(short_tail > 0.0, "{as_it_is} against {at_table}");
+    assert!(
+        short_tail < 0.8 * long_tail,
+        "{short_tail} ps against {long_tail} ps over {at_table}"
     );
 }
 

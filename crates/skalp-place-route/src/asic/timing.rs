@@ -16,14 +16,20 @@
 //!   edge's middle for the delay, between the slew thresholds for the
 //!   transition time). The transition is then reshaped: into that net
 //!   the output starts fast and ends in a slow tail through the wire, so
-//!   the cell, taken as the ramp behind a resistor its table describes
-//!   there, drives the reduced net and the transition is read off the
-//!   waveform at its pin ([`super::wires::Source`]);
-//! - the wire to each pin is one time constant, its Elmore sum, and the
-//!   edge a straight ramp: what comes out the far end, how much later
-//!   and how much slower, is that ramp's exact response. (Elmore's sum
-//!   itself is only the bound a very slow edge reaches; a sharp one is
-//!   through in 0.69 of it.)
+//!   the cell, taken as the source its tables describe there (a
+//!   current that falls off by a power of what is left of the swing:
+//!   the power from how the delay grows with the load beside the
+//!   transition), drives the reduced net and the edge is read at its
+//!   pin ([`super::wires::Source`]);
+//! - the wire to each pin is a wait and then one time constant, with
+//!   the mean (its Elmore sum) and the spread of the wire's answer
+//!   there ([`super::wires::Way`]), and the edge that goes through it
+//!   is the driver's as it is at its pin: what comes out the far end,
+//!   how much later and how much slower, is settled with the driver
+//!   ([`super::wires::Transition::through`]). (Elmore's sum itself is
+//!   only what a slow straight edge takes; a sharp one is through one
+//!   time constant in 0.69 of it, and one that still bends at its
+//!   middle, as a cell's does on a heavy net, takes longer.)
 //!
 //! Arrival times are followed from every clocked output and input port to
 //! every flip-flop input and output port, the latest and the earliest of
@@ -83,7 +89,7 @@
 use super::design::{Design, NetPin, Terminals};
 use super::route::Routed;
 use super::wires::{
-    elmore_ps, net_wires, pi_load, ramp_through, ExtractionRules, NetWire, PiLoad, Source, Swing,
+    net_wires, pi_load, ways, ExtractionRules, NetWire, PiLoad, Source, Swing, Transition, Way,
     WireModel,
 };
 use super::wiring::{laid_wires, Wired};
@@ -450,11 +456,16 @@ struct Analysis<'a> {
     /// net a range of capacitance: the latest arrivals are timed with
     /// the most, the earliest with the least
     load: [Vec<[PiLoad; 2]>; 2],
-    /// Per late/early, per pin: the wire's time constant from the net's
-    /// driver (its Elmore delay), picoseconds
-    wire_ps: [Vec<[f64; 2]>; 2],
+    /// Per late/early, per pin: what the wire is from the net's driver
+    /// to it
+    way: [Vec<[Way; 2]>; 2],
     /// Per late/early, per pin, per rise/fall: transition time
     slew: Times,
+    /// Per net: the pins at the far ends of its wire
+    readers: Vec<Vec<usize>>,
+    /// Per late/early, per pin at the far end of a wire, per rise/fall:
+    /// the delay the wire adds to the driver's edge, picoseconds
+    wire_ps: Times,
     /// How the library states a transition time
     swing: Swing,
     /// How a cell's output moves on a wire with resistance
@@ -650,10 +661,10 @@ impl<'a> Analysis<'a> {
         (load.charged_ff(ramp(for_slew), 0.0, 0.5), for_slew)
     }
 
-    /// The transition time of a cell's output on its net, for an edge
-    /// that comes in with `input_slew`: the table's, read where the net
-    /// loads the cell, and reshaped by the wire's resistance (see
-    /// [`Source`])
+    /// The edge of a cell's output on its net, for an edge that comes in
+    /// with `input_slew`: its transition time the table's, read where
+    /// the net loads the cell, and reshaped by the wire's resistance
+    /// (see [`Source`])
     fn leaves(
         &self,
         which: usize,
@@ -662,18 +673,30 @@ impl<'a> Analysis<'a> {
         edge: usize,
         input_slew: f64,
         table: &LookupTable,
-    ) -> f64 {
-        self.source.slew_into(
+    ) -> Transition {
+        self.source.edge_into(
             &self.load[which][net][edge],
             self.seen(which, net, arc, edge, input_slew).1,
             |load_ff| table.at(input_slew, load_ff),
+            delay_table(arc, edge).map(|delay| move |load_ff| delay.at(input_slew, load_ff)),
         )
     }
 
-    /// The delay a wire adds to an edge on its way to a pin, and the
-    /// edge's transition time there
-    fn through_wire(&self, which: usize, pin: usize, edge: usize, slew: f64) -> (f64, f64) {
-        ramp_through(self.wire_ps[which][pin][edge], slew, self.swing)
+    /// Settle what an edge that leaves a net's driver as `shape` is at
+    /// the far ends of the net's wire: the delay the wire adds, and the
+    /// transition time there
+    fn carry(&mut self, which: usize, net: usize, edge: usize, shape: &mut Transition) {
+        for index in 0..self.readers[net].len() {
+            let pin = self.readers[net][index];
+            let (delay, slew) = shape.through(self.way[which][pin][edge], self.swing);
+            self.wire_ps[which][pin][edge] = delay;
+            self.slew[which][pin][edge] = slew;
+        }
+    }
+
+    /// The delay a wire adds to its driver's edge on the way to a pin
+    fn through_wire(&self, which: usize, pin: usize, edge: usize) -> f64 {
+        self.wire_ps[which][pin][edge]
     }
 
     /// When a clock's edge comes, after its rising edge
@@ -730,8 +753,7 @@ impl<'a> Analysis<'a> {
                 let at_driver = arrival[which][driver][edge];
                 let slew = self.slew[which][driver][edge];
                 if at_driver.is_finite() && slew.is_finite() {
-                    arrival[which][pin][edge] =
-                        at_driver + self.through_wire(which, pin, edge, slew).0;
+                    arrival[which][pin][edge] = at_driver + self.through_wire(which, pin, edge);
                     if let Some(before) = before.as_deref_mut() {
                         before[which][pin][edge] = (driver as u32, edge as u8);
                     }
@@ -740,7 +762,7 @@ impl<'a> Analysis<'a> {
                         let second = runner.arrival[which][driver][edge];
                         if second.is_finite() {
                             runner.arrival[which][pin][edge] =
-                                second + self.through_wire(which, pin, edge, slew).0;
+                                second + self.through_wire(which, pin, edge);
                             runner.other[which][pin][edge] = runner.other[which][driver][edge];
                             runner.before[which][pin][edge] =
                                 (driver as u32, edge as u8 | RUNNER_UP);
@@ -1099,55 +1121,54 @@ impl<'a> Analysis<'a> {
             let pin = self.order[index];
             let net = self.pins[pin].net;
             if self.driver[net] != Some(pin) {
-                // At the far end of a wire
-                let Some(driver) = self.driver[net] else {
-                    continue;
-                };
-                for which in [LATE, EARLY] {
-                    for edge in [RISE, FALL] {
-                        let at_driver = self.slew[which][driver][edge];
-                        if at_driver.is_finite() {
-                            self.slew[which][pin][edge] =
-                                self.through_wire(which, pin, edge, at_driver).1;
-                        }
-                    }
-                }
+                // At the far end of a wire: settled with the net's
+                // driver
                 continue;
             }
             if let On::Port(port) = self.pins[pin].on {
                 // Where nothing says how sharp an input is: a clean step
-                let mut slew = [[0.0; 2]; 2];
+                let step = Transition::straight(0.0);
+                let mut shape = [[step.clone(), step.clone()], [step.clone(), step]];
                 match self.port_drive.get(&port) {
                     None => {}
-                    Some(Drive::Transition(picoseconds)) => slew = [[*picoseconds; 2]; 2],
+                    Some(Drive::Transition(picoseconds)) => {
+                        let ramp = Transition::straight(*picoseconds);
+                        shape = [[ramp.clone(), ramp.clone()], [ramp.clone(), ramp]];
+                    }
                     // The cell outside the design is itself driven by a
                     // clean step, and has this net for its load
                     Some(Drive::Cell(arc)) => {
                         for which in [LATE, EARLY] {
                             for edge in [RISE, FALL] {
                                 if let Some(table) = slew_table(arc, edge) {
-                                    slew[which][edge] =
+                                    shape[which][edge] =
                                         self.leaves(which, net, arc, edge, 0.0, table);
                                 }
                             }
                         }
                     }
                 }
-                self.slew[LATE][pin] = slew[LATE];
-                self.slew[EARLY][pin] = slew[EARLY];
+                for which in [LATE, EARLY] {
+                    for edge in [RISE, FALL] {
+                        self.slew[which][pin][edge] = shape[which][edge].slew_ps;
+                        self.carry(which, net, edge, &mut shape[which][edge]);
+                    }
+                }
                 continue;
             }
             for which in [LATE, EARLY] {
                 let mut found = [unset(which); 2];
+                let mut shape: [Option<Transition>; 2] = [None, None];
                 // An ideal clock's edge is sharp
                 for (clock_pin, arc) in &self.launches[pin] {
                     let clock_slew =
                         self.clock_slew(which, *clock_pin, active(arc.clock_rising == Some(true)));
                     for edge in [RISE, FALL] {
                         if let Some(table) = slew_table(arc, edge) {
-                            let slew = self.leaves(which, net, arc, edge, clock_slew, table);
-                            if takes(which, slew, found[edge]) {
-                                found[edge] = slew;
+                            let leaves = self.leaves(which, net, arc, edge, clock_slew, table);
+                            if takes(which, leaves.slew_ps, found[edge]) {
+                                found[edge] = leaves.slew_ps;
+                                shape[edge] = Some(leaves);
                             }
                         }
                     }
@@ -1163,15 +1184,21 @@ impl<'a> Analysis<'a> {
                                 continue;
                             }
                             if let Some(table) = slew_table(arc, edge) {
-                                let slew = self.leaves(which, net, arc, edge, at_input, table);
-                                if takes(which, slew, found[edge]) {
-                                    found[edge] = slew;
+                                let leaves = self.leaves(which, net, arc, edge, at_input, table);
+                                if takes(which, leaves.slew_ps, found[edge]) {
+                                    found[edge] = leaves.slew_ps;
+                                    shape[edge] = Some(leaves);
                                 }
                             }
                         }
                     }
                 }
                 self.slew[which][pin] = found;
+                for (edge, shape) in shape.iter_mut().enumerate() {
+                    if let Some(shape) = shape {
+                        self.carry(which, net, edge, shape);
+                    }
+                }
             }
         }
     }
@@ -1426,17 +1453,22 @@ impl<'a> Analysis<'a> {
             }); 2]
         };
         let mut driver = vec![None; design.nets.len()];
+        let mut readers = vec![Vec::new(); design.nets.len()];
         let mut load = [
             vec![[PiLoad::default(); 2]; design.nets.len()],
             vec![[PiLoad::default(); 2]; design.nets.len()],
         ];
-        let mut wire_ps = [vec![[0.0; 2]; count], vec![[0.0; 2]; count]];
+        let mut way = [
+            vec![[Way::default(); 2]; count],
+            vec![[Way::default(); 2]; count],
+        ];
         for (n, wire) in wires.iter().enumerate() {
             let Some(wire) = wire else {
                 continue;
             };
             let ids: Vec<usize> = wire.ends.iter().map(|&i| net_pins[n].start + i).collect();
             driver[n] = Some(ids[0]);
+            readers[n] = ids[1..].to_vec();
             // The driver's own pin is no load on it, and a joint of the
             // wire is no pin
             let of_pins: Vec<[[f64; 2]; 2]> = ids
@@ -1456,7 +1488,7 @@ impl<'a> Analysis<'a> {
                     {
                         load[EARLY][n][edge] = load[LATE][n][edge];
                         for id in &ids {
-                            wire_ps[EARLY][*id][edge] = wire_ps[LATE][*id][edge];
+                            way[EARLY][*id][edge] = way[LATE][*id][edge];
                         }
                         continue;
                     }
@@ -1466,8 +1498,8 @@ impl<'a> Analysis<'a> {
                         .chain(std::iter::repeat_n(0.0, wire.joints))
                         .collect();
                     load[which][n][edge] = pi_load(&wire.branches, &at_ends);
-                    for (id, delay) in ids.iter().zip(elmore_ps(&wire.branches, &at_ends)) {
-                        wire_ps[which][*id][edge] = delay;
+                    for (id, to) in ids.iter().zip(ways(&wire.branches, &at_ends)) {
+                        way[which][*id][edge] = to;
                     }
                 }
             }
@@ -1678,11 +1710,13 @@ impl<'a> Analysis<'a> {
             clocks_at,
             order,
             load,
-            wire_ps,
+            way,
             slew: [
                 vec![[unset(LATE); 2]; count],
                 vec![[unset(EARLY); 2]; count],
             ],
+            readers,
+            wire_ps: [vec![[0.0; 2]; count], vec![[0.0; 2]; count]],
             swing,
             source: Source::new(swing),
             port_timing,
@@ -1920,7 +1954,7 @@ impl<'a> Analysis<'a> {
                     let slew = self.slew[LATE][driver][edge];
                     if needed.is_finite() && slew.is_finite() {
                         let at = &mut pass.required[driver][edge];
-                        *at = at.min(needed - self.through_wire(LATE, pin, edge, slew).0);
+                        *at = at.min(needed - self.through_wire(LATE, pin, edge));
                     }
                 }
                 continue;
