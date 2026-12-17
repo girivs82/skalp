@@ -298,7 +298,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   repair differs (gf180mcu ALU 1.588 to 1.411 ns with one driver
   fewer sized up and its hierarchical ALU 1.679 to 1.596 ns, IHP FIFO
   6.046 to 5.840 ns, sky130 ALU with a 3 ns hold margin 0.013 to
-  0.057 ns)
+  0.057 ns). Measured on the Mac against the simulation over
+  24 far-reader cases on IHP, mean distance rising / falling: wire
+  delay 1.2 / 1.1 ps (before 4.1 / 3.9; OpenSTA's default calculator
+  7.3 / 6.9, arnoldi 5.2 / 8.0), transition at the driver 13.3 / 6.1
+  ps (before 42.3 / 55.1; 37.7 / 7.6; 20.8 / 56.4). Known limit:
+  rising edges on the heaviest nets are now 2 to 4% too fast at the
+  driver (the simulated edge has a longer tail beyond 70% of the swing
+  than the tables tell of); one sky130 net of 115 readers is at 729 ps
+  against a limit of 750 where the simulation suggests about 761 to
+  765
 - **Antenna diodes** — `--diode-cell` names the library's antenna
   diodes (`sky130_fd_sc_hd__diode_2`, gf180mcu's `__antenna`, IHP's
   `sg13g2_antennanp`): a gate that still bears more of its net's metal
