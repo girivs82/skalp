@@ -283,6 +283,16 @@ enum Commands {
         #[arg(long, value_name = "CELL")]
         fill_cell: Vec<String>,
 
+        /// Antenna diodes of the Liberty library (with --lef), by name;
+        /// `*` matches any text, and the option may be given more than
+        /// once. Where a gate still bears more of its net's metal than
+        /// the antenna rules allow once the wires are drawn, one is put
+        /// on the net beside it. They are read as diodes even when a
+        /// --library-exclude list names them. Without it no diode is
+        /// added
+        #[arg(long, value_name = "CELL")]
+        diode_cell: Vec<String>,
+
         /// Leave each clock as one net (with --lef): build no clock trees
         #[arg(long)]
         no_clock_tree: bool,
@@ -1304,6 +1314,7 @@ fn main() -> Result<()> {
             no_timing_driven,
             clock_buffer,
             fill_cell,
+            diode_cell,
             hold_buffer,
             hold_margin,
             no_hold_repair,
@@ -1404,6 +1415,7 @@ fn main() -> Result<()> {
                     clock_tree: !no_clock_tree,
                     clock_buffers: clock_buffer,
                     fill_cells: fill_cell,
+                    diode_cells: diode_cell,
                     max_clock_slew_ns: max_clock_slew,
                     hold_repair: !no_hold_repair,
                     hold_buffers: hold_buffer,
@@ -2397,11 +2409,14 @@ fn build_design(
             let library = if let (true, Some(path)) = (is_liberty, library_path) {
                 let exclude = read_cell_lists(library_exclude)?;
                 info!("Reading Liberty library from {:?}", path);
-                let (library, report) = skalp_lir::liberty::import_liberty_file_with(
+                let (library, report) = skalp_lir::liberty::import_liberty_file_keeping(
                     path,
                     &exclude,
-                    &placement.clock_buffers,
-                    &placement.hold_buffers,
+                    &skalp_lir::liberty::Kept {
+                        clock_buffers: &placement.clock_buffers,
+                        delay_buffers: &placement.hold_buffers,
+                        diodes: &placement.diode_cells,
+                    },
                 )
                 .with_context(|| format!("Failed to read Liberty library {path:?}"))?;
                 println!("📚 Liberty library {}: {}", library.name, report.summary());
@@ -2865,6 +2880,8 @@ struct PlacementBuildOptions {
     clock_buffers: Vec<String>,
     /// Cell-name patterns of the cells that fill the rows' free sites
     fill_cells: Vec<String>,
+    /// Cell-name patterns of the antenna diodes
+    diode_cells: Vec<String>,
     /// The slowest transition a clock net may have, in nanoseconds
     max_clock_slew_ns: Option<f64>,
     /// Add delay where data comes too early for a hold check
@@ -3472,7 +3489,21 @@ fn place_on_pdk(
                          layer's metal"
                     );
                 }
-                match antennas.findings.len() {
+                if let Some(done) = wires.antennas.as_ref().filter(|done| done.over > 0) {
+                    println!(
+                        "   {} gates bore more metal than the antenna rules allow on the \
+                         wires as first drawn: {} diodes put beside them in {} rounds{}",
+                        done.over,
+                        done.diodes,
+                        done.rounds,
+                        if done.no_room {
+                            "; the rows had no room for more"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                match antennas.over() {
                     0 => println!(
                         "   No gate of {} bears more metal than the antenna rules allow",
                         antennas.gates

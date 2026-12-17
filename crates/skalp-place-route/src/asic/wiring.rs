@@ -96,6 +96,16 @@
 //!   for everyone. When that has gone on for long enough, other nets'
 //!   wires block like any metal, and a net with no way left is reported
 //!   as not routed.
+//! - **Diodes.** An antenna diode on a net (a cell of the LEF's class
+//!   `CORE ANTENNACELL`) stands for the gate nearest it, and relieves
+//!   that gate only from the layer on that joins the two (see
+//!   [`antenna`](super::antenna)). Its pin is joined right after the
+//!   gate's, from the wire that ends on the gate as far back as that
+//!   keeps to the lowest routing layer, by a way on that layer alone
+//!   through the grid cells of the two and those beside them;
+//!   with no such way, the same with the layer above; and failing
+//!   that, like any pin. Its pin is met by any via whose cut stands on
+//!   it.
 //! - **Smallest shapes.** A piece of metal that stands alone on a layer
 //!   (the pads of a via stack with no wire) may be smaller than the
 //!   layer allows; it is then lengthened along the layer's direction,
@@ -118,8 +128,8 @@
 //!
 //! Not done: longer wires across a layer's direction,
 //! rules beyond width, spacing, cut spacing, least area and least
-//! enclosed area (end-of-line spacing, minimum step, antenna), timing
-//! as a cost.
+//! enclosed area and the antenna rules (end-of-line spacing, minimum
+//! step), timing as a cost.
 
 use super::design::{Design, NetPin, Terminals};
 use super::lef::{Direction, Lef, MacroPin, PinUse, Rect};
@@ -1296,6 +1306,10 @@ struct Router<'a> {
     /// and rectangle), so that a gate of it bears less of that layer's
     /// metal (see [`antenna_bar`])
     bars: Vec<Vec<(usize, Box)>>,
+    /// Per net with antenna diodes on it: each diode's pin and the pin
+    /// of the gate nearest it, as the net counts its pins (see
+    /// [`gates_of_diodes`])
+    diodes: Vec<Vec<(usize, usize)>>,
     /// Per net: whether its vias onto pins may reach beyond them on the
     /// pins' layer, because it found no way with every pad inside its
     /// pin (see [`Router::access_with`])
@@ -1719,6 +1733,7 @@ impl<'a> Router<'a> {
             via_cost: (options.via * pitch as f64).round() as i64,
             hard: false,
             bars: vec![Vec::new(); design.nets.len()],
+            diodes: gates_of_diodes(design, lef),
             reach: vec![false; design.nets.len()],
             best: vec![0; places],
             from: vec![0; places],
@@ -2935,9 +2950,15 @@ impl Router<'_> {
         self.release(net, None);
         let pins = &self.design.nets[net].pins;
         let reach = self.reach[net];
+        // A diode is to be met on the lowest layer: by any via whose cut
+        // stands on its pin
+        let diodes = self.diodes[net].clone();
         let stubs: Vec<Vec<Stub>> = pins
             .iter()
-            .map(|pin| self.access_with(pin, reach))
+            .enumerate()
+            .map(|(k, pin)| {
+                self.access_with(pin, reach || diodes.iter().any(|(diode, _)| *diode == k))
+            })
             .collect();
         if stubs.iter().any(|s| s.is_empty()) {
             return None;
@@ -3060,6 +3081,27 @@ impl Router<'_> {
         };
         let mut order: Vec<usize> = (0..pins.len()).filter(|&k| k != driver).collect();
         order.sort_by_key(|&k| (depth[k], far(k), k));
+        // A diode is joined right after its gate, and to the gate's wire
+        let beside: Vec<(usize, usize)> = diodes
+            .iter()
+            .copied()
+            .filter(|(_, gate)| *gate != driver)
+            .collect();
+        if !beside.is_empty() {
+            let gates = std::mem::take(&mut order);
+            for k in gates {
+                if beside.iter().any(|(diode, _)| *diode == k) {
+                    continue;
+                }
+                order.push(k);
+                order.extend(
+                    beside
+                        .iter()
+                        .filter(|(_, gate)| *gate == k)
+                        .map(|(diode, _)| *diode),
+                );
+            }
+        }
 
         // What is drawn of the net already stays: the parts that were
         // not taken up. The pins of the others are joined to them.
@@ -3085,7 +3127,84 @@ impl Router<'_> {
             // cells beside may belong to another branch, so the way
             // starts from what is drawn in the cells themselves.
             let mut way = None;
-            if !wide && !through[k].is_empty() {
+            // A diode: from the wire that ends on its gate, as far back
+            // from the gate as that keeps to the lowest layer, by a way
+            // on that layer alone; where there is none, the same with
+            // the layer above
+            let gate = beside
+                .iter()
+                .find(|(diode, _)| *diode == k)
+                .and_then(|(_, gate)| parts.iter().find(|laid| laid.part.pin == *gate));
+            if let Some(gate) = gate {
+                for cap in 0..=1i8 {
+                    let from: Vec<u32> = gate
+                        .part
+                        .places
+                        .iter()
+                        .rev()
+                        .take_while(|&&place| self.at(place).0 as i8 <= cap)
+                        .copied()
+                        .collect();
+                    if from.is_empty() {
+                        continue;
+                    }
+                    let mut other: Vec<u32> = tree
+                        .iter()
+                        .copied()
+                        .filter(|place| !from.contains(place))
+                        .collect();
+                    other.sort_unstable();
+                    other.dedup();
+                    // Near the two only: the grid cells of the gate's
+                    // end of its wire and of the ways onto the diode,
+                    // those between them and one more all round. A
+                    // diode further off than that is no relief worth a
+                    // search of the whole net's ground
+                    let (mut c0, mut r0, mut c1, mut r1) = (usize::MAX, usize::MAX, 0, 0);
+                    for place in from
+                        .first()
+                        .copied()
+                        .into_iter()
+                        .chain(stubs[k].iter().map(|stub| stub.place))
+                    {
+                        let cell = self.cell(self.point(place));
+                        let (column, row) = (cell % self.columns, cell / self.columns);
+                        (c0, r0) = (c0.min(column), r0.min(row));
+                        (c1, r1) = (c1.max(column), r1.max(row));
+                    }
+                    let low: Vec<i8> = high
+                        .iter()
+                        .enumerate()
+                        .map(|(cell, &high)| {
+                            let (column, row) = (cell % self.columns, cell / self.columns);
+                            let near = column + 1 >= c0
+                                && column <= c1 + 1
+                                && row + 1 >= r0
+                                && row <= r1 + 1;
+                            if near {
+                                high.min(cap)
+                            } else {
+                                -1
+                            }
+                        })
+                        .collect();
+                    way = self.search(
+                        net as u32,
+                        &from,
+                        &stubs[driver],
+                        &stubs[k],
+                        &low,
+                        KeepOff {
+                            places: &other,
+                            stacks: &stacks,
+                        },
+                    );
+                    if way.is_some() {
+                        break;
+                    }
+                }
+            }
+            if way.is_none() && !wide && !through[k].is_empty() {
                 let mut own = vec![false; cells];
                 for &cell in &through[k] {
                     own[cell] = true;
@@ -3953,6 +4072,69 @@ impl Router<'_> {
         self.drawn[net] = Some(drawn);
         true
     }
+}
+
+/// Per net of a design, its antenna diodes with the gate each stands
+/// for: the pin of the diode and the pin of the gate nearest it, as the
+/// net counts its pins.
+///
+/// A diode relieves a gate from the layer on that joins the two: one
+/// that hangs on its net by a wire of the third layer leaves the gate
+/// alone with its metal while the first two are made. So a diode is
+/// joined to the wire of its gate, on the lowest layer where it can be
+/// (see [`Router::route_net`]).
+fn gates_of_diodes(design: &Design, lef: &Lef) -> Vec<Vec<(usize, usize)>> {
+    use super::lef::MacroClass;
+    let cell_pin = |pin: &NetPin| match pin {
+        NetPin::Cell { component, pin } => {
+            let cell = lef.macros.get(&design.components[*component].cell)?;
+            Some((*component, cell, cell.pins.get(pin)?))
+        }
+        NetPin::Port(_) => None,
+    };
+    // The middle of a pin's metal as it lies
+    let middle = |component: usize, pin: &MacroPin| {
+        pin.shapes
+            .iter()
+            .map(|(_, rect)| placed(design, component, rect))
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+            .map(|b| ((b.0 + b.2) / 2, (b.1 + b.3) / 2))
+    };
+    design
+        .nets
+        .iter()
+        .map(|net| {
+            let at: Vec<Option<(bool, (i64, i64))>> = net
+                .pins
+                .iter()
+                .map(|pin| {
+                    let (component, cell, pin) = cell_pin(pin)?;
+                    let diode = cell.class == MacroClass::Antenna;
+                    (diode || pin.gate_area > 0.0)
+                        .then(|| Some((diode, middle(component, pin)?)))
+                        .flatten()
+                })
+                .collect();
+            let mut pairs = Vec::new();
+            for (k, pin) in at.iter().enumerate() {
+                let Some((true, (x, y))) = *pin else {
+                    continue;
+                };
+                let nearest = at
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(g, pin)| match pin {
+                        Some((false, (gx, gy))) => Some(((gx - x).abs() + (gy - y).abs(), g)),
+                        _ => None,
+                    })
+                    .min();
+                if let Some((_, gate)) = nearest {
+                    pairs.push((k, gate));
+                }
+            }
+            pairs
+        })
+        .collect()
 }
 
 /// How often the gates are measured against the antenna rules and the

@@ -29,10 +29,22 @@
 //! gates to list, the two named the same 1762 and gave 1753 the same
 //! ratio; the other 9 (gf180mcu, Metal2, one of them a small closed
 //! ring of a net's metal) are 0.5 to 1.5% lower here.
+//!
+//! The router keeps the rules where it can by drawing a net another way
+//! (see [`wiring`](super::wiring)). Where that does not do it (a rule
+//! that adds up over the layers is not helped by moving metal from one
+//! to another, and a net may find no other way) [`add_diodes`] puts an
+//! antenna diode of the library on the net beside the gate: a cell with
+//! one pin on a diffusion, which lets the charge go as a driver's output
+//! would and is on the gate's metal from the lowest layer on.
 
 use super::design::{Design, NetPin};
 use super::lef::{Antenna, Lef};
 use super::wiring::{placed, Box, NetWiring, Wired};
+use crate::collections::HashMap;
+use skalp_lir::gate_netlist::{Cell, CellId, GateNetlist};
+use skalp_lir::pdk_netlist::{instance_name, PhysicalNetlist};
+use skalp_lir::tech_library::{CellFunction, TechLibrary};
 
 /// A gate that bears more metal than a rule allows
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +57,10 @@ pub struct Finding {
     pub pin: String,
     /// The layer whose making it is
     pub layer: String,
+    /// The piece of the net's metal the gate is on while that layer is
+    /// made: gates of one net and layer with the same number here are on
+    /// the same metal
+    pub piece: usize,
     /// Which ratio: of the metal's sides, or of its (or the cuts') area
     pub sides: bool,
     /// Whether it is what the gate has borne of this layer and those
@@ -505,6 +521,7 @@ pub fn check_nets(
                                 component: design.components[*component].name.clone(),
                                 pin: pin.clone(),
                                 layer: name.clone(),
+                                piece,
                                 sides,
                                 cumulative,
                                 ratio,
@@ -563,7 +580,131 @@ pub fn check_nets(
     found
 }
 
+/// What [`add_diodes`] did
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Diodes {
+    /// Diodes added to the netlist
+    pub added: usize,
+    /// Where each would stand best, by the name of its instance: beside
+    /// the pin of its gate (the lower left corner, in database units)
+    pub hints: HashMap<String, (i64, i64)>,
+}
+
+/// Put an antenna diode on the net of each gate in `findings` (what
+/// [`check`] found on the wires of `design`, the placement of `netlist`,
+/// whose view for the layout is `view`), beside the gate.
+///
+/// The diode is the smallest cell of the library that is one
+/// ([`CellFunction::Diode`]) and whose pin the LEF files give a
+/// diffusion; with none, nothing is added. Of several gates that are on
+/// the same piece of metal while a layer is made, one gets the diode:
+/// the diffusion is then on the metal of all of them. Only the netlist
+/// is changed; the design is not (see [`Diodes::hints`]).
+pub fn add_diodes(
+    netlist: &mut GateNetlist,
+    library: &TechLibrary,
+    view: &PhysicalNetlist,
+    design: &Design,
+    lef: &Lef,
+    findings: &[Finding],
+) -> Diodes {
+    let mut done = Diodes::default();
+    let site = design.rows.first().map(|row| row.site.as_str());
+    let diode = library
+        .find_cells_by_function(&CellFunction::Diode)
+        .into_iter()
+        .filter(|entry| entry.inputs.len() == 1 && entry.outputs.is_empty())
+        .filter_map(|entry| {
+            let cell = lef.macros.get(entry.physical_name())?;
+            let on_diffusion = cell
+                .pins
+                .get(&entry.inputs[0])
+                .is_some_and(|pin| pin.diff_area > 0.0);
+            (on_diffusion && cell.site.as_deref() == site).then_some((entry, cell))
+        })
+        .min_by(|(a, x), (b, y)| x.width.total_cmp(&y.width).then(a.name.cmp(&b.name)));
+    let Some((entry, cell)) = diode else {
+        return done;
+    };
+    let (width, height) = (design.to_dbu(cell.width), design.to_dbu(cell.height));
+    let components = design.component_index();
+    // The gates that get one: the furthest over first, and no second on
+    // a piece of metal, nor a second for a gate over on several layers
+    let mut pieces: Vec<(usize, &str, usize)> = Vec::new();
+    let mut gates: Vec<(usize, &str, &str)> = Vec::new();
+    for finding in findings {
+        let piece = (finding.net, finding.layer.as_str(), finding.piece);
+        let gate = (
+            finding.net,
+            finding.component.as_str(),
+            finding.pin.as_str(),
+        );
+        if pieces.contains(&piece) || gates.contains(&gate) {
+            continue;
+        }
+        pieces.push(piece);
+        gates.push(gate);
+    }
+    let library_name = netlist.library_name.clone();
+    for (net, component, pin) in gates {
+        let (Some(&source), Some(&component)) = (view.net_ids.get(net), components.get(component))
+        else {
+            continue;
+        };
+        // In the gate's row, on the side of the gate its pin is nearer
+        let gate = &design.components[component];
+        let pin_x = lef
+            .macros
+            .get(&gate.cell)
+            .and_then(|cell| cell.pins.get(pin))
+            .and_then(|pin| pin.shapes.first())
+            .map_or(gate.x + gate.width / 2, |(_, rect)| {
+                let (x0, _, x1, _) = placed(design, component, rect);
+                (x0 + x1) / 2
+            });
+        let x = if 2 * pin_x < 2 * gate.x + gate.width {
+            gate.x - width
+        } else {
+            gate.x + gate.width
+        };
+        let name = &netlist.nets[source.0 as usize].name;
+        let mut diode = Cell::new_comb(
+            CellId(0),
+            entry.name.clone(),
+            library_name.clone(),
+            entry.fit,
+            format!("{name}.diode{}", done.added),
+            vec![source],
+            Vec::new(),
+        );
+        diode.function = Some(CellFunction::Diode);
+        let id = netlist.add_cell(diode);
+        done.hints.insert(
+            instance_name(&netlist.cells[id.0 as usize]),
+            (x, gate.y + (gate.height - height) / 2),
+        );
+        done.added += 1;
+    }
+    if done.added > 0 {
+        netlist.rebuild_net_connectivity();
+    }
+    done
+}
+
 impl Antennas {
+    /// The gates over a limit: each once, on however many layers and by
+    /// however many rules it is
+    pub fn over(&self) -> usize {
+        let mut gates: Vec<(usize, &str, &str)> = self
+            .findings
+            .iter()
+            .map(|f| (f.net, f.component.as_str(), f.pin.as_str()))
+            .collect();
+        gates.sort_unstable();
+        gates.dedup();
+        gates.len()
+    }
+
     /// The findings as lines of a report
     pub fn text(&self) -> String {
         use std::fmt::Write as _;
@@ -575,7 +716,7 @@ impl Antennas {
             out,
             "Gates measured against the antenna rules: {}; over a limit: {}",
             self.gates,
-            self.findings.len()
+            self.over()
         );
         for f in &self.findings {
             let _ = writeln!(

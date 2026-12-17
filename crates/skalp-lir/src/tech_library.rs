@@ -1156,6 +1156,10 @@ pub enum CellFunction {
     /// A buffer a PDK keeps for adding delay (hold repair): logic is never
     /// mapped onto it
     DelayBuf,
+    /// An antenna diode of a PDK: one pin, on a diffusion, and no output.
+    /// Put on a net beside a gate after routing, where the net's metal
+    /// would otherwise charge the gate while the chip is made; no logic
+    Diode,
     /// Phase-locked loop (SB_PLL40_CORE on iCE40, EHXPLLL on ECP5)
     Pll,
     /// Clock divider (CLKDIVF on ECP5)
@@ -1281,6 +1285,7 @@ impl CellFunction {
             // Physical/technology cells — panic in AigBuilder
             CellFunction::ClkBuf
             | CellFunction::DelayBuf
+            | CellFunction::Diode
             | CellFunction::Pll
             | CellFunction::ClkDiv
             | CellFunction::Ram
@@ -1500,6 +1505,7 @@ impl CellFunction {
             }
             CellFunction::ClkBuf => (vec!["clk_in".into()], vec!["clk_out".into()]),
             CellFunction::DelayBuf => (vec!["a".into()], vec!["y".into()]),
+            CellFunction::Diode => (vec!["a".into()], vec![]),
             CellFunction::Pll => (
                 vec!["ref_clk".into(), "reset".into()],
                 vec!["out_clk".into(), "lock".into()],
@@ -3701,6 +3707,7 @@ fn parse_cell_function(s: &str) -> Result<CellFunction, LibraryLoadError> {
         "dsp" | "multiplier" | "mult" => Ok(CellFunction::Dsp),
         "clk_buf" | "clkbuf" | "global_buffer" | "gb" => Ok(CellFunction::ClkBuf),
         "delay_buf" | "delaybuf" => Ok(CellFunction::DelayBuf),
+        "diode" => Ok(CellFunction::Diode),
         "pll" | "phase_locked_loop" => Ok(CellFunction::Pll),
         "clk_div" | "clkdiv" | "clock_divider" => Ok(CellFunction::ClkDiv),
         "tristate" | "tri" => Ok(CellFunction::Tristate),
@@ -3800,6 +3807,7 @@ fn format_cell_function(f: &CellFunction) -> String {
         CellFunction::Dsp => "dsp".to_string(),
         CellFunction::ClkBuf => "clk_buf".to_string(),
         CellFunction::DelayBuf => "delay_buf".to_string(),
+        CellFunction::Diode => "diode".to_string(),
         CellFunction::Pll => "pll".to_string(),
         CellFunction::ClkDiv => "clk_div".to_string(),
         CellFunction::Tristate => "tristate".to_string(),
