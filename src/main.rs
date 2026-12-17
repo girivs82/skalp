@@ -3492,9 +3492,10 @@ fn place_on_pdk(
                 if let Some(done) = wires.antennas.as_ref().filter(|done| done.over > 0) {
                     println!(
                         "   {} gates bore more metal than the antenna rules allow on the \
-                         wires as first drawn: {} diodes put beside them{}",
+                         wires as first drawn: {} diodes put beside them in {} rounds{}",
                         done.over,
                         done.diodes,
+                        done.rounds,
                         if done.no_room {
                             "; the rows had no room for more"
                         } else {
@@ -3502,7 +3503,7 @@ fn place_on_pdk(
                         }
                     );
                 }
-                match antennas.findings.len() {
+                match antennas.over() {
                     0 => println!(
                         "   No gate of {} bears more metal than the antenna rules allow",
                         antennas.gates

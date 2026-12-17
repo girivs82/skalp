@@ -2497,7 +2497,7 @@ fn a_gate_no_other_way_relieves_gets_a_diode_beside_it() {
     // gates that are on the same metal
     let (built, wires) = routed_with_a_diode(LIMIT, true);
     let done = wires.antennas.as_ref().expect("the gates were measured");
-    assert_eq!(done.over, over.findings.len());
+    assert_eq!(done.over, over.over());
     assert!(done.rounds >= 1 && !done.no_room, "{done:?}");
     assert!(
         done.diodes >= 1 && done.diodes <= done.rounds * done.over,

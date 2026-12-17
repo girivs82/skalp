@@ -1226,20 +1226,33 @@ the lowest routing layer and by a way on that layer alone; where
 there is no such way, with the second layer as well, and failing that
 as any pin is joined. Its pin is met by any via whose cut stands on
 it, also one whose pad reaches beyond the pin. The nets with a new
-diode are routed again and the gates measured again, up to four
+diode are routed again and the gates measured again, up to eight
 times, and once more after the hold repair has drawn its wires; a
 gate still over then gets another. The diodes
 are cells of the netlist (`design_gates.v`) and loads on their nets
 in the timing. The build prints `N gates bore more metal than the
 antenna rules allow on the wires as first drawn: M diodes put beside
-them`, and the gates left over as before.
+them in R rounds`, and the gates left over as before.
 
 With the PDKs' own limits no example design has a gate over, and the
-option changes nothing. With the limits lowered to try it: on IHP at
-a quarter, the FIFO's 2 gates over, the hierarchical ALU's 4 and the
-ALU's 14 are relieved by 2, 3 and 8 diodes; on gf180mcu at an eighth
-the ALU's one by one; on sky130 at an eighth, of the ALU's 145 (after
-the router's own rounds) 2 are left with 118 diodes.
+option changes nothing. With the limits lowered to try it, gates over
+on the wires as first drawn, diodes, and gates left:
+
+| Build | Gates over | Diodes | Rounds | Left |
+|---|---|---|---|---|
+| IHP FIFO, limits / 4 | 2 | 2 | 1 | 0 |
+| IHP hierarchical ALU, / 4 | 3 | 3 | 1 | 0 |
+| IHP ALU, / 4 | 11 | 8 | 1 | 0 |
+| IHP FIFO, / 16 | 160 | 137 | 6 | 0 |
+| IHP hierarchical ALU, / 16 | 99 | 88 | 3 | 0 |
+| IHP ALU, / 16 | 264 | 167 | 6 | 0 |
+| gf180mcu ALU, / 8 | 1 | 1 | 1 | 0 |
+| sky130 ALU behind a driving cell, / 8 | 110 | 117 | 7 | 0 |
+
+OpenROAD's `check_antennas` on these layouts lists the same gates at
+the same ratios as this flow's check, before and after the diodes,
+and lists the relieved gates again when the diodes' diffusion is
+taken out of the LEF.
 
 `design_antenna.rpt` lists the gates that bear more than allowed (net,
 cell and pin, layer, ratio and limit, and whether the ratio is the

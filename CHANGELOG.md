@@ -246,14 +246,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   net, the gate still over), so the router joins a diode right after
   its gate, to the gate's own wire and on the lowest routing layer
   where there is a way. The library import reads a cell named so as a
-  diode (one input pin, no output; a load in timing, a cell of the
-  written netlist). With the PDKs' limits no example design has a
-  gate over and nothing changes; with the limits lowered: IHP at a
-  quarter, FIFO 2 gates over, hierarchical ALU 4, ALU 14, none left
-  with 2, 3 and 8 diodes; gf180mcu ALU at an eighth 1, none left with
-  1; sky130 ALU at an eighth 145, 2 left with 118. Without the option
-  the layouts of all 24 builds on the three PDKs are the same byte
-  for byte
+  diode (one input pin, no output; a load in timing with its range
+  of capacitance, a cell of the written netlist). With the PDKs'
+  limits no example design has a gate over and nothing changes. With
+  the limits lowered, gates over on the wires as first drawn, and
+  diodes: IHP at a quarter, FIFO 2, hierarchical ALU 3, ALU 11, with
+  2, 3 and 8; IHP at a sixteenth 160, 99 and 264, with 137, 88 and
+  167 in up to six rounds; gf180mcu ALU at an eighth 1 with 1; sky130
+  ALU at an eighth 110 with 117 in seven rounds; no gate is left over
+  on any of them. Measured with the open tools on the first version
+  (four rounds, which left 5 gates on IHP's FIFO at a sixteenth and 2
+  on sky130): OpenROAD's `check_antennas` lists the same findings at
+  the same ratios as this flow's check, 865 of 865 without diodes and
+  7 of 7 with, and lists the relieved gates again once the diodes'
+  diffusion is taken out of the LEF; all eight layouts with diodes
+  are equivalent to their RTL (Yosys), have no opens or shorts and
+  every diode on its net (Magic), and no mark of KLayout's decks, of
+  Magic's rules or of OpenROAD's router check comes from a diode;
+  setup slack is within 15 ps of OpenRCX and OpenSTA, as without
+  diodes. That measurement found hold slack up to 20 ps too good on
+  IHP's nets with a diode (the diode pin's range of capacitance was
+  dropped and its top used for the earliest arrival too) and the
+  rounds running out: the range is kept, the rounds are eight, and
+  a diode's way is searched near its gate only, which took a round's
+  routing on sky130 from minutes to seconds. Without the option the
+  layouts of all builds on the three PDKs are the same byte for byte
 - **Fill for the density rules is left to the chip** — IHP's density
   rules are held over a whole chip (and any 800 um square of it), its
   filler fills only inside a seal ring and LibreLane fills in its

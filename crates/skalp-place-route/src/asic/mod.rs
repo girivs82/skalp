@@ -734,7 +734,7 @@ pub struct AntennaRepair {
 
 /// Rounds of putting diodes beside the gates that bear too much metal,
 /// each followed by routing their nets and measuring again
-const ANTENNA_DIODE_ROUNDS: usize = 4;
+const ANTENNA_DIODE_ROUNDS: usize = 8;
 
 /// One round of antenna diodes against what the wires of `design` come
 /// to (see [`antenna::add_diodes`]), with the changed netlist carried
@@ -761,9 +761,15 @@ fn antenna_round(
     }
     let found = antenna::check(design, lef, wired);
     let so_far = so_far.get_or_insert_with(|| AntennaRepair {
-        over: found.findings.len(),
+        over: found.over(),
         ..Default::default()
     });
+    log::debug!(
+        "antenna diodes: {} gates over a limit after {} rounds and {} diodes",
+        found.over(),
+        so_far.rounds,
+        so_far.diodes
+    );
     if found.findings.is_empty() || so_far.rounds >= ANTENNA_DIODE_ROUNDS || so_far.no_room {
         return Ok(None);
     }

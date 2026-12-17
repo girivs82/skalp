@@ -1094,7 +1094,12 @@ impl View {
                 }
             }
         }
-        if !tables.delays.is_empty() || !tables.checks.is_empty() {
+        // A diode has neither a delay nor a check, and is a load all the
+        // same: its pin's capacitance by edge, and its range
+        if !tables.delays.is_empty()
+            || !tables.checks.is_empty()
+            || self.function == CellFunction::Diode
+        {
             entry.tables = Some(tables);
         }
 
@@ -1895,6 +1900,17 @@ mod tests {
         // Its pin loads the net it is on: the top of the range
         let load = diode.drive.as_ref().unwrap().pin_capacitance_ff["A"];
         assert!((load - 1.77).abs() < 1e-9, "{load}");
+        // and timing has the range itself: the least for the earliest
+        // arrival on the net, the most for the latest
+        let range = diode.tables.as_ref().unwrap().pin_capacitance_range_ff["A"];
+        for (found, wanted) in [
+            (range[0].0, 0.25),
+            (range[0].1, 1.67),
+            (range[1].0, 0.25),
+            (range[1].1, 1.77),
+        ] {
+            assert!((found - wanted).abs() < 1e-9, "{range:?}");
+        }
         assert!(!report.skipped.iter().any(|(cell, _)| cell == "antennanp"));
         // No logic is mapped onto it
         assert!(!CellFunction::Diode.is_aig_compatible());

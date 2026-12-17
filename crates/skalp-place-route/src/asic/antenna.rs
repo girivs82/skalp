@@ -692,6 +692,19 @@ pub fn add_diodes(
 }
 
 impl Antennas {
+    /// The gates over a limit: each once, on however many layers and by
+    /// however many rules it is
+    pub fn over(&self) -> usize {
+        let mut gates: Vec<(usize, &str, &str)> = self
+            .findings
+            .iter()
+            .map(|f| (f.net, f.component.as_str(), f.pin.as_str()))
+            .collect();
+        gates.sort_unstable();
+        gates.dedup();
+        gates.len()
+    }
+
     /// The findings as lines of a report
     pub fn text(&self) -> String {
         use std::fmt::Write as _;
@@ -703,7 +716,7 @@ impl Antennas {
             out,
             "Gates measured against the antenna rules: {}; over a limit: {}",
             self.gates,
-            self.findings.len()
+            self.over()
         );
         for f in &self.findings {
             let _ = writeln!(

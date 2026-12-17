@@ -101,7 +101,8 @@
 //!   that gate only from the layer on that joins the two (see
 //!   [`antenna`](super::antenna)). Its pin is joined right after the
 //!   gate's, from the wire that ends on the gate as far back as that
-//!   keeps to the lowest routing layer, by a way on that layer alone;
+//!   keeps to the lowest routing layer, by a way on that layer alone
+//!   through the grid cells of the two and those beside them;
 //!   with no such way, the same with the layer above; and failing
 //!   that, like any pin. Its pin is met by any via whose cut stands on
 //!   it.
@@ -3154,7 +3155,39 @@ impl Router<'_> {
                         .collect();
                     other.sort_unstable();
                     other.dedup();
-                    let low: Vec<i8> = high.iter().map(|&high| high.min(cap)).collect();
+                    // Near the two only: the grid cells of the gate's
+                    // end of its wire and of the ways onto the diode,
+                    // those between them and one more all round. A
+                    // diode further off than that is no relief worth a
+                    // search of the whole net's ground
+                    let (mut c0, mut r0, mut c1, mut r1) = (usize::MAX, usize::MAX, 0, 0);
+                    for place in from
+                        .first()
+                        .copied()
+                        .into_iter()
+                        .chain(stubs[k].iter().map(|stub| stub.place))
+                    {
+                        let cell = self.cell(self.point(place));
+                        let (column, row) = (cell % self.columns, cell / self.columns);
+                        (c0, r0) = (c0.min(column), r0.min(row));
+                        (c1, r1) = (c1.max(column), r1.max(row));
+                    }
+                    let low: Vec<i8> = high
+                        .iter()
+                        .enumerate()
+                        .map(|(cell, &high)| {
+                            let (column, row) = (cell % self.columns, cell / self.columns);
+                            let near = column + 1 >= c0
+                                && column <= c1 + 1
+                                && row + 1 >= r0
+                                && row <= r1 + 1;
+                            if near {
+                                high.min(cap)
+                            } else {
+                                -1
+                            }
+                        })
+                        .collect();
                     way = self.search(
                         net as u32,
                         &from,
