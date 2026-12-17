@@ -549,8 +549,18 @@ estimate, nothing in it is fitted:
   table's value. Taken as a resistor (as delay calculators that fit a
   resistor to the tables take it), a cell ends its edge too slowly
   behind a wire: on IHP's heavy nets the transition at the driver came
-  out 4% to 16% longer than a circuit simulation has it, where it is
-  now within 4%.
+  out 4% to 16% longer than a circuit simulation has it. One figure
+  from the tables leaves the shape of the falling off open, though, and
+  a second reading of the same figure is kept beside the first: a
+  transistor's own current, steady while it is saturated and falling
+  off below that as a transistor's does, which ends as a resistor and
+  draws a longer tail behind a wire. The delay a wire adds is the first
+  reading's. The transition time of an edge at its latest (for setup,
+  and for the transition limits) is the slower of the two, at the
+  driver and at every reader; an edge at its earliest keeps the first.
+  On IHP's heaviest nets that is within about 1% of the simulation,
+  rising and falling, where the first reading alone ended rising edges
+  2% to 4% too soon.
 - *Checks.* Arrivals are followed from every flip-flop's clocked output
   and every input port to every flip-flop input and output port, the
   latest and the earliest apart, once for each clock edge that launches

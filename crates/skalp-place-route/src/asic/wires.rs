@@ -801,9 +801,9 @@ pub struct Source {
     /// What a source of each power and ramp length does into a
     /// capacitor
     fit: std::sync::Arc<Fit>,
-    /// The same for a source of each knee: the other reading of a
+    /// The same for a transistor of each reach: the other reading of a
     /// cell's tables ([`Law`]), for an edge at its latest
-    knee: std::sync::Arc<Fit>,
+    transistor: std::sync::Arc<Fit>,
 }
 
 /// How a source's current falls off as its output nears the rail: what
@@ -812,22 +812,24 @@ pub struct Source {
 ///
 /// A library's tables give one figure for this (how the delay grows
 /// beside the transition), and one figure leaves the edge's shape open.
-/// Two readings stand for what a transistor does, each with that one
-/// figure:
+/// Two readings stand for what a cell does, each with that one figure:
 ///
 /// - the current is what is left to a power, smoothly less all the way
 ///   (a resistor's power is one);
-/// - the current stays at its most until a share of the swing is done
-///   (the transistor saturated), and falls off as a resistor's over the
-///   rest (a resistor's knee is at nothing done).
+/// - the current is a transistor's: steady while more than `reach` of
+///   the swing is left (the transistor saturated), and from there on
+///   down what a transistor gives below saturation, `z (2 - z)` of the
+///   most with the share `z` of the reach that is left. The larger the
+///   reach, the sooner the cell ends as a resistor.
 ///
-/// Against circuit simulation the first has the edge right about its
-/// middle (and so the delay a wire adds), the second has its tail right
-/// (and so a rising edge's upper threshold on a heavy net).
+/// Against circuit simulation the first is the better on falling edges,
+/// the second on rising ones, whose tail on a heavy net with resistance
+/// it draws out as the simulated cell does; where they differ, the
+/// simulated edge is the slower of the two or near it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Law {
     Power(f64),
-    Knee(f64),
+    Transistor(f64),
 }
 
 impl Law {
@@ -835,19 +837,22 @@ impl Law {
         let left = left.max(0.0);
         match self {
             Law::Power(power) => left.powf(power),
-            Law::Knee(knee) => (left / (1.0 - knee)).min(1.0),
+            Law::Transistor(reach) => {
+                let z = (left / reach).min(1.0);
+                z * (2.0 - z)
+            }
         }
     }
 
     /// What is left where the current is the share `rate` of its most:
-    /// all of the swing where it never is
+    /// all of the swing where it never is that much
     fn pace(self, rate: f64) -> f64 {
-        if rate >= 1.0 {
+        if rate >= self.share(1.0) {
             return 1.0;
         }
         match self {
             Law::Power(power) => rate.powf(1.0 / power),
-            Law::Knee(knee) => rate * (1.0 - knee),
+            Law::Transistor(reach) => reach * (1.0 - (1.0 - rate).sqrt()),
         }
     }
 
@@ -867,14 +872,19 @@ impl Law {
                     (from.powf(rest) - to.powf(rest)) / rest
                 }
             }
-            Law::Knee(knee) => {
-                let resistor = 1.0 - knee;
-                (from - to.max(resistor)).max(0.0)
-                    + if to < resistor {
-                        resistor * (from.min(resistor) / to).ln()
-                    } else {
-                        0.0
-                    }
+            Law::Transistor(reach) => {
+                // Steady down to the reach; below it the time is the
+                // integral of 1 / (z (2 - z)), half the logarithm of
+                // z / (2 - z), in units of the reach
+                let steady = (from - to.max(reach)).max(0.0);
+                if to >= reach {
+                    return steady;
+                }
+                let below = |left: f64| {
+                    let z = left / reach;
+                    (z / (2.0 - z)).ln() / 2.0
+                };
+                steady + reach * (below(from.min(reach)) - below(to))
             }
         }
     }
@@ -905,27 +915,30 @@ impl Law {
                 }
                 share
             }
-            Law::Knee(knee) => {
-                let resistor = 1.0 - knee;
-                if room - weight >= resistor {
-                    1.0
-                } else {
-                    room / (resistor + weight)
+            Law::Transistor(reach) => {
+                if room - weight >= reach {
+                    return 1.0;
                 }
+                // Below the reach: reach x z + weight x z (2 - z) = room,
+                // the lesser root, in the form that loses no digits
+                let sum = reach + 2.0 * weight;
+                let z = 2.0 * room / (sum + (sum * sum - 4.0 * weight * room).max(0.0).sqrt());
+                let z = z.clamp(0.0, 1.0);
+                z * (2.0 - z)
             }
         }
     }
 }
 
 /// Into a capacitor, by the figure of the source's law (rows: powers, or
-/// knees) and its ramp's length in time constants (rising along a row):
+/// a transistor's reaches) and its ramp's length in time constants (rising along a row):
 /// the transition in time constants, how much it grows when the
 /// capacitor grows by [`Source::STEP`], and how much the delay grows for
 /// each unit the transition does
 #[derive(Debug)]
 struct Fit {
-    /// The rows are knees, not powers
-    knees: bool,
+    /// The rows are a transistor's reaches, not powers
+    reaches: bool,
     powers: Vec<f64>,
     lengths: Vec<f64>,
     shapes: Vec<Vec<f64>>,
@@ -1002,44 +1015,45 @@ impl Fit {
     const SHORTEST: f64 = 1e-3;
     const LONGEST: f64 = 1e4;
 
-    fn of(swing: Swing, knees: bool) -> std::sync::Arc<Fit> {
+    fn of(swing: Swing, reaches: bool) -> std::sync::Arc<Fit> {
         let key = [
             swing.lower.to_bits(),
             swing.upper.to_bits(),
             swing.derate.to_bits(),
-            knees as u64,
+            reaches as u64,
         ];
         let fits = FITS.get_or_init(Default::default);
         let mut fits = fits.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((_, fit)) = fits.iter().find(|(of, _)| *of == key) {
             return fit.clone();
         }
-        let fit = std::sync::Arc::new(Fit::new(swing, knees));
+        let fit = std::sync::Arc::new(Fit::new(swing, reaches));
         fits.push((key, fit.clone()));
         fit
     }
 
     /// The law of a row's figure
     fn law(&self, figure: f64) -> Law {
-        if self.knees {
-            Law::Knee(figure)
+        if self.reaches {
+            Law::Transistor(figure)
         } else {
             Law::Power(figure)
         }
     }
 
-    fn new(swing: Swing, knees: bool) -> Self {
-        // The resistor's row last: a power of one, a knee at nothing
+    fn new(swing: Swing, reaches: bool) -> Self {
+        // The row nearest a resistor last: a power of one, a reach of
+        // twice the swing
         let powers: Vec<f64> = (1..=Self::POWERS)
             .map(|row| row as f64 / Self::POWERS as f64)
-            .map(|power| if knees { 1.0 - power } else { power })
+            .map(|power| if reaches { 2.0 * power } else { power })
             .collect();
         let by = (Self::LONGEST / Self::SHORTEST).ln() / (Self::POINTS - 1) as f64;
         let lengths: Vec<f64> = (0..Self::POINTS)
             .map(|point| Self::SHORTEST * (by * point as f64).exp())
             .collect();
         let mut fit = Fit {
-            knees,
+            reaches,
             powers,
             lengths,
             shapes: Vec::new(),
@@ -1135,10 +1149,10 @@ impl Fit {
             };
             let lower = (self.powers[row], length, shape, share);
             if share <= upper.3 || share.is_nan() {
-                if self.knees && !share.is_nan() {
-                    // A knee early in the swing is past before the edge
-                    // is measured, and tells nothing: on to the first
-                    // that does
+                if self.reaches && !share.is_nan() {
+                    // Two reaches the tables cannot tell apart (both
+                    // past before the edge is measured): on to the
+                    // first they can
                     upper = lower;
                     continue;
                 }
@@ -1343,7 +1357,7 @@ impl Source {
         Source {
             swing,
             fit: Fit::of(swing, false),
-            knee: Fit::of(swing, true),
+            transistor: Fit::of(swing, true),
         }
     }
 
@@ -1401,7 +1415,8 @@ impl Source {
     /// On the heaviest nets with resistance the first reading alone ends
     /// a rising edge 2% to 4% too soon against a circuit simulation (the
     /// transistor ends as a resistor, with a longer tail than a smooth
-    /// falling off gives); the later of the two is within 1.5% of it.
+    /// falling off gives); the later of the two is within about 1% of
+    /// it, on rising edges and on falling ones.
     pub fn latest_into(
         &self,
         load: &PiLoad,
@@ -1418,7 +1433,7 @@ impl Source {
         let grown = slew_at(more) - table;
         let ratio = (delay_at(more) - delay_at(at_ff)) / grown;
         let read = self.read(
-            &self.knee,
+            &self.transistor,
             load,
             at_ff,
             table,
@@ -5551,7 +5566,7 @@ mod tests {
     /// (`way`) pass the shares `levels` of the swing. `ps_per_ff` is the
     /// source's time constant for each femtofarad.
     fn stepped(
-        power: f64,
+        law: Law,
         ramp: f64,
         ps_per_ff: f64,
         (near, far, ohm): (f64, f64, f64),
@@ -5565,7 +5580,7 @@ mod tests {
         let mut t = 0.0;
         while at_point[2].is_nan() {
             let drive = if ramp > 0.0 { (t / ramp).min(1.0) } else { 1.0 };
-            let current = (drive - pin).max(0.0).powf(power) / ps_per_ff;
+            let current = law.share(drive - pin) / ps_per_ff;
             let through = if far > 0.0 {
                 (pin - beyond) / (ohm * 1e-3)
             } else {
@@ -5603,7 +5618,17 @@ mod tests {
         // left, behind a 60 ps ramp, 2 ps of time constant for each
         // femtofarad: its tables, as a library would hold them
         let (power, ramp, ps_per_ff) = (0.4, 60.0, 2.0);
-        let tables = |ff: f64| stepped(power, ramp, ps_per_ff, (ff, 0.0, 0.0), nowhere, levels).0;
+        let tables = |ff: f64| {
+            stepped(
+                Law::Power(power),
+                ramp,
+                ps_per_ff,
+                (ff, 0.0, 0.0),
+                nowhere,
+                levels,
+            )
+            .0
+        };
         let slew_at = |ff: f64| {
             let [lower, _, upper] = tables(ff);
             upper - lower
@@ -5635,8 +5660,14 @@ mod tests {
             mean_ps: 40.0,
             spread_ps: 32.0,
         };
-        let (at_pin, at_reader) =
-            stepped(power, ramp, ps_per_ff, (30.0, 50.0, 3000.0), way, levels);
+        let (at_pin, at_reader) = stepped(
+            Law::Power(power),
+            ramp,
+            ps_per_ff,
+            (30.0, 50.0, 3000.0),
+            way,
+            levels,
+        );
         // Whatever single capacitor the net is taken for, the cell is
         // found again from its tables, and its edge at the pin and at
         // the reader come out as stepped: to the part in a thousand its
@@ -5695,6 +5726,133 @@ mod tests {
         // No wire, no delay
         let here = Way::default();
         assert_eq!(Transition::straight(60.0).through(here, swing), (0.0, 60.0));
+    }
+
+    #[test]
+    fn an_edge_at_its_latest_ends_as_the_slower_reading_of_its_tables() {
+        let swing = Swing::between(0.2, 0.8);
+        let source = Source::new(swing);
+        let levels = [0.2, 0.5, 0.8];
+        let nowhere = Way {
+            mean_ps: 1.0,
+            spread_ps: 1.0,
+        };
+        // A cell that is a transistor: its current steady until 0.6 of
+        // the swing is left and falling off from there, 2 ps of time
+        // constant for each femtofarad, behind a ramp of 120 ps (long
+        // enough to tell in the transition: a transistor's does not
+        // feel a ramp that is over before its lower threshold)
+        let (law, ramp, ps_per_ff) = (Law::Transistor(0.6), 120.0, 2.0);
+        let tables = |ff: f64| stepped(law, ramp, ps_per_ff, (ff, 0.0, 0.0), nowhere, levels).0;
+        let slew_at = |ff: f64| {
+            let [lower, _, upper] = tables(ff);
+            upper - lower
+        };
+        let delay_at = |ff: f64| tables(ff)[1];
+        // Into a plain capacitor either reading is the table's own value
+        let plain = PiLoad {
+            total_ff: 80.0,
+            near_ff: 80.0,
+            far_ff: 0.0,
+            ohm: 0.0,
+        };
+        let edge = source.latest_into(&plain, 80.0, slew_at, delay_at);
+        assert_eq!(edge.slew_ps, slew_at(80.0));
+
+        let load = PiLoad {
+            total_ff: 80.0,
+            near_ff: 30.0,
+            far_ff: 50.0,
+            ohm: 3000.0,
+        };
+        let way = Way {
+            mean_ps: 40.0,
+            spread_ps: 32.0,
+        };
+        let (at_pin, at_reader) = stepped(law, ramp, ps_per_ff, (30.0, 50.0, 3000.0), way, levels);
+        let mut smooth = source.edge_into(&load, 80.0, slew_at, Some(delay_at));
+        let mut latest = source.latest_into(&load, 80.0, slew_at, delay_at);
+        // The tables read as a current that falls off smoothly end the
+        // edge sooner than the transistor does behind the wire; read as
+        // a transistor's, they find the cell again, at the pin and at
+        // the reader
+        assert!(smooth.slew_ps < 0.99 * latest.slew_ps, "{smooth:?}");
+        let (sooner, shorter) = smooth.through(way, swing);
+        let (delay, slew) = latest.through(way, swing);
+        for (what, found, expected) in [
+            (
+                "the pin's transition",
+                latest.slew_ps,
+                at_pin[2] - at_pin[0],
+            ),
+            ("the reader's transition", slew, at_reader[2] - at_reader[0]),
+        ] {
+            assert!(
+                (found - expected).abs() < 2e-3 * expected,
+                "{what}: {found} against {expected}"
+            );
+        }
+        assert!(shorter < slew, "{shorter} against {slew}");
+        // The delay the wire adds stays the first reading's
+        assert_eq!(delay, sooner);
+
+        // A cell whose current does fall off smoothly keeps the edge
+        // that reading gives it where the transistor's would end sooner
+        let tables = |ff: f64| {
+            stepped(
+                Law::Power(0.3),
+                ramp,
+                ps_per_ff,
+                (ff, 0.0, 0.0),
+                nowhere,
+                levels,
+            )
+            .0
+        };
+        let slew_at = |ff: f64| {
+            let [lower, _, upper] = tables(ff);
+            upper - lower
+        };
+        let delay_at = |ff: f64| tables(ff)[1];
+        let smooth = source.edge_into(&load, 80.0, slew_at, Some(delay_at));
+        let latest = source.latest_into(&load, 80.0, slew_at, delay_at);
+        assert!(latest.slew_ps >= smooth.slew_ps, "{latest:?} {smooth:?}");
+    }
+
+    #[test]
+    fn a_transistor_into_a_capacitor_is_as_it_can_be_worked_out() {
+        // No ramp, a reach of half the swing: steady to the middle, in
+        // half a time constant, and from there what is left runs down as
+        // the integral of 1 / (z (2 - z)) says: to 0.2 left (z = 0.4) in
+        // another quarter of ln 4
+        let levels = [0.2, 0.5, 0.8];
+        let found = into_capacitor(Law::Transistor(0.5), 0.0, levels);
+        for (found, expected) in found.iter().zip([0.2, 0.5, 0.5 + 4.0_f64.ln() / 4.0]) {
+            assert!(nearly(*found, expected), "{found} against {expected}");
+        }
+        // A step's end is where what is left and the current it leaves
+        // add up to the room there is, above the reach and below it
+        for reach in [0.3, 0.65, 1.5] {
+            let law = Law::Transistor(reach);
+            for (weight, room) in [(0.01, 0.9), (0.2, 0.5), (0.5, 0.05), (3.0, 1.0)] {
+                let share = law.settles(weight, room);
+                let left = room - weight * share;
+                assert!(left >= 0.0, "{left}");
+                assert!(
+                    nearly(law.share(left), share),
+                    "reach {reach}, weight {weight}, room {room}: {share}"
+                );
+            }
+            // The current is the share it is where that much is left
+            for rate in [0.1, 0.5, 0.9] {
+                let left = law.pace(rate);
+                assert!(left >= 1.0 || nearly(law.share(left), rate), "{rate}");
+            }
+        }
+        // Behind a long ramp a transistor keeps pace with it as any
+        // source does: its transition is the ramp's
+        let [lower, _, upper] = into_capacitor(Law::Transistor(0.5), 1e3, levels);
+        assert!(nearly((upper - lower) / 600.0, 1.0), "{lower} {upper}");
     }
 
     #[test]
