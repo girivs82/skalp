@@ -233,6 +233,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   12 ps, capacitance within 0.9% in total, every clock within 0.12 ns
   at its flip-flops. The layouts of the 14 sky130 and 5 gf180mcu
   builds are the same byte for byte
+- **Clock paths that launch and reading share** — with a library that
+  gives its pins a range of capacitance (IHP's), a clock's edge can be
+  at a pin of its tree later than its earliest, and a check set the
+  latest of the launching edge against the earliest of the reading
+  edge (or the other way round) over the whole of both ways, the part
+  they have in common too. What the two are apart at the last pin both
+  pass is now taken out of each check, by OpenSTA's rule (clock
+  reconvergence pessimism removal: the lesser of the two edges' spread
+  there; through a clock a register makes, on into its master's
+  tree). The data launched behind each net of a tree is followed on
+  its own for that, only where a clock has any spread: with sky130's
+  and gf180mcu's libraries nothing changes (all 19 layouts and timing
+  reports the same byte for byte). On IHP at 100 MHz hold slack is
+  0.297, 0.262 and 0.261 ns on the counter, the synchronizer and the
+  FIFO where it was 0.291, 0.256 and 0.247: the 5.4, 5.7 and 14.5 ps
+  that OpenSTA on extracted wires had it better by. The ALUs' worst
+  paths start at input ports, which share nothing with the clock, and
+  keep their slack. `design_timing.rpt` says on each worst path how
+  much was taken out.
 - **Antenna diodes** — `--diode-cell` names the library's antenna
   diodes (`sky130_fd_sc_hd__diode_2`, gf180mcu's `__antenna`, IHP's
   `sg13g2_antennanp`): a gate that still bears more of its net's metal

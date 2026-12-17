@@ -693,6 +693,23 @@ timed against the clock at its source, so an input gains the tree's delay
 and an output loses it. The figures with ideal clocks from before the
 trees are printed next to the new ones.
 
+Where the library gives its pins a range of capacitance (IHP's does), a
+clock's edge can be at a pin of its tree a little later with the most
+than with the least. The edge that launches data and the edge that reads
+it come the same way as far as the last buffer above both flip-flops, so
+on that part they cannot differ: what the latest and the earliest are
+apart at the last pin both pass is taken out of the check (what other
+tools call clock reconvergence pessimism removal, done as OpenSTA does
+it). The worst paths in `design_timing.rpt` say how much:
+
+```
+  arrival 0.522 ns, required 0.260 ns, slack 0.261 ns (0.014 ns of the clock's spread taken out: both edges come the same way that far)
+```
+
+A path from an input port or to an output port shares nothing with the
+clock at its source, and with a library of one capacitance a pin
+(sky130, gf180mcu) there is nothing to take out.
+
 The buffers are in `design_gates.v` and `design_placed.def` (nets
 `<clock>_tree<n>`), and `design.sdc` ends with
 `set_propagated_clock [all_clocks]`, so that another timing tool follows
