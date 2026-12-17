@@ -233,6 +233,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   12 ps, capacitance within 0.9% in total, every clock within 0.12 ns
   at its flip-flops. The layouts of the 14 sky130 and 5 gf180mcu
   builds are the same byte for byte
+- **Clock paths that launch and reading share** — with a library that
+  gives its pins a range of capacitance (IHP's), a clock's edge can be
+  at a pin of its tree later than its earliest, and a check set the
+  latest of the launching edge against the earliest of the reading
+  edge (or the other way round) over the whole of both ways, the part
+  they have in common too. What the two are apart at the last pin both
+  pass is now taken out of each check, by OpenSTA's rule (clock
+  reconvergence pessimism removal: the lesser of the two edges' spread
+  there; through a clock a register makes, on into its master's
+  tree). The data launched behind each net of a tree is followed on
+  its own for that, only where a clock has any spread: with sky130's
+  and gf180mcu's libraries nothing changes (all 19 layouts and timing
+  reports the same byte for byte). On IHP at 100 MHz hold slack is
+  0.297, 0.262 and 0.261 ns on the counter, the synchronizer and the
+  FIFO where it was 0.291, 0.256 and 0.247: the 5.4, 5.7 and 14.5 ps
+  that OpenSTA on extracted wires had it better by. The ALUs' worst
+  paths start at input ports, which share nothing with the clock, and
+  keep their slack. `design_timing.rpt` says on each worst path how
+  much was taken out. A flip-flop that reads its own data shares the
+  clock with itself down to its own pin, more than with another behind
+  the same buffer: beside each arrival the best of another flip-flop's
+  data is kept, and an end is checked against both. Measured against
+  OpenSTA end by end (first version, which took a flip-flop's own data
+  only as far as the buffer): what is taken out is within 0.3 ps of
+  OpenSTA's between two flip-flops, and was up to 3.3 ps short for a
+  flip-flop's own data; hold slack over all ends is within 0.4 ps on
+  the counter and the synchronizer, and on the FIFO the median end is
+  1.1 ps strict where it was 16.1, with 3 of 178 ends more than 5 ps
+  off where there were 159. The two ends still more than 10 ps strict
+  (45 and 13 ps) are the clock-to-output delay of flip-flops driving
+  a net of some 300 fF: this flow has the same delay there as OpenSTA
+  with its default delay calculator (468.1 against 468.0 ps), and 40
+  ps less than OpenSTA with `arnoldi`, which the measurements here
+  use. All layouts are unchanged.
 - **Antenna diodes** — `--diode-cell` names the library's antenna
   diodes (`sky130_fd_sc_hd__diode_2`, gf180mcu's `__antenna`, IHP's
   `sg13g2_antennanp`): a gate that still bears more of its net's metal

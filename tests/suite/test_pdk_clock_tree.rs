@@ -9,8 +9,8 @@
 use skalp_frontend::parse_and_build_hir;
 use skalp_lir::gate_netlist::{GateNetId, GateNetlist};
 use skalp_lir::liberty::{import_liberty_with, parse_liberty};
-use skalp_lir::pdk_netlist::fit_to_library;
-use skalp_lir::tech_library::CellFunction;
+use skalp_lir::pdk_netlist::{fit_to_library, instance_name};
+use skalp_lir::tech_library::{ArcSense, CellFunction};
 use skalp_lir::timing_constraints::TimingConstraints;
 use skalp_lir::{lower_mir_module_to_lir, synthesize, SynthPreset, TechLibrary};
 use skalp_mir::MirCompiler;
@@ -826,4 +826,314 @@ fn a_tree_with_no_stronger_buffer_is_split_once_more_where_it_is_slow() {
     wanted.resize(20, 6);
     wanted.sort_unstable();
     assert_eq!(counts, wanted);
+}
+
+/// The fixture library with a range of capacitance on every flip-flop's
+/// clock pin and on the input of the clock buffers, as IHP's library
+/// gives its pins: a clock's edge is then at a pin of its tree later
+/// with the most than with the least
+///
+/// The fixture does not say which way its buffers pass an edge on. With
+/// `unate` they say it, as the PDKs' libraries do.
+///
+/// Without `ranged` only the second is done: every pin has its one
+/// capacitance.
+fn library_with_clock_pins_of_a_range(ranged: bool, unate: bool) -> TechLibrary {
+    const RANGE: &str =
+        " rise_capacitance_range (0.0010, 0.0024); fall_capacitance_range (0.0010, 0.0024); }";
+    const CLOCK_PIN: &str =
+        r#"pin ("CLK") { direction : "input"; capacitance : 0.002; clock : "true"; }"#;
+    const INPUT: &str = r#"pin ("A") { direction : "input"; capacitance : 0.002; }"#;
+    let with_range = |pin: &str| {
+        if ranged {
+            format!("{}{RANGE}", pin.strip_suffix(" }").unwrap())
+        } else {
+            pin.to_string()
+        }
+    };
+    let mut said = LIBERTY.replace(CLOCK_PIN, &with_range(CLOCK_PIN));
+    assert_eq!(said != LIBERTY, ranged);
+    for buffer in CLOCK_BUFFERS {
+        let cell = said
+            .find(&format!("cell (\"{buffer}\")"))
+            .expect("the buffer is in the library");
+        let pin = cell + said[cell..].find(INPUT).expect("the buffer's input");
+        said.replace_range(pin..pin + INPUT.len(), &with_range(INPUT));
+        if unate {
+            const ARC: &str = "related_pin : \"A\";";
+            let arc = cell + said[cell..].find(ARC).expect("the buffer's delay");
+            said.insert_str(arc + ARC.len(), " timing_sense : \"positive_unate\";");
+        }
+    }
+    let clock_buffers: Vec<String> = CLOCK_BUFFERS.iter().map(|s| s.to_string()).collect();
+    let library = import_liberty_with(
+        &parse_liberty(&said).expect("the library parses"),
+        &[],
+        &clock_buffers,
+        &[],
+    )
+    .expect("the library imports")
+    .0;
+    for buffer in CLOCK_BUFFERS {
+        let tables = library.get_cell(buffer).unwrap().tables.as_ref().unwrap();
+        assert_eq!(
+            tables.pin_capacitance_range_ff.get("A"),
+            ranged.then_some(&[(1.0, 2.4); 2])
+        );
+        let sense = if unate {
+            ArcSense::Same
+        } else {
+            ArcSense::Either
+        };
+        assert!(tables.delays.iter().all(|arc| arc.sense == sense));
+    }
+    library
+}
+
+// The edge that launches data and the edge that reads it come the same
+// way through the clock's tree as far as the last buffer above both
+// flip-flops. Whatever makes the latest edge later than the earliest on
+// that part is one and the same for both, so a check that sets the
+// latest of one against the earliest of the other counts a difference
+// there that cannot be. OpenSTA takes it out (its `Crpr.cc`): against
+// it, hold slack on IHP's FIFO was 14.5 ps too strict, all of it this.
+#[test]
+fn a_check_leaves_out_how_far_apart_the_clock_can_be_on_the_way_both_edges_share() {
+    for unate in [true, false] {
+        shared_clock_is_left_out(unate);
+    }
+
+    // Where a clock's edge is at each pin at one moment only, there is
+    // nothing to take out
+    let plain = build_on(
+        library_with_clock_pins_of_a_range(false, true),
+        lef(),
+        PIPELINE,
+        Some(200.0),
+    );
+    let timing = plain.placed.timing.as_ref().unwrap();
+    assert!(timing.propagated && timing.clocks[0].latency_ps.unwrap().0 > 50.0);
+    for end in timing.setup.ends.iter().chain(&timing.hold.ends) {
+        assert_eq!(end.shared_clock_ps, 0.0, "{}", end.pin);
+    }
+    assert!(!timing.text().contains("taken out"));
+}
+
+fn shared_clock_is_left_out(unate: bool) {
+    let built = [400.0, 300.0, 200.0, 150.0, 100.0]
+        .into_iter()
+        .map(|slew_ps| {
+            build_on(
+                library_with_clock_pins_of_a_range(true, unate),
+                lef(),
+                PIPELINE,
+                Some(slew_ps),
+            )
+        })
+        .find(|built| {
+            let trees = &built.placed.clock_trees.as_ref().unwrap().trees;
+            trees.len() == 1 && trees[0].levels.len() >= 2 && !trees[0].overloaded
+        })
+        .expect("a slew limit that takes a tree of two levels");
+    let timing = built.placed.timing.as_ref().expect("timed with the tree");
+    assert!(timing.propagated);
+
+    // Where each flip-flop hangs on the tree
+    let hangs_on: std::collections::HashMap<String, GateNetId> = built
+        .netlist
+        .cells
+        .iter()
+        .filter_map(|cell| Some((instance_name(cell), cell.clock?)))
+        .collect();
+    assert_eq!(hangs_on.len(), 96);
+    let instance = |pin: &str| pin.split('/').next().unwrap().to_string();
+
+    // How far apart the clock's edge can be at each clock pin: the
+    // latest launches the data of a setup check, the earliest that of a
+    // hold check
+    let starts = |ends: &[asic::timing::Endpoint]| -> std::collections::HashMap<String, f64> {
+        ends.iter()
+            .filter(|end| end.path[0].pin.ends_with("/CLK"))
+            .map(|end| (instance(&end.path[0].pin), end.path[0].arrival_ps))
+            .collect()
+    };
+    let (latest, earliest) = (starts(&timing.setup.ends), starts(&timing.hold.ends));
+    // (known of a flip-flop that starts the worst path of an end of
+    // each kind)
+    let apart = |flip_flop: &str| Some(latest.get(flip_flop)? - earliest.get(flip_flop)?);
+    let mut known = 0;
+    for flip_flop in latest.keys() {
+        if let Some(apart) = apart(flip_flop) {
+            assert!(apart > 0.5, "{flip_flop}: {apart}");
+            known += 1;
+        }
+    }
+    assert!(known > 8, "{known}");
+
+    for ends in [&timing.setup.ends, &timing.hold.ends] {
+        let between: Vec<(String, String, f64)> = ends
+            .iter()
+            .filter(|end| end.pin.ends_with("/D") && end.path[0].pin.ends_with("/CLK"))
+            .map(|end| {
+                (
+                    instance(&end.path[0].pin),
+                    instance(&end.pin),
+                    end.shared_clock_ps,
+                )
+            })
+            .collect();
+        // Behind the same last buffer the two share everything up to
+        // that buffer's output: one figure for all on it, and nearly all
+        // of how far apart the clock is at their own pins (the rest is
+        // the wire from the buffer to each)
+        let mut of_buffer: std::collections::HashMap<GateNetId, f64> = Default::default();
+        let mut measured = 0;
+        for (launch, capture, shared) in &between {
+            if hangs_on[launch] != hangs_on[capture] {
+                continue;
+            }
+            let known = *of_buffer.entry(hangs_on[launch]).or_insert(*shared);
+            assert!((known - shared).abs() < 1e-6, "{known} and {shared}");
+            assert!(*shared > 0.0, "{launch} to {capture}");
+            for at_pin in [apart(launch), apart(capture)].into_iter().flatten() {
+                measured += 1;
+                assert!(
+                    *shared > 0.8 * at_pin && *shared <= at_pin + 1e-6,
+                    "{launch} to {capture}: {shared} of {at_pin}"
+                );
+            }
+        }
+        assert!(!of_buffer.is_empty(), "no path behind one buffer");
+        assert!(measured > 0, "no path behind one buffer with a known pin");
+        // Behind different last buffers they part further up, where the
+        // clock is less far apart than below either buffer
+        let mut apart_earlier = 0;
+        for (launch, capture, shared) in &between {
+            if hangs_on[launch] == hangs_on[capture] {
+                continue;
+            }
+            apart_earlier += 1;
+            assert!(*shared > 0.0, "{launch} to {capture}");
+            for buffer in [hangs_on[launch], hangs_on[capture]] {
+                if let Some(below) = of_buffer.get(&buffer) {
+                    assert!(shared < below, "{launch} to {capture}: {shared}, {below}");
+                }
+            }
+        }
+        assert!(apart_earlier > 0, "no path between two buffers");
+        // A port is timed against the clock at its source: nothing shared
+        for end in ends.iter() {
+            if !end.pin.contains('/') || !end.path[0].pin.contains('/') {
+                assert_eq!(end.shared_clock_ps, 0.0, "{}", end.pin);
+            }
+        }
+    }
+    // The check is that much easier, and says so
+    for (ends, eases) in [(&timing.setup.ends, 1.0), (&timing.hold.ends, -1.0)] {
+        for end in ends.iter() {
+            let slack = eases * (end.required_ps - end.arrival_ps);
+            assert!((slack - end.slack_ps).abs() < 1e-6);
+        }
+    }
+    assert!(timing.text().contains("of the clock's spread taken out"));
+}
+
+/// Thirty-two flip-flops that read their own output and another's, and
+/// thirty-two that read only another's
+const OWN: &str = r#"
+entity Own<'clk: 100MHz> {
+    in clk: clock<'clk>
+    in a: bit[32]
+    out q: bit[32]
+}
+
+impl Own {
+    signal s: bit[32] = 0
+    signal acc: bit[32] = 0
+    signal t: bit[32] = 0
+
+    on(clk.rise) {
+        s = a
+        acc = acc ^ s
+        t = s
+    }
+    q = acc ^ t
+}
+"#;
+
+// A flip-flop that reads its own data is clocked for both by one and
+// the same pin: launch and reading share the clock's whole way, the
+// wire from the last buffer to the pin too, where data of another
+// flip-flop behind the same buffer shares it only as far as the buffer.
+// Taken as far as the buffer for both, the checks of such ends on IHP's
+// FIFO were up to 3.3 ps stricter than OpenSTA's.
+#[test]
+fn a_flip_flop_that_reads_its_own_data_shares_its_clock_down_to_its_pin() {
+    let built = build_on(
+        library_with_clock_pins_of_a_range(true, true),
+        lef(),
+        OWN,
+        Some(200.0),
+    );
+    let trees = &built.placed.clock_trees.as_ref().unwrap().trees;
+    assert!(trees.len() == 1 && !trees[0].overloaded);
+    let timing = built.placed.timing.as_ref().expect("timed with the tree");
+    let hangs_on: std::collections::HashMap<String, GateNetId> = built
+        .netlist
+        .cells
+        .iter()
+        .filter_map(|cell| Some((instance_name(cell), cell.clock?)))
+        .collect();
+    assert_eq!(hangs_on.len(), 96);
+    let instance = |pin: &str| pin.split('/').next().unwrap().to_string();
+    let starts = |ends: &[asic::timing::Endpoint]| -> std::collections::HashMap<String, f64> {
+        ends.iter()
+            .filter(|end| end.path[0].pin.ends_with("/CLK"))
+            .map(|end| (instance(&end.path[0].pin), end.path[0].arrival_ps))
+            .collect()
+    };
+    let (latest, earliest) = (starts(&timing.setup.ends), starts(&timing.hold.ends));
+
+    // Over the checks of both kinds: the ends whose flip-flop's clock is
+    // known late and early (it starts a worst path of each kind), and
+    // those with another's data behind the same buffer to compare with
+    let (mut at_pin, mut beside) = (0, 0);
+    for ends in [&timing.setup.ends, &timing.hold.ends] {
+        let between = |own: bool| -> Vec<(String, f64)> {
+            ends.iter()
+                .filter(|end| end.pin.ends_with("/D") && end.path[0].pin.ends_with("/CLK"))
+                .filter(|end| (instance(&end.path[0].pin) == instance(&end.pin)) == own)
+                .map(|end| (instance(&end.pin), end.shared_clock_ps))
+                .collect()
+        };
+        // What data of another flip-flop behind the same buffer shares
+        let of_buffer: std::collections::HashMap<GateNetId, f64> = ends
+            .iter()
+            .filter(|end| end.pin.ends_with("/D") && end.path[0].pin.ends_with("/CLK"))
+            .filter(|end| {
+                let (launch, capture) = (instance(&end.path[0].pin), instance(&end.pin));
+                launch != capture && hangs_on[&launch] == hangs_on[&capture]
+            })
+            .map(|end| (hangs_on[&instance(&end.pin)], end.shared_clock_ps))
+            .collect();
+        let own = between(true);
+        assert!(!own.is_empty(), "no end whose worst data is its own");
+        for (flip_flop, shared) in &own {
+            // All of how far apart the clock is at its pin
+            if let (Some(late), Some(early)) = (latest.get(flip_flop), earliest.get(flip_flop)) {
+                at_pin += 1;
+                assert!(
+                    (shared - (late - early)).abs() < 1e-6,
+                    "{flip_flop}: {shared} of {}",
+                    late - early
+                );
+            }
+            // which is more than as far as the buffer
+            if let Some(as_far_as_buffer) = of_buffer.get(&hangs_on[flip_flop]) {
+                beside += 1;
+                assert!(shared > as_far_as_buffer, "{flip_flop}: {shared}");
+            }
+        }
+    }
+    assert!(at_pin > 0 && beside > 0, "{at_pin}, {beside}");
 }
