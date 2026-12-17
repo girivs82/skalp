@@ -267,6 +267,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with its default delay calculator (468.1 against 468.0 ps), and 40
   ps less than OpenSTA with `arnoldi`, which the measurements here
   use. All layouts are unchanged.
+- **An edge as its cell makes it, through the wire** — the delay a
+  wire adds was the answer of one time constant (the Elmore sum) to a
+  straight ramp. Against a circuit simulation of IHP stages (ngspice,
+  the PDK's PSP models) that is right to 4 ps for a straight ramp, and
+  10 ps early (of 200) at the far readers of nets of seventy pins and
+  more behind a kilohm of wire: a cell's edge on such a net still
+  bends as it passes its middle, and the wire holds a bending edge up
+  for longer. Timing now follows the cell's own edge through the
+  wire. The cell is the source its tables describe: a current that
+  falls off by a power of what is left of the swing, the power read
+  from how fast the delay grows with the load beside the transition
+  time (a resistor's half as fast, a steady current's 0.83 as fast;
+  IHP's cells 0.69 rising and 0.74 falling). It was taken as a ramp
+  behind a resistor, which ends its edge in too long a tail behind a
+  wire: transition times at the drivers of IHP's heavy nets came out
+  4% to 16% longer than simulated and are now within 4% (FIFO read
+  pointer, rising: 824 ps simulated, 893 before, 802 now). The wire
+  is a wait and then a time constant, with the mean and the spread of
+  its answer at each pin (the tree's first two moments). Wire delay
+  to the far reader, simulated / now / before, in ps: FIFO read
+  pointer 197.5 / 196.9 / 187.4 rising and 196.1 / 194.7 / 184.2
+  falling; ALU `n67_inv` 200.4 / 196.4 / 188.2 and 199.3 / 199.6 /
+  190.6; hierarchical ALU 178.2 / 173.7 / 168.4 and 177.0 / 180.0 /
+  174.5; nets of 30 to 50 pins within 1 ps. Transition times move
+  with this on every PDK, and with them what load repair finds too
+  slow: of the 24 builds (14 sky130, 5 gf180mcu, 5 IHP) 14 keep their
+  layout byte for byte and 10 are repaired differently; all 24 route
+  clean. Worst setup slack moves by less than 40 ps except where the
+  repair differs (gf180mcu ALU 1.588 to 1.411 ns with one driver
+  fewer sized up and its hierarchical ALU 1.679 to 1.596 ns, IHP FIFO
+  6.046 to 5.840 ns, sky130 ALU with a 3 ns hold margin 0.013 to
+  0.057 ns)
 - **Antenna diodes** — `--diode-cell` names the library's antenna
   diodes (`sky130_fd_sc_hd__diode_2`, gf180mcu's `__antenna`, IHP's
   `sg13g2_antennanp`): a gate that still bears more of its net's metal

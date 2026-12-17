@@ -775,7 +775,8 @@ fn a_tree_slower_on_its_wires_than_built_to_gets_a_stronger_buffer() {
 #[test]
 fn a_tree_with_no_stronger_buffer_is_split_once_more_where_it_is_slow() {
     // Eight of the strongest buffer under one more: no cell is stronger
-    let built = build(Some(300.0));
+    // (at 300 ps four under a weaker one are just within the limit)
+    let built = build(Some(250.0));
     let tree = built.placed.clock_trees.as_ref().unwrap().trees[0].clone();
     let strongest = "demo_sc__buf_8".to_string();
     assert_eq!(

@@ -505,13 +505,24 @@ estimate, nothing in it is fitted:
   does for every pin), the latest arrivals are timed with the most of
   it and the earliest with the least, as OpenSTA times them, and the
   limits on a net's load and transition are kept with the most. The wire's resistance comes from
-  the LEF (sheet resistance over the wire's width). Each pin is one time
-  constant from the driver (the Elmore sum over the tree: each
-  connection's resistance times the capacitance beyond it), and an edge
-  is a straight ramp: its delay and its transition time at the pin are
-  that ramp's exact response, between the library's own thresholds. A
-  sharp edge is through in 0.69 of the time constant, a slow one in all
-  of it. A library may state its transition times as the time between
+  the LEF (sheet resistance over the wire's width). Each pin is, from
+  the driver, a wait and then one time constant: the two have the mean
+  of the wire's answer there (the Elmore sum over the tree: each
+  connection's resistance times the capacitance beyond it) and its
+  spread about that mean (from the tree's second moment). A pin near
+  the driver is all time constant; the far end of a long wire waits
+  first, then rises. The driver's edge goes through that as it is at
+  the driver's pin (see the next point; a port's edge, of which only a
+  transition time is known, as a straight ramp), and its delay and its
+  transition time at the pin are read between the library's own
+  thresholds. A sharp edge is through one time constant in 0.69 of
+  it, a slow straight one in all of it, and an edge that is still
+  bending as it passes its middle takes longer than that: a cell's
+  output on a heavy net is such an edge, and on the far readers of a
+  net of seventy pins behind a kilohm of wire that is a twentieth of
+  the wire's delay (10 ps of 200 on IHP's sg13g2, against a circuit
+  simulation of the same stage).
+  A library may state its transition times as the time between
   its thresholds divided by a factor (`slew_derate_from_library`:
   gf180mcu measures from 30% to 70% and divides by 0.5); the edge a
   wire has shaped is then stated the same way, since the cells' tables
@@ -524,11 +535,22 @@ estimate, nothing in it is fitted:
   the figure: up to the edge's middle for the delay, between the slew
   thresholds for the transition time. On such a net the output also
   moves differently than into any one capacitor: fast at first, then in
-  a slow tail as the far part follows. So the cell is taken as the ramp
-  behind a resistor that its table describes around that load, that
-  source drives the reduced net, and the transition time is read off the
-  waveform at the cell's pin. On a short wire this is the table's value;
-  on a clock net of a hundred and fifty pins it is a seventh more.
+  a slow tail as the far part follows. So the cell is taken as the
+  source its tables describe around that load: a current that follows
+  a ramp at the cell's input and falls off as the output nears its
+  rail, by a power of what is left of the swing. The power is read off
+  the two tables side by side. A resistor's delay grows half as fast
+  with its load as its transition time (20% to 80%); a current that
+  stays as it is to the end of the edge, 0.83 as fast; a real cell is
+  between the two (IHP's sg13g2: 0.69 rising and 0.74 falling, on
+  every cell). That source drives the reduced net, step by step in
+  time, and the edge at the cell's pin is what goes on through the
+  wire to each reader. On a short wire its transition time is the
+  table's value. Taken as a resistor (as delay calculators that fit a
+  resistor to the tables take it), a cell ends its edge too slowly
+  behind a wire: on IHP's heavy nets the transition at the driver came
+  out 4% to 16% longer than a circuit simulation has it, where it is
+  now within 4%.
 - *Checks.* Arrivals are followed from every flip-flop's clocked output
   and every input port to every flip-flop input and output port, the
   latest and the earliest apart, once for each clock edge that launches
