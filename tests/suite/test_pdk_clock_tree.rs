@@ -1037,3 +1037,103 @@ fn shared_clock_is_left_out(unate: bool) {
     }
     assert!(timing.text().contains("of the clock's spread taken out"));
 }
+
+/// Thirty-two flip-flops that read their own output and another's, and
+/// thirty-two that read only another's
+const OWN: &str = r#"
+entity Own<'clk: 100MHz> {
+    in clk: clock<'clk>
+    in a: bit[32]
+    out q: bit[32]
+}
+
+impl Own {
+    signal s: bit[32] = 0
+    signal acc: bit[32] = 0
+    signal t: bit[32] = 0
+
+    on(clk.rise) {
+        s = a
+        acc = acc ^ s
+        t = s
+    }
+    q = acc ^ t
+}
+"#;
+
+// A flip-flop that reads its own data is clocked for both by one and
+// the same pin: launch and reading share the clock's whole way, the
+// wire from the last buffer to the pin too, where data of another
+// flip-flop behind the same buffer shares it only as far as the buffer.
+// Taken as far as the buffer for both, the checks of such ends on IHP's
+// FIFO were up to 3.3 ps stricter than OpenSTA's.
+#[test]
+fn a_flip_flop_that_reads_its_own_data_shares_its_clock_down_to_its_pin() {
+    let built = build_on(
+        library_with_clock_pins_of_a_range(true, true),
+        lef(),
+        OWN,
+        Some(200.0),
+    );
+    let trees = &built.placed.clock_trees.as_ref().unwrap().trees;
+    assert!(trees.len() == 1 && !trees[0].overloaded);
+    let timing = built.placed.timing.as_ref().expect("timed with the tree");
+    let hangs_on: std::collections::HashMap<String, GateNetId> = built
+        .netlist
+        .cells
+        .iter()
+        .filter_map(|cell| Some((instance_name(cell), cell.clock?)))
+        .collect();
+    assert_eq!(hangs_on.len(), 96);
+    let instance = |pin: &str| pin.split('/').next().unwrap().to_string();
+    let starts = |ends: &[asic::timing::Endpoint]| -> std::collections::HashMap<String, f64> {
+        ends.iter()
+            .filter(|end| end.path[0].pin.ends_with("/CLK"))
+            .map(|end| (instance(&end.path[0].pin), end.path[0].arrival_ps))
+            .collect()
+    };
+    let (latest, earliest) = (starts(&timing.setup.ends), starts(&timing.hold.ends));
+
+    // Over the checks of both kinds: the ends whose flip-flop's clock is
+    // known late and early (it starts a worst path of each kind), and
+    // those with another's data behind the same buffer to compare with
+    let (mut at_pin, mut beside) = (0, 0);
+    for ends in [&timing.setup.ends, &timing.hold.ends] {
+        let between = |own: bool| -> Vec<(String, f64)> {
+            ends.iter()
+                .filter(|end| end.pin.ends_with("/D") && end.path[0].pin.ends_with("/CLK"))
+                .filter(|end| (instance(&end.path[0].pin) == instance(&end.pin)) == own)
+                .map(|end| (instance(&end.pin), end.shared_clock_ps))
+                .collect()
+        };
+        // What data of another flip-flop behind the same buffer shares
+        let of_buffer: std::collections::HashMap<GateNetId, f64> = ends
+            .iter()
+            .filter(|end| end.pin.ends_with("/D") && end.path[0].pin.ends_with("/CLK"))
+            .filter(|end| {
+                let (launch, capture) = (instance(&end.path[0].pin), instance(&end.pin));
+                launch != capture && hangs_on[&launch] == hangs_on[&capture]
+            })
+            .map(|end| (hangs_on[&instance(&end.pin)], end.shared_clock_ps))
+            .collect();
+        let own = between(true);
+        assert!(!own.is_empty(), "no end whose worst data is its own");
+        for (flip_flop, shared) in &own {
+            // All of how far apart the clock is at its pin
+            if let (Some(late), Some(early)) = (latest.get(flip_flop), earliest.get(flip_flop)) {
+                at_pin += 1;
+                assert!(
+                    (shared - (late - early)).abs() < 1e-6,
+                    "{flip_flop}: {shared} of {}",
+                    late - early
+                );
+            }
+            // which is more than as far as the buffer
+            if let Some(as_far_as_buffer) = of_buffer.get(&hangs_on[flip_flop]) {
+                beside += 1;
+                assert!(shared > as_far_as_buffer, "{flip_flop}: {shared}");
+            }
+        }
+    }
+    assert!(at_pin > 0 && beside > 0, "{at_pin}, {beside}");
+}

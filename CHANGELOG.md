@@ -251,7 +251,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that OpenSTA on extracted wires had it better by. The ALUs' worst
   paths start at input ports, which share nothing with the clock, and
   keep their slack. `design_timing.rpt` says on each worst path how
-  much was taken out.
+  much was taken out. A flip-flop that reads its own data shares the
+  clock with itself down to its own pin, more than with another behind
+  the same buffer: beside each arrival the best of another flip-flop's
+  data is kept, and an end is checked against both. Measured against
+  OpenSTA end by end (first version, which took a flip-flop's own data
+  only as far as the buffer): what is taken out is within 0.3 ps of
+  OpenSTA's between two flip-flops, and was up to 3.3 ps short for a
+  flip-flop's own data; hold slack over all ends is within 0.4 ps on
+  the counter and the synchronizer, and on the FIFO the median end is
+  1.1 ps strict where it was 16.1, with 3 of 178 ends more than 5 ps
+  off where there were 159. The two ends still more than 10 ps strict
+  (45 and 13 ps) are the clock-to-output delay of flip-flops driving
+  a net of some 300 fF: this flow has the same delay there as OpenSTA
+  with its default delay calculator (468.1 against 468.0 ps), and 40
+  ps less than OpenSTA with `arnoldi`, which the measurements here
+  use. All layouts are unchanged.
 - **Antenna diodes** — `--diode-cell` names the library's antenna
   diodes (`sky130_fd_sc_hd__diode_2`, gf180mcu's `__antenna`, IHP's
   `sg13g2_antennanp`): a gate that still bears more of its net's metal
