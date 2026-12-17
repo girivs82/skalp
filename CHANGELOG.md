@@ -267,6 +267,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with its default delay calculator (468.1 against 468.0 ps), and 40
   ps less than OpenSTA with `arnoldi`, which the measurements here
   use. All layouts are unchanged.
+- **Clock trees built by the edge timing follows** — a tree's buffers
+  and its depth were chosen by a straight-line figure for the buffer's
+  transition and a ramp through one time constant of wire, where timing
+  analysis has since moved to the cell's own tables and the edge they
+  describe. The tree builder now asks the same model: the buffer's edge
+  on its group's net at its latest, followed to each pin, for a clock
+  that comes into the buffer with a usual transition (the middle one
+  of its tables, as the straight-line figure was fitted). Each tree
+  reports what its lowest level was built to bring to the flip-flops
+  (`Tree::built_to_ps`); on the test library that is within 3% of what
+  timing then measures there, at limits that take one, two and three
+  levels (1051 ps built to and 1041 measured, 294 and 302, 105 and
+  106). All 24 builds, and the FIFO at tighter clock limits on sky130
+  (0.15 ns) and IHP (0.08 ns), come out byte for byte as before:
+  buffer strengths double from one cell to the next, and no choice sat
+  between the two figures
 - **The end of an edge, as a transistor makes it** — on the heaviest
   nets a rising edge at its driver came out 2% to 4% shorter than a
   circuit simulation has it (the known limit of the entry below). New

@@ -656,9 +656,11 @@ net is replaced by a tree of buffers:
 - the clock's pins are halved by position, across the longer side of the
   box around them, again and again until one buffer brings the clock
   to every pin of each group with its transition inside the limit: the
-  buffer's own transition into the pins and the wire of the group (as in
-  the load repair), made slower on the way to the farthest pin by the
-  wire's resistance. Every group is halved
+  buffer's edge on the pins and the wire of the group, from its own
+  tables and followed through the wire to each pin as timing follows
+  it at its latest (see "What a driver sees"), for a clock that comes
+  into the buffer with a usual transition (the middle one of the
+  buffer's tables). Every group is halved
   the same number of times, so the groups of a level hold the same number
   of pins to within one;
 - every group gets the same buffer cell, the smallest that does so for
