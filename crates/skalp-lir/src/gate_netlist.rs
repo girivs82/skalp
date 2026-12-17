@@ -93,6 +93,12 @@ pub const FF_INIT_PARAM: &str = "INIT";
 /// original's
 pub const PLACE_NEAR_PARAM: &str = "PLACE_NEAR";
 
+/// Parameter set to "1" on a flip-flop that is never reset but is built
+/// from a cell with a reset pin, because its library has no flip-flop
+/// without one: its reset net is the constant that keeps the reset off,
+/// and `pdk_netlist::fit_to_library` gives the pin a tie cell of its own.
+pub const FF_RESET_HELD_PARAM: &str = "RESET_HELD";
+
 /// Parameter naming the clock edge a flip-flop loads on: absent for the
 /// rising edge, [`FF_CLOCK_FALLING`] for the falling edge (an `on(clk.fall)`
 /// register). Its clock pin is still wired to the clock itself.

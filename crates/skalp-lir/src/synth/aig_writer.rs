@@ -4,7 +4,7 @@
 //! a gate-level netlist using library cells.
 
 use crate::gate_netlist::{
-    Cell, CellId, CellSafetyClassification, GateNet, GateNetId, GateNetlist,
+    Cell, CellId, CellSafetyClassification, GateNet, GateNetId, GateNetlist, FF_RESET_HELD_PARAM,
 };
 use crate::tech_library::{CellFunction, TechLibrary};
 
@@ -992,7 +992,7 @@ impl AigWriterState<'_> {
                 self.next_cell_id += 1;
                 self.netlist.add_cell(mux);
 
-                let (cell_type, cell_fit) = self.find_dff_cell();
+                let (cell_type, cell_fit, held) = self.find_dff_cell();
                 let mut cell = Cell::new_seq(
                     CellId(self.next_cell_id),
                     cell_type.clone(),
@@ -1007,6 +1007,9 @@ impl AigWriterState<'_> {
                 .with_safety_classification(safety);
                 if let Some(func) = self.lookup_cell_function(&cell_type) {
                     cell = cell.with_function(func);
+                }
+                if held {
+                    self.hold_reset_off(&mut cell);
                 }
                 self.next_cell_id += 1;
                 self.netlist.add_cell(cell);
@@ -1061,8 +1064,9 @@ impl AigWriterState<'_> {
             } else {
                 // Async reset to 0, a synchronous reset the data carries,
                 // or no reset: DFFR/DFF directly.
-                let (cell_type, cell_fit) = if reset_net.is_some() {
-                    self.find_dffr_cell()
+                let (cell_type, cell_fit, held) = if reset_net.is_some() {
+                    let (cell_type, cell_fit) = self.find_dffr_cell();
+                    (cell_type, cell_fit, false)
                 } else {
                     self.find_dff_cell()
                 };
@@ -1082,6 +1086,9 @@ impl AigWriterState<'_> {
                 .with_safety_classification(safety);
                 if let Some(func) = self.lookup_cell_function(&cell_type) {
                     cell = cell.with_function(func);
+                }
+                if held {
+                    self.hold_reset_off(&mut cell);
                 }
 
                 self.next_cell_id += 1;
@@ -1525,19 +1532,35 @@ impl AigWriterState<'_> {
         (format!("BUF_from_{}", inv.0), inv.1 * 2.0)
     }
 
-    /// Find a DFF cell in the library
+    /// The cell for a flip-flop that is never reset, and whether it is
+    /// one with a reset pin all the same: a library whose every
+    /// flip-flop has one (IHP's sg13g2) builds a plain flip-flop from it
+    /// with the reset held off (see [`Self::hold_reset_off`]).
     ///
-    /// Panics if the library doesn't contain a DFF cell.
-    fn find_dff_cell(&self) -> (String, f64) {
+    /// Panics if the library has neither.
+    fn find_dff_cell(&self) -> (String, f64, bool) {
         let dff_cells = self.library.find_cells_by_function(&CellFunction::Dff);
         if let Some(cell) = dff_cells.first() {
-            return (cell.name.clone(), cell.fit);
+            return (cell.name.clone(), cell.fit, false);
+        }
+        let with_reset = self.library.find_cells_by_function(&CellFunction::DffR);
+        if let Some(cell) = with_reset.first() {
+            return (cell.name.clone(), cell.fit, true);
         }
         panic!(
             "Technology library '{}' does not contain DFF cell. \
              Cannot synthesize sequential logic without a flip-flop primitive.",
             self.library.name
         )
+    }
+
+    /// Put the reset of a flip-flop that is never reset on the constant
+    /// that keeps it off (a cell's reset net is active high here), and
+    /// mark the cell as held
+    fn hold_reset_off(&self, cell: &mut Cell) {
+        cell.reset = Some(self.node_to_net[&AigNodeId::FALSE]);
+        cell.parameters
+            .insert(FF_RESET_HELD_PARAM.to_string(), "1".to_string());
     }
 
     /// Find a DFFR cell in the library

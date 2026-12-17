@@ -74,6 +74,9 @@ struct Cli {
     max_memory: Option<String>,
 }
 
+// One of these is made in a run, from the command line: that `build`
+// has many more options than the others costs nothing
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Commands {
     /// Create a new SKALP project
@@ -270,6 +273,15 @@ enum Commands {
         /// library's ordinary buffers
         #[arg(long, value_name = "CELL")]
         clock_buffer: Vec<String>,
+
+        /// Cells of the LEF files to fill the rows with once the wires
+        /// are drawn (with --lef), by name; `*` matches any text, and
+        /// the option may be given more than once. Every site no cell
+        /// stands on gets one in `design_routed.def`, the widest that
+        /// fits first. They must be of class CORE SPACER with no metal
+        /// but their power and ground pins
+        #[arg(long, value_name = "CELL")]
+        fill_cell: Vec<String>,
 
         /// Leave each clock as one net (with --lef): build no clock trees
         #[arg(long)]
@@ -1291,6 +1303,7 @@ fn main() -> Result<()> {
             no_repair,
             no_timing_driven,
             clock_buffer,
+            fill_cell,
             hold_buffer,
             hold_margin,
             no_hold_repair,
@@ -1390,6 +1403,7 @@ fn main() -> Result<()> {
                     timing_driven: !no_timing_driven,
                     clock_tree: !no_clock_tree,
                     clock_buffers: clock_buffer,
+                    fill_cells: fill_cell,
                     max_clock_slew_ns: max_clock_slew,
                     hold_repair: !no_hold_repair,
                     hold_buffers: hold_buffer,
@@ -2849,6 +2863,8 @@ struct PlacementBuildOptions {
     clock_tree: bool,
     /// Cell-name patterns of the buffers kept for clock trees
     clock_buffers: Vec<String>,
+    /// Cell-name patterns of the cells that fill the rows' free sites
+    fill_cells: Vec<String>,
     /// The slowest transition a clock net may have, in nanoseconds
     max_clock_slew_ns: Option<f64>,
     /// Add delay where data comes too early for a hold check
@@ -3369,7 +3385,20 @@ fn place_on_pdk(
         let drawn: Option<asic::wiring::Wired> = wires.wired;
         if let Some(wired) = &drawn {
             let routed_def = output_dir.join("design_routed.def");
-            fs::write(&routed_def, asic::def::write_routed_def(&design, wired))?;
+            // Fill cells go into the layout that is written, on the
+            // sites the finished design leaves free
+            let filled = if placement.fill_cells.is_empty() {
+                None
+            } else {
+                Some(asic::floorplan::fill(&design, &lef, &placement.fill_cells)?)
+            };
+            fs::write(
+                &routed_def,
+                asic::def::write_routed_def(
+                    filled.as_ref().map_or(&design, |(filled, _)| filled),
+                    wired,
+                ),
+            )?;
             if let Some(report) = wiring_report {
                 fs::write(output_dir.join("design_wiring.rpt"), report)?;
             }
@@ -3422,6 +3451,9 @@ fn place_on_pdk(
             }
             if !wired.unrouted.is_empty() {
                 println!("⚠️  {} nets could not be routed", wired.unrouted.len());
+            }
+            if let Some((_, count)) = &filled {
+                println!("   {count} fill cells on the sites left free");
             }
             match wired.violations.len() {
                 0 => println!("   No rule this router checks is broken"),

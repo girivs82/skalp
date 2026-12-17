@@ -239,12 +239,16 @@ pub fn import_liberty_with(
             .push((entry.name.clone(), entry.function.clone()));
         tech.add_cell(entry);
     }
-    for required in [CellFunction::Inv, CellFunction::Dff] {
-        if !tech.has_function(&required) {
-            return Err(LibertyImportError::Library(format!(
-                "no usable {required:?} cell: the mapper needs an inverter and a flip-flop"
-            )));
-        }
+    if !tech.has_function(&CellFunction::Inv) {
+        return Err(LibertyImportError::Library(
+            "no usable Inv cell: the mapper needs an inverter and a flip-flop".to_string(),
+        ));
+    }
+    // A flip-flop without a reset, or one with a reset to hold off
+    if !tech.has_function(&CellFunction::Dff) && !tech.has_function(&CellFunction::DffR) {
+        return Err(LibertyImportError::Library(
+            "no usable Dff cell: the mapper needs an inverter and a flip-flop".to_string(),
+        ));
     }
     Ok((tech, report))
 }
@@ -834,10 +838,21 @@ impl View {
         // line in the load, and the library's limit on the load
         let mut drive = CellDrive::default();
         for name in self.inputs.iter().chain(&self.clock).chain(&self.reset) {
-            if let Some(capacitance) = pin(name).and_then(|p| p.number("capacitance")) {
+            let Some(input) = pin(name) else {
+                continue;
+            };
+            if let Some(capacitance) = input.number("capacitance") {
+                // Where the library gives a range, its top: the limits
+                // on a net's load and transition are checked with it
+                let most = ["rise_capacitance_range", "fall_capacitance_range"]
+                    .into_iter()
+                    .filter_map(|range| input.complex(range))
+                    .flatten()
+                    .filter_map(|end| end.trim().parse::<f64>().ok())
+                    .fold(capacitance, f64::max);
                 drive
                     .pin_capacitance_ff
-                    .insert(name.clone(), capacitance * units.to_ff);
+                    .insert(name.clone(), most * units.to_ff);
             }
         }
         let mut characterized = false;
@@ -924,10 +939,31 @@ impl View {
                 continue;
             };
             let edge = |attribute: &str| input.number(attribute).unwrap_or(both) * units.to_ff;
-            tables.pin_capacitance_ff.insert(
-                name.clone(),
-                (edge("rise_capacitance"), edge("fall_capacitance")),
+            let (rise, fall) = (edge("rise_capacitance"), edge("fall_capacitance"));
+            tables.pin_capacitance_ff.insert(name.clone(), (rise, fall));
+            let range = |attribute: &str| -> Option<(f64, f64)> {
+                let ends: Vec<f64> = input
+                    .complex(attribute)?
+                    .iter()
+                    .filter_map(|end| end.trim().parse().ok())
+                    .collect();
+                match ends[..] {
+                    [least, most] if least <= most => {
+                        Some((least * units.to_ff, most * units.to_ff))
+                    }
+                    _ => None,
+                }
+            };
+            let (rises, falls) = (
+                range("rise_capacitance_range"),
+                range("fall_capacitance_range"),
             );
+            if rises.is_some() || falls.is_some() {
+                tables.pin_capacitance_range_ff.insert(
+                    name.clone(),
+                    [rises.unwrap_or((rise, rise)), falls.unwrap_or((fall, fall))],
+                );
+            }
         }
         if let Some(clock) = &self.clock {
             for data in self.inputs.iter().chain(&self.reset) {
@@ -1681,5 +1717,39 @@ mod tests {
         .unwrap();
         let err = import_liberty(&lib, &[]).unwrap_err();
         assert!(err.to_string().contains("Inv"), "{err}");
+
+        // An inverter and no flip-flop of any kind
+        let lib = parse_liberty(
+            r#"library (tiny) { cell (inv) {
+                pin (A) { direction : input; }
+                pin (Y) { direction : output; function : "!A"; } } }"#,
+        )
+        .unwrap();
+        let err = import_liberty(&lib, &[]).unwrap_err();
+        assert!(err.to_string().contains("Dff"), "{err}");
+    }
+
+    #[test]
+    fn a_library_whose_every_flip_flop_has_a_reset_is_taken() {
+        // IHP's sg13g2 has no flip-flop without a reset pin: the mapper
+        // builds a plain one from this with the reset held off
+        let lib = parse_liberty(
+            r#"library (tiny) {
+              cell (inv) {
+                pin (A) { direction : input; }
+                pin (Y) { direction : output; function : "!A"; } }
+              cell (dfrbpq) {
+                ff (IQ, IQN) { clear : "!RESET_B"; clocked_on : "CLK"; next_state : "D"; }
+                pin (CLK) { direction : input; }
+                pin (D) { direction : input; }
+                pin (RESET_B) { direction : input; }
+                pin (Q) { direction : output; function : "IQ"; } } }"#,
+        )
+        .unwrap();
+        let (tech, _) = import_liberty(&lib, &[]).unwrap();
+        assert!(!tech.has_function(&CellFunction::Dff));
+        let with_reset = tech.find_cells_by_function(&CellFunction::DffR);
+        assert_eq!(with_reset.len(), 1);
+        assert!(with_reset[0].pins.as_ref().unwrap().reset_active_low);
     }
 }

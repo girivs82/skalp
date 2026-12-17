@@ -188,6 +188,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   3.0 ns hold margin, 0.17 um of met2). A way now keeps off the spots
   where its net has two vias on each other, the pair it began on
   included
+- **IHP SG13G2** — the ASIC flow runs on a third open PDK, IHP's
+  130 nm `sg13g2_stdcell`. What it lacked: (1) the library has no
+  flip-flop without a reset, and its import was refused; a register
+  without a reset is now a flip-flop with one whose reset pin is held
+  off by a tie cell of its own, and a reset pin left open fails the
+  netlist check. (2) The technology LEF writes keywords in mixed case
+  and gives cut layers no `WIDTH` (taken from the vias' cuts now).
+  (3) The cell LEF marks no pin `USE CLOCK`, so a clock net was
+  repaired as a data net; clock nets are found from the library's
+  clock pins too. (4) Many pins are smaller than any via's pad (0.16
+  um wide under a cut of 0.19): the cut now stands inside such a pin
+  and the pad reaches beyond it, as metal of the net that keeps the
+  layer's spacing; lone pads between stacked vias are lengthened to
+  the least area in any split the manufacturing grid allows. (5) Its
+  antenna rules are cumulative (`ANTENNACUM...`): they are read, and
+  a gate's ratios are added up over the layers as OpenROAD adds them;
+  a gate over a cumulative limit is reported, not repaired. (6) Its
+  library gives every pin a range of capacitance
+  (`rise_capacitance_range`, `fall_capacitance_range`): the latest
+  arrivals are timed with the most and the earliest with the least,
+  as OpenSTA does. With the one figure between, setup slack was up to
+  0.45 ns better than OpenSTA's on the same wires (ALU: 1.307 against
+  0.859 ns after extraction), and three nets were over the transition
+  limit by 0.03 to 0.04 ns. (7) `--fill-cell` fills the sites no cell
+  stands on once the wires are drawn: KLayout reported the n-well gap
+  of every single free site between two cells (rule NW.b). (8) A
+  power strap is drawn on over a via's pad that reaches beyond its
+  end where the pad is narrower than the layer's least width (rule
+  TM1.a on TopMetal1, at one end of every strap). At 100 MHz with
+  clocks built to 0.15 ns and the rows filled, measured with the open
+  tools: all five example designs are equivalent to their RTL (Yosys)
+  with no opens or shorts (Magic); KLayout's main, minimal, maximal
+  and antenna decks, Magic's rules and OpenROAD's router and placement
+  checks leave no mark on any of them (the density rules aside, which
+  want metal fill that this flow does not add); OpenROAD's
+  `check_antennas` finds nothing, and with the limits divided by 4,
+  16 and 64 it and this flow's check list the same 20, 737 and 4401
+  gates at the same ratios. Setup / hold slack on the drawn wires,
+  and after OpenRCX and OpenSTA: counter 7.651 / 0.291 ns (7.651 /
+  0.297), clock domain crossing 6.708 / 0.256 (6.709 / 0.262), FIFO
+  6.046 / 0.247 (6.046 / 0.262), hierarchical ALU 1.370 / 2.046
+  (1.359 / 2.044), ALU 0.705 / 2.020 (0.693 / 2.020): setup within
+  12 ps, capacitance within 0.9% in total, every clock within 0.12 ns
+  at its flip-flops. The layouts of the 14 sky130 and 5 gf180mcu
+  builds are the same byte for byte
+- **Two pieces of a net's metal joined over less than the least
+  width** — a pad lengthened to the layer's least area could overlap
+  another pad of its net at a corner only, 0.16 um wide where IHP's
+  Metal2 wants 0.20 (KLayout M2.a and OpenROAD's router check on one
+  net of the FIFO), and the router's own check did not look for it.
+  Such a pair is now found (`Width` in `design_wiring.rpt`) and joined
+  by a bar as wide as the layer's least width, as two pieces that lie
+  corner to corner already were
+- **The antenna check leaves out the pins' own metal** — as OpenROAD
+  does: a via's pad inside the pin it comes down on adds nothing to
+  what the gate bears. With IHP's limits lowered until both tools had
+  gates to list, every cumulative ratio was higher here than
+  OpenROAD's by that pad (0.061 um2 over the gate's area), which put
+  33 more gates on the list at a sixteenth of the limits; the plain
+  ratios of the layers above were the same
+- **A load repair before routing that ran out of rounds lost its
+  design** — when the last round still changed the netlist, the
+  placement was not carried over to it and the build stopped with
+  `the placement is not of this netlist: their cells differ` (seen
+  first on IHP's FIFO; possible on any PDK)
 - **The router keeps the antenna rules** — the LEF files' antenna
   figures were not read, and OpenROAD's `check_antennas` found three
   gates on sky130's ALU behind a driving cell with more metal on them

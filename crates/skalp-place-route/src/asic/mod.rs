@@ -421,15 +421,20 @@ fn repair_placed(
             round.resized,
             round.buffers
         );
-        if !round.changed() || round_number == MAX_REPAIR_ROUNDS {
+        if !round.changed() {
             repaired.unrepaired = round.overloaded;
             break;
         }
         repaired.resized += round.resized;
         repaired.buffers += round.buffers;
 
+        // The round changed the netlist: the design follows it, in the
+        // last round as in any other
         view = view_of(netlist, library)?;
         design = carry_over(&view, lef, &design, &round.hints, &[], false)?;
+        if round_number == MAX_REPAIR_ROUNDS {
+            repaired.unrepaired = round.overloaded;
+        }
     }
 
     let violations = check::check(&design, lef);

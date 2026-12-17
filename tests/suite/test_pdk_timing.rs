@@ -771,6 +771,86 @@ fn a_transition_time_is_stated_as_the_library_states_its_own() {
     );
 }
 
+// A pin's capacitance moves with the state of the cell's other pins,
+// and a library may give the range it moves in
+// (`rise_capacitance_range`, `fall_capacitance_range`; IHP's sg13g2
+// does, for every pin). The latest data is then timed against the most
+// the pins on its nets can be, the earliest against the least: with the
+// one figure between them, setup slack on IHP's ALU was 0.45 ns better
+// than OpenSTA's on the same wires.
+#[test]
+fn a_pin_with_a_range_of_capacitance_is_timed_at_both_ends_of_it() {
+    const PIN: [f64; 2] = [0.0021, 0.0019];
+    // (least, most) on a rising and on a falling net, in pF
+    const RANGE: [(f64, f64); 2] = [(0.0002, 0.0300), (0.0001, 0.0250)];
+    let said = LIBERTY.replacen(
+        "rise_capacitance : 0.0021;",
+        "rise_capacitance : 0.0021;\n            rise_capacitance_range (0.0002, 0.0300);\n            \
+         fall_capacitance_range (0.0001, 0.0250);",
+        1,
+    );
+    assert_ne!(said, LIBERTY);
+    let ranged = import_liberty(&parse_liberty(&said).expect("the library parses"), &[])
+        .expect("the library imports")
+        .0;
+    let flop = ranged.get_cell("demo_sc__dfxtp_1").unwrap();
+    let tables = flop.tables.as_ref().unwrap();
+    assert_eq!(tables.pin_capacitance_ff["D"], (2.1, 1.9));
+    for (found, said) in tables.pin_capacitance_range_ff["D"].iter().zip(RANGE) {
+        close(found.0, said.0 * 1e3, "the least");
+        close(found.1, said.1 * 1e3, "the most");
+    }
+    assert!(!tables.pin_capacitance_range_ff.contains_key("CLK"));
+    // The limits on a net are kept with the most the pin can be
+    close(
+        flop.drive.as_ref().unwrap().pin_capacitance_ff["D"],
+        30.0,
+        "for the limits",
+    );
+    let plain_flop = library();
+    let plain_flop = plain_flop.get_cell("demo_sc__dfxtp_1").unwrap();
+    assert!(plain_flop
+        .tables
+        .as_ref()
+        .unwrap()
+        .pin_capacitance_range_ff
+        .is_empty());
+    assert_eq!(
+        plain_flop.drive.as_ref().unwrap().pin_capacitance_ff["D"],
+        2.0
+    );
+
+    // A perfect source into the flip-flop through one wire: the step is
+    // half way there after ln 2 of the wire's time constant, which the
+    // pin at its far end is part of
+    let edge_of = |end: &Endpoint| if end.rising { 0 } else { 1 };
+    let (plain, (ohm, wire), pin) = one_input(TimingConstraints::uniform(10_000.0));
+    let (ranged, same, _) = one_input_on(ranged, TimingConstraints::uniform(10_000.0));
+    assert_eq!(same, (ohm, wire), "the placement is the same");
+    let after = |pin_pf: f64| ohm * (wire / 2.0 + pin_pf) * 2.0_f64.ln();
+    let ends = |run: &Timed| -> [(f64, usize); 2] {
+        let setup = end(&run.report.setup.ends, &pin);
+        let hold = end(&run.report.hold.ends, &pin);
+        [
+            (setup.arrival_ps, edge_of(setup)),
+            (hold.arrival_ps, edge_of(hold)),
+        ]
+    };
+    let [(late, late_edge), (early, early_edge)] = ends(&plain);
+    // When the edge leaves the port, by the run that has one figure
+    let leaves = [late - after(PIN[late_edge]), early - after(PIN[early_edge])];
+    let [(late, late_edge), (early, early_edge)] = ends(&ranged);
+    close(late, leaves[0] + after(RANGE[late_edge].1), "the latest");
+    close(
+        early,
+        leaves[1] + after(RANGE[early_edge].0),
+        "the earliest",
+    );
+    // and the two runs are apart by more than `close` allows for
+    assert!(after(RANGE[late_edge].1) - after(PIN[late_edge]) > 0.01);
+    assert!(after(PIN[early_edge]) - after(RANGE[early_edge].0) > 0.01);
+}
+
 #[test]
 fn each_path_is_checked_against_the_clocks_at_its_two_ends() {
     let run = time_source(LINK);

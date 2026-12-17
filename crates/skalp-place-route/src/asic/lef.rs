@@ -114,6 +114,15 @@ pub struct Antenna {
     /// With a diffusion: what the metal's area is multiplied by, by the
     /// diffusion's area (`ANTENNAAREADIFFREDUCEPWL`; empty: 1)
     pub area_diff_reduce: Vec<(f64, f64)>,
+    /// The same ratios for what a gate has borne of this layer and all
+    /// those like it below, added up (`ANTENNACUMAREARATIO`,
+    /// `ANTENNACUMSIDEAREARATIO`, `ANTENNACUMDIFFAREARATIO`,
+    /// `ANTENNACUMDIFFSIDEAREARATIO`): IHP's sg13g2 states only these
+    /// for its metals
+    pub cum_area_ratio: Option<f64>,
+    pub cum_side_ratio: Option<f64>,
+    pub cum_diff_area_ratio: Vec<(f64, f64)>,
+    pub cum_diff_side_ratio: Vec<(f64, f64)>,
 }
 
 impl Default for Antenna {
@@ -128,6 +137,10 @@ impl Default for Antenna {
             area_minus_diff: 0.0,
             gate_plus_diff: 0.0,
             area_diff_reduce: Vec::new(),
+            cum_area_ratio: None,
+            cum_side_ratio: None,
+            cum_diff_area_ratio: Vec::new(),
+            cum_diff_side_ratio: Vec::new(),
         }
     }
 }
@@ -158,6 +171,16 @@ impl Antenna {
             || self.side_ratio.is_some()
             || !self.diff_area_ratio.is_empty()
             || !self.diff_side_ratio.is_empty()
+            || self.cumulative()
+    }
+
+    /// Whether the LEF gives the layer a ratio for what adds up over
+    /// the layers
+    pub fn cumulative(&self) -> bool {
+        self.cum_area_ratio.is_some()
+            || self.cum_side_ratio.is_some()
+            || !self.cum_diff_area_ratio.is_empty()
+            || !self.cum_diff_side_ratio.is_empty()
     }
 }
 
@@ -428,7 +451,34 @@ impl Lef {
     }
 
     /// Check that what was read is enough to place with
-    pub fn finish(self) -> Result<Self> {
+    pub fn finish(mut self) -> Result<Self> {
+        // A cut layer without a WIDTH (IHP's Via1 to Via4) has the size
+        // of the cuts in the vias defined on it: the smallest of them.
+        // One that no via tells either is no layer to cut through.
+        for index in 0..self.layers.len() {
+            let Some(cut) = &self.layers[index].cut_above else {
+                continue;
+            };
+            if cut.width > 0.0 {
+                continue;
+            }
+            let width = self
+                .vias
+                .values()
+                .flat_map(|via| &via.shapes)
+                .filter(|(layer, _)| *layer == cut.name)
+                .map(|(_, rect)| (rect.x1 - rect.x0).min(rect.y1 - rect.y0))
+                .filter(|width| *width > 0.0)
+                .min_by(f64::total_cmp);
+            match width {
+                Some(width) => {
+                    if let Some(cut) = &mut self.layers[index].cut_above {
+                        cut.width = width;
+                    }
+                }
+                None => self.layers[index].cut_above = None,
+            }
+        }
         if self.dbu_per_micron == 0 {
             return Err(AsicError::Design(
                 "the LEF files give no units (`DATABASE MICRONS`): a technology LEF must be \
@@ -641,7 +691,9 @@ impl<'a> Parser<'a> {
     fn parse(&mut self, lef: &mut Lef) -> Result<()> {
         while let Some(keyword) = self.peek() {
             self.at += 1;
-            match keyword {
+            // Keywords are written in any case (`ViaRULE` in IHP's
+            // technology LEF)
+            match keyword.to_ascii_uppercase().as_str() {
                 "UNITS" => self.units(lef)?,
                 "MANUFACTURINGGRID" => {
                     lef.manufacturing_grid = Some(self.number()?);
@@ -857,9 +909,19 @@ impl<'a> Parser<'a> {
                     antenna.side_ratio = Some(self.number()?);
                     self.statement()?;
                 }
+                "ANTENNACUMAREARATIO" => {
+                    antenna.cum_area_ratio = Some(self.number()?);
+                    self.statement()?;
+                }
+                "ANTENNACUMSIDEAREARATIO" => {
+                    antenna.cum_side_ratio = Some(self.number()?);
+                    self.statement()?;
+                }
                 // A plain number, or `PWL ( ( d1 r1 ) ( d2 r2 ) ... )`
                 keyword @ ("ANTENNADIFFAREARATIO"
                 | "ANTENNADIFFSIDEAREARATIO"
+                | "ANTENNACUMDIFFAREARATIO"
+                | "ANTENNACUMDIFFSIDEAREARATIO"
                 | "ANTENNAAREADIFFREDUCEPWL") => {
                     let words = self.statement()?;
                     let numbers: Vec<f64> = words
@@ -886,6 +948,8 @@ impl<'a> Parser<'a> {
                     match keyword {
                         "ANTENNADIFFAREARATIO" => antenna.diff_area_ratio = points,
                         "ANTENNADIFFSIDEAREARATIO" => antenna.diff_side_ratio = points,
+                        "ANTENNACUMDIFFAREARATIO" => antenna.cum_diff_area_ratio = points,
+                        "ANTENNACUMDIFFSIDEAREARATIO" => antenna.cum_diff_side_ratio = points,
                         _ => antenna.area_diff_reduce = points,
                     }
                 }
@@ -1041,8 +1105,10 @@ impl<'a> Parser<'a> {
             }
         }
         if cut {
-            return Ok(match spacing {
-                Some(spacing) if width > 0.0 => Some(LayerRead::Cut(Box::new(Cut {
+            // A cut layer may leave its cuts' size to the vias defined
+            // on it: `finish` takes it from them
+            return Ok(spacing.map(|spacing| {
+                LayerRead::Cut(Box::new(Cut {
                     name: name.to_string(),
                     width,
                     spacing,
@@ -1050,9 +1116,8 @@ impl<'a> Parser<'a> {
                     above: above.unwrap_or((0.0, 0.0)),
                     resistance_ohm: cut_resistance,
                     antenna,
-                }))),
-                _ => None,
-            });
+                }))
+            }));
         }
         if !routing {
             return Ok(None);
