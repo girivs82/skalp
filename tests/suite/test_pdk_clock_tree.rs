@@ -490,6 +490,21 @@ fn a_looser_limit_takes_a_shallower_tree() {
             "{slowest} against {limit}"
         );
         assert!(timing.text().contains("its transition there at most"));
+        // The tree was built to that limit by the edge timing follows:
+        // what its lowest level was built to bring to the flip-flops
+        // is what timing then finds there, to a few parts in a hundred
+        // (the buffers land beside where they were meant, and the
+        // clock comes into them as the level above makes it)
+        assert!(
+            tree.built_to_ps > 0.0 && tree.built_to_ps <= limit,
+            "built to {} against {limit}",
+            tree.built_to_ps
+        );
+        assert!(
+            (slowest - tree.built_to_ps).abs() <= 0.05 * slowest,
+            "{slowest} against {} built to",
+            tree.built_to_ps
+        );
     }
     // Without a limit of its own a clock takes the one data nets are
     // repaired to

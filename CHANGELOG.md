@@ -267,6 +267,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with its default delay calculator (468.1 against 468.0 ps), and 40
   ps less than OpenSTA with `arnoldi`, which the measurements here
   use. All layouts are unchanged.
+- **Clock trees built by the edge timing follows** — a tree's buffers
+  and its depth were chosen by a straight-line figure for the buffer's
+  transition and a ramp through one time constant of wire, where timing
+  analysis has since moved to the cell's own tables and the edge they
+  describe. The tree builder now asks the same model: the buffer's edge
+  on its group's net at its latest, followed to each pin, for a clock
+  that comes into the buffer with a usual transition (the middle one
+  of its tables, as the straight-line figure was fitted). Each tree
+  reports what its lowest level was built to bring to the flip-flops
+  (`Tree::built_to_ps`). Against what timing then measures on the tree
+  as placed that is within 3% on the test library (1051 ps built to
+  and 1041 measured, 294 and 302, 105 and 106), within 5% on sky130
+  and gf180mcu down to clock limits of 0.08 ns and 0.5 ns, and up to
+  9% slow on IHP at 0.15 ns. At IHP's tightest limits (0.08 and
+  0.06 ns) it reads 13% to 38% slow: the middle transition of IHP's
+  tables is 329 ps, where the clock inside such a tree moves in 30 to
+  80 ps. That is on the safe side and costs buffers (the ALU's clock
+  at 0.06 ns takes three where one measures 57 ps); following what
+  each level really brings to the next is left for later, with where
+  placement puts a tree's buffers (it moves the lower ones off their
+  planned places, toward the buffer above). All 24 builds come out
+  byte for byte as before: where the old figure and the new chose
+  differently (the sky130 FIFO's write clock, first built to a tree
+  that measured 777 ps against 750), the old one was built again to
+  the tree the new one takes at once. A tree found slower than its
+  limit is now built again to less than what it was built to, not to
+  less than its aim, which the same tree could still meet: with the earlier figure the
+  IHP FIFO at 0.06 ns went three rounds to the same tree at 60.16 ps
 - **The end of an edge, as a transistor makes it** — on the heaviest
   nets a rising edge at its driver came out 2% to 4% shorter than a
   circuit simulation has it (the known limit of the entry below). New

@@ -16,10 +16,12 @@
 //!   half again, to the same depth everywhere, so that the groups hold the
 //!   same number of pins (to within one) and cover areas of like size.
 //!   The depth is the least at which the strongest buffer brings the
-//!   clock to every pin of every group within the slew target: its own
-//!   transition into the group's pins and wire, made slower on the way to
-//!   the farthest pin by the wire's resistance (see [`super::repair`] for
-//!   the target and the load model, [`super::wires`] for the wire);
+//!   clock to every pin of every group within the slew target: its edge
+//!   on the group's pins and wire, from its own tables, followed through
+//!   the wire to each pin as timing analysis follows it at its latest,
+//!   for a clock that comes into the buffer with a usual transition (see
+//!   [`super::repair`] for the target, [`super::wires`] for the edge and
+//!   the wire);
 //! - each group gets a buffer at its middle, the same cell for the whole
 //!   level: the smallest that does the same for every group;
 //! - the buffers are the pins of the next level up, until what is left
@@ -55,12 +57,14 @@
 use super::design::{Design, NetPin, Terminals};
 use super::lef::{Lef, PinDirection};
 use super::timing::NetSlew;
-use super::wires::{elmore_ps, ramp_through, ExtractionRules, Footprint, Swing, WireModel};
+use super::wires::{
+    pi_load, ways, ExtractionRules, Footprint, Source, Swing, Transition, WireModel,
+};
 use super::Result;
 use crate::collections::HashMap;
 use skalp_lir::gate_netlist::{Cell, CellId, GateNet, GateNetId, GateNetlist};
 use skalp_lir::pdk_netlist::{instance_name, PhysicalNetlist};
-use skalp_lir::tech_library::{CellDrive, CellFunction, LibraryCell, TechLibrary};
+use skalp_lir::tech_library::{CellFunction, LibraryCell, TechLibrary};
 
 /// One clock's tree
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -75,6 +79,11 @@ pub struct Tree {
     /// drives within the slew target (no buffer in the library is strong
     /// enough to reduce it further)
     pub overloaded: bool,
+    /// The slowest transition the tree was built to bring to a pin of
+    /// the clock's own (its lowest level's estimate), in picoseconds,
+    /// taking the clock to come into a buffer with a usual transition:
+    /// about what timing analysis then finds on the tree as placed
+    pub built_to_ps: f64,
 }
 
 impl Tree {
@@ -129,6 +138,8 @@ struct Builder<'a> {
     own: Footprint,
     /// How the library states a transition time
     swing: Swing,
+    /// A cell's edge on a net, as timing analysis takes it
+    source: Source,
     /// The slowest transition a clock pin may see, in picoseconds
     slew_ps: f64,
 }
@@ -142,33 +153,103 @@ impl Builder<'_> {
             + self.wires.estimate(&points, Some(&self.own)).capacitance_ff
     }
 
-    /// The slowest transition a pin of a group sees when a cell with
-    /// `drive` at `from` drives the group, in picoseconds: the cell's own
-    /// transition into the pins and the wire that joins them, made slower
-    /// on the way to each pin by the wire's resistance, as timing analysis
-    /// will find it ([`super::wires::ramp_through`] over the Elmore delay
-    /// to the pin)
-    fn slew_at_pins(&self, drive: &CellDrive, from: (i64, i64), group: &[Load]) -> f64 {
+    /// The slowest transition a pin of a group sees when `cell` at `from`
+    /// drives the group, in picoseconds, as timing analysis will find it
+    /// at its latest: the cell's edge on the net as it sees it
+    /// ([`Source::latest_into`], from the cell's own tables for a clock
+    /// that comes in with a usual transition), followed through the
+    /// wire to each pin ([`super::wires::Transition::through`]). A cell
+    /// without tables is taken by its drive's straight line, as a ramp
+    /// behind a resistor.
+    fn slew_at_pins(&self, cell: &LibraryCell, from: (i64, i64), group: &[Load]) -> f64 {
+        let Some(drive) = cell.drive.as_ref() else {
+            return f64::INFINITY;
+        };
         let mut points = vec![from];
         points.extend(group.iter().map(|l| l.at));
         let mut pins = vec![0.0];
         pins.extend(group.iter().map(|l| l.capacitance_ff));
         let branches = self.wires.branches(&points, Some(&self.own));
-        let load =
-            pins.iter().sum::<f64>() + branches.iter().map(|b| b.capacitance_ff).sum::<f64>();
-        let leaves = drive.slew_ps(load);
-        let farthest = elmore_ps(&branches, &pins)
-            .into_iter()
-            .fold(0.0_f64, f64::max);
-        ramp_through(farthest, leaves, self.swing).1
+        let seen = pi_load(&branches, &pins);
+        let ways = ways(&branches, &pins);
+        // The capacitance the net is to a cell with the transition
+        // `slew_at`: what takes the charge between the thresholds
+        let charged = |slew_at: &dyn Fn(f64) -> f64| {
+            let mut at_ff = seen.total_ff;
+            if seen.far_ff > 0.0 && seen.ohm > 0.0 {
+                for _ in 0..32 {
+                    let next = seen.charged_ff(
+                        self.swing.ramp(slew_at(at_ff)),
+                        self.swing.lower,
+                        self.swing.upper,
+                    );
+                    let settled = (next - at_ff).abs() <= 1e-6 * seen.total_ff;
+                    at_ff = next;
+                    if settled {
+                        break;
+                    }
+                }
+            }
+            at_ff
+        };
+        let slowest = |mut edge: Transition| {
+            let at_pin = edge.slew_ps;
+            ways.iter()
+                .map(|way| edge.through(*way, self.swing).1)
+                .fold(at_pin, f64::max)
+        };
+        // From the cell's tables, for a clock that comes into the cell
+        // with a usual transition: the middle one its table is given
+        // for (what comes in is the level above's to settle, and that
+        // is not built yet; the tree as placed is measured and built
+        // tighter where this was not enough)
+        let mut worst: Option<f64> = None;
+        for arc in cell.tables.iter().flat_map(|tables| &tables.delays) {
+            for (slew, delay) in [
+                (&arc.rise_transition, &arc.cell_rise),
+                (&arc.fall_transition, &arc.cell_fall),
+            ] {
+                let Some(slew) = slew else {
+                    continue;
+                };
+                let coming_in = slew
+                    .slew_ps
+                    .get(slew.slew_ps.len() / 2)
+                    .copied()
+                    .unwrap_or(0.0);
+                let slew_at = |load_ff: f64| slew.at(coming_in, load_ff);
+                let at_ff = charged(&slew_at);
+                let edge = match delay {
+                    Some(delay) => self.source.latest_into(&seen, at_ff, slew_at, |load_ff| {
+                        delay.at(coming_in, load_ff)
+                    }),
+                    None => self
+                        .source
+                        .edge_into(&seen, at_ff, slew_at, None::<fn(f64) -> f64>),
+                };
+                let found = slowest(edge);
+                worst = Some(worst.map_or(found, |worst| worst.max(found)));
+            }
+        }
+        worst.unwrap_or_else(|| {
+            let slew_at = |load_ff: f64| drive.slew_ps(load_ff);
+            let at_ff = charged(&slew_at);
+            slowest(
+                self.source
+                    .edge_into(&seen, at_ff, slew_at, None::<fn(f64) -> f64>),
+            )
+        })
     }
 
-    /// Whether a cell with `drive` at `from` brings the clock to every
-    /// pin of a group within the slew target, with a load its library
-    /// allows
-    fn drives(&self, drive: &CellDrive, from: (i64, i64), group: &[Load]) -> bool {
-        self.load(from, group) <= drive.max_capacitance_ff.unwrap_or(f64::INFINITY)
-            && self.slew_at_pins(drive, from, group) <= self.slew_ps
+    /// Whether `cell` at `from` brings the clock to every pin of a group
+    /// within the slew target, with a load its library allows
+    fn drives(&self, cell: &LibraryCell, from: (i64, i64), group: &[Load]) -> bool {
+        let limit = cell
+            .drive
+            .as_ref()
+            .and_then(|drive| drive.max_capacitance_ff)
+            .unwrap_or(f64::INFINITY);
+        self.load(from, group) <= limit && self.slew_at_pins(cell, from, group) <= self.slew_ps
     }
 
     /// The loads in `2^depth` groups by where they are
@@ -204,23 +285,38 @@ impl Builder<'_> {
         Self::split(upper, depth - 1, out);
     }
 
-    /// The loads in the fewest even groups that a buffer with `drive` at
+    /// The loads in the fewest even groups that the buffer `cell` at
     /// each group's middle drives within the slew target. Groups of one
     /// pin are as far as splitting goes.
-    fn groups(&self, loads: &[Load], drive: &CellDrive) -> Vec<Vec<Load>> {
+    fn groups(&self, loads: &[Load], cell: &LibraryCell) -> Vec<Vec<Load>> {
         let mut depth = 0;
         loop {
             let mut groups = Vec::new();
             Self::split(loads.to_vec(), depth, &mut groups);
             let fits = groups
                 .iter()
-                .all(|group| group.len() == 1 || self.drives(drive, middle(group), group));
+                .all(|group| group.len() == 1 || self.drives(cell, middle(group), group));
             if fits {
                 return groups;
             }
             depth += 1;
         }
     }
+}
+
+/// What a tree is built to next when it was built to `aim_ps`, its
+/// lowest level was estimated to bring `built_to_ps` to the pins (0 when
+/// there is no estimate), and timing analysis measured `measured_ps`
+/// there, over the limit `limit_ps`: tighter, by as much as it was over,
+/// than what it was built to bring. That may be well within its aim, and
+/// an aim the same tree still meets would build the same tree again.
+pub(super) fn tighter_aim(aim_ps: f64, built_to_ps: f64, limit_ps: f64, measured_ps: f64) -> f64 {
+    let built_to = if built_to_ps > 0.0 {
+        aim_ps.min(built_to_ps)
+    } else {
+        aim_ps
+    };
+    built_to * limit_ps / measured_ps
 }
 
 /// The middle of a group
@@ -332,7 +428,7 @@ pub fn build(
         let strongest = buffers
             .iter()
             .max_by(|a, b| a.1.total_cmp(&b.1))
-            .and_then(|(cell, _)| cell.drive.as_ref());
+            .map(|(cell, _)| *cell);
         // The source (a cell's output or an input port) and the pins the
         // clock is brought to
         let mut source: Option<(Option<usize>, (i64, i64))> = None;
@@ -388,20 +484,20 @@ pub fn build(
         // own whatever is outside.
         let source_drive = match source {
             Some(component) => {
-                let drive = netlist
+                let entry = netlist
                     .cells
                     .get(component)
                     .and_then(|cell| library.get_cell(&cell.cell_type))
-                    .and_then(|e| e.drive.as_ref());
-                match drive {
-                    Some(drive) => Some(drive),
+                    .filter(|entry| entry.drive.is_some());
+                match entry {
+                    Some(entry) => Some(entry),
                     None => continue,
                 }
             }
             None => None,
         };
         let source_drives = |builder: &Builder, level: &[Load]| match source_drive {
-            Some(drive) => builder.drives(drive, source_at, level),
+            Some(entry) => builder.drives(entry, source_at, level),
             None => level.len() == 1,
         };
         let all: Vec<(i64, i64)> = terminals.nets[n]
@@ -413,6 +509,7 @@ pub fn build(
             own: wires.footprint(&all),
             wires,
             swing,
+            source: Source::new(swing),
             slew_ps,
         };
 
@@ -442,11 +539,10 @@ pub fn build(
             let (cell, _) = buffers
                 .iter()
                 .find(|(cell, _)| {
-                    cell.drive.as_ref().is_some_and(|drive| {
-                        groups
+                    cell.drive.is_some()
+                        && groups
                             .iter()
-                            .all(|group| builder.drives(drive, middle(group), group))
-                    })
+                            .all(|group| builder.drives(cell, middle(group), group))
                 })
                 .or(buffers.iter().max_by(|a, b| a.1.total_cmp(&b.1)))
                 .expect("there are buffers");
@@ -456,6 +552,12 @@ pub fn build(
                 .and_then(|d| d.pin_capacitance_ff.get(&cell.inputs[0]))
                 .copied()
                 .unwrap_or(0.0);
+            if tree.levels.is_empty() {
+                tree.built_to_ps = groups
+                    .iter()
+                    .map(|group| builder.slew_at_pins(cell, middle(group), group))
+                    .fold(0.0_f64, f64::max);
+            }
             let single = groups.len() == 1;
             let mut above = Vec::with_capacity(groups.len());
             for group in groups {
@@ -1022,4 +1124,25 @@ pub fn mend(
         netlist.rebuild_net_connectivity();
     }
     Ok(mended)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tighter_aim;
+
+    #[test]
+    fn a_tree_found_too_slow_is_built_to_less_than_it_was_built_to() {
+        // Built to 59.5 ps within an aim of 60 and measured at 60.16: an
+        // aim tighter by 60 / 60.16 alone (59.84) is one the same tree
+        // meets, and nothing would change
+        let aim = tighter_aim(60.0, 59.5, 60.0, 60.16);
+        assert!(aim < 59.5, "{aim}");
+        assert!((aim - 59.5 * 60.0 / 60.16).abs() < 1e-9, "{aim}");
+        // Without an estimate the aim itself is what was built to
+        let aim = tighter_aim(60.0, 0.0, 60.0, 66.0);
+        assert!((aim - 60.0 * 60.0 / 66.0).abs() < 1e-9, "{aim}");
+        // A second round starts from the tighter aim, not from the limit
+        let again = tighter_aim(50.0, 49.0, 60.0, 61.0);
+        assert!(again < 49.0, "{again}");
+    }
 }

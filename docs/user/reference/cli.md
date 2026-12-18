@@ -504,7 +504,19 @@ estimate, nothing in it is fitted:
   pin takes moves with the state of the cell's other pins; IHP's sg13g2
   does for every pin), the latest arrivals are timed with the most of
   it and the earliest with the least, as OpenSTA times them, and the
-  limits on a net's load and transition are kept with the most. The wire's resistance comes from
+  limits on a net's load and transition are kept with the most. A real
+  gate is no capacitor, and that is a known limit of what a library of
+  tables can say: against a circuit simulation of IHP's cells a reader
+  takes about 1.2 times its library figure over the whole edge when
+  its own output switches with the net, and about 0.83 times when its
+  other inputs hold the output still; the difference is taken in the
+  second half of the edge, as the output moves, and the range's ends
+  describe the first half. With the most of the range at every reader
+  (as here and in OpenSTA) the middle of the driver's edge on a heavy
+  net comes 10% to 14% later than with the real gates (safe for
+  setup), and its transition time is off by 4% to 5% on average, too
+  slow or too fast with what the readers' other inputs are at (worst
+  seen: 9% too slow, 5% too fast). The wire's resistance comes from
   the LEF (sheet resistance over the wire's width). Each pin is, from
   the driver, a wait and then one time constant: the two have the mean
   of the wire's answer there (the Elmore sum over the tree: each
@@ -644,9 +656,11 @@ net is replaced by a tree of buffers:
 - the clock's pins are halved by position, across the longer side of the
   box around them, again and again until one buffer brings the clock
   to every pin of each group with its transition inside the limit: the
-  buffer's own transition into the pins and the wire of the group (as in
-  the load repair), made slower on the way to the farthest pin by the
-  wire's resistance. Every group is halved
+  buffer's edge on the pins and the wire of the group, from its own
+  tables and followed through the wire to each pin as timing follows
+  it at its latest (see "What a driver sees"), for a clock that comes
+  into the buffer with a usual transition (the middle one of the
+  buffer's tables). Every group is halved
   the same number of times, so the groups of a level hold the same number
   of pins to within one;
 - every group gets the same buffer cell, the smallest that does so for
