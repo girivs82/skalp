@@ -573,6 +573,23 @@ estimate, nothing in it is fitted:
   On IHP's heaviest nets that is within about 1% of the simulation,
   rising and falling, where the first reading alone ended rising edges
   2% to 4% too soon.
+  Where a transistor's current begins to fall off is the cell's own,
+  whatever it drives, but its tables tell it only where the output is
+  slow against everything before it in the cell. Under a light load (a
+  strong buffer on a clock net, in the first stretch of a table that
+  begins at 1 fF) the edge is over in the time the cell's inside takes,
+  and the tables read there as a current that never falls off. So the
+  second reading takes the later of two beginnings: the one the tables
+  give at the net's load, and the one they give at the heaviest load
+  they hold, for the sharpest edge at the input. Simulated alone, IHP's
+  sg13g2_buf_16 has the same shape of edge into 218 fF as into 2,400 fF;
+  into 51 fF at its pin and 301 fF behind 220 ohm, the far end's
+  transition is 152.8 ps rising and 125.1 ps falling in the circuit,
+  159.7 ps and 135.4 ps as read from the simulated cell's own tables
+  (143.6 ps and 113.8 ps with the beginning read at the load alone: too
+  sharp, and a clock tree was built over its limit on it). At the
+  driver's pin the reading is on the slow side: 102 ps and 70 ps against
+  92 ps and 59 ps.
 - *Checks.* Arrivals are followed from every flip-flop's clocked output
   and every input port to every flip-flop input and output port, the
   latest and the earliest apart, once for each clock edge that launches

@@ -241,9 +241,13 @@ impl Builder<'_> {
                 let slew_at = |load_ff: f64| slew.at(coming_in, load_ff);
                 let at_ff = charged(&slew_at);
                 let edge = match delay {
-                    Some(delay) => self.source.latest_into(&seen, at_ff, slew_at, |load_ff| {
-                        delay.at(coming_in, load_ff)
-                    }),
+                    Some(delay) => self.source.latest_into(
+                        &seen,
+                        at_ff,
+                        slew_at,
+                        |load_ff| delay.at(coming_in, load_ff),
+                        super::timing::alone(slew, delay),
+                    ),
                     None => self
                         .source
                         .edge_into(&seen, at_ff, slew_at, None::<fn(f64) -> f64>),
