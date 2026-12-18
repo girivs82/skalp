@@ -267,6 +267,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with its default delay calculator (468.1 against 468.0 ps), and 40
   ps less than OpenSTA with `arnoldi`, which the measurements here
   use. All layouts are unchanged.
+- **Clock trees built on what their own levels bring** — a tree's
+  estimate took the clock to come into every buffer with the middle
+  transition of its tables, which read 13% to 38% slow on IHP's
+  tightest trees, and placement then moved the lower buffers off their
+  planned places toward the buffer above (the top net of the sky130
+  FIFO's write clock at a 0.15 ns limit measured 79 ps where its plan
+  said 114). Three rules change:
+  - a tree is built again until every level is built on the transition
+    the level above brings it, from the source down; a clock port's
+    edge is taken as timing takes it (a clean step, its stated
+    transition, or its driving cell's);
+  - each buffer below the top level is planned on the side of its pins
+    that faces the buffer above, as far as it still drives them within
+    the limit, and every buffer of a tree now keeps its place when the
+    design's wires are shortened (only the one a port drives did);
+  - when a failing check has a tree built tighter and the source
+    cannot drive the result (a buffer for every other flip-flop, with
+    levels of them above), that tree is no longer taken; the one
+    before it stands and early data is left to hold repair.
+  What a tree was built to bring to its flip-flops is then what timing
+  measures on it as placed, to within 0.1% to 1.6% on IHP (clock limits
+  0.15, 0.08 and 0.06 ns: 59.6 ps built to and 59.7 measured, 60.4 and
+  60.3, 103.6 and 102.0), 0.7% on gf180mcu and 1.6% to 3.5% on sky130
+  (limits 0.3 to 0.08 ns), and 4% on the test library. Of the 24
+  builds 23 come out byte for byte as before: their trees are one
+  buffer, or one level. The IHP FIFO's write clock, of two levels,
+  keeps its four buffers where the old tree was mended to six on its
+  routed wires; its skew is 85 ps where the six had 45, with setup and
+  hold as before (5.841 and 0.267 ns). On the suite's 1 GHz shift
+  register the tree no longer taken had 252 buffers for 256
+  flip-flops; the hold tests now run on 192 flip-flops, where the
+  register with a tree its port can drive also meets setup on its
+  routed wires
 - **Clock trees built by the edge timing follows** — a tree's buffers
   and its depth were chosen by a straight-line figure for the buffer's
   transition and a ramp through one time constant of wire, where timing

@@ -142,7 +142,9 @@ fn early(with_delay_cell: bool) -> Built {
     build_on(
         library(with_delay_cell),
         lef(with_delay_cell),
-        &SHIFT.replace("400MHz", "1000MHz"),
+        &SHIFT
+            .replace("400MHz", "1000MHz")
+            .replace("bit[64]", "bit[48]"),
         Some(2000.0),
     )
 }
