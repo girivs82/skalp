@@ -267,6 +267,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with its default delay calculator (468.1 against 468.0 ps), and 40
   ps less than OpenSTA with `arnoldi`, which the measurements here
   use. All layouts are unchanged.
+- **The vias of a wire that is not routed yet** — before routing, a
+  net's wire is a spanning tree over its pins, and its resistance was
+  its metal's alone. A routed wire goes through vias, and on IHP they
+  are most of its resistance (20 ohm a cut between the lower layers:
+  the FIFO's routed write clock has 245 ohm of metal and 90 vias).
+  Capacitance as placed was within 3% of the routed wires', but the
+  delay of a wire to its far pin, summed over the nets of the IHP FIFO
+  and ALU, was 15% and 12% of what it is as routed, so clock trees were
+  planned on wires that fast and mended once routed, and load repair
+  found its slow nets only after routing. The tree now counts the vias
+  a route cannot do without, each with its cut's resistance from the
+  LEF: the driver's from its pin up to the layer its wire leaves on,
+  one where a connection turns its corner, and one where a connection
+  leaves a point on the other layer than the wire came to it on (a
+  connection round a corner is half one L and half the other, and its
+  vias are counted by those shares). The same sums are now 81% and 86%,
+  single nets between half and one and a half times: a router's tree
+  is not the spanning tree, and its detours add vias of their own. The
+  IHP FIFO's write clock at a 0.15 ns limit is planned as a buf_4 and
+  four buf_8 and stands as routed (133 ps; it was planned with two
+  buffers below the top and mended to four buf_16); over the five IHP
+  builds and the six at tighter clock limits, trees are mended after
+  routing in two where it was six. Of the 24 builds 12 are byte for
+  byte as before and 12 change, all clean: setup on sky130 within
+  0.03 ns of before, on gf180mcu the hierarchical ALU 1.544 ns (was
+  1.792) and the ALU 1.368 ns (1.411), on IHP the FIFO 5.877 ns
+  (5.840) and the ALU 0.725 ns (0.718). The timing tests' by-hand
+  figures take an edge behind a wire as a straight ramp; with vias in
+  the fixture's wires they and the analysis are three ten-thousandths
+  of a picosecond apart, and the comparison allows five parts in a
+  million
 - **A strong cell's edge behind a wire, read where its tables tell** —
   the three buffers the rules below left on the IHP FIFO's write clock
   (a buf_2, then two buf_16 with 74 flip-flops each over 900 um) read

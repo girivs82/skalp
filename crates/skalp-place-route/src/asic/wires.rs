@@ -7,7 +7,10 @@
 //! - **Its length and layers.** A spanning tree over the net's pins, each
 //!   connection an L of one horizontal and one vertical run, on the lowest
 //!   horizontal and vertical routing layers above the cells' own pin layer
-//!   ([`Lef::route_layers`]).
+//!   ([`Lef::route_layers`]). Its resistance is the metal's and that of
+//!   the vias a route cannot do without: the driver's up from its pin,
+//!   one at every corner, one where a connection leaves a point on the
+//!   other layer than the wire came on ([`WireModel::branches`]).
 //! - **Its neighbours.** Most of a routed wire's capacitance in a dense
 //!   process is to the wires beside it, and how near those are depends on
 //!   how full the layer is. Every net's tree is laid over a grid, with the
@@ -1649,6 +1652,11 @@ pub struct WireModel<'a> {
     /// Index of the layer horizontal runs are on, and vertical ones
     horizontal: usize,
     vertical: usize,
+    /// The resistance of the vias a wire that is not routed yet is
+    /// taken to go through: from a cell's pin up to the horizontal layer
+    /// and up to the vertical one, and between the two, in ohms (one cut
+    /// of each cut layer between)
+    climbs: Climbs,
     dbu: f64,
     /// The grid: origin, square side (database units), squares each way
     origin: (i64, i64),
@@ -1670,6 +1678,15 @@ pub struct WireModel<'a> {
     /// What lies on each track, where the nets' wires are laid by their
     /// routes (see [`WireModel::with_wires`])
     tracks: Option<Tracks>,
+}
+
+/// See [`WireModel::climbs`]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Climbs {
+    /// From a pin to the horizontal layer, and to the vertical one
+    from_pin: [f64; 2],
+    /// Between the horizontal layer and the vertical one
+    turn: f64,
 }
 
 /// What lies on every track of every layer, stretch by stretch along it:
@@ -1891,10 +1908,29 @@ impl<'a> WireModel<'a> {
         let pitch = layers[horizontal].pitch.max(layers[vertical].pitch);
         let side = ((TRACKS_PER_SQUARE * pitch * dbu).round() as i64).max(1);
         let squares = |span: i64| (((span.max(1)) + side - 1) / side).max(1) as usize;
+        // The cells' pins are on the layer below the lower of the two
+        // (see [`Lef::route_layers`]); through the cut layers from one
+        // layer up to another, one cut of each
+        let climb = |from: usize, to: usize| -> f64 {
+            (from.min(to)..from.max(to))
+                .map(|layer| {
+                    lef.layers[layer]
+                        .cut_above
+                        .as_ref()
+                        .map_or(0.0, |cut| cut.resistance_ohm)
+                })
+                .sum()
+        };
+        let pins = horizontal.min(vertical).saturating_sub(1);
+        let climbs = Climbs {
+            from_pin: [climb(pins, horizontal), climb(pins, vertical)],
+            turn: climb(horizontal, vertical),
+        };
         let mut model = WireModel {
             rules,
             horizontal,
             vertical,
+            climbs,
             dbu,
             origin: (x0, y0),
             side,
@@ -3047,7 +3083,28 @@ impl<'a> WireModel<'a> {
     /// connection, from a point joined earlier to the point it joins,
     /// starting at the first point (a net's driver). `own` as for
     /// [`WireModel::estimate`].
+    ///
+    /// A connection's resistance is its metal's and that of the vias a
+    /// routed wire goes through on its way, which on a process with
+    /// thick metal and small cuts is most of it (IHP's cuts between
+    /// its lower layers are 20 ohm each, as much as 40 um of wire):
+    /// - the driver's own, from its pin up to the layer its wire
+    ///   leaves on;
+    /// - one between the two layers where a connection turns its
+    ///   corner;
+    /// - one where a connection leaves a point on the other layer than
+    ///   the wire came to it on.
+    ///
+    /// A connection round a corner is half one L and half the other,
+    /// so it leaves on either layer and arrives on either, half each,
+    /// and the vias are counted by those shares. A reader's own vias,
+    /// from the wire down to its pin, carry that pin alone and are left
+    /// out.
     pub fn branches(&self, points: &[(i64, i64)], own: Option<&Footprint>) -> Vec<Branch> {
+        // Per point: the share of the wire that comes to it on the
+        // horizontal layer (the rest on the vertical); none at the
+        // driver, which is a pin
+        let mut comes: Vec<Option<f64>> = vec![None; points.len()];
         Self::tree(points)
             .into_iter()
             .map(|(from, to)| {
@@ -3068,6 +3125,30 @@ impl<'a> WireModel<'a> {
                         });
                     },
                 );
+                let (a, b) = (points[from], points[to]);
+                // The share that leaves horizontally, and that arrives so
+                let (leaves, arrives) = match (a.0 != b.0, a.1 != b.1) {
+                    // No wire at all: the point is the one it joins
+                    (false, false) => {
+                        comes[to] = comes[from];
+                        return branch;
+                    }
+                    (true, false) => (1.0, 1.0),
+                    (false, true) => (0.0, 0.0),
+                    (true, true) => {
+                        branch.resistance_ohm += self.climbs.turn;
+                        (0.5, 0.5)
+                    }
+                };
+                branch.resistance_ohm += match comes[from] {
+                    None => {
+                        leaves * self.climbs.from_pin[0] + (1.0 - leaves) * self.climbs.from_pin[1]
+                    }
+                    Some(came) => {
+                        (came * (1.0 - leaves) + (1.0 - came) * leaves) * self.climbs.turn
+                    }
+                };
+                comes[to] = Some(arrives);
                 branch
             })
             .collect()
@@ -4168,6 +4249,70 @@ mod tests {
         // One point, or none, is no wire
         assert_eq!(model.estimate(&[(5, 5)], None), WireEstimate::default());
         assert_eq!(model.estimate(&[], None), WireEstimate::default());
+    }
+
+    #[test]
+    fn a_wire_not_routed_yet_goes_through_the_vias_a_routed_one_would() {
+        let lef = demo_lef();
+        let (design, _) = place(&mesh(8), &lef, &with_taps()).unwrap();
+        let terminals = Terminals::of(&design, &lef);
+        let model = WireModel::new(&design, &lef, &terminals, None).unwrap();
+        // Pins on li1, horizontal wires on met1 and vertical ones on met2
+        let (li1, met1, met2) = (&lef.layers[0], &lef.layers[1], &lef.layers[2]);
+        let cut =
+            |layer: &crate::asic::lef::Layer| layer.cut_above.as_ref().unwrap().resistance_ohm;
+        let (mcon, via) = (cut(li1), cut(met1));
+        assert!(mcon > 0.0 && via > 0.0);
+        let along =
+            |layer: &crate::asic::lef::Layer, um: f64| um * layer.sheet_resistance / layer.width;
+        // Straight along the rows: up from the driver's pin to met1
+        let straight = model.branches(&[(10_000, 20_000), (25_000, 20_000)], None);
+        assert!(close(straight[0].resistance_ohm, mcon + along(met1, 15.0)));
+        // Straight up the rows: up to met2
+        let up = model.branches(&[(10_000, 20_000), (10_000, 14_000)], None);
+        assert!(close(up[0].resistance_ohm, mcon + via + along(met2, 6.0)));
+        // Round a corner: either L, half each; up to met1 or to met2,
+        // and between the two at the corner
+        let bent = model.branches(&[(10_000, 20_000), (22_000, 25_000)], None);
+        assert!(close(
+            bent[0].resistance_ohm,
+            mcon + 0.5 * via + via + along(met1, 12.0) + along(met2, 5.0)
+        ));
+        // A tree: along the rows and then up them is a change of layer
+        // where the second connection leaves the first; on along the
+        // rows is none; round a corner after a straight one is half a
+        // change, and its own corner
+        let points = [
+            (10_000, 20_000),
+            (25_000, 20_000),
+            (25_000, 29_000),
+            (25_000, 41_000),
+            (40_000, 50_000),
+        ];
+        let tree = model.branches(&points, None);
+        let ohms: Vec<f64> = tree.iter().map(|branch| branch.resistance_ohm).collect();
+        assert_eq!(
+            tree.iter().map(|b| (b.from, b.to)).collect::<Vec<_>>(),
+            [(0, 1), (1, 2), (2, 3), (3, 4)]
+        );
+        assert!(close(ohms[0], mcon + along(met1, 15.0)));
+        assert!(close(ohms[1], via + along(met2, 9.0)));
+        assert!(close(ohms[2], along(met2, 12.0)));
+        assert!(close(
+            ohms[3],
+            0.5 * via + via + along(met1, 15.0) + along(met2, 9.0)
+        ));
+        // A point on the one it joins has no wire, and what goes on
+        // from it leaves as from the one below
+        let twice = model.branches(
+            &[(10_000, 20_000), (10_000, 20_000), (10_000, 14_000)],
+            None,
+        );
+        assert_eq!(twice[0].resistance_ohm, 0.0);
+        assert!(close(
+            twice[1].resistance_ohm,
+            mcon + via + along(met2, 6.0)
+        ));
     }
 
     /// One side of a wire among neighbours that each hold metal with a
