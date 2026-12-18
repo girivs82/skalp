@@ -119,7 +119,10 @@ fn library(with_delay_cell: bool) -> TechLibrary {
     } else {
         Vec::new()
     };
-    import_liberty_with(&liberty, &delay, &clock_buffers, &delay)
+    // The buffers named for clock trees stay with the clocks, as they do in
+    // a PDK that bars its clock cells from logic
+    let barred: Vec<String> = delay.iter().chain(&clock_buffers).cloned().collect();
+    import_liberty_with(&liberty, &barred, &clock_buffers, &delay)
         .expect("the library imports")
         .0
 }

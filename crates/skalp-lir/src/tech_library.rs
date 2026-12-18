@@ -167,6 +167,13 @@ pub struct LibraryCell {
     /// Liberty file gives them. `None` for the built-in libraries.
     #[serde(default)]
     pub tables: Option<CellTables>,
+
+    /// For a buffer kept for clock trees ([`CellFunction::ClkBuf`]):
+    /// whether it may stand behind an ordinary net's driver too, because
+    /// only its being named for clocks keeps it from logic (no list of
+    /// cells to leave out names it, and the library does not bar it)
+    #[serde(default)]
+    pub buffers_loads: bool,
 }
 
 /// The electrical side of a physical library cell: how fast its output
@@ -860,6 +867,7 @@ impl LibraryCell {
             clk_to_q_ps: None,
             drive: None,
             tables: None,
+            buffers_loads: false,
             ram_info: None,
             dsp_info: None,
             pll_info: None,
@@ -3364,6 +3372,7 @@ impl TomlCell {
             clk_to_q_ps: self.clk_to_q_ps,
             drive: None,
             tables: None,
+            buffers_loads: false,
             ram_info: self.ram_info.map(|ri| RamCellInfo {
                 block_bits: ri.block_bits,
                 aspect_ratios: ri.aspect_ratios,

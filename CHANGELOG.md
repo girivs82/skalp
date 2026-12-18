@@ -267,6 +267,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with its default delay calculator (468.1 against 468.0 ps), and 40
   ps less than OpenSTA with `arnoldi`, which the measurements here
   use. All layouts are unchanged.
+- **A heavy net goes behind the buffer that reaches it soonest** —
+  load repair put each group of a heavy net's readers behind the
+  smallest buffer that drives the group within the transition target.
+  Small and in time is what a delay cell is too, and a library lists
+  its delay cells as buffers. On IHP, whose buffers are all named for
+  clock trees (it has no cells of its own for them), load repair had
+  nothing but the three `sg13g2_dlygate4sd*_1` cells: every worst path
+  of the ALU, the hierarchical ALU and the FIFO went through one of
+  them driving 32 to 50 pins, at 0.6 to 0.9 ns each (14, 6 and 3 such
+  cells in the three netlists), and an input port with no
+  `--driving-cell` was taken to drive what a delay gate does. Now a
+  group goes behind the buffer through which it gets its edge soonest
+  by the library's figures (what the buffer's input adds to the
+  driver's delay, and the buffer's own delay into the group; the
+  smallest among equals), and a buffer named with `--clock-buffer`
+  that no `--library-exclude` list names is a buffer for a heavy net
+  as well (it is still no cell for logic; sky130's `clkbuf` cells are
+  on its flow's exclusion list and stay with the clocks). No delay
+  gate is left in the IHP netlists, and setup slack there is 1.453 ns
+  on the ALU (was 0.725), 1.697 ns on the hierarchical ALU (1.380) and
+  6.038 ns on the FIFO (5.877). Of the 24 builds 13 are byte for byte
+  as before and 11 change, all clean. On sky130 and gf180mcu the
+  choice matters less (their smallest buffer in time is seldom late):
+  the mean slack over a design's ends moves by -13 to +63 ps, and the
+  worst slack with it by -66 to +112 ps, which is what any change of a
+  buffer moves these layouts by. Parting a group further wherever two
+  buffers would be sooner than one by the same figures was measured on
+  all 24 builds and left out: it gained nothing over them. Nets that
+  are within the transition target and slow all the same (a weak cell
+  into 30 pins at a loose `--max-slew`) are left as they are; a
+  tighter `--max-slew` repairs them. Hold repair still takes only the
+  library's ordinary buffers and the `--hold-buffer` cells
 - **The vias of a wire that is not routed yet** — before routing, a
   net's wire is a spanning tree over its pins, and its resistance was
   its metal's alone. A routed wire goes through vias, and on IHP they

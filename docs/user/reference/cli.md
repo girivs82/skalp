@@ -315,7 +315,7 @@ skalp build design.sk -t gates -o build/gates \
 | `--driving-cell <cell>` | The library cell taken to drive every input port that states no `input_transition` in the source: a buffer or an inverter of the `--library`. Works with `--library` alone too (it is then only written to `design.sdc`). See "What drives the inputs" below |
 | `--no-repair` | Place the netlist as synthesized: no drivers sized up, no buffers added |
 | `--no-timing-driven` | Place for the least wire alone: do not place again with the nets weighed by their timing slack. See "Placing for timing" below |
-| `--clock-buffer <cell>` | Cells of the library to build clock trees from; `*` matches any text (sky130: `'sky130_fd_sc_hd__clkbuf_*'`). Repeatable. They are read for clocks alone, even when a `--library-exclude` list names them. Without it the trees take the library's ordinary buffers. See "Clock trees" below |
+| `--clock-buffer <cell>` | Cells of the library to build clock trees from; `*` matches any text (sky130: `'sky130_fd_sc_hd__clkbuf_*'`). Repeatable. They are read even when a `--library-exclude` list names them, and are then for clocks alone; named by no such list they also serve load repair as buffers for heavy nets (see "Repairing the loads"), and are still no cells for logic. Without it the trees take the library's ordinary buffers. See "Clock trees" below |
 | `--max-clock-slew <ns>` | The slowest transition a clock net may have: the trees are built to it (default: the target of `--max-slew`) |
 | `--no-clock-tree` | Leave each clock as one net, and time the design with ideal clocks |
 | `--fill-cell <cell>` | Cells of the LEF files to fill the rows with once the wires are drawn; `*` matches any text (IHP: `'sg13g2_fill_*'`). Repeatable. Every site no cell stands on gets one in `design_routed.def`, the widest that fits first; the netlist does not name them. A fill cell must be of class `CORE SPACER` with no metal but its power and ground pins: it goes in after the wires |
@@ -359,7 +359,19 @@ transition tables and `max_capacitance` allow:
   the plain buffer it would replace);
 - where no such cell is, the net's readers are split into groups by where
   they are, each small enough for a buffer, and a buffer is placed in the
-  middle of each group;
+  middle of each group: of the buffers that drive the group within the
+  transition target, the one through which the group gets its edge
+  soonest by the library's figures, counting what the buffer's input
+  adds to the driver's delay and the buffer's own delay into the group
+  (the smallest among equals). A delay cell the library lists as a
+  buffer drives a load in time and a nanosecond late, so it is taken
+  only where there is nothing else. The buffers are the library's
+  ordinary ones and, of those named with `--clock-buffer`, the ones no
+  `--library-exclude` list names: a library with no cells of its own
+  for clock trees (IHP's) has all its buffers named for them, and they
+  are its buffers for a heavy net as well. An input port with no
+  `--driving-cell` is taken to drive what the strongest of these
+  buffers does;
 - the new and the widened cells are legalized with as little movement of
   the rest as possible, and the loads are looked at again, until nothing
   is over.
@@ -1472,8 +1484,10 @@ skalp build design.sk -t gates -o build/gates --library-frequency 100 \
 ```
 
 It has no tap cells, so no `--tap-cell`; 0.15 ns is the clock
-transition LibreLane builds this PDK's trees to. What it needs that the
-other two do not:
+transition LibreLane builds this PDK's trees to. It has no cells of its
+own for clock trees either: its buffers are named for them, and since
+no exclusion list names them they buffer heavy nets too (see "Repairing
+the loads"). What it needs that the other two do not:
 
 - its only flip-flops have a reset (`sg13g2_dfrbpq_1`, reset when
   `RESET_B` is low): a register without one is that cell with the pin
