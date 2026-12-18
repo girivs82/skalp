@@ -1518,13 +1518,15 @@ pub fn build_clock_trees(
         // estimated to take, with each buffer at the middle of its group;
         // the tree as placed is what timing analysis measures. A clock
         // that comes out slower than the limit is built again from the
-        // same placement, to a limit tighter by as much as it was over.
+        // same placement, to a limit tighter by as much as it was over
+        // than what its lowest level was built to bring.
         let mut over = false;
         if for_slew + 1 < CLOCK_TREE_ROUNDS {
             for tree in &trees {
                 if let Some(measured) = measured(&tree.net) {
                     if measured > slew_ps && !tree.overloaded && !tree.levels.is_empty() {
-                        *aims.entry(tree.net.clone()).or_insert(slew_ps) *= slew_ps / measured;
+                        let aim = aims.entry(tree.net.clone()).or_insert(slew_ps);
+                        *aim = clock_tree::tighter_aim(*aim, tree.built_to_ps, slew_ps, measured);
                         over = true;
                     }
                 }

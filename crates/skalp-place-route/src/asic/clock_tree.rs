@@ -252,6 +252,7 @@ impl Builder<'_> {
         self.load(from, group) <= limit && self.slew_at_pins(cell, from, group) <= self.slew_ps
     }
 
+    /// The loads in `2^depth` groups by where they are
     fn split(mut loads: Vec<Load>, depth: usize, out: &mut Vec<Vec<Load>>) {
         if depth == 0 || loads.len() <= 1 {
             if !loads.is_empty() {
@@ -301,6 +302,21 @@ impl Builder<'_> {
             depth += 1;
         }
     }
+}
+
+/// What a tree is built to next when it was built to `aim_ps`, its
+/// lowest level was estimated to bring `built_to_ps` to the pins (0 when
+/// there is no estimate), and timing analysis measured `measured_ps`
+/// there, over the limit `limit_ps`: tighter, by as much as it was over,
+/// than what it was built to bring. That may be well within its aim, and
+/// an aim the same tree still meets would build the same tree again.
+pub(super) fn tighter_aim(aim_ps: f64, built_to_ps: f64, limit_ps: f64, measured_ps: f64) -> f64 {
+    let built_to = if built_to_ps > 0.0 {
+        aim_ps.min(built_to_ps)
+    } else {
+        aim_ps
+    };
+    built_to * limit_ps / measured_ps
 }
 
 /// The middle of a group
@@ -1108,4 +1124,25 @@ pub fn mend(
         netlist.rebuild_net_connectivity();
     }
     Ok(mended)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tighter_aim;
+
+    #[test]
+    fn a_tree_found_too_slow_is_built_to_less_than_it_was_built_to() {
+        // Built to 59.5 ps within an aim of 60 and measured at 60.16: an
+        // aim tighter by 60 / 60.16 alone (59.84) is one the same tree
+        // meets, and nothing would change
+        let aim = tighter_aim(60.0, 59.5, 60.0, 60.16);
+        assert!(aim < 59.5, "{aim}");
+        assert!((aim - 59.5 * 60.0 / 60.16).abs() < 1e-9, "{aim}");
+        // Without an estimate the aim itself is what was built to
+        let aim = tighter_aim(60.0, 0.0, 60.0, 66.0);
+        assert!((aim - 60.0 * 60.0 / 66.0).abs() < 1e-9, "{aim}");
+        // A second round starts from the tighter aim, not from the limit
+        let again = tighter_aim(50.0, 49.0, 60.0, 61.0);
+        assert!(again < 49.0, "{again}");
+    }
 }

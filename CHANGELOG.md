@@ -276,13 +276,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that comes into the buffer with a usual transition (the middle one
   of its tables, as the straight-line figure was fitted). Each tree
   reports what its lowest level was built to bring to the flip-flops
-  (`Tree::built_to_ps`); on the test library that is within 3% of what
-  timing then measures there, at limits that take one, two and three
-  levels (1051 ps built to and 1041 measured, 294 and 302, 105 and
-  106). All 24 builds, and the FIFO at tighter clock limits on sky130
-  (0.15 ns) and IHP (0.08 ns), come out byte for byte as before:
-  buffer strengths double from one cell to the next, and no choice sat
-  between the two figures
+  (`Tree::built_to_ps`). Against what timing then measures on the tree
+  as placed that is within 3% on the test library (1051 ps built to
+  and 1041 measured, 294 and 302, 105 and 106), within 5% on sky130
+  and gf180mcu down to clock limits of 0.08 ns and 0.5 ns, and up to
+  9% slow on IHP at 0.15 ns. At IHP's tightest limits (0.08 and
+  0.06 ns) it reads 13% to 38% slow: the middle transition of IHP's
+  tables is 329 ps, where the clock inside such a tree moves in 30 to
+  80 ps. That is on the safe side and costs buffers (the ALU's clock
+  at 0.06 ns takes three where one measures 57 ps); following what
+  each level really brings to the next is left for later, with where
+  placement puts a tree's buffers (it moves the lower ones off their
+  planned places, toward the buffer above). All 24 builds come out
+  byte for byte as before: where the old figure and the new chose
+  differently (the sky130 FIFO's write clock, first built to a tree
+  that measured 777 ps against 750), the old one was built again to
+  the tree the new one takes at once. A tree found slower than its
+  limit is now built again to less than what it was built to, not to
+  less than its aim, which the same tree could still meet: with the earlier figure the
+  IHP FIFO at 0.06 ns went three rounds to the same tree at 60.16 ps
 - **The end of an edge, as a transistor makes it** — on the heaviest
   nets a rising edge at its driver came out 2% to 4% shorter than a
   circuit simulation has it (the known limit of the entry below). New
