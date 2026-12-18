@@ -18,10 +18,9 @@
 //!   The depth is the least at which the strongest buffer brings the
 //!   clock to every pin of every group within the slew target: its edge
 //!   on the group's pins and wire, from its own tables, followed through
-//!   the wire to each pin as timing analysis follows it at its latest,
-//!   for a clock that comes into the buffer with a usual transition (see
-//!   [`super::repair`] for the target, [`super::wires`] for the edge and
-//!   the wire);
+//!   the wire to each pin as timing analysis follows it at its latest
+//!   (see [`super::repair`] for the target, [`super::wires`] for the
+//!   edge and the wire);
 //! - each group gets a buffer at its middle, the same cell for the whole
 //!   level: the smallest that does the same for every group;
 //! - the buffers are the pins of the next level up, until what is left
@@ -29,11 +28,24 @@
 //!   in at a port is given a single buffer to drive: what is outside the
 //!   design then sees one pin, and the tree is the design's own.
 //!
+//! A buffer's edge depends on the edge that comes into it, and that is
+//! the level above's to settle, which is built later. A level is
+//! therefore first built on a usual transition coming in. With the
+//! whole tree there, what each level brings to the next is worked out
+//! from the source down (a port's edge as timing analysis takes it: a
+//! clean step, its stated transition, or its driving cell's), and the
+//! tree is built again on those, until it is built on what it brings
+//! itself. Each buffer below the top level then leaves the middle of
+//! its pins for the side of them that faces the buffer above, as far as
+//! it still drives its pins within the target: the wire from above is
+//! shorter for it, and the clock earlier.
+//!
 //! Every flip-flop is then behind the same number of buffers of the same
 //! kinds, each driving about the same load over about the same distance.
-//! The buffer a clock's port drives keeps its place from then on:
-//! refining the placement for shorter wires does not move it (see
-//! [`super::detail::refine`]), or it would go to the port.
+//! The buffers keep their places from then on: refining the placement
+//! for shorter wires does not move them (see [`super::detail::refine`]),
+//! so that what the tree was built to bring to the flip-flops
+//! ([`Tree::built_to_ps`]) is what timing analysis finds there.
 //! What unevenness is left (groups are not identical, and the legal
 //! places of the buffers are not exactly their middles) is measured, not
 //! assumed: timing analysis follows the clock through the tree as built
@@ -63,7 +75,7 @@ use super::wires::{
 use super::Result;
 use crate::collections::HashMap;
 use skalp_lir::gate_netlist::{Cell, CellId, GateNet, GateNetId, GateNetlist};
-use skalp_lir::pdk_netlist::{instance_name, PhysicalNetlist};
+use skalp_lir::pdk_netlist::{instance_name, PhysicalNetlist, PortDrive};
 use skalp_lir::tech_library::{CellFunction, LibraryCell, TechLibrary};
 
 /// One clock's tree
@@ -80,9 +92,10 @@ pub struct Tree {
     /// enough to reduce it further)
     pub overloaded: bool,
     /// The slowest transition the tree was built to bring to a pin of
-    /// the clock's own (its lowest level's estimate), in picoseconds,
-    /// taking the clock to come into a buffer with a usual transition:
-    /// about what timing analysis then finds on the tree as placed
+    /// the clock's own (its lowest level's estimate, with every level
+    /// above bringing it what it was built to), in picoseconds: what
+    /// timing analysis then finds on the tree as placed, to a few parts
+    /// in a hundred
     pub built_to_ps: f64,
 }
 
@@ -157,11 +170,17 @@ impl Builder<'_> {
     /// drives the group, in picoseconds, as timing analysis will find it
     /// at its latest: the cell's edge on the net as it sees it
     /// ([`Source::latest_into`], from the cell's own tables for a clock
-    /// that comes in with a usual transition), followed through the
+    /// that comes in with a usual transition, within the limit), followed through the
     /// wire to each pin ([`super::wires::Transition::through`]). A cell
     /// without tables is taken by its drive's straight line, as a ramp
     /// behind a resistor.
-    fn slew_at_pins(&self, cell: &LibraryCell, from: (i64, i64), group: &[Load]) -> f64 {
+    fn slew_at_pins(
+        &self,
+        cell: &LibraryCell,
+        from: (i64, i64),
+        group: &[Load],
+        coming_in: Option<f64>,
+    ) -> f64 {
         let Some(drive) = cell.drive.as_ref() else {
             return f64::INFINITY;
         };
@@ -198,11 +217,11 @@ impl Builder<'_> {
                 .map(|way| edge.through(*way, self.swing).1)
                 .fold(at_pin, f64::max)
         };
-        // From the cell's tables, for a clock that comes into the cell
-        // with a usual transition: the middle one its table is given
-        // for (what comes in is the level above's to settle, and that
-        // is not built yet; the tree as placed is measured and built
-        // tighter where this was not enough)
+        // From the cell's tables, for the transition the clock comes
+        // into the cell with. That is the level above's to settle, and
+        // while that is not built it is taken as a usual one: the
+        // middle one the table is given for, and no slower than the
+        // tree is built to bring to any pin, this cell's own included.
         let mut worst: Option<f64> = None;
         for arc in cell.tables.iter().flat_map(|tables| &tables.delays) {
             for (slew, delay) in [
@@ -212,17 +231,23 @@ impl Builder<'_> {
                 let Some(slew) = slew else {
                     continue;
                 };
-                let coming_in = slew
-                    .slew_ps
-                    .get(slew.slew_ps.len() / 2)
-                    .copied()
-                    .unwrap_or(0.0);
+                let coming_in = coming_in.unwrap_or_else(|| {
+                    slew.slew_ps
+                        .get(slew.slew_ps.len() / 2)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .min(self.slew_ps)
+                });
                 let slew_at = |load_ff: f64| slew.at(coming_in, load_ff);
                 let at_ff = charged(&slew_at);
                 let edge = match delay {
-                    Some(delay) => self.source.latest_into(&seen, at_ff, slew_at, |load_ff| {
-                        delay.at(coming_in, load_ff)
-                    }),
+                    Some(delay) => self.source.latest_into(
+                        &seen,
+                        at_ff,
+                        slew_at,
+                        |load_ff| delay.at(coming_in, load_ff),
+                        super::timing::alone(slew, delay),
+                    ),
                     None => self
                         .source
                         .edge_into(&seen, at_ff, slew_at, None::<fn(f64) -> f64>),
@@ -241,15 +266,38 @@ impl Builder<'_> {
         })
     }
 
+    /// The slowest transition a pin of a group sees when an edge that
+    /// takes `slew_ps` at `from`, whatever it drives, is followed through
+    /// the wire to each pin: what an input port brings that is a clean
+    /// step or states its transition
+    fn ramp_at_pins(&self, slew_ps: f64, from: (i64, i64), group: &[Load]) -> f64 {
+        let mut points = vec![from];
+        points.extend(group.iter().map(|l| l.at));
+        let mut pins = vec![0.0];
+        pins.extend(group.iter().map(|l| l.capacitance_ff));
+        let branches = self.wires.branches(&points, Some(&self.own));
+        ways(&branches, &pins)
+            .iter()
+            .map(|way| Transition::straight(slew_ps).through(*way, self.swing).1)
+            .fold(slew_ps, f64::max)
+    }
+
     /// Whether `cell` at `from` brings the clock to every pin of a group
     /// within the slew target, with a load its library allows
-    fn drives(&self, cell: &LibraryCell, from: (i64, i64), group: &[Load]) -> bool {
+    fn drives(
+        &self,
+        cell: &LibraryCell,
+        from: (i64, i64),
+        group: &[Load],
+        coming_in: Option<f64>,
+    ) -> bool {
         let limit = cell
             .drive
             .as_ref()
             .and_then(|drive| drive.max_capacitance_ff)
             .unwrap_or(f64::INFINITY);
-        self.load(from, group) <= limit && self.slew_at_pins(cell, from, group) <= self.slew_ps
+        self.load(from, group) <= limit
+            && self.slew_at_pins(cell, from, group, coming_in) <= self.slew_ps
     }
 
     /// The loads in `2^depth` groups by where they are
@@ -288,14 +336,14 @@ impl Builder<'_> {
     /// The loads in the fewest even groups that the buffer `cell` at
     /// each group's middle drives within the slew target. Groups of one
     /// pin are as far as splitting goes.
-    fn groups(&self, loads: &[Load], cell: &LibraryCell) -> Vec<Vec<Load>> {
+    fn groups(&self, loads: &[Load], cell: &LibraryCell, coming_in: Option<f64>) -> Vec<Vec<Load>> {
         let mut depth = 0;
         loop {
             let mut groups = Vec::new();
             Self::split(loads.to_vec(), depth, &mut groups);
-            let fits = groups
-                .iter()
-                .all(|group| group.len() == 1 || self.drives(cell, middle(group), group));
+            let fits = groups.iter().all(|group| {
+                group.len() == 1 || self.drives(cell, middle(group), group, coming_in)
+            });
             if fits {
                 return groups;
             }
@@ -318,6 +366,10 @@ pub(super) fn tighter_aim(aim_ps: f64, built_to_ps: f64, limit_ps: f64, measured
     };
     built_to * limit_ps / measured_ps
 }
+
+/// How often a tree is built again on the transitions its own levels
+/// bring to one another
+const TREE_ROUNDS: usize = 8;
 
 /// The middle of a group
 fn middle(group: &[Load]) -> (i64, i64) {
@@ -397,7 +449,8 @@ fn join(
 /// transition a clock net may have. The netlist is changed; the design is
 /// not (see [`ClockTrees::hints`]). `aims` names clock nets to be built to
 /// a tighter transition than `slew_ps`: the caller's, when a tree as
-/// placed and timed came out slower than it was built to.
+/// placed and timed came out slower than it was built to. `ports` says
+/// what drives the input ports that are not a clean step, by their nets.
 #[allow(clippy::too_many_arguments)]
 pub fn build(
     netlist: &mut GateNetlist,
@@ -407,6 +460,7 @@ pub fn build(
     lef: &Lef,
     slew_ps: f64,
     aims: &HashMap<String, f64>,
+    ports: &HashMap<GateNetId, PortDrive>,
     rules: Option<&ExtractionRules>,
 ) -> Result<ClockTrees> {
     let terminals = Terminals::of(design, lef);
@@ -497,7 +551,7 @@ pub fn build(
             None => None,
         };
         let source_drives = |builder: &Builder, level: &[Load]| match source_drive {
-            Some(entry) => builder.drives(entry, source_at, level),
+            Some(entry) => builder.drives(entry, source_at, level, None),
             None => level.len() == 1,
         };
         let all: Vec<(i64, i64)> = terminals.nets[n]
@@ -513,75 +567,215 @@ pub fn build(
             slew_ps,
         };
 
-        let mut tree = Tree {
-            net: net.name.clone(),
-            sinks: sinks.len(),
-            ..Default::default()
-        };
-        let mut planned: Vec<Planned> = Vec::new();
-        let mut level = sinks;
-        loop {
-            if source_drives(&builder, &level) {
-                break;
-            }
-            let Some(strongest) = strongest else {
-                tree.overloaded = true;
-                break;
+        // A level is built before the one above it, on a usual
+        // transition coming into its buffers. With the whole tree there,
+        // what each level brings to the one below is worked out from the
+        // source down, and the tree built again on those, until it is
+        // built on what it brings itself.
+        let mut coming: Vec<Option<f64>> = Vec::new();
+        let mut rounds = 0;
+        let (tree, planned) = loop {
+            let mut tree = Tree {
+                net: net.name.clone(),
+                sinks: sinks.len(),
+                ..Default::default()
             };
-            let groups = builder.groups(&level, strongest);
-            if groups.len() >= level.len() && level.len() > 1 {
-                // A buffer for every pin moves the load without
-                // lightening it: no buffer here drives these pins
-                tree.overloaded = true;
-                break;
-            }
-            // The smallest buffer that drives every group of the level
-            let (cell, _) = buffers
-                .iter()
-                .find(|(cell, _)| {
-                    cell.drive.is_some()
-                        && groups
-                            .iter()
-                            .all(|group| builder.drives(cell, middle(group), group))
-                })
-                .or(buffers.iter().max_by(|a, b| a.1.total_cmp(&b.1)))
-                .expect("there are buffers");
-            let input_ff = cell
-                .drive
-                .as_ref()
-                .and_then(|d| d.pin_capacitance_ff.get(&cell.inputs[0]))
-                .copied()
-                .unwrap_or(0.0);
-            if tree.levels.is_empty() {
-                tree.built_to_ps = groups
+            let mut planned: Vec<Planned> = Vec::new();
+            let mut level = sinks.clone();
+            let mut shape: Vec<Vec<(&LibraryCell, usize, Vec<Load>)>> = Vec::new();
+            loop {
+                if source_drives(&builder, &level) {
+                    break;
+                }
+                let Some(strongest) = strongest else {
+                    tree.overloaded = true;
+                    break;
+                };
+                let into = coming.get(tree.levels.len()).copied().flatten();
+                let groups = builder.groups(&level, strongest, into);
+                if groups.len() >= level.len() && level.len() > 1 {
+                    // A buffer for every pin moves the load without
+                    // lightening it: no buffer here drives these pins
+                    tree.overloaded = true;
+                    break;
+                }
+                // The smallest buffer that drives every group of the level
+                let (cell, _) = buffers
                     .iter()
-                    .map(|group| builder.slew_at_pins(cell, middle(group), group))
+                    .find(|(cell, _)| {
+                        cell.drive.is_some()
+                            && groups
+                                .iter()
+                                .all(|group| builder.drives(cell, middle(group), group, into))
+                    })
+                    .or(buffers.iter().max_by(|a, b| a.1.total_cmp(&b.1)))
+                    .expect("there are buffers");
+                let input_ff = cell
+                    .drive
+                    .as_ref()
+                    .and_then(|d| d.pin_capacitance_ff.get(&cell.inputs[0]))
+                    .copied()
+                    .unwrap_or(0.0);
+                shape.push(
+                    groups
+                        .iter()
+                        .enumerate()
+                        .map(|(k, group)| (*cell, planned.len() + k, group.clone()))
+                        .collect(),
+                );
+                let single = groups.len() == 1;
+                let mut above = Vec::with_capacity(groups.len());
+                for group in groups {
+                    let at = middle(&group);
+                    above.push(Load {
+                        at,
+                        capacitance_ff: input_ff,
+                        what: What::Buffer(planned.len()),
+                    });
+                    planned.push(Planned {
+                        cell: cell.name.clone(),
+                        at,
+                        drives: group.into_iter().map(|l| l.what).collect(),
+                    });
+                }
+                tree.levels.push((cell.name.clone(), above.len()));
+                level = above;
+                if single {
+                    // One buffer for everything: the source drives that, or
+                    // nothing more can be done for it
+                    tree.overloaded = !source_drives(&builder, &level);
+                    break;
+                }
+            }
+            // What comes into each level's buffers, from the source
+            // down: a cell of the design (what comes into that is not
+            // followed further), or a port with what is said to drive
+            // it, as timing analysis takes it
+            let mut into = if shape.is_empty() {
+                None
+            } else if let Some(entry) = source_drive {
+                Some(builder.slew_at_pins(entry, source_at, &level, None))
+            } else {
+                Some(match ports.get(&view.net_ids[n]) {
+                    None | Some(PortDrive::Ideal) => builder.ramp_at_pins(0.0, source_at, &level),
+                    Some(PortDrive::Transition(picoseconds)) => {
+                        builder.ramp_at_pins(*picoseconds, source_at, &level)
+                    }
+                    // The cell outside is itself driven by a clean step
+                    Some(PortDrive::Cell(name)) => match library.get_cell(name) {
+                        Some(entry) => builder.slew_at_pins(entry, source_at, &level, Some(0.0)),
+                        None => builder.ramp_at_pins(0.0, source_at, &level),
+                    },
+                })
+            };
+            // Where the buffers are. A level is built with each buffer
+            // in the middle of what it drives. The wire from the buffer
+            // above is shorter with the buffer on the side of its pins
+            // that faces it, and no longer to its own pins as the box
+            // around them counts it: from the top level down, each
+            // buffer goes as far that way as it still drives its pins
+            // within the limit. (The buffers below it are still in
+            // their middles then, and what comes into it is what the
+            // level above brings to buffers in theirs: both are no
+            // better than what the tree ends with.) The buffers of the
+            // top level stay in their middles: nothing but the source
+            // would hold them back, and the clock would reach the pins
+            // on the far side later than those on the near one.
+            let mut at: Vec<(i64, i64)> = planned.iter().map(|buffer| buffer.at).collect();
+            let mut above: Vec<Option<usize>> = vec![None; planned.len()];
+            for (_, buffer, group) in shape.iter().flatten() {
+                for load in group {
+                    if let What::Buffer(below) = load.what {
+                        above[below] = Some(*buffer);
+                    }
+                }
+            }
+            let as_placed = |at: &[(i64, i64)], group: &[Load]| -> Vec<Load> {
+                group
+                    .iter()
+                    .map(|load| match load.what {
+                        What::Buffer(below) => Load {
+                            at: at[below],
+                            ..load.clone()
+                        },
+                        What::Pin { .. } => load.clone(),
+                    })
+                    .collect()
+            };
+            let top = into;
+            for buffers in shape.iter().rev() {
+                let mut out = 0.0_f64;
+                for (cell, buffer, group) in buffers {
+                    let group = as_placed(&at, group);
+                    let from = at[*buffer];
+                    if let Some(above) = above[*buffer] {
+                        let (x0, x1, y0, y1) = group.iter().fold(
+                            (i64::MAX, i64::MIN, i64::MAX, i64::MIN),
+                            |(x0, x1, y0, y1), l| {
+                                (
+                                    x0.min(l.at.0),
+                                    x1.max(l.at.0),
+                                    y0.min(l.at.1),
+                                    y1.max(l.at.1),
+                                )
+                            },
+                        );
+                        let to = (at[above].0.clamp(x0, x1), at[above].1.clamp(y0, y1));
+                        let toward = |share: f64| {
+                            (
+                                from.0 + ((to.0 - from.0) as f64 * share).round() as i64,
+                                from.1 + ((to.1 - from.1) as f64 * share).round() as i64,
+                            )
+                        };
+                        let fits = |share: f64| builder.drives(cell, toward(share), &group, into);
+                        let share = if fits(1.0) {
+                            1.0
+                        } else if !fits(0.0) {
+                            0.0
+                        } else {
+                            let (mut near, mut far) = (0.0, 1.0);
+                            for _ in 0..8 {
+                                let middle = (near + far) / 2.0;
+                                if fits(middle) {
+                                    near = middle;
+                                } else {
+                                    far = middle;
+                                }
+                            }
+                            near
+                        };
+                        at[*buffer] = toward(share);
+                    }
+                    out = out.max(builder.slew_at_pins(cell, at[*buffer], &group, into));
+                }
+                into = Some(out);
+            }
+            // What each level brings to the next with every buffer in
+            // its place
+            let mut into = top;
+            let mut brought: Vec<Option<f64>> = vec![None; shape.len()];
+            for (depth, buffers) in shape.iter().enumerate().rev() {
+                brought[depth] = into;
+                let out = buffers
+                    .iter()
+                    .map(|(cell, buffer, group)| {
+                        builder.slew_at_pins(cell, at[*buffer], &as_placed(&at, group), into)
+                    })
                     .fold(0.0_f64, f64::max);
+                if depth == 0 {
+                    tree.built_to_ps = out;
+                }
+                into = Some(out);
             }
-            let single = groups.len() == 1;
-            let mut above = Vec::with_capacity(groups.len());
-            for group in groups {
-                let at = middle(&group);
-                above.push(Load {
-                    at,
-                    capacitance_ff: input_ff,
-                    what: What::Buffer(planned.len()),
-                });
-                planned.push(Planned {
-                    cell: cell.name.clone(),
-                    at,
-                    drives: group.into_iter().map(|l| l.what).collect(),
-                });
+            for (buffer, at) in planned.iter_mut().zip(&at) {
+                buffer.at = *at;
             }
-            tree.levels.push((cell.name.clone(), above.len()));
-            level = above;
-            if single {
-                // One buffer for everything: the source drives that, or
-                // nothing more can be done for it
-                tree.overloaded = !source_drives(&builder, &level);
-                break;
+            rounds += 1;
+            if brought == coming || rounds >= TREE_ROUNDS {
+                break (tree, planned);
             }
-        }
+            coming = brought;
+        };
         if planned.is_empty() {
             if tree.overloaded {
                 built.trees.push(tree);

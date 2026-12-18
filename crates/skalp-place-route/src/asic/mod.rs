@@ -1521,6 +1521,14 @@ pub fn build_clock_trees(
         // same placement, to a limit tighter by as much as it was over
         // than what its lowest level was built to bring.
         let mut over = false;
+        for tree in &trees {
+            log::debug!(
+                "clock tree of {}: built to {:.1} ps, {:?} ps measured as placed",
+                tree.net,
+                tree.built_to_ps,
+                measured(&tree.net)
+            );
+        }
         if for_slew + 1 < CLOCK_TREE_ROUNDS {
             for tree in &trees {
                 if let Some(measured) = measured(&tree.net) {
@@ -1570,16 +1578,26 @@ pub fn build_clock_trees(
                 }
             }
         }
+        // A tree built tighter that its source cannot drive is not one
+        // to take for a check, whatever the check gains: where no buffer
+        // drives more than two of the level below within the aim, it is
+        // a buffer for every other flip-flop and levels of them above,
+        // and early data is delayed for far less. The trees before it
+        // stand.
+        let beyond = for_timing > 0
+            && trees
+                .iter()
+                .any(|tree| tree.overloaded && aims.contains_key(&tree.net));
         placed.clock_trees = Some(ClockTreeReport {
             max_slew_ps: slew_ps,
             trees,
             ideal,
             tightened: None,
         });
-        if best.as_ref().is_none_or(|(least, ..)| short > *least) {
+        if !beyond && best.as_ref().is_none_or(|(least, ..)| short > *least) {
             best = Some((short, for_timing, netlist.clone(), placed));
         }
-        if !tighter {
+        if !tighter || beyond {
             break;
         }
         for_timing += 1;
@@ -1635,6 +1653,17 @@ fn clock_tree_round(
     timing_options: &TimingOptions,
 ) -> Result<(Placed, Vec<clock_tree::Tree>, Option<TimingReport>)> {
     let view = view_of(netlist, library)?;
+    // What drives the input ports, for the edge a clock port brings to
+    // its tree
+    let ports: HashMap<_, _> = match skalp_lir::pdk_netlist::TimedDesign::of(netlist, constraints) {
+        Ok(Some(timed)) => timed
+            .ports
+            .iter()
+            .filter(|port| port.is_input)
+            .map(|port| (port.net, port.drive.clone()))
+            .collect(),
+        _ => HashMap::default(),
+    };
     let built = clock_tree::build(
         netlist,
         library,
@@ -1643,6 +1672,7 @@ fn clock_tree_round(
         lef,
         slew_ps,
         aims,
+        &ports,
         repair_options.rules.as_ref(),
     )?;
     let view = view_of(netlist, library)?;

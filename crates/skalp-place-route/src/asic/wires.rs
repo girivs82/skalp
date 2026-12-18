@@ -1125,6 +1125,28 @@ impl Fit {
         ))
     }
 
+    /// The source of a given figure (a power, or a reach) whose
+    /// transition into a capacitor grows by `growth` with the load:
+    /// between the two rows the figure lies between. None where the
+    /// table does not feel the load.
+    fn with(&self, figure: f64, growth: f64) -> Option<(Law, f64, f64)> {
+        let last = self.powers.len() - 1;
+        let figure = figure.clamp(self.powers[0], self.powers[last]);
+        let above = self
+            .powers
+            .partition_point(|power| *power < figure)
+            .clamp(1, last);
+        let (lower, upper) = (self.powers[above - 1], self.powers[above]);
+        let (from, to) = (self.along(above - 1, growth)?, self.along(above, growth)?);
+        let part = (figure - lower) / (upper - lower);
+        let between = |a: f64, b: f64| a + part * (b - a);
+        Some((
+            self.law(figure),
+            between(from.0, to.0),
+            between(from.1, to.1),
+        ))
+    }
+
     /// The source whose transition into a capacitor grows by `growth`
     /// with the load and whose delay grows `ratio` times as much as its
     /// transition (a resistor's where no delay is known): its power, its
@@ -1395,7 +1417,10 @@ impl Source {
         }
         let ratio = delay_at.map(|delay_at| (delay_at(more) - delay_at(at_ff)) / grown);
         let growth = 1.0 + grown / table;
-        let Some((slew_ps, driven)) = self.read(&self.fit, load, at_ff, table, growth, ratio)
+        let Some((slew_ps, driven)) = self
+            .fit
+            .source(growth, ratio)
+            .and_then(|source| self.read(source, load, at_ff, table))
         else {
             return straight;
         };
@@ -1404,6 +1429,27 @@ impl Source {
             driven: Some(driven),
             tail: None,
         }
+    }
+
+    /// How a cell's tables grow where its output alone sets the pace: at
+    /// the heaviest load they are given for (`top_ff`), read by
+    /// `slew_at` and `delay_at` for the sharpest edge at the cell's
+    /// input. The growth of the transition with the load, and how much
+    /// of it the delay grows by. None where the tables do not feel the
+    /// load there.
+    pub fn alone(
+        top_ff: f64,
+        slew_at: impl Fn(f64) -> f64,
+        delay_at: impl Fn(f64) -> f64,
+    ) -> Option<(f64, f64)> {
+        let less = top_ff / (1.0 + Self::STEP);
+        let table = slew_at(less);
+        let grown = slew_at(top_ff) - table;
+        if !(top_ff > 0.0 && table > 0.0 && grown > 0.0) {
+            return None;
+        }
+        let ratio = (delay_at(top_ff) - delay_at(less)) / grown;
+        ratio.is_finite().then_some((1.0 + grown / table, ratio))
     }
 
     /// [`Source::edge_into`]'s edge at its latest: the tables leave open
@@ -1417,12 +1463,25 @@ impl Source {
     /// transistor ends as a resistor, with a longer tail than a smooth
     /// falling off gives); the later of the two is within about 1% of
     /// it, on rising edges and on falling ones.
+    ///
+    /// How far from the rail the transistor's current begins to fall
+    /// off is the cell's own, whatever it drives, and the tables tell it
+    /// only where the output is slow against everything before it in
+    /// the cell. Under a light load (a strong buffer on a clock net) the
+    /// edge is over in the time the cell's inside takes, the tables read
+    /// there as a current that never falls off, and such an edge comes
+    /// through a wire with resistance far sharper than the cell's does:
+    /// 133 ps where a circuit simulation has 156 ps, on 300 fF behind
+    /// 220 ohm. So the transistor is read with the longer of two
+    /// reaches: the one its tables give at the load, and the one they
+    /// give where the cell is `alone` ([`Source::alone`]).
     pub fn latest_into(
         &self,
         load: &PiLoad,
         at_ff: f64,
         slew_at: impl Fn(f64) -> f64,
         delay_at: impl Fn(f64) -> f64,
+        alone: Option<(f64, f64)>,
     ) -> Transition {
         let mut edge = self.edge_into(load, at_ff, &slew_at, Some(&delay_at));
         if edge.driven.is_none() {
@@ -1432,14 +1491,20 @@ impl Source {
         let more = at_ff * (1.0 + Self::STEP);
         let grown = slew_at(more) - table;
         let ratio = (delay_at(more) - delay_at(at_ff)) / grown;
-        let read = self.read(
-            &self.transistor,
-            load,
-            at_ff,
-            table,
-            1.0 + grown / table,
-            Some(ratio),
-        );
+        let growth = 1.0 + grown / table;
+        let reach = |(law, ..): (Law, f64, f64)| match law {
+            Law::Transistor(reach) => reach,
+            Law::Power(_) => 0.0,
+        };
+        let here = self.transistor.source(growth, Some(ratio));
+        let own = alone
+            .and_then(|(growth, ratio)| self.transistor.source(growth, Some(ratio)))
+            .map(reach)
+            .filter(|own| here.is_none_or(|here| *own > reach(here)))
+            .and_then(|own| self.transistor.with(own, growth));
+        let read = own
+            .or(here)
+            .and_then(|source| self.read(source, load, at_ff, table));
         if let Some((slew_ps, driven)) = read {
             edge.slew_ps = edge.slew_ps.max(slew_ps);
             edge.tail = Some(driven);
@@ -1452,14 +1517,11 @@ impl Source {
     /// edge. None where the family has no source for the tables.
     fn read(
         &self,
-        fit: &Fit,
+        (law, length, about): (Law, f64, f64),
         load: &PiLoad,
         at_ff: f64,
         table: f64,
-        growth: f64,
-        ratio: Option<f64>,
     ) -> Option<(f64, Driven)> {
-        let (law, length, about) = fit.source(growth, ratio)?;
         // In the source's own time constants first, into the capacitor
         // the table was read at: what the transition comes to by the
         // very steps the net is then followed in, so that with no wire
@@ -5756,7 +5818,7 @@ mod tests {
             far_ff: 0.0,
             ohm: 0.0,
         };
-        let edge = source.latest_into(&plain, 80.0, slew_at, delay_at);
+        let edge = source.latest_into(&plain, 80.0, slew_at, delay_at, None);
         assert_eq!(edge.slew_ps, slew_at(80.0));
 
         let load = PiLoad {
@@ -5771,7 +5833,7 @@ mod tests {
         };
         let (at_pin, at_reader) = stepped(law, ramp, ps_per_ff, (30.0, 50.0, 3000.0), way, levels);
         let mut smooth = source.edge_into(&load, 80.0, slew_at, Some(delay_at));
-        let mut latest = source.latest_into(&load, 80.0, slew_at, delay_at);
+        let mut latest = source.latest_into(&load, 80.0, slew_at, delay_at, None);
         // The tables read as a current that falls off smoothly end the
         // edge sooner than the transistor does behind the wire; read as
         // a transistor's, they find the cell again, at the pin and at
@@ -5815,8 +5877,122 @@ mod tests {
         };
         let delay_at = |ff: f64| tables(ff)[1];
         let smooth = source.edge_into(&load, 80.0, slew_at, Some(delay_at));
-        let latest = source.latest_into(&load, 80.0, slew_at, delay_at);
+        let latest = source.latest_into(&load, 80.0, slew_at, delay_at, None);
         assert!(latest.slew_ps >= smooth.slew_ps, "{latest:?} {smooth:?}");
+    }
+
+    #[test]
+    fn a_cell_under_a_light_load_ends_its_edge_as_its_tables_say_where_it_is_alone() {
+        let swing = Swing::between(0.2, 0.8);
+        let source = Source::new(swing);
+        // A strong clock buffer (IHP's sg13g2_buf_16) as a circuit
+        // simulation has it into one capacitor: its delay and its
+        // transition in picoseconds at six loads, behind the edge its
+        // input has on a clock net and behind the sharpest edge its
+        // library is given for; then the same cell into 51 fF at its
+        // pin and 301 fF behind 220 ohm (50 fF and 295 fF falling): the
+        // transition at the far capacitor.
+        let given = [100.0, 218.0, 352.0, 600.0, 1000.0, 2400.0];
+        struct Measured {
+            delay: [f64; 6],
+            slew: [f64; 6],
+            sharp_delay: [f64; 6],
+            sharp_slew: [f64; 6],
+            net: (f64, f64, f64),
+            at_far: f64,
+        }
+        let rising = Measured {
+            delay: [96.7, 117.7, 141.2, 184.1, 253.2, 494.2],
+            slew: [34.0, 62.5, 95.6, 157.4, 257.3, 607.0],
+            sharp_delay: [65.1, 86.3, 109.6, 152.5, 221.5, 462.4],
+            sharp_slew: [33.6, 62.4, 95.6, 157.4, 257.3, 607.0],
+            net: (51.0, 301.0, 220.0),
+            at_far: 152.8,
+        };
+        let falling = Measured {
+            delay: [89.7, 107.9, 127.0, 161.5, 216.6, 408.5],
+            slew: [30.2, 51.0, 75.1, 120.4, 194.4, 453.9],
+            sharp_delay: [71.8, 89.9, 109.0, 143.5, 198.5, 390.4],
+            sharp_slew: [30.2, 50.9, 75.1, 120.4, 194.4, 453.9],
+            net: (50.0, 295.0, 220.0),
+            at_far: 125.1,
+        };
+        // A table as a library is read: a straight line between loads
+        let between = |values: [f64; 6], ff: f64| {
+            let upper = given
+                .partition_point(|at| *at < ff)
+                .clamp(1, given.len() - 1);
+            let part = (ff - given[upper - 1]) / (given[upper] - given[upper - 1]);
+            values[upper - 1] + part * (values[upper] - values[upper - 1])
+        };
+        for measured in [rising, falling] {
+            let (near, far, ohm) = measured.net;
+            let load = PiLoad {
+                total_ff: near + far,
+                near_ff: near,
+                far_ff: far,
+                ohm,
+            };
+            // One capacitor behind one resistor: its time constant is
+            // the wire's mean and its spread
+            let way = Way {
+                mean_ps: ohm * far * 1e-3,
+                spread_ps: ohm * far * 1e-3,
+            };
+            let slew_at = |ff: f64| between(measured.slew, ff);
+            let delay_at = |ff: f64| between(measured.delay, ff);
+            let mut at_ff = load.total_ff;
+            for _ in 0..32 {
+                at_ff = load.charged_ff(swing.ramp(slew_at(at_ff)), swing.lower, swing.upper);
+            }
+            // Under this load the cell's edge is over in the time its
+            // inside takes: read there alone, the tables have the edge
+            // through the wire a tenth too sharp
+            let mut at_the_load = source.latest_into(&load, at_ff, slew_at, delay_at, None);
+            let (sooner, sharp) = at_the_load.through(way, swing);
+            assert!(
+                sharp < 0.95 * measured.at_far,
+                "{sharp} against {}",
+                measured.at_far
+            );
+            // Where the cell is alone they tell how its current falls
+            // off, and the edge is no sharper than the circuit's
+            let alone = Source::alone(
+                given[5],
+                |ff| between(measured.sharp_slew, ff),
+                |ff| between(measured.sharp_delay, ff),
+            );
+            let mut latest = source.latest_into(&load, at_ff, slew_at, delay_at, alone);
+            let (delay, slew) = latest.through(way, swing);
+            assert!(
+                slew >= measured.at_far && slew < 1.1 * measured.at_far,
+                "{slew} against {}",
+                measured.at_far
+            );
+            assert!(latest.slew_ps >= at_the_load.slew_ps);
+            // The delay the wire adds stays the first reading's
+            assert_eq!(delay, sooner);
+            // Under a heavy load the two are one reading
+            let heavy = PiLoad {
+                total_ff: 2000.0,
+                near_ff: 300.0,
+                far_ff: 1700.0,
+                ohm,
+            };
+            let way = Way {
+                mean_ps: ohm * 1700.0 * 1e-3,
+                spread_ps: ohm * 1700.0 * 1e-3,
+            };
+            let sharp_slew = |ff: f64| between(measured.sharp_slew, ff);
+            let sharp_delay = |ff: f64| between(measured.sharp_delay, ff);
+            let mut before = source.latest_into(&heavy, 2000.0, sharp_slew, sharp_delay, None);
+            let mut now = source.latest_into(&heavy, 2000.0, sharp_slew, sharp_delay, alone);
+            let (before, now) = (before.through(way, swing).1, now.through(way, swing).1);
+            assert!(
+                (now - before).abs() < 2e-3 * before,
+                "{now} against {before}"
+            );
+        }
     }
 
     #[test]

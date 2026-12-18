@@ -493,15 +493,16 @@ fn a_looser_limit_takes_a_shallower_tree() {
         // The tree was built to that limit by the edge timing follows:
         // what its lowest level was built to bring to the flip-flops
         // is what timing then finds there, to a few parts in a hundred
-        // (the buffers land beside where they were meant, and the
-        // clock comes into them as the level above makes it)
+        // (the buffers land beside where they were meant and stay
+        // there, and each level was built on the transition the level
+        // above brings it)
         assert!(
             tree.built_to_ps > 0.0 && tree.built_to_ps <= limit,
             "built to {} against {limit}",
             tree.built_to_ps
         );
         assert!(
-            (slowest - tree.built_to_ps).abs() <= 0.05 * slowest,
+            (slowest - tree.built_to_ps).abs() <= 0.04 * slowest,
             "{slowest} against {} built to",
             tree.built_to_ps
         );
@@ -588,6 +589,116 @@ fn trees_are_built_tighter_only_when_a_check_fails_with_them() {
     let report = met.placed.clock_trees.as_ref().unwrap();
     assert_eq!(report.tightened, None);
     assert_eq!(report.trees[0].buffers(), 1);
+}
+
+#[test]
+fn a_tighter_tree_its_source_cannot_drive_is_not_taken() {
+    // The shift register at 1 GHz: no tree brings the clock evenly
+    // enough for the inputs of the first flip-flops, and each tree
+    // built for it is built again to half its transition. Where no
+    // buffer drives more than two of the level below within that, the
+    // tree is a buffer for every other flip-flop with levels of them
+    // above, and still not one the port drives with one pin. Such a
+    // tree is not taken, whatever its checks say: the one before it
+    // stands, and the early data is left to hold repair
+    let built = build_of(&SHIFT.replace("400MHz", "1000MHz"), Some(2000.0));
+    let report = built.placed.clock_trees.as_ref().unwrap();
+    let timing = built.placed.timing.as_ref().unwrap();
+    let tightened = report.tightened.expect("the first tree fails its timing");
+    assert!(
+        tightened.kept >= 1 && tightened.kept < tightened.rounds,
+        "{tightened:?}"
+    );
+    let tree = &report.trees[0];
+    assert!(!tree.overloaded, "{:?}", tree.levels);
+    assert_eq!(tree.levels.last().map(|(_, count)| *count), Some(1));
+    assert!(tree.buffers() < tree.sinks / 4, "{:?}", tree.levels);
+    assert!(timing.hold.worst_ps.unwrap() < 0.0);
+    let in_netlist = built
+        .netlist
+        .cells
+        .iter()
+        .filter(|cell| cell.function == Some(CellFunction::ClkBuf))
+        .count();
+    assert_eq!(in_netlist, tree.buffers());
+}
+
+#[test]
+fn a_buffer_below_the_top_sits_on_the_side_of_its_pins_that_faces_the_buffer_above() {
+    // A level is built with each buffer in the middle of what it
+    // drives. The buffers below the top are then moved toward the
+    // buffer above as far as they still drive their pins within the
+    // limit, and stay there when the wires of the rest are made
+    // shorter: none is farther from the buffer above than the middle
+    // of its pins is, and some are nearer
+    let built = [150.0, 100.0]
+        .into_iter()
+        .map(|slew_ps| build(Some(slew_ps)))
+        .find(|built| {
+            let trees = &built.placed.clock_trees.as_ref().unwrap().trees;
+            trees.len() == 1 && trees[0].levels.len() >= 3 && !trees[0].overloaded
+        })
+        .expect("a slew limit that takes a tree of three levels");
+    let design = &built.placed.design;
+    let row = design.rows[0].height as f64;
+    let centre = |c: &asic::Component| {
+        (
+            (c.x + c.width / 2) as f64 / row,
+            (c.y + c.height / 2) as f64 / row,
+        )
+    };
+    let cells_of = |net: &asic::Net| -> Vec<(usize, String)> {
+        net.pins
+            .iter()
+            .filter_map(|pin| match pin {
+                asic::NetPin::Cell { component, pin } => Some((*component, pin.clone())),
+                asic::NetPin::Port(_) => None,
+            })
+            .collect()
+    };
+    let is_buffer = |c: usize| CLOCK_BUFFERS.contains(&design.components[c].cell.as_str());
+    let (mut below_the_top, mut nearer) = (0, 0);
+    for net in design.nets.iter().filter(|net| net.is_clock) {
+        let cells = cells_of(net);
+        // A net one tree buffer drives and others read
+        let Some(&(above, _)) = cells.iter().find(|(c, pin)| is_buffer(*c) && pin == "X") else {
+            continue;
+        };
+        let above = centre(&design.components[above]);
+        for (buffer, _) in cells.iter().filter(|(c, pin)| is_buffer(*c) && pin == "A") {
+            let driven: Vec<(f64, f64)> = design
+                .nets
+                .iter()
+                .map(cells_of)
+                .find(|cells| cells.iter().any(|(c, pin)| c == buffer && pin == "X"))
+                .expect("the buffer drives a net")
+                .into_iter()
+                .filter(|(c, _)| c != buffer)
+                .map(|(c, _)| centre(&design.components[c]))
+                .collect();
+            let n = driven.len() as f64;
+            let middle = (
+                driven.iter().map(|at| at.0).sum::<f64>() / n,
+                driven.iter().map(|at| at.1).sum::<f64>() / n,
+            );
+            let apart = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() + (a.1 - b.1).abs();
+            let at = centre(&design.components[*buffer]);
+            // (a legal place is up to a row or two beside the planned one)
+            assert!(
+                apart(at, above) <= apart(middle, above) + 2.0,
+                "{} is {:.1} rows' heights from the buffer above, the middle of its pins {:.1}",
+                design.components[*buffer].name,
+                apart(at, above),
+                apart(middle, above)
+            );
+            below_the_top += 1;
+            if apart(at, above) < apart(middle, above) - 2.0 {
+                nearer += 1;
+            }
+        }
+    }
+    assert!(below_the_top >= 4, "{below_the_top}");
+    assert!(nearer >= 1, "{nearer} of {below_the_top}");
 }
 
 /// The slowest transition on a net of the clock trees, with the net

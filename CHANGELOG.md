@@ -267,6 +267,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with its default delay calculator (468.1 against 468.0 ps), and 40
   ps less than OpenSTA with `arnoldi`, which the measurements here
   use. All layouts are unchanged.
+- **A strong cell's edge behind a wire, read where its tables tell** —
+  the three buffers the rules below left on the IHP FIFO's write clock
+  (a buf_2, then two buf_16 with 74 flip-flops each over 900 um) read
+  133 ps at the slowest flip-flop against a limit of 150 ps. OpenSTA
+  had 177 ps and 186 ps there (its two delay calculators), and a
+  circuit simulation of the net with the library's capacitances at the
+  flip-flops 156 ps: over the limit, unseen. The wire was not at fault
+  (the same edge at the buffer's pin gives the same figure on the whole
+  extracted net); the buffer's edge was. Timing takes a cell at its
+  latest as a transistor whose current is steady until the output is
+  within some reach of its rail, and read that reach off the cell's
+  tables at the net's load. Under a light load the tables do not hold
+  it: a buf_16's first stretch runs from 1 fF to 374 fF, its edge there
+  is over in the time the cell's inside takes, and it reads as a
+  current that never falls off (delay growing 0.81 to 1.02 times as
+  fast as the transition, where every IHP cell has 0.69 rising and 0.74
+  falling under a heavy load). Simulated alone, the buffer has the same
+  shape of edge into 218 fF as into 2,400 fF. So the reach is now the
+  longer of the one the tables give at the load and the one they give
+  at their heaviest load for the sharpest input (`Source::alone`,
+  passed to `Source::latest_into`), in timing analysis and in the clock
+  tree's estimate alike. With the simulated buffer's own tables, the
+  far end of 51 fF, 220 ohm, 301 fF reads 159.7 ps rising and 135.4 ps
+  falling where the circuit has 152.8 ps and 125.1 ps (it read 143.6 ps
+  and 113.8 ps); at the buffer's pin the reading is slow by 11% and
+  18%. Edges at their earliest are read as before. The IHP FIFO's
+  write clock is planned as a buf_4 and two buf_16 and mended on its
+  routed wires to four buf_16: 92 ps at the slowest flip-flop, skew
+  49 ps, setup 5.840 ns and hold 0.259 ns (5.838 and 0.260 before all
+  of this). At a 0.06 ns limit the IHP ALU's clock, one buf_16 that
+  read 57 ps (56 ps in the circuit with the library's capacitances,
+  67 ps with real flip-flops), is a buf_8 and two buf_16 at 44 ps. Of
+  the 24 builds 18 are byte for byte as before; besides the IHP FIFO,
+  five sky130 builds whose load repair works at the edge of the
+  transition limit come out differently (setup of the ALU with a
+  driving cell 0.559 ns, was 0.501; the hierarchical ALU 0.914 ns, was
+  0.907), all clean
+- **Clock trees built on what their own levels bring** — a tree's
+  estimate took the clock to come into every buffer with the middle
+  transition of its tables, which read 13% to 38% slow on IHP's
+  tightest trees, and placement then moved the lower buffers off their
+  planned places toward the buffer above (the top net of the sky130
+  FIFO's write clock at a 0.15 ns limit measured 79 ps where its plan
+  said 114). Three rules change:
+  - a tree is built again until every level is built on the transition
+    the level above brings it, from the source down; a clock port's
+    edge is taken as timing takes it (a clean step, its stated
+    transition, or its driving cell's);
+  - each buffer below the top level is planned on the side of its pins
+    that faces the buffer above, as far as it still drives them within
+    the limit, and every buffer of a tree now keeps its place when the
+    design's wires are shortened (only the one a port drives did);
+  - when a failing check has a tree built tighter and the source
+    cannot drive the result (a buffer for every other flip-flop, with
+    levels of them above), that tree is no longer taken; the one
+    before it stands and early data is left to hold repair.
+  What a tree was built to bring to its flip-flops is then what timing
+  measures on it as placed, to within 0.1% to 1.6% on IHP (clock limits
+  0.15, 0.08 and 0.06 ns: 59.6 ps built to and 59.7 measured, 60.4 and
+  60.3, 103.6 and 102.0), 0.7% on gf180mcu and 1.6% to 3.5% on sky130
+  (limits 0.3 to 0.08 ns), and 4% on the test library. Of the 24
+  builds 23 come out byte for byte as before by these rules: their
+  trees are one buffer, or one level. The IHP FIFO's write clock, of
+  two levels, kept three buffers where the old tree was mended to five
+  on its routed wires, and that tree was over its limit, which the
+  entry above this one is about. On the suite's 1 GHz shift
+  register the tree no longer taken had 252 buffers for 256
+  flip-flops; the hold tests now run on 192 flip-flops, where the
+  register with a tree its port can drive also meets setup on its
+  routed wires
 - **Clock trees built by the edge timing follows** — a tree's buffers
   and its depth were chosen by a straight-line figure for the buffer's
   transition and a ramp through one time constant of wire, where timing

@@ -530,6 +530,19 @@ fn delay_table(arc: &DelayArc, edge: usize) -> Option<&LookupTable> {
     }
 }
 
+/// How a cell's tables grow where its output alone sets the pace
+/// ([`Source::alone`]): at the heaviest load they are given for, for the
+/// sharpest edge at the input
+pub(super) fn alone(slew: &LookupTable, delay: &LookupTable) -> Option<(f64, f64)> {
+    let sharpest = *slew.slew_ps.first()?;
+    let top_ff = slew.other.last()?.min(*delay.other.last()?);
+    Source::alone(
+        top_ff,
+        |load_ff| slew.at(sharpest, load_ff),
+        |load_ff| delay.at(sharpest, load_ff),
+    )
+}
+
 fn slew_table(arc: &DelayArc, edge: usize) -> Option<&LookupTable> {
     if edge == RISE {
         arc.rise_transition.as_ref()
@@ -680,11 +693,13 @@ impl<'a> Analysis<'a> {
         match delay_table(arc, edge) {
             // At its latest an edge ends as the slower reading of its
             // cell's tables has it
-            Some(delay) if which == LATE => {
-                self.source.latest_into(load, at_ff, slew_at, |load_ff| {
-                    delay.at(input_slew, load_ff)
-                })
-            }
+            Some(delay) if which == LATE => self.source.latest_into(
+                load,
+                at_ff,
+                slew_at,
+                |load_ff| delay.at(input_slew, load_ff),
+                alone(table, delay),
+            ),
             delay => self.source.edge_into(
                 load,
                 at_ff,

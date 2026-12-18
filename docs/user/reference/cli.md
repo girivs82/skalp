@@ -573,6 +573,23 @@ estimate, nothing in it is fitted:
   On IHP's heaviest nets that is within about 1% of the simulation,
   rising and falling, where the first reading alone ended rising edges
   2% to 4% too soon.
+  Where a transistor's current begins to fall off is the cell's own,
+  whatever it drives, but its tables tell it only where the output is
+  slow against everything before it in the cell. Under a light load (a
+  strong buffer on a clock net, in the first stretch of a table that
+  begins at 1 fF) the edge is over in the time the cell's inside takes,
+  and the tables read there as a current that never falls off. So the
+  second reading takes the later of two beginnings: the one the tables
+  give at the net's load, and the one they give at the heaviest load
+  they hold, for the sharpest edge at the input. Simulated alone, IHP's
+  sg13g2_buf_16 has the same shape of edge into 218 fF as into 2,400 fF;
+  into 51 fF at its pin and 301 fF behind 220 ohm, the far end's
+  transition is 152.8 ps rising and 125.1 ps falling in the circuit,
+  159.7 ps and 135.4 ps as read from the simulated cell's own tables
+  (143.6 ps and 113.8 ps with the beginning read at the load alone: too
+  sharp, and a clock tree was built over its limit on it). At the
+  driver's pin the reading is on the slow side: 102 ps and 70 ps against
+  92 ps and 59 ps.
 - *Checks.* Arrivals are followed from every flip-flop's clocked output
   and every input port to every flip-flop input and output port, the
   latest and the earliest apart, once for each clock edge that launches
@@ -658,9 +675,15 @@ net is replaced by a tree of buffers:
   to every pin of each group with its transition inside the limit: the
   buffer's edge on the pins and the wire of the group, from its own
   tables and followed through the wire to each pin as timing follows
-  it at its latest (see "What a driver sees"), for a clock that comes
-  into the buffer with a usual transition (the middle one of the
-  buffer's tables). Every group is halved
+  it at its latest (see "What a driver sees"). A level is built before
+  the one above it, so the clock is first taken to come into its
+  buffers with a usual transition (the middle one of the buffer's
+  tables, and no slower than the limit); with the whole tree there,
+  what each level brings to the next is worked out from the source
+  down (a clock port's edge as timing takes it: a clean step, its
+  stated transition, or its driving cell's), and the tree is built
+  again on those until it is built on what it brings itself. Every
+  group is halved
   the same number of times, so the groups of a level hold the same number
   of pins to within one;
 - every group gets the same buffer cell, the smallest that does so for
@@ -668,18 +691,23 @@ net is replaced by a tree of buffers:
   pins of the next level, which is built the same way, up to a single
   buffer at the clock's source. A clock port always drives exactly one
   buffer, since nothing is known about what drives the port;
+- a buffer below the top level then leaves the middle of its pins for
+  the side of them that faces the buffer above it, as far as it still
+  drives its pins within the limit: the wire from the buffer above is
+  shorter for it, and the clock earlier;
 - the buffers are legalized into the rows with as little movement of the
-  other cells as possible. The buffer the clock's port drives then
-  stays there: when the wires of the design are made shorter afterwards
-  by moving cells, it is not moved (the length of a net is judged by
-  the box around its pins, which says nothing of where in it the driver
-  should be, and with nothing but the port on its other net this buffer
+  other cells as possible, and stay there: when the wires of the design
+  are made shorter afterwards by moving cells, a tree's buffers are not
+  moved. What a tree was built to bring to its flip-flops is then what
+  timing finds on it as placed, to a few parts in a hundred (the length
+  of a net is judged by the box around its pins, which says nothing of
+  where in it the driver should be: the buffer a clock port drives
   would go to the port at the edge of the die);
 - the design is timed with the trees as placed. A clock whose edge is
   slower at a flip-flop than the limit (a tree is built on estimates of
   its groups' wires) gets its tree built again from the same placement,
-  to a limit tighter by as much as it was over, up to four times. If it
-  is still over, the build says so;
+  to a limit tighter by as much as it was over than what it was built
+  to bring, up to four times. If it is still over, the build says so;
 - once the design is routed, the trees are measured on the wires as
   drawn. A tree is built on an estimate of its wires, and a net of it
   can be slower on the real ones than the limit, less the margin of
@@ -700,7 +728,12 @@ net is replaced by a tree of buffers:
   only when a check fails with it: then the clocks of the failing checks
   are built again to half the transition they have, up to four times,
   and the trees kept are those of all rounds that fail the least. A
-  design that meets its timing with the first trees keeps them.
+  tree built tighter that its source cannot drive is not among them,
+  and ends the rounds: where no buffer drives more than two of the
+  level below within the tighter limit, the tree is a buffer for every
+  other flip-flop with levels of them above, and early data is delayed
+  for far less by hold repair. A design that meets its timing with the
+  first trees keeps them.
 
 Every flip-flop is then behind the same number of the same cells, and the
 levels carry nearly equal loads, which is what keeps the edge's arrival
