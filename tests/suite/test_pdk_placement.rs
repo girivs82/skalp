@@ -598,6 +598,110 @@ fn a_net_no_size_of_its_driver_can_drive_is_buffered() {
     );
 }
 
+/// The cells of a placed design that drive the nets split off `heavy`
+fn buffers_behind_heavy(netlist: &GateNetlist, library: &TechLibrary) -> Vec<String> {
+    let view = physical_netlist(netlist, library).expect("the netlist can be placed");
+    view.instances
+        .iter()
+        .filter(|instance| {
+            instance
+                .connections
+                .iter()
+                .any(|(pin, net)| pin == "X" && view.nets[*net].starts_with("heavy_buf"))
+        })
+        .map(|instance| instance.cell.clone())
+        .collect()
+}
+
+#[test]
+fn a_group_is_put_behind_the_buffer_that_reaches_it_soonest() {
+    // One buffer more: as strong as the strongest and smaller. While it
+    // is as quick, it is the one taken where the strongest would be
+    let (mut library, mut lef) = (demo_library(), demo_lef());
+    let mut cell = library.get_cell("demo_sc__buf_8").unwrap().clone();
+    cell.name = "demo_sc__dly_8".to_string();
+    cell.area = Some(5.0);
+    let mut shape = lef.macros["demo_sc__buf_1"].clone();
+    shape.name = cell.name.clone();
+    lef.macros.insert(cell.name.clone(), shape);
+    let buffered_with = |library: &TechLibrary| {
+        let mut netlist = fan("inv_1", 120, library);
+        let (design, _, repaired) = asic::place_and_repair(
+            &mut netlist,
+            library,
+            &lef,
+            &tapped(0.5),
+            &RepairOptions::default(),
+        )
+        .expect("the design places");
+        assert!(repaired.buffers >= 2, "{repaired:?}");
+        assert_eq!(repaired.unrepaired, Vec::<String>::new());
+        assert_eq!(asic::check::check(&design, &lef), Vec::<String>::new());
+        assert!(still_overloaded(&netlist, library, &design, &lef, 750.0).is_empty());
+        let cells = buffers_behind_heavy(&netlist, library);
+        assert_eq!(cells.len(), repaired.buffers);
+        cells
+    };
+    let mut as_quick = library.clone();
+    as_quick.add_cell(cell.clone());
+    let cells = buffered_with(&as_quick);
+    assert!(cells.contains(&"demo_sc__dly_8".to_string()), "{cells:?}");
+    assert!(!cells.contains(&"demo_sc__buf_8".to_string()), "{cells:?}");
+
+    // A delay cell is such a one: it drives the load within the slew
+    // target, small, and late. It is the smallest that will do, and it
+    // is not taken: the readers would get their edge a nanosecond later
+    for arc in cell.timing.as_mut().unwrap().arcs.values_mut() {
+        arc.rise_base_ps += 1000;
+        arc.fall_base_ps += 1000;
+    }
+    library.add_cell(cell);
+    let cells = buffered_with(&library);
+    assert!(!cells.contains(&"demo_sc__dly_8".to_string()), "{cells:?}");
+    assert!(cells.iter().all(|c| c.starts_with("demo_sc__buf_")));
+}
+
+#[test]
+fn buffers_named_for_clocks_buffer_a_heavy_net_where_nothing_bars_them() {
+    use skalp_lir::liberty::import_liberty_with;
+    let liberty = parse_liberty(LIBERTY).expect("the fixture library parses");
+    let lef = demo_lef();
+    // A library with no cells of its own for clock trees: every buffer is
+    // named for them
+    let named = vec!["demo_sc__buf_*".to_string()];
+    let repaired_with = |exclude: &[String]| {
+        let library = import_liberty_with(&liberty, exclude, &named, &[])
+            .expect("the fixture library imports")
+            .0;
+        let mut netlist = fan("inv_1", 120, &library);
+        let (design, _, repaired) = asic::place_and_repair(
+            &mut netlist,
+            &library,
+            &lef,
+            &tapped(0.5),
+            &RepairOptions::default(),
+        )
+        .expect("the design places");
+        assert_eq!(asic::check::check(&design, &lef), Vec::<String>::new());
+        let cells = buffers_behind_heavy(&netlist, &library);
+        let left = still_overloaded(&netlist, &library, &design, &lef, 750.0);
+        (repaired, cells, left)
+    };
+    // The heavy net is buffered with them as with any buffer
+    let (repaired, cells, left) = repaired_with(&[]);
+    assert!(repaired.buffers >= 2, "{repaired:?}");
+    assert_eq!(repaired.unrepaired, Vec::<String>::new());
+    assert_eq!(cells.len(), repaired.buffers);
+    assert!(cells.iter().all(|c| c.starts_with("demo_sc__buf_")));
+    assert!(left.is_empty(), "{left:?}");
+    // Where the PDK bars its clock cells from logic they stay with the
+    // clocks: the net has no buffer to go behind, and is said to be left
+    let (repaired, cells, _) = repaired_with(&named);
+    assert_eq!(repaired.buffers, 0, "{repaired:?}");
+    assert_eq!(cells, Vec::<String>::new());
+    assert_eq!(repaired.unrepaired, ["heavy"]);
+}
+
 #[test]
 fn an_input_port_is_buffered_and_a_clock_is_left_for_its_tree() {
     let library = demo_library();

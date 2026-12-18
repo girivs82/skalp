@@ -229,9 +229,16 @@ pub fn import_liberty_keeping(
                     format!("named as a {what} buffer, but is no buffer"),
                 ));
             }
+            // A cell named for clocks that nothing else keeps from
+            // logic is still a buffer for a heavy net (a library with
+            // no cells of its own for clock trees has all its buffers
+            // named for them)
+            let free = function == CellFunction::ClkBuf
+                && !exclude.iter().any(|pattern| glob_matches(pattern, name));
             for view in buffers {
                 let mut entry = view.into_library_cell(cell, &units, &templates);
                 entry.function = function.clone();
+                entry.buffers_loads = free;
                 entries.push(entry);
             }
             continue;
