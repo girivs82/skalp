@@ -444,6 +444,23 @@ placement, the LEF's geometry and the PDK's own extraction tables.
   connection one horizontal and one vertical run, on the lowest horizontal
   and vertical routing layers above the layer the cells' signal pins are
   on (met1 and met2 on sky130).
+- *Vias.* A routed wire goes through vias, and on a process with thick
+  metal and small cuts they are most of its resistance (IHP's lower
+  cuts are 20 ohm each, as much as 40 um of wire: the routed write
+  clock of the FIFO has 245 ohm of metal and 90 vias). The tree counts
+  the ones a route cannot do without, each with its cut's resistance
+  from the LEF: the driver's own, from its pin up to the layer its wire
+  leaves on; one between the two layers where a connection turns its
+  corner; and one where a connection leaves a point on the other layer
+  than the wire came to it on. A connection round a corner may be
+  routed as either L, so it leaves and arrives on either layer, half
+  each, and the vias are counted by those shares. A reader's own vias
+  down to its pin carry that pin alone and are left out. A router's
+  detours and jogs add more, and its tree is not this one: summed over
+  the nets of IHP's FIFO and ALU, the delay of a wire to its far pin as
+  placed is 81% and 86% of what it is as routed (15% and 12% before
+  the vias were counted), with single nets between half and one and a
+  half times.
 - *Neighbours.* In a dense process close to half of a routed wire's
   capacitance is to the wires beside it, so how near those are matters as
   much as the length. Every net's tree, every cell's own metal (pins and
