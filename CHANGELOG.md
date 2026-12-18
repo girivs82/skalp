@@ -287,7 +287,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on its flow's exclusion list and stay with the clocks). No delay
   gate is left in the IHP netlists, and setup slack there is 1.453 ns
   on the ALU (was 0.725), 1.697 ns on the hierarchical ALU (1.380) and
-  6.038 ns on the FIFO (5.877). Of the 24 builds 13 are byte for byte
+  6.038 ns on the FIFO (5.877). On the two ALUs the delay gates all
+  stood behind input ports (`b[0]` to `b[4]`, `op[0]`, `op[2]`): a
+  port is now taken to drive what `sg13g2_buf_16` does, as on the
+  other PDKs, so these inputs reach their 30 to 50 pins with no buffer
+  at all, and the gain there is that of an input no longer held to a
+  delay gate's strength. With `--driving-cell sg13g2_buf_1` the same
+  inputs go behind `buf_8` and `buf_16` cells (9 and 7 of them) and
+  setup slack is 1.185 and 1.056 ns. On the FIFO the read pointer's
+  three delay gates are two `buf_16`. Of the 24 builds 13 are byte for byte
   as before and 11 change, all clean. On sky130 and gf180mcu the
   choice matters less (their smallest buffer in time is seldom late):
   the mean slack over a design's ends moves by -13 to +63 ps, and the
