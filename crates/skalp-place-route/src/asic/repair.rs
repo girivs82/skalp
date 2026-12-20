@@ -38,7 +38,8 @@
 //! A net within the slew target can still be slow: a small cell into
 //! thirty pins switches cleanly and late. That is no fault of the
 //! loads, and matters only where timing fails: [`speed_round`] sizes
-//! the drivers on failing paths for delay (see
+//! the drivers on failing paths for delay, and [`part_round`] puts the
+//! readers such a net does not wait for behind buffers (see
 //! [`super::place_for_timing`]).
 
 use super::design::{Design, Terminals};
@@ -196,6 +197,8 @@ struct Reader {
     pin: String,
     at: (i64, i64),
     capacitance_ff: f64,
+    /// Which of its net's pins it is
+    index: usize,
 }
 
 struct Repairer<'a> {
@@ -397,7 +400,9 @@ pub fn repair_round(
     options: &RepairOptions,
     measured: Option<&[Option<NetSlew>]>,
 ) -> Result<Round> {
-    round_of(netlist, library, view, design, lef, options, measured, None)
+    round_of(
+        netlist, library, view, design, lef, options, measured, None, None,
+    )
 }
 
 /// A faster driver must gain this share of the driver's own delay into
@@ -442,6 +447,54 @@ pub fn speed_round(
         options,
         None,
         Some((slack_ps, below_ps)),
+        None,
+    )
+}
+
+/// A buffer's delay into the readers behind it is counted this many
+/// times over against the slack they have to spare: the library's
+/// straight lines leave out the wire to the readers and the slower edge
+/// they get
+const PART_SPARE: f64 = 1.5;
+
+/// One round of buffers for timing on a placed design: the same view,
+/// options and netlist as [`repair_round`]. `slack_ps` is the setup
+/// slack per net and `pin_slack_ps` per pin of each net
+/// ([`TimingReport::pin_slack_ps`](super::timing::TimingReport::pin_slack_ps)).
+///
+/// A net on a failing path (slack below `below_ps`) is as late as its
+/// latest reader needs it; its other readers load the driver all the
+/// same. Those with slack to spare over the net's (more than
+/// [`PART_SPARE`] times what a buffer takes into them) are put behind
+/// a buffer beside the driver, the buffer that reaches them soonest
+/// ([`Repairer::fastest`]), or behind several in their midst where one
+/// cannot drive them all within the slew target. The driver is then
+/// loaded by the readers that decide its timing, the buffers' inputs
+/// and less wire. A net is parted only if its driver gains more than
+/// a fiftieth of its delay by the library's straight lines; whether
+/// the design gains is for the caller to measure.
+#[allow(clippy::too_many_arguments)]
+pub fn part_round(
+    netlist: &mut GateNetlist,
+    library: &TechLibrary,
+    view: &PhysicalNetlist,
+    design: &Design,
+    lef: &Lef,
+    options: &RepairOptions,
+    slack_ps: &[Option<f64>],
+    pin_slack_ps: &[Vec<Option<f64>>],
+    below_ps: f64,
+) -> Result<Round> {
+    round_of(
+        netlist,
+        library,
+        view,
+        design,
+        lef,
+        options,
+        None,
+        Some((slack_ps, below_ps)),
+        Some(pin_slack_ps),
     )
 }
 
@@ -455,6 +508,7 @@ fn round_of(
     options: &RepairOptions,
     measured: Option<&[Option<NetSlew>]>,
     late: Option<(&[Option<f64>], f64)>,
+    part: Option<&[Vec<Option<f64>>]>,
 ) -> Result<Round> {
     let slew_ps = repair_to_ps(library, options)?;
     let terminals = Terminals::of(design, lef);
@@ -547,7 +601,7 @@ fn round_of(
         let mut driver: Option<(Option<usize>, (i64, i64))> = None;
         let mut readers: Vec<Reader> = Vec::new();
         let mut ports: Vec<(i64, i64)> = Vec::new();
-        for (terminal, pin) in terminals.nets[n].iter().zip(&net.pins) {
+        for (index, (terminal, pin)) in terminals.nets[n].iter().zip(&net.pins).enumerate() {
             let at = terminals.position(design, terminal);
             match pin {
                 super::NetPin::Port(index) => {
@@ -577,6 +631,7 @@ fn round_of(
                             pin: pin.clone(),
                             at,
                             capacitance_ff,
+                            index,
                         });
                     }
                 }
@@ -603,6 +658,141 @@ fn round_of(
         let Some(drive) = drive else {
             continue;
         };
+        if let (Some((late, below_ps)), Some(pin_slack)) = (late, part) {
+            // Buffers for timing: the readers of a failing net that have
+            // slack to spare go behind a buffer, off the driver's load
+            let Some(slack) = late.get(n).copied().flatten().filter(|s| *s < below_ps) else {
+                continue;
+            };
+            // A port loads what drives it only where a cell is named
+            // for that: timing takes any other port's edge as given
+            let by = match driver {
+                Some(_) => driver_entry,
+                None => options.driving_cell.as_ref().and(port_cell),
+            };
+            let Some(by) = by else {
+                continue;
+            };
+            let (Some(now), Some(per_ff)) = (
+                delay_ps(by, load),
+                delay_ps(by, 1.0).zip(delay_ps(by, 0.0)).map(|(a, b)| a - b),
+            ) else {
+                continue;
+            };
+            let spare = |reader: &Reader| {
+                pin_slack
+                    .get(n)
+                    .and_then(|pins| pins.get(reader.index))
+                    .copied()
+                    .flatten()
+                    .map_or(f64::INFINITY, |s| s - slack)
+            };
+            let input_ff = |buffer: &LibraryCell| {
+                buffer
+                    .drive
+                    .as_ref()
+                    .and_then(|drive| drive.pin_capacitance_ff.get(buffer.inputs.first()?))
+                    .copied()
+                    .unwrap_or(0.0)
+            };
+            let strongest_buffer = repairer.buffers.iter().map(|b| b.1).fold(0.0_f64, f64::max);
+            // The readers with more to spare than their buffer takes:
+            // the more readers a buffer has the longer it takes, so the
+            // set is narrowed until it holds
+            let mut need = repairer
+                .buffers
+                .iter()
+                .filter_map(|(buffer, _)| delay_ps(buffer, 0.0))
+                .fold(f64::INFINITY, f64::min)
+                * PART_SPARE;
+            let mut plan: Vec<(Vec<Reader>, (i64, i64), &LibraryCell)> = Vec::new();
+            for _ in 0..8 {
+                plan.clear();
+                let (off, kept): (Vec<Reader>, Vec<Reader>) =
+                    readers.iter().cloned().partition(|r| spare(r) > need);
+                if off.is_empty() || kept.is_empty() {
+                    break;
+                }
+                let mut groups = Vec::new();
+                let whole = repairer.load(Some(driver_at), &off, &[], &own);
+                if whole <= strongest_buffer {
+                    groups.push(off);
+                } else {
+                    repairer.groups(off, strongest_buffer, false, &own, &mut groups);
+                }
+                let beside = groups.len() == 1;
+                let mut slowest = 0.0_f64;
+                for group in groups {
+                    let at = if beside { driver_at } else { centre(&group) };
+                    let group_load = repairer.load(Some(at), &group, &[], &own);
+                    let Some(buffer) = repairer.fastest(Some(by), group_load) else {
+                        plan.clear();
+                        break;
+                    };
+                    slowest = slowest.max(delay_ps(buffer, group_load).unwrap_or(0.0));
+                    plan.push((group, at, buffer));
+                }
+                if plan.is_empty() || slowest * PART_SPARE <= need {
+                    break;
+                }
+                need = slowest * PART_SPARE;
+                plan.clear();
+            }
+            // What the driver is left with: the readers kept, the
+            // buffers' inputs and the wire among them
+            let left_with = |plan: &[(Vec<Reader>, (i64, i64), &LibraryCell)]| {
+                let mut left: Vec<Reader> = readers
+                    .iter()
+                    .filter(|r| {
+                        !plan
+                            .iter()
+                            .any(|(group, _, _)| group.iter().any(|g| g.index == r.index))
+                    })
+                    .cloned()
+                    .collect();
+                left.extend(plan.iter().map(|(_, at, buffer)| Reader {
+                    component: usize::MAX,
+                    pin: String::new(),
+                    at: *at,
+                    capacitance_ff: input_ff(buffer),
+                    index: usize::MAX,
+                }));
+                repairer.load(Some(driver_at), &left, &ports, &own)
+            };
+            let mut gain = match plan.is_empty() {
+                true => 0.0,
+                false => per_ff * (load - left_with(&plan)),
+            };
+            // A weak driver whose readers all wait for it: every reader
+            // behind one buffer beside it, where the two together are
+            // sooner into the load than the driver alone
+            let all = repairer.load(Some(driver_at), &readers, &[], &own);
+            let buffers = matches!(by.function, CellFunction::Buf | CellFunction::ClkBuf);
+            if let Some(buffer) = repairer.fastest(Some(by), all).filter(|_| !buffers) {
+                let whole = vec![(readers.clone(), driver_at, buffer)];
+                let through = delay_ps(by, left_with(&whole)).zip(delay_ps(buffer, all));
+                if let Some((first, second)) = through {
+                    if now - first - second > gain {
+                        gain = now - first - second;
+                        plan = whole;
+                    }
+                }
+            }
+            if plan.is_empty() || gain <= SMALLEST_SPEED_GAIN * now {
+                continue;
+            }
+            for (group, at, buffer) in plan {
+                changes.push(Change::Buffer {
+                    net: n,
+                    cell: buffer.name.clone(),
+                    at,
+                    readers: group.iter().map(|r| (r.component, r.pin.clone())).collect(),
+                    copy_of: None,
+                });
+                round.buffers += 1;
+            }
+            continue;
+        }
         if let Some((late, below_ps)) = late {
             // Sizing for timing: only the driver of a net on a failing
             // path, and only for a cell through which the path is sooner

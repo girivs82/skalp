@@ -354,6 +354,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   -0.016 to +0.126 ns); the 24 standard builds are byte for byte as
   before. Whether this was all of the Mac's difference is still to
   be run on the Mac.
+- **Buffers for timing** — a design that failed a setup check had the
+  cells on its failing paths sized, and was then placed again; no
+  buffer was added for timing. A failing net is as late as its latest
+  reader needs it, and its other readers load the driver all the
+  same. Timing now gives every reader of a net its own slack, and
+  where a check still fails after sizing, the readers with slack to
+  spare over their net's go behind a buffer beside the driver (the
+  buffer that reaches them soonest, or several in their midst), round
+  by round, each round kept only if timing measures it better. Where
+  a weak driver's readers all wait for it and the library has no
+  faster cell of its kind (IHP has one size of `nand4`), all of them
+  go behind one buffer if that is sooner by the library's figures.
+  The cells are then sized once more. A design that meets its timing
+  gets none of this: the 24 standard builds and the 11 with tight
+  clock transitions are byte for byte as before. Of 15 builds made at
+  rates they fail, 13 gain (worst setup slack +0.14 to +1.46 ns, 6.7
+  ns in sum; 4 that failed now meet their timing: the sky130
+  ALUs at 160 MHz and IHP's at 170 MHz; IHP's FIFO at 500 MHz goes
+  from 129 failing ends to 1) and the two that met theirs as
+  first placed stay as they were. Of 109 dense builds, 81 gain, 4 lose (the worst: a
+  gf180mcu ALU in rows 65% full loses 0.40 ns, because the buffers
+  take the room it was placed again in before) and 17 more meet
+  their timing. All route clean. The 13 have 1 to 8% more cells
+- **A placement for timing is kept only if its wires fit** — placing
+  again for timing kept any placement that timed better, whatever
+  wire it cost. With buffers in the netlist, two dense sky130 ALUs
+  kept a placement with twice the wire of the first one for 0.03 ns;
+  global routing left some 900 to 1400 wires beyond the tracks of
+  their crossings on it, and the wires were not drawn in a quarter of
+  an hour. A round that times better is now routed over the grid
+  before it is kept, and may leave no more wires beyond their tracks
+  than the placement the rounds began from, or than a hundredth of
+  the tracks its wires take (which a detailed router finds a way
+  for). Both builds finish clean, their wires drawn in 13 and 7
+  seconds, and the 39 dense sky130 builds together are drawn in 298
+  seconds, from 445 before the buffers. The build says when a
+  placement was refused for this
 - **A heavy net goes behind the buffer that reaches it soonest** —
   load repair put each group of a heavy net's readers behind the
   smallest buffer that drives the group within the transition target.

@@ -3574,9 +3574,14 @@ fn place_on_pdk(
     };
     if let (Some(before), Some(sized)) = (placed.for_timing.before_ps, placed.for_timing.sized_ps) {
         println!(
-            "🎯 Sized for timing: {} cells on failing paths replaced by faster ones, worst \
+            "🎯 Sized for timing: {} cells on failing paths replaced by faster ones{}, worst \
              setup slack {:.3} ns, from {:.3} ns{}",
             placed.for_timing.sized,
+            match placed.for_timing.parted {
+                0 => String::new(),
+                buffers =>
+                    format!(" and {buffers} buffers put before readers the paths do not wait for"),
+            },
             sized.0 / 1e3,
             before.0 / 1e3,
             if placed.for_timing.no_room {
@@ -3596,6 +3601,12 @@ fn place_on_pdk(
                 placed.for_timing.rounds,
                 placed.placement.hpwl_um,
                 placed.for_timing.wirelength_before_um
+            );
+        }
+        if placed.for_timing.crowded {
+            println!(
+                "   A placement that timed better was not kept: its wires did not fit the \
+                 tracks"
             );
         }
     }

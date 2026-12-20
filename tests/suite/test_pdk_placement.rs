@@ -837,6 +837,114 @@ fn a_driver_on_a_failing_path_is_replaced_by_the_cell_the_path_is_soonest_throug
 }
 
 #[test]
+fn readers_a_failing_net_does_not_wait_for_go_behind_a_buffer() {
+    use skalp_place_route::asic::repair::part_round;
+    let (library, lef) = (demo_library(), demo_lef());
+    // Eight inverter inputs on `heavy`, within what its driver drives
+    // in time: load repair leaves the net alone
+    let (netlist, design) = placed_chain(8, &library, &lef);
+    let view = physical_netlist(&netlist, &library).expect("the netlist can be placed");
+    let heavy = design.nets.iter().position(|n| n.name == "heavy").unwrap();
+    // A round of buffers with this slack on `heavy`, its readers
+    // `r0..` having these picoseconds to spare over it, in this
+    // library: the cells added, and the readers left on the net
+    let parted = |library: &TechLibrary, lef: &Lef, slack: f64, spare: &[f64], below_ps: f64| {
+        let net_slack: Vec<Option<f64>> = (0..design.nets.len())
+            .map(|n| (n == heavy).then_some(slack))
+            .collect();
+        let pin_slack: Vec<Vec<Option<f64>>> = design
+            .nets
+            .iter()
+            .enumerate()
+            .map(|(n, net)| {
+                net.pins
+                    .iter()
+                    .map(|pin| match pin {
+                        asic::NetPin::Cell { component, .. } if n == heavy => {
+                            // The cells are the design's first
+                            // components, in the netlist's order
+                            let reader = component.checked_sub(2);
+                            Some(slack + reader.map_or(0.0, |k| spare[k]))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut changed = netlist.clone();
+        let round = part_round(
+            &mut changed,
+            library,
+            &view,
+            &design,
+            lef,
+            &RepairOptions::default(),
+            &net_slack,
+            &pin_slack,
+            below_ps,
+        )
+        .expect("the round runs");
+        assert_eq!(round.resized, 0);
+        let added: Vec<String> = changed.cells[netlist.cells.len()..]
+            .iter()
+            .map(|cell| cell.cell_type.trim_start_matches("demo_sc__").to_string())
+            .collect();
+        assert_eq!(round.buffers, added.len());
+        assert_eq!(round.hints.len(), added.len());
+        let source = changed.nets.iter().find(|n| n.name == "heavy").unwrap().id;
+        let left: Vec<usize> = (0..8)
+            .filter(|k| changed.cells[2 + k].inputs == [source])
+            .collect();
+        (added, left)
+    };
+    let all: Vec<usize> = (0..8).collect();
+    let none = (Vec::<String>::new(), all.clone());
+    let waits = [0.0; 8];
+    let mut six = [10_000.0; 8];
+    (six[2], six[5]) = (0.0, 0.0);
+    // A net that meets its timing keeps its readers, and so does one
+    // that fails by less than the paths this round is for
+    assert_eq!(parted(&library, &lef, 100.0, &six, 0.0), none);
+    assert_eq!(parted(&library, &lef, -100.0, &six, -200.0), none);
+    // Readers that all wait for the net stay on it: behind a buffer
+    // no quicker than the driver they would only be later
+    assert_eq!(parted(&library, &lef, -100.0, &waits, 0.0), none);
+    // Six with time to spare go behind one buffer, and the two the
+    // net waits for stay with the driver
+    let (added, left) = parted(&library, &lef, -100.0, &six, 0.0);
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert!(added[0].starts_with("buf_"), "{added:?}");
+    assert_eq!(left, [2, 5]);
+    // Less to spare than a buffer takes is none
+    let mut little = six;
+    little.iter_mut().for_each(|spare| *spare = spare.min(1.0));
+    assert_eq!(parted(&library, &lef, -100.0, &little, 0.0), none);
+    // One reader behind a buffer loads the driver with the buffer
+    // instead: nothing gained
+    let mut one = waits;
+    one[3] = 10_000.0;
+    assert_eq!(parted(&library, &lef, -100.0, &one, 0.0), none);
+    // With a buffer much quicker into a load than the driver is, the
+    // readers that all wait go behind it together: the driver into
+    // the buffer and the buffer into them is sooner
+    let (mut quick, mut quick_lef) = (library.clone(), lef.clone());
+    let mut cell = quick.get_cell("demo_sc__buf_4").unwrap().clone();
+    cell.name = "demo_sc__bufq_4".to_string();
+    for arc in cell.timing.as_mut().unwrap().arcs.values_mut() {
+        arc.rise_slope_ps_per_ff *= 0.05;
+        arc.fall_slope_ps_per_ff *= 0.05;
+    }
+    let mut shape = quick_lef.macros["demo_sc__buf_4"].clone();
+    shape.name = cell.name.clone();
+    quick_lef.macros.insert(cell.name.clone(), shape);
+    quick.add_cell(cell);
+    assert_eq!(
+        parted(&quick, &quick_lef, -100.0, &waits, 0.0),
+        (vec!["bufq_4".to_string()], vec![])
+    );
+}
+
+#[test]
 fn an_input_port_is_buffered_and_a_clock_is_left_for_its_tree() {
     let library = demo_library();
     let lef = demo_lef();

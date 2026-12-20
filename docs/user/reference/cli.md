@@ -682,14 +682,38 @@ failing paths are sized before any cell is moved:
 - this goes on for up to twelve rounds, until timing is met, no cell
   gains, or the rows have no room for wider cells.
 
+Where a setup check still fails then, buffers take load off the failing
+nets, round by round in the same way (each round legalized, repaired,
+timed, and kept only if timing measures it better; a round that is not
+is tried on the worse half of the failing paths):
+
+- timing gives every reader of a net its own slack. A failing net is as
+  late as its latest reader needs it, and its other readers load the
+  driver all the same. The readers with slack to spare over the net's
+  (more than one and a half times what a buffer takes into them) go
+  behind a buffer beside the driver: of the buffers that drive them
+  within the transition target, the one that reaches them soonest (as
+  in "Repairing the loads"), or several buffers in their midst where
+  one cannot drive them all. The driver is left with the readers that
+  decide its timing, the buffers' inputs and less wire;
+- where a weak driver's readers all wait for it and the library has no
+  faster cell of its kind (IHP's `sg13g2_stdcell` has one size of
+  `nand4`), all its readers go behind one buffer beside it, if the
+  driver into the buffer and the buffer into the readers are together
+  sooner than the driver alone, by the library's figures;
+- a net is changed only if its driver gains more than a fiftieth of its
+  delay. A net driven by an input port is changed only with
+  `--driving-cell`: without one the port's edge is taken as given, and
+  nothing loads it.
+
+After the buffers the cells are sized once more, for the loads the
+buffers left them.
+
 ```
-🎯 Sized for timing: 49 cells on failing paths replaced by faster ones, worst setup slack 0.371 ns, from -0.296 ns
+🎯 Sized for timing: 53 cells on failing paths replaced by faster ones and 20 buffers put before readers the paths do not wait for, worst setup slack -0.520 ns, from -1.174 ns
 ```
 
-Buffers are not added for timing, and a library with one size of most
-cells gains little (IHP's `sg13g2_stdcell` has a single `o21ai`, and
-its ALU's longest path is a chain of them). `--no-timing-driven` turns
-this off together with placement for timing.
+`--no-timing-driven` turns this off together with placement for timing.
 
 **Placing for timing.** The first placement is for the least wire. When
 a setup check still fails after sizing, the design is then placed again
@@ -717,7 +741,22 @@ not need is not worth longer wires):
 
 The placement written is the one of all rounds with the best timing it
 measured (worst setup slack, then total negative slack), so it is never
-worse than the placement for the least wire. In rows too full to seat
+worse than the placement for the least wire. A round that times better
+is kept only if its wires still fit: its nets are routed over the
+routing grid (see "Global routing"), and it may leave no more wires
+beyond the tracks of their crossings than the placement the rounds
+began from, or than a hundredth of the tracks its wires take. A
+detailed router finds those few a way; a placement with far more does
+not route (on a dense sky130 ALU a round with twice the wire of the
+first placement, kept for 0.03 ns, left some 900 wires beyond their
+tracks, and the wires were not drawn in a quarter of an hour). When a
+round is refused for that the build says so:
+
+```
+   A placement that timed better was not kept: its wires did not fit the tracks
+```
+
+In rows too full to seat
 the cells again (those sized for timing are wider) or to repair the
 loads of a new placement, the rounds end there and the best placement
 so far stands. The gain is paid for with
