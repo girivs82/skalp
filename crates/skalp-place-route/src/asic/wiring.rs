@@ -2943,12 +2943,22 @@ impl Router<'_> {
             // since (its own pieces before this one, and theirs) can
             // ask more of it: it is laid all the same, and joined
             // with as many pieces as that takes
-            for fill in self
+            let fills = self
                 .gaps_closed(slot, rect, net as u32, &[], MOST_FILLS_LAID)
-                .unwrap_or_default()
-            {
-                self.lay_noting(net, slot, fill, victims);
-                wiring.patches.push((slot, fill));
+                .unwrap_or_default();
+            // A piece that lies wholly inside another of them adds
+            // nothing: the larger closes its gap from edge to edge too
+            let within = |a: &Box, b: &Box| b.0 <= a.0 && b.1 <= a.1 && a.2 <= b.2 && a.3 <= b.3;
+            for (at, fill) in fills.iter().enumerate() {
+                if fills
+                    .iter()
+                    .enumerate()
+                    .any(|(other, larger)| other != at && fill != larger && within(fill, larger))
+                {
+                    continue;
+                }
+                self.lay_noting(net, slot, *fill, victims);
+                wiring.patches.push((slot, *fill));
             }
         }
         self.lay_noting(net, slot, rect, victims);
@@ -4853,6 +4863,40 @@ mod tests {
             .shapes
             .metal_of(slot, (x - 500, y - 500, x + 4000, y + 1000), 0);
         assert_eq!(own.len(), 19);
+        for (i, a) in own.iter().enumerate() {
+            for b in &own[i + 1..] {
+                assert!(
+                    !router.shapes.open_between(slot, *a, *b, &own),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+        // Two pads under one wire, one of them reaching less far to
+        // either side: the piece over the wider closes the gap over
+        // the narrower as well, and the piece for that one is not laid
+        let (x, y) = (x, y + 2000);
+        let (wide, narrow) = (
+            (x, y, x + 300, y + 140),
+            (x + 50, y - 100, x + 250, y + 140),
+        );
+        router.lay(0, slot, wide);
+        router.lay(0, slot, narrow);
+        let wire = (x, y + 200, x + 300, y + 340);
+        let mut both = router.own_gaps(slot, wire, 0, &[]).expect("two pieces");
+        both.sort_unstable();
+        assert_eq!(
+            both,
+            [
+                (x, y + 140, x + 300, y + 200),
+                (x + 50, y + 140, x + 250, y + 200)
+            ]
+        );
+        let (mut wiring, mut victims) = (NetWiring::default(), Vec::new());
+        router.lay_joined(0, slot, wire, &mut wiring, &mut victims);
+        assert_eq!(wiring.patches, [(slot, (x, y + 140, x + 300, y + 200))]);
+        let own = router
+            .shapes
+            .metal_of(slot, (x - 500, y - 500, x + 800, y + 800), 0);
         for (i, a) in own.iter().enumerate() {
             for b in &own[i + 1..] {
                 assert!(

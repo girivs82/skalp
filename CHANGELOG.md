@@ -322,7 +322,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     it than the search allows a place (eight, with the same piece
     counted once for every copy of a pad), and got none: 7 spacing
     markers on one gf180mcu build. What is laid is now joined with
-    as many pieces as it takes, and a piece is laid once. The
+    as many pieces as it takes, a piece is laid once, and one that
+    lies wholly inside another is not laid. The
     repeated `RECT`s this wrote into routed DEF files are gone (the
     only change on 15 of the 24 standard builds).
   - *`Error: the rows have no room left`.* Placing again for timing

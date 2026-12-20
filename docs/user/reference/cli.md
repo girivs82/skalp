@@ -1314,8 +1314,9 @@ LEF's vias between them):
   search refuses a place where a piece would need more than eight
   such pieces; a piece that is being laid is joined with as many as
   it takes, since pieces of the same way laid just before it can ask
-  more than the search saw, and a piece that closes the gap to
-  several shapes lying on each other is laid once;
+  more than the search saw. A piece that closes the gap to several
+  shapes lying on each other is laid once, and one that lies wholly
+  inside another of them is not laid;
 - where a pin can be reached through one via only, the room of that
   via is kept for it from the start;
 - for every other pin one way up is held until its net is routed:
