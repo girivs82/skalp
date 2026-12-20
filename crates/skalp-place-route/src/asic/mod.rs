@@ -1408,6 +1408,28 @@ const CRITICAL_NET_GAIN: f64 = 4.0;
 /// pulled shorter are the few that decide the timing
 const CRITICALITY_POWER: i32 = 4;
 
+/// How finely a net's criticality is told apart when it is weighed for
+/// placement: in steps of a part in this many. Timing is worked out with
+/// exponentials and powers, which two machines' mathematics libraries
+/// give in the last digit differently; a placement made from weights
+/// that differ in their last digit comes out another placement, some
+/// tens of picoseconds better or worse, by chance. In steps this coarse
+/// two machines weigh every net alike (a net would have to lie within
+/// that last digit of the middle between two steps not to), and a
+/// thousandth of a path's delay is far below what the weights tell apart
+const CRITICALITY_STEPS: f64 = 1024.0;
+
+/// How critical a net is for placement, from 0 (a whole path's delay
+/// to spare, or no check beyond it) to 1 (on the worst path): by how
+/// much of the longest path's delay its slack is above the worst, in
+/// steps of [`CRITICALITY_STEPS`]
+fn criticality(slack_ps: Option<f64>, worst_ps: f64, longest_path_ps: f64) -> f64 {
+    let critical = slack_ps.map_or(0.0, |slack| {
+        (1.0 - (slack - worst_ps) / longest_path_ps).clamp(0.0, 1.0)
+    });
+    (critical * CRITICALITY_STEPS).round() / CRITICALITY_STEPS
+}
+
 /// A round must gain at least this much worst slack (or, at the same
 /// worst slack, total negative slack) to be kept, in picoseconds
 const SMALLEST_TIMING_GAIN_PS: f64 = 1.0;
@@ -2359,9 +2381,7 @@ pub fn place_for_timing(
         // critical round after round gains weight each time.
         let mut candidate = trial.1.clone();
         for (net, slack) in candidate.nets.iter_mut().zip(&now.net_slack_ps) {
-            let critical = slack.map_or(0.0, |slack| {
-                (1.0 - (slack - worst) / now.longest_path_ps).clamp(0.0, 1.0)
-            });
+            let critical = criticality(*slack, worst, now.longest_path_ps);
             net.weight *= analytic::weight_of(critical, CRITICAL_NET_GAIN, CRITICALITY_POWER);
         }
         let weights: HashMap<String, f64> = candidate

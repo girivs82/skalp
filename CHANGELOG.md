@@ -334,6 +334,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     trees must fit.
   The 24 standard builds are all clean as before; timing is unchanged
   on sky130 and gf180mcu and within 0.02 ns on IHP
+- **A build placed again for timing no longer follows the last digit
+  of the mathematics library** — builds that meet their timing came
+  out byte for byte alike on x86 Linux and on an arm64 Mac, but of 15
+  made at rates they fail, 5 differed on the Mac (each machine
+  repeated its own result). Timing is worked out with exponentials,
+  powers and logarithms, which two systems' mathematics libraries
+  give differently in the last digit of some results. That shows in
+  no printed figure, but when a design is placed again for timing a
+  net's slack sets its weight, and the placer makes another layout
+  of weights that differ in their last digit. A net's criticality is
+  now told apart in steps of a part in 1024 of the longest path's
+  delay before it becomes a weight, which is exact arithmetic on any
+  machine. With a second mathematics library emulated on x86
+  (results one unit in the last place off), 5 of the 15 builds
+  changed before, by up to 0.1 ns, and none of 159 builds does now.
+  The steps themselves move the builds that are placed again for
+  timing by some tens of picoseconds either way (12 of the 15:
+  -0.016 to +0.126 ns); the 24 standard builds are byte for byte as
+  before. Whether this was all of the Mac's difference is still to
+  be run on the Mac.
 - **A heavy net goes behind the buffer that reaches it soonest** —
   load repair put each group of a heavy net's readers behind the
   smallest buffer that drives the group within the transition target.
