@@ -1290,3 +1290,46 @@ fn a_net_is_a_clock_where_the_library_says_a_cell_is_clocked_on_it() {
         assert_eq!(net.is_clock, index == clocked, "{}", net.name);
     }
 }
+
+#[test]
+fn a_nets_weight_for_timing_does_not_follow_the_last_digit_of_its_slack() {
+    use super::criticality;
+    // The worst path's nets are wholly critical, those with a path's
+    // delay to spare and those no check looks at not at all
+    assert_eq!(criticality(Some(-800.0), -800.0, 4000.0), 1.0);
+    assert_eq!(criticality(Some(3200.0), -800.0, 4000.0), 0.0);
+    assert_eq!(criticality(Some(9000.0), -800.0, 4000.0), 0.0);
+    assert_eq!(criticality(None, -800.0, 4000.0), 0.0);
+    // Between, by the share of the longest path's delay, in steps of a
+    // part in 1024
+    assert_eq!(criticality(Some(1200.0), -800.0, 4000.0), 0.5);
+    assert_eq!(criticality(Some(1201.0), -800.0, 4000.0), 0.5);
+    assert_eq!(criticality(Some(1203.0), -800.0, 4000.0), 511.0 / 1024.0);
+    // Timing worked out on another machine differs in the last digit of
+    // a slack, of the worst slack and of the longest path: the weights
+    // made from it must not, or the placement made from them is another
+    let (mut off_step, mut nets) = (0, 0);
+    for k in 0..4000 {
+        // Slacks all over a path's delay, none of them a round number
+        let slack = -800.0 + k as f64 * 1.000_123_456 + 0.123_456_789;
+        let (worst, longest) = (-800.000_123, 4_000.000_456);
+        let here = criticality(Some(slack), worst, longest);
+        assert_eq!(here, (here * 1024.0).round() / 1024.0);
+        nets += 1;
+        for (s, w, l) in [
+            (slack.next_up(), worst, longest),
+            (slack.next_down(), worst, longest),
+            (slack, worst.next_up(), longest),
+            (slack, worst.next_down(), longest),
+            (slack, worst, longest.next_up()),
+            (slack, worst, longest.next_down()),
+            (slack.next_up(), worst.next_down(), longest.next_up()),
+        ] {
+            off_step += usize::from(criticality(Some(s), w, l) != here);
+        }
+        // and what is made of it is the same arithmetic everywhere
+        let weight = crate::analytic::weight_of(here, 4.0, 4);
+        assert_eq!(weight, 1.0 + 4.0 * here * here * here * here);
+    }
+    assert_eq!((off_step, nets), (0, 4000));
+}

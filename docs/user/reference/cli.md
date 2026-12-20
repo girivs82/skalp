@@ -704,6 +704,12 @@ not need is not worth longer wires):
   the longest path is multiplied by five, one with a whole path's delay
   to spare keeps its weight, and the fourth power of that scale between,
   so that the few nets that decide the timing are the ones pulled short).
+  How close a net is to the worst is told apart in steps of a part in
+  1024 of the longest path's delay: timing is worked out with
+  exponentials and powers, which two machines' mathematics libraries
+  give differently in the last digit, and placement makes another
+  layout of weights that differ there. In steps, a build is the same
+  on every machine.
   A net that stays critical gains weight round after round;
 - the cells are placed again on the same floorplan with those weights
   (global placement, legalization and the local moves all count a net's
