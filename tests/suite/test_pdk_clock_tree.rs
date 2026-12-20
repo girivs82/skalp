@@ -1279,3 +1279,90 @@ fn a_flip_flop_that_reads_its_own_data_shares_its_clock_down_to_its_pin() {
     }
     assert!(at_pin > 0 && beside > 0, "{at_pin}, {beside}");
 }
+
+#[test]
+fn tighter_trees_the_rows_have_no_room_for_leave_the_trees_that_fit() {
+    // The shift register at 400 MHz again, whose first tree fails its
+    // checks and is built again tighter, with more buffers each time,
+    // in rows filled further and further. Where the buffers of a
+    // tighter tree find no room, the trees there was room for stand:
+    // that is said, and it is no reason to stop the build
+    let library = library();
+    let lef = lef();
+    let rules = ExtractionRules::read_text(RULES, "demo_sc.rules").expect("the rules read");
+    let hir = parse_and_build_hir(SHIFT).expect("the design parses");
+    let mir = MirCompiler::new()
+        .compile(&hir)
+        .expect("the design compiles");
+    let module = mir.modules.first().expect("the design has a module");
+    let constraints = TimingConstraints::from_module(module, None);
+    let lir = lower_mir_module_to_lir(module).lir;
+    let mut mapped = synthesize(&lir, &library, SynthPreset::Balanced).netlist;
+    fit_to_library(&mut mapped, &library).expect("the netlist fits the library");
+    let options = TimingOptions {
+        rules: Some(&rules),
+        paths: usize::MAX,
+        propagated: false,
+        hold_short_of_ps: None,
+    };
+    let repair = asic::RepairOptions {
+        rules: Some(rules.clone()),
+        ..Default::default()
+    };
+    let (mut full, mut tightened) = (0, 0);
+    for percent in 66..=82 {
+        let floorplan = FloorplanOptions {
+            utilization: percent as f64 / 100.0,
+            tap: Some(("demo_sc__tap_1".to_string(), 13.0)),
+            ..Default::default()
+        };
+        let mut netlist = mapped.clone();
+        // Rows too full for the design itself are another matter
+        let Ok(placed) = asic::place_for_timing(
+            &mut netlist,
+            &library,
+            &lef,
+            &floorplan,
+            Some(&repair),
+            &constraints,
+            &options,
+            true,
+        ) else {
+            continue;
+        };
+        let built = asic::build_clock_trees(
+            &mut netlist,
+            &library,
+            &lef,
+            placed,
+            &repair,
+            Some(2000.0),
+            &constraints,
+            &options,
+        );
+        let placed = match built {
+            Ok(placed) => placed,
+            // (the first trees fit wherever this design does)
+            Err(error) => panic!("at {percent}%: {error}"),
+        };
+        let report = placed.clock_trees.as_ref().unwrap();
+        // The trees kept are the ones in the netlist and the placement
+        let in_netlist = netlist
+            .cells
+            .iter()
+            .filter(|cell| cell.function == Some(CellFunction::ClkBuf))
+            .count();
+        assert_eq!(in_netlist, report.trees[0].buffers());
+        assert_eq!(
+            asic::check::check(&placed.design, &lef),
+            Vec::<String>::new()
+        );
+        if report.no_room {
+            full += 1;
+            // Tighter trees were being built when the room ran out
+            assert!(report.tightened.is_some_and(|before| before.rounds >= 1));
+        }
+        tightened += usize::from(report.tightened.is_some());
+    }
+    assert!(tightened > 0 && full > 0, "{tightened} {full}");
+}

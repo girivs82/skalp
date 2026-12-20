@@ -2358,6 +2358,10 @@ impl<'a> Router<'a> {
 /// the shape may not lie there
 const MOST_FILLS: usize = 8;
 
+/// The same for a shape of a way that is being laid, which lies where
+/// the search put it whatever its own pieces before it left there
+const MOST_FILLS_LAID: usize = 64;
+
 /// A way found for one connection: the places from where it starts to
 /// where it ends, and the stubs at its ends
 struct Way {
@@ -2399,21 +2403,60 @@ impl Router<'_> {
         // cut lies beside them, and the search keeps one way to a
         // place, the cheapest. Where that left the target without any
         // way, the search is made again with no via of the way there.
-        let mut refused: Vec<(usize, Box)> = Vec::new();
-        let way = self.search_clear_of(net, tree, sources, targets, high, off, &[], &mut refused);
-        if way.is_some() || refused.is_empty() {
-            return way;
+        //
+        // The same holds for a way onto the target that is two vias on
+        // each other when the cheapest way to its place ends under it,
+        // on the layer of the pad between the two: followed by the
+        // stack it would be joined there a second time and close a
+        // ring. Where that left the target without any way, the search
+        // is made again with no wire of the way through where those
+        // stacks stand, so that it comes to their place from the side
+        // or from above.
+        let mut ends: Vec<(usize, Box)> = Vec::new();
+        let mut rings: Vec<(i64, i64)> = off.stacks.to_vec();
+        loop {
+            let mut refused: Vec<(usize, Box)> = Vec::new();
+            let mut ringed: Vec<(i64, i64)> = Vec::new();
+            let way = self.search_clear_of(
+                net,
+                tree,
+                sources,
+                targets,
+                high,
+                KeepOff {
+                    places: off.places,
+                    stacks: &rings,
+                },
+                &ends,
+                &mut refused,
+                &mut ringed,
+            );
+            if way.is_some() {
+                return way;
+            }
+            refused.sort_unstable();
+            refused.dedup();
+            refused.retain(|cut| !ends.contains(cut));
+            ringed.sort_unstable();
+            ringed.dedup();
+            ringed.retain(|stack| !rings.contains(stack));
+            // The cuts first, by themselves: the stacks only where that
+            // found no way either
+            if !refused.is_empty() {
+                ends.extend(refused);
+            } else if !ringed.is_empty() {
+                rings.extend(ringed);
+            } else {
+                return None;
+            }
         }
-        refused.sort_unstable();
-        refused.dedup();
-        let ends = std::mem::take(&mut refused);
-        self.search_clear_of(net, tree, sources, targets, high, off, &ends, &mut refused)
     }
 
     /// [`Router::search`] with no via of the way where its cut would
     /// lie beside one of `ends`. The cuts of the ways onto the target
     /// that the way found to their place could not be followed by are
-    /// added to `refused`.
+    /// added to `refused`, and to `ringed` where the stacks stand that
+    /// it could not be followed by.
     #[allow(clippy::too_many_arguments)]
     fn search_clear_of(
         &mut self,
@@ -2425,6 +2468,7 @@ impl Router<'_> {
         off: KeepOff,
         ends: &[(usize, Box)],
         refused: &mut Vec<(usize, Box)>,
+        ringed: &mut Vec<(i64, i64)>,
     ) -> Option<Way> {
         let KeepOff {
             places: barred,
@@ -2524,6 +2568,7 @@ impl Router<'_> {
                                 && laid.1 <= stack.1
                                 && stack.1 <= laid.3
                         }) {
+                            ringed.push(stack);
                             continue;
                         }
                     }
@@ -2771,6 +2816,18 @@ impl Router<'_> {
         net: u32,
         behind: &[(usize, Box)],
     ) -> Option<Vec<Box>> {
+        self.gaps_closed(slot, rect, net, behind, MOST_FILLS)
+    }
+
+    /// [`Router::own_gaps`] with at most `most` pieces to close the gaps
+    fn gaps_closed(
+        &self,
+        slot: usize,
+        rect: Box,
+        net: u32,
+        behind: &[(usize, Box)],
+        most: usize,
+    ) -> Option<Vec<Box>> {
         let mut own: Vec<Box> = behind
             .iter()
             .filter(|(other, _)| *other == slot)
@@ -2812,7 +2869,14 @@ impl Router<'_> {
                 } else {
                     between(shape, other)
                 };
-                if fills.len() == MOST_FILLS {
+                // The same piece closes the gap to every copy of a
+                // shape (a pad two vias share): it is one piece, laid
+                // once. (One that is among the net's metal already
+                // and left the gap open is no such copy.)
+                if open.contains(&fill) {
+                    continue;
+                }
+                if fills.len() == most {
                     return None;
                 }
                 fills.push(fill);
@@ -2874,8 +2938,13 @@ impl Router<'_> {
         victims: &mut Vec<u32>,
     ) {
         if slot < self.lef.layers.len() {
+            // The search took this shape for one that few pieces join
+            // to the net's metal, as that lay then. What the way laid
+            // since (its own pieces before this one, and theirs) can
+            // ask more of it: it is laid all the same, and joined
+            // with as many pieces as that takes
             for fill in self
-                .own_gaps(slot, rect, net as u32, &[])
+                .gaps_closed(slot, rect, net as u32, &[], MOST_FILLS_LAID)
                 .unwrap_or_default()
             {
                 self.lay_noting(net, slot, fill, victims);
@@ -2960,7 +3029,11 @@ impl Router<'_> {
                 self.access_with(pin, reach || diodes.iter().any(|(diode, _)| *diode == k))
             })
             .collect();
-        if stubs.iter().any(|s| s.is_empty()) {
+        if let Some(k) = stubs.iter().position(|s| s.is_empty()) {
+            log::debug!(
+                "net {}: no way onto its pin {k} (pads that reach beyond the pin: {reach})",
+                self.design.nets[net].name
+            );
             return None;
         }
         // The grid cells the net may use, and how high in each: the
@@ -3270,6 +3343,14 @@ impl Router<'_> {
                 );
             }
             let Some(way) = way else {
+                log::debug!(
+                    "net {}: no way to its pin {k} from {} places drawn and {} ways onto its \
+                     driver, over {} ways onto the pin (anywhere: {wide})",
+                    self.design.nets[net].name,
+                    tree.len(),
+                    stubs[driver].len(),
+                    stubs[k].len()
+                );
                 self.take_up(net);
                 return None;
             };
@@ -3695,44 +3776,70 @@ impl Router<'_> {
                     (seed.1, seed.3, seed.2 - seed.0)
                 };
                 let grain = self.grain;
-                let length = ((least + across - 1) / across.max(1) + grain - 1) / grain * grain;
-                let more = (length - (hi - lo)).max(0);
-                let half = (more / 2 + grain - 1) / grain * grain;
-                let mut scratch = Vec::new();
+                let up = |value: i64| (value + grain - 1) / grain * grain;
                 // In the middle, to one side, to the other, and then
                 // every split between, the evenest first: where metal
                 // lies near on both sides only one of them may have room
-                let mut splits = vec![(half, more - half.min(more)), (more, 0), (0, more)];
-                let mut step = grain;
-                while step < more {
-                    for before in [half.saturating_sub(step), half + step] {
-                        if (0..=more).contains(&before)
-                            && !splits.contains(&(before, more - before))
-                        {
-                            splits.push((before, more - before));
+                let splits = |more: i64| -> Vec<(i64, i64)> {
+                    let half = up(more / 2).min(more);
+                    let mut splits = vec![(half, more - half), (more, 0), (0, more)];
+                    let mut step = grain;
+                    while step < more {
+                        for before in [half - step, half + step] {
+                            if (0..=more).contains(&before)
+                                && !splits.contains(&(before, more - before))
+                            {
+                                splits.push((before, more - before));
+                            }
+                        }
+                        step += grain;
+                    }
+                    splits.dedup();
+                    splits
+                };
+                let length = up((least + across - 1) / across.max(1));
+                let more = (length - (hi - lo)).max(0);
+                let mut scratch = Vec::new();
+                let mut clear = |rect: &Box| {
+                    scratch.clear();
+                    self.shapes
+                        .probe(slot, *rect, net as u32, &mut scratch)
+                        .is_ok()
+                        && scratch.is_empty()
+                        && self
+                            .own_gaps(slot, *rect, net as u32, &[])
+                            .is_some_and(|fills| fills.is_empty())
+                };
+                // Longer along its layer's way as far as there is room,
+                // the whole way if it can be: where wires lie near on
+                // both sides of it on its track (pads of neighbouring
+                // nets one pitch apart, each lengthened already), what
+                // length there is room for is taken and the rest of the
+                // area is made up across, into the space between the
+                // tracks, as little of it as will do
+                let mut laid = None;
+                let mut longer = more;
+                'grown: loop {
+                    let long = hi - lo + longer;
+                    let wide = up((least + long - 1) / long.max(1)).max(across);
+                    for (before, after) in splits(longer) {
+                        for (below, above) in splits(wide - across) {
+                            let rect = if horizontal {
+                                (lo - before, seed.1 - below, hi + after, seed.3 + above)
+                            } else {
+                                (seed.0 - below, lo - before, seed.2 + above, hi + after)
+                            };
+                            if clear(&rect) {
+                                laid = Some(rect);
+                                break 'grown;
+                            }
                         }
                     }
-                    step += grain;
+                    if longer == 0 {
+                        break;
+                    }
+                    longer = (longer - grain).max(0);
                 }
-                let laid = splits
-                    .into_iter()
-                    .map(|(before, after)| {
-                        if horizontal {
-                            (lo - before, seed.1, hi + after.max(0), seed.3)
-                        } else {
-                            (seed.0, lo - before, seed.2, hi + after.max(0))
-                        }
-                    })
-                    .find(|rect| {
-                        scratch.clear();
-                        self.shapes
-                            .probe(slot, *rect, net as u32, &mut scratch)
-                            .is_ok()
-                            && scratch.is_empty()
-                            && self
-                                .own_gaps(slot, *rect, net as u32, &[])
-                                .is_some_and(|fills| fills.is_empty())
-                    });
                 match laid {
                     Some(rect) => {
                         self.lay(net, slot, rect);
@@ -4619,5 +4726,237 @@ mod tests {
         assert!(shapes.open_between(0, pad, turned, &[pad, turned]));
         let meets = (100, 300, 300, 600);
         assert!(shapes.open_between(0, pad, meets, &[pad, meets]));
+    }
+    /// A placed mesh of gates with its global routes: ground for a
+    /// router whose shapes the tests lay by hand
+    fn bench() -> (Design, Lef, Routed) {
+        use super::super::tests::{demo_lef, mesh, with_taps};
+        let lef = demo_lef();
+        let (design, _) =
+            super::super::place(&mesh(6), &lef, &with_taps()).expect("the mesh places");
+        let routed = super::super::route::route(&design, &lef, &Default::default())
+            .expect("the mesh routes");
+        (design, lef, routed)
+    }
+
+    /// The fixture's second routing layer, where nothing of the cells
+    /// lies: its grid, and a spot in the middle of the die on a track
+    fn met2(router: &Router) -> (usize, usize, (i64, i64)) {
+        let slot = router
+            .lef
+            .layers
+            .iter()
+            .position(|layer| layer.name == "met2")
+            .expect("the fixture's second routing layer");
+        let g = router
+            .grids
+            .iter()
+            .position(|grid| grid.layer == slot)
+            .expect("its grid");
+        let grid = &router.grids[g];
+        assert!(!grid.horizontal);
+        let at = grid.point(grid.tracks.len() / 2, grid.stops.len() / 2);
+        (slot, g, at)
+    }
+
+    #[test]
+    fn a_shape_too_small_grows_across_its_track_where_it_cannot_grow_along() {
+        let (design, lef, routed) = bench();
+        let router = Router::new(&design, &lef, &routed, WiringOptions::default()).unwrap();
+        let (slot, _, (x, y)) = met2(&router);
+        // 0.0676 um2 wanted of a shape 0.14 um wide: 0.485 um of length
+        let least = 67_600;
+        let seed = (x - 70, y, x + 70, y + 200);
+        let grown = |router: &mut Router| {
+            router.lay(0, slot, seed);
+            let (mut wiring, mut violations) = (NetWiring::default(), Vec::new());
+            router.fill_out(0, &[], &mut wiring, &mut violations);
+            assert_eq!(violations, Vec::new());
+            let [(on, patch)] = wiring.patches[..] else {
+                panic!("one patch: {:?}", wiring.patches);
+            };
+            assert_eq!(on, slot);
+            assert!(
+                patch.0 <= seed.0 && patch.1 <= seed.1 && seed.2 <= patch.2 && seed.3 <= patch.3
+            );
+            assert!(
+                (patch.2 - patch.0) * (patch.3 - patch.1) >= least,
+                "{patch:?}"
+            );
+            patch
+        };
+        // With room along its track it is made longer, and no wider
+        let mut free = router.clone();
+        let patch = grown(&mut free);
+        assert_eq!((patch.2 - patch.0, patch.3 - patch.1), (140, 485));
+        // Other nets' metal on the same track, as near as leaves it
+        // 0.04 um more each way (the layer keeps metal 0.14 um apart):
+        // 0.28 um of length is all there is, and the rest of the area
+        // is made up across the track, no more of it than it takes
+        let mut tight = router.clone();
+        let (below, above) = (
+            (x - 70, y - 480, x + 70, y - 180),
+            (x - 70, y + 380, x + 70, y + 680),
+        );
+        tight.lay(1, slot, below);
+        tight.lay(2, slot, above);
+        let patch = grown(&mut tight);
+        assert_eq!((patch.1, patch.3), (y - 40, y + 240));
+        assert_eq!(patch.2 - patch.0, 245, "{patch:?}");
+        // and it is as far from the others as the layer asks
+        for other in [below, above] {
+            assert!(tight.shapes.clash(slot, patch, other, false).is_none());
+        }
+    }
+
+    #[test]
+    fn a_shape_being_laid_is_joined_to_its_nets_metal_whatever_that_takes() {
+        let (design, lef, routed) = bench();
+        let mut router = Router::new(&design, &lef, &routed, WiringOptions::default()).unwrap();
+        let (slot, _, (x, y)) = met2(&router);
+        // The same pad three times (vias that share it), and a wire
+        // 0.06 um from it where the layer wants 0.14: the one piece
+        // between them closes the gap to all three, and is one piece
+        let pad = (x, y, x + 300, y + 300);
+        for _ in 0..3 {
+            router.lay(0, slot, pad);
+        }
+        let wire = (x, y + 360, x + 300, y + 500);
+        assert_eq!(
+            router.own_gaps(slot, wire, 0, &[]),
+            Some(vec![(x, y + 300, x + 300, y + 360)])
+        );
+        // Nine pads as near under one wire take nine pieces. A search
+        // refuses such a place for a wire (more than MOST_FILLS)
+        let (x, y) = (x - 1800, y + 2000);
+        let pads: Vec<Box> = (0..9)
+            .map(|k| (x + k * 400, y, x + k * 400 + 250, y + 140))
+            .collect();
+        for pad in &pads {
+            router.lay(0, slot, *pad);
+        }
+        let wire = (x, y + 200, x + 3450, y + 340);
+        assert_eq!(router.own_gaps(slot, wire, 0, &[]), None);
+        // but a wire that is laid there, by a way found before the
+        // pads were, is joined to every one of them: no gap is left
+        // open in the net's metal
+        let (mut wiring, mut victims) = (NetWiring::default(), Vec::new());
+        router.lay_joined(0, slot, wire, &mut wiring, &mut victims);
+        let fills: Vec<Box> = pads
+            .iter()
+            .map(|pad| (pad.0, pad.3, pad.2, wire.1))
+            .collect();
+        let mut laid: Vec<Box> = wiring.patches.iter().map(|(_, rect)| *rect).collect();
+        laid.sort_unstable();
+        assert_eq!(laid, fills);
+        let own = router
+            .shapes
+            .metal_of(slot, (x - 500, y - 500, x + 4000, y + 1000), 0);
+        assert_eq!(own.len(), 19);
+        for (i, a) in own.iter().enumerate() {
+            for b in &own[i + 1..] {
+                assert!(
+                    !router.shapes.open_between(slot, *a, *b, &own),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_pin_under_two_vias_is_reached_from_the_side_when_the_way_from_below_is_a_ring() {
+        let (design, lef, routed) = bench();
+        let mut router = Router::new(&design, &lef, &routed, WiringOptions::default()).unwrap();
+        let cells = router.columns * router.rows;
+        let high = vec![(router.grids.len() - 1) as i8; cells];
+        let none = KeepOff {
+            places: &[],
+            stacks: &[],
+        };
+        let stub = |place: u32, vias: Vec<(usize, (i64, i64))>| Stub {
+            place,
+            vias,
+            wire: None,
+            pad: None,
+            below: None,
+            cost: 0,
+        };
+        let (pin_via, up) = (router.pin_vias[0], router.up[0].expect("a via up"));
+        // Two places four stops apart on a track of the lowest layer,
+        // the second under a place of the layer above, with a way
+        // between them along the track for a net that is not there yet
+        let mut found = None;
+        let (tracks, stops) = (router.grids[0].tracks.len(), router.grids[0].stops.len());
+        'places: for t in tracks / 3..tracks {
+            for s in stops / 3..stops - 4 {
+                let grid = &router.grids[0];
+                let (s1, t_up, s_up) = (s + 4, grid.track_up[t], grid.stop_up[s + 4]);
+                if t_up == u32::MAX || s_up == u32::MAX {
+                    continue;
+                }
+                let at = grid.point(t, s1);
+                let source = stub(grid.place(t, s), Vec::new());
+                let single = stub(grid.place(t, s1), vec![(pin_via, at)]);
+                let above = router.grids[1].place(s_up as usize, t_up as usize);
+                let stack = stub(above, vec![(pin_via, at), (up, at)]);
+                let along: Vec<u32> = (s..=s1).map(|stop| grid.place(t, stop)).collect();
+                let straight = router.search(
+                    0,
+                    &[],
+                    std::slice::from_ref(&source),
+                    std::slice::from_ref(&single),
+                    &high,
+                    none,
+                );
+                if straight.is_some_and(|way| way.places == along) {
+                    found = Some((t, s1, at, source, stack));
+                    break 'places;
+                }
+            }
+        }
+        let (t, s1, at, source, stack) = found.expect("a free stretch of track");
+        let under = router.grids[0].place(t, s1);
+        // Onto the pin by two vias on each other only: the cheapest way
+        // to their place comes up from right under it, where their pad
+        // between them lies, and they cannot follow it (it would be
+        // joined to the pad as well: a ring). Kept as the one way to
+        // that place, it leaves the pin without any
+        let (mut refused, mut ringed) = (Vec::new(), Vec::new());
+        let first = router.search_clear_of(
+            0,
+            &[],
+            std::slice::from_ref(&source),
+            std::slice::from_ref(&stack),
+            &high,
+            none,
+            &[],
+            &mut refused,
+            &mut ringed,
+        );
+        assert!(first.is_none());
+        assert_eq!((refused, ringed), (Vec::new(), vec![at]));
+        // So the search is made again with no wire through that spot,
+        // and comes to the place from the side or from above
+        let way = router
+            .search(
+                0,
+                &[],
+                std::slice::from_ref(&source),
+                std::slice::from_ref(&stack),
+                &high,
+                none,
+            )
+            .expect("a way to the pin");
+        assert_eq!(way.places.last(), Some(&stack.place));
+        assert!(!way.places.contains(&under), "{:?}", way.places);
+        for pair in way.places.windows(2) {
+            if router.at(pair[0]).0 == 0 && router.at(pair[1]).0 == 0 {
+                let (_, wire) = router.piece(pair[0], pair[1]);
+                assert!(
+                    !(wire.0 <= at.0 && at.0 <= wire.2 && wire.1 <= at.1 && at.1 <= wire.3),
+                    "{wire:?} through {at:?}"
+                );
+            }
+        }
     }
 }

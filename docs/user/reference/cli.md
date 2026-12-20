@@ -711,7 +711,10 @@ not need is not worth longer wires):
 
 The placement written is the one of all rounds with the best timing it
 measured (worst setup slack, then total negative slack), so it is never
-worse than the placement for the least wire. The gain is paid for with
+worse than the placement for the least wire. In rows too full to seat
+the cells again (those sized for timing are wider) or to repair the
+loads of a new placement, the rounds end there and the best placement
+so far stands. The gain is paid for with
 longer wires on the nets that had time to spare, and the build prints
 both. The nets keep their weights for the rest of the build: the steps
 after it (measured load repair, clock trees, hold repair) put new cells
@@ -796,8 +799,12 @@ net is replaced by a tree of buffers:
   and ends the rounds: where no buffer drives more than two of the
   level below within the tighter limit, the tree is a buffer for every
   other flip-flop with levels of them above, and early data is delayed
-  for far less by hold repair. A design that meets its timing with the
-  first trees keeps them.
+  for far less by hold repair. A tighter tree is more buffers: where
+  the rows have no room for them the rounds end as well, the trees
+  there was room for stand, and the build says so (`The rows have no
+  room for the buffers of tighter trees: these are the tightest that
+  fit`). Only the first trees must fit. A design that meets its timing
+  with the first trees keeps them.
 
 Every flip-flop is then behind the same number of the same cells, and the
 levels carry nearly equal loads, which is what keeps the edge's arrival
@@ -1272,7 +1279,13 @@ LEF's vias between them):
   that came through a via whose cut lies beside theirs. The search
   keeps the cheapest way to each place; where that left a pin with no
   way at all, it is made again with no via beside the cuts of the ways
-  onto that pin;
+  onto that pin. Nor can it follow a way that came up from right under
+  it, through the spot on the layer between where its two pads lie: it
+  would be joined to the net there a second time and close a ring.
+  Where that is the cheapest way to the place of every way onto a pin
+  (a pin that only two vias on each other reach, with free track
+  under them), the search is made again with no wire through those
+  spots, and comes to the pin from the side or from above;
 - every piece of wire and every via pad is measured, before it is
   laid, against the metal already on its layer (other nets, the cells'
   own metal, the power grid) with the technology LEF's spacing rule
@@ -1297,7 +1310,12 @@ LEF's vias between them):
   bar in the same way.
   One piece lies across each such gap: where other pieces of the net
   cover it only together, a checker that measures piece by piece
-  (OpenROAD's `drt::check_drc`) would report the two edges;
+  (OpenROAD's `drt::check_drc`) would report the two edges. The
+  search refuses a place where a piece would need more than eight
+  such pieces; a piece that is being laid is joined with as many as
+  it takes, since pieces of the same way laid just before it can ask
+  more than the search saw, and a piece that closes the gap to
+  several shapes lying on each other is laid once;
 - where a pin can be reached through one via only, the room of that
   via is kept for it from the start;
 - for every other pin one way up is held until its net is routed:
@@ -1306,7 +1324,11 @@ LEF's vias between them):
   crowding that net, and then another is held for the pin while one
   is free;
 - metal that stands alone and is smaller than the layer's least area
-  (the pads of stacked vias) is lengthened along the layer's direction;
+  (the pads of stacked vias) is lengthened along the layer's
+  direction. Where other metal on its track leaves room for part of
+  that length only (pads of neighbouring nets a pitch apart, each
+  lengthened already), it takes the length there is and makes up the
+  rest across the track, as little as will do;
 - a space that a net's metal encloses on all sides and that is smaller
   than the layer's `MINENCLOSEDAREA` is filled with metal, and the
   gaps that metal leaves to the net's own beside it are closed too;

@@ -1916,3 +1916,82 @@ fn cells_on_failing_paths_are_sized_for_timing_before_any_is_moved() {
     assert_eq!(report.rounds, 0);
     assert!(timed.design.nets.iter().all(|net| net.weight == 1.0));
 }
+
+#[test]
+fn placing_for_timing_in_rows_with_no_room_keeps_the_placement_that_fits() {
+    // Cells sized for timing are wider, and a placement made anew for
+    // timing has to seat them all again and repair its loads: in rows
+    // that are nearly full there is no room for one of the two. That
+    // ends the work for timing, not the build: wherever the design can
+    // be placed at all, placing it for timing gives a legal placement
+    let library = library_with_quicker_sizes();
+    let lef = lef();
+    let rules = rules();
+    let source = EXCEPTIONS
+        .replace("MULTICYCLE", "")
+        .replace("FALSE_PATH", "")
+        .replace("MAX_DELAY", "");
+    let hir = parse_and_build_hir(&source).expect("the design parses");
+    let mir = MirCompiler::new()
+        .compile(&hir)
+        .expect("the design compiles");
+    let module = mir.modules.first().expect("the design has a module");
+    let lir = lower_mir_module_to_lir(module).lir;
+    let mut mapped = synthesize(&lir, &library, SynthPreset::Balanced).netlist;
+    fit_to_library(&mut mapped, &library).expect("the netlist fits the library");
+    let options = TimingOptions {
+        rules: Some(&rules),
+        paths: 0,
+        propagated: false,
+        hold_short_of_ps: None,
+    };
+    let repair = asic::RepairOptions {
+        rules: Some(rules.clone()),
+        ..Default::default()
+    };
+    let place = |constraints: &TimingConstraints, utilization: f64, timing_driven: bool| {
+        let mut netlist = mapped.clone();
+        let floorplan = FloorplanOptions {
+            utilization,
+            ..floorplan()
+        };
+        asic::place_for_timing(
+            &mut netlist,
+            &library,
+            &lef,
+            &floorplan,
+            Some(&repair),
+            constraints,
+            &options,
+            timing_driven,
+        )
+        .map(|placed| (netlist, placed))
+    };
+    // A period the design fails by far, so that every round has work
+    let relaxed = TimingConstraints::uniform(10_000.0);
+    let easy = place(&relaxed, 0.5, false).expect("the design places").1;
+    let logic = easy.timing.unwrap().longest_path_ps - 2_000.0;
+    let constraints = TimingConstraints::uniform((0.6 * logic).round());
+    let mut full = 0;
+    for percent in (70..=99).step_by(1) {
+        let utilization = percent as f64 / 100.0;
+        // Rows too full for the design as it is are another matter
+        if place(&constraints, utilization, false).is_err() {
+            continue;
+        }
+        let (netlist, placed) = match place(&constraints, utilization, true) {
+            Ok(placed) => placed,
+            Err(error) => panic!("at {percent}%: {error}"),
+        };
+        assert_eq!(
+            asic::check::check(&placed.design, &lef),
+            Vec::<String>::new()
+        );
+        let settled = TimedDesign::of(&netlist, &constraints).unwrap().unwrap();
+        let again = analyze(&netlist, &library, &placed.design, &lef, &settled, &options).unwrap();
+        let report = &placed.for_timing;
+        assert_eq!(again.setup.worst_ps, report.after_ps.map(|after| after.0));
+        full += usize::from(report.no_room);
+    }
+    assert!(full > 0, "no utilization left the rows without room");
+}
