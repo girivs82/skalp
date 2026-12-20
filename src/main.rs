@@ -3566,6 +3566,20 @@ fn place_on_pdk(
     } else {
         "placement"
     };
+    if let (Some(before), Some(sized)) = (placed.for_timing.before_ps, placed.for_timing.sized_ps) {
+        println!(
+            "🎯 Sized for timing: {} cells on failing paths replaced by faster ones, worst \
+             setup slack {:.3} ns, from {:.3} ns{}",
+            placed.for_timing.sized,
+            sized.0 / 1e3,
+            before.0 / 1e3,
+            if placed.for_timing.no_room {
+                " (the rows have no room for more)"
+            } else {
+                ""
+            }
+        );
+    }
     if let (Some(before), Some(after)) = (placed.for_timing.before_ps, placed.for_timing.after_ps) {
         if placed.for_timing.rounds > 0 {
             println!(

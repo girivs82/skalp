@@ -1394,6 +1394,10 @@ fn wires_to_keep(
 /// their paths have to spare
 const MAX_TIMING_ROUNDS: usize = 8;
 
+/// At most this many rounds of sizing for timing before placement for
+/// timing: each sizes every driver on a failing path one step
+const MAX_SPEED_ROUNDS: usize = 12;
+
 /// Each round a net on the longest path has its weight multiplied by one
 /// more than this; a net with a whole path's delay to spare keeps its own
 const CRITICAL_NET_GAIN: f64 = 4.0;
@@ -1422,6 +1426,13 @@ pub struct TimingPlacementReport {
     /// wirelength alone: what the timing gained was paid for with (the
     /// final figure is in the [`PlacementReport`])
     pub wirelength_before_um: f64,
+    /// Cells on failing paths replaced by faster ones of their kind
+    /// before any placement for timing (see [`repair::speed_round`]),
+    /// and the worst setup slack and total negative slack that left
+    pub sized: usize,
+    pub sized_ps: Option<(f64, f64)>,
+    /// The rows had no room for the cells a round of sizing wanted
+    pub no_room: bool,
 }
 
 /// A netlist placed, with what each step reports
@@ -2138,10 +2149,15 @@ fn hold_rounds(
 }
 
 /// [`place_and_repair`] (or [`place`] alone, without `repair_options`),
-/// then, with `timing_driven`, placement again for timing while a setup
-/// check fails (a design that meets its timing keeps the placement for
-/// the least wire: slack it does not need is not worth longer wires).
-/// Each round
+/// then, with `timing_driven`, while a setup check fails (a design that
+/// meets its timing keeps its cells and the placement for the least
+/// wire: slack it does not need is not worth area or longer wires):
+/// first, with `repair_options`, the cells on the failing paths are
+/// sized for timing ([`repair::speed_round`]: each round replaces
+/// drivers by faster cells of their kind, repairs the loads and is
+/// kept if timing measures it better; a round that is not is tried
+/// again on the worse half of the failing paths), then placement again
+/// for timing. Each round of that
 /// the placed netlist is timed (see [`timing`]), every net's weight grows
 /// by how close its slack is to the worst, and the cells are placed again
 /// with those weights (the floorplan and pins as they are), repaired and
@@ -2198,6 +2214,92 @@ pub fn place_for_timing(
         wirelength_before_um: design.hpwl(lef) as f64 / design.dbu as f64,
         ..Default::default()
     };
+    // First the cells: while a setup check fails, the drivers on the
+    // failing paths are replaced by faster cells of their kind, where
+    // the library's lines say the path gains, the loads are repaired
+    // for what the new cells weigh, and the round is kept if timing
+    // measures it better. That moves no cell far and costs no wire
+    if let (true, Some(repair_options)) = (timing_driven, repair_options) {
+        // The share of the worst slack below which a path's cells are
+        // sized: all that fail at first. A round that sized too many
+        // at once (every stronger cell loads the one before it) is
+        // not kept, and the next takes the worse half of the paths
+        let mut share = 0.0;
+        for _ in 0..MAX_SPEED_ROUNDS {
+            let Some(now) = timed.as_ref().filter(|now| figures(now).0 < 0.0) else {
+                break;
+            };
+            let best = figures(now);
+            let mut candidate_netlist = netlist.clone();
+            let round = repair::speed_round(
+                &mut candidate_netlist,
+                library,
+                &view_of(netlist, library)?,
+                &design,
+                lef,
+                repair_options,
+                &now.net_slack_ps,
+                best.0 * share,
+            )?;
+            if !round.changed() {
+                break;
+            }
+            let view = view_of(&candidate_netlist, library)?;
+            // Stronger cells are wider: where the rows have no room for
+            // them the design stays as it is
+            let placed =
+                carry_over(&view, lef, &design, &round.hints, &[], false).and_then(|candidate| {
+                    repair_placed(
+                        &mut candidate_netlist,
+                        library,
+                        lef,
+                        candidate,
+                        repair_options,
+                    )
+                });
+            let (candidate, repair) = match placed {
+                Ok(placed) => placed,
+                Err(AsicError::Full(_)) => {
+                    outcome.no_room = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(then) = time(&candidate_netlist, &candidate)? else {
+                break;
+            };
+            let (new_worst, new_total) = figures(&then);
+            log::debug!(
+                "sizing for timing: {} cells (paths below {:.1} ps), setup {:.1} ps (was {:.1}), \
+                 total negative {:.1} (was {:.1})",
+                round.resized,
+                best.0 * share,
+                new_worst,
+                best.0,
+                new_total,
+                best.1
+            );
+            let better = new_worst > best.0 + SMALLEST_TIMING_GAIN_PS
+                || (new_worst >= best.0 && new_total > best.1 + SMALLEST_TIMING_GAIN_PS);
+            if !better {
+                if share > 0.8 {
+                    break;
+                }
+                share = (1.0 + share) / 2.0;
+                continue;
+            }
+            *netlist = candidate_netlist;
+            design = candidate;
+            if let Some(total) = repaired.as_mut() {
+                total.resized += repair.resized;
+                total.buffers += repair.buffers;
+                total.unrepaired = repair.unrepaired;
+            }
+            outcome.sized += round.resized;
+            outcome.sized_ps = Some((new_worst, new_total));
+            timed = Some(then);
+        }
+    }
     // What the search works on: the last placement tried, whether kept
     // or not, with the weights its timing added to
     let mut trial = (netlist.clone(), design.clone(), timed.clone());

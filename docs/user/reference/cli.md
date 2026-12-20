@@ -314,7 +314,7 @@ skalp build design.sk -t gates -o build/gates \
 | `--extraction-rules <file>` | The PDK's parasitic extraction rules in OpenRCX's format (sky130: `libs.tech/openlane/rules.openrcx.sky130A.nom.calibre`), from which each net's wire is weighed. See "What a wire weighs" below |
 | `--driving-cell <cell>` | The library cell taken to drive every input port that states no `input_transition` in the source: a buffer or an inverter of the `--library`. Works with `--library` alone too (it is then only written to `design.sdc`). See "What drives the inputs" below |
 | `--no-repair` | Place the netlist as synthesized: no drivers sized up, no buffers added |
-| `--no-timing-driven` | Place for the least wire alone: do not place again with the nets weighed by their timing slack. See "Placing for timing" below |
+| `--no-timing-driven` | Place for the least wire alone: when a setup check fails, do not size the cells on the failing paths and do not place again with the nets weighed by their timing slack. See "Sizing for timing" and "Placing for timing" below |
 | `--clock-buffer <cell>` | Cells of the library to build clock trees from; `*` matches any text (sky130: `'sky130_fd_sc_hd__clkbuf_*'`). Repeatable. They are read even when a `--library-exclude` list names them, and are then for clocks alone; named by no such list they also serve load repair as buffers for heavy nets (see "Repairing the loads"), and are still no cells for logic. Without it the trees take the library's ordinary buffers. See "Clock trees" below |
 | `--max-clock-slew <ns>` | The slowest transition a clock net may have: the trees are built to it (default: the target of `--max-slew`) |
 | `--no-clock-tree` | Leave each clock as one net, and time the design with ideal clocks |
@@ -657,8 +657,43 @@ read_spef build/gates/design_placed.spef
 report_checks
 ```
 
+**Sizing for timing.** Load repair leaves a net alone once it switches
+within the transition target, and such a net can still be slow: a small
+cell into thirty pins switches cleanly and late. Where every setup check
+is met that costs nothing, and the cells stay as synthesis and load
+repair left them (slack a design does not need is not worth the area).
+When a setup check fails on the first placement, the cells on the
+failing paths are sized before any cell is moved:
+
+- the placed netlist is timed, which gives every net its slack;
+- the driver of each net on a failing path is replaced by the cell of
+  the same function and pins through which the path is soonest by the
+  library's figures: what the cell gains into the net's load as placed,
+  less what its heavier inputs cost the cells that drive them, where
+  those are on a failing path too. The cell must drive the load within
+  the transition target and gain more than a fiftieth of the driver's
+  delay;
+- the new cells are legalized, the loads are repaired for what they
+  weigh, and the result is timed. A round is kept only if timing
+  measures it better (worst setup slack, then total negative slack). A
+  round that is not, because every stronger cell also loads the one
+  before it, is tried again on the worse half of the failing paths, and
+  so on to the worst eighth;
+- this goes on for up to twelve rounds, until timing is met, no cell
+  gains, or the rows have no room for wider cells.
+
+```
+🎯 Sized for timing: 49 cells on failing paths replaced by faster ones, worst setup slack 0.371 ns, from -0.296 ns
+```
+
+Buffers are not added for timing, and a library with one size of most
+cells gains little (IHP's `sg13g2_stdcell` has a single `o21ai`, and
+its ALU's longest path is a chain of them). `--no-timing-driven` turns
+this off together with placement for timing.
+
 **Placing for timing.** The first placement is for the least wire. When
-a setup check fails on it, the design is then placed again for timing,
+a setup check still fails after sizing, the design is then placed again
+for timing,
 for up to eight rounds or until every setup check is met (a design that
 meets its timing keeps the placement for the least wire: slack it does
 not need is not worth longer wires):

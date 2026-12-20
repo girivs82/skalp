@@ -267,6 +267,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with its default delay calculator (468.1 against 468.0 ps), and 40
   ps less than OpenSTA with `arnoldi`, which the measurements here
   use. All layouts are unchanged.
+- **Cells on failing paths are sized for timing** — load repair leaves
+  a net alone once it switches within the transition target, and such
+  a net can be slow all the same: on gf180mcu at `--max-slew 3` a
+  `dffq_2` into 36 pins took 2.3 ns and a `clkinv_2` into 33 pins 2.0
+  ns of one 5.9 ns path. Where timing is met that costs nothing, and
+  nothing is changed. When a setup check fails on the first placement,
+  the driver of each net on a failing path is now replaced by the cell
+  of its kind through which the path is soonest by the library's
+  figures (what it gains into the net's load, less what its heavier
+  inputs cost the cells before it on the same paths), the loads are
+  repaired, and the round is kept if timing measures it better; a
+  round that is not is tried again on the worse half of the failing
+  paths. This comes before placement for timing, moves no cell far and
+  lengthens no wire, and where it is enough no cell is placed again.
+  Of the 24 builds 18 meet their timing as first placed and are byte
+  for byte as before. Six failed there and were placed again for
+  timing; they are now sized instead, all clean: gf180mcu ALU 4.488 ns
+  of setup slack (was 1.368; 33 cells), hierarchical ALU 4.489 ns
+  (1.544; 25 cells), sky130 ALU behind a driving cell 1.098 ns (0.619;
+  49 cells), hierarchical ALU 1.115 ns (0.868; 27 cells). On 15 builds
+  made at clock rates they fail (the ALUs at 130 and 160 MHz on
+  sky130, 70 and 90 MHz on gf180mcu, 170 and 220 MHz on IHP; the FIFO
+  at 400, 180 and 500 MHz), the worst setup slack is better on 14: by
+  3.2 to 3.7 ns on the gf180mcu ALUs (both meet 70 MHz, which they
+  missed by 1.2 and 1.7 ns), by 1.6 ns on its FIFO, by 0.4 to 0.9 ns
+  on the sky130 ALUs at 130 MHz (both now met) and the ALU at 160, by
+  0.1 to 0.3 ns elsewhere, and 0.027 ns worse on the IHP ALU at 170
+  MHz. IHP gains little: its library has one size of most cells, and
+  the ALU's longest path is a chain of 38 of them. Buffers are not
+  added for timing. `--no-timing-driven` turns sizing off together
+  with placement for timing
 - **A heavy net goes behind the buffer that reaches it soonest** —
   load repair put each group of a heavy net's readers behind the
   smallest buffer that drives the group within the transition target.

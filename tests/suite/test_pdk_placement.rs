@@ -702,6 +702,140 @@ fn buffers_named_for_clocks_buffer_a_heavy_net_where_nothing_bars_them() {
     assert_eq!(repaired.unrepaired, ["heavy"]);
 }
 
+/// Input `a` through an inverter onto `mid`, through a second onto
+/// `heavy`, read by `readers` inverters that each drive an output:
+/// placed, with the loads within what the cells drive
+fn placed_chain(readers: usize, library: &TechLibrary, lef: &Lef) -> (GateNetlist, asic::Design) {
+    let mut netlist = GateNetlist::new("Chain".to_string(), library.name.clone());
+    let a = netlist.add_input("a".to_string());
+    let mut net = |name: &str| {
+        netlist.add_net(skalp_lir::gate_netlist::GateNet::new(
+            GateNetId(0),
+            name.to_string(),
+        ))
+    };
+    let (mid, heavy) = (net("mid"), net("heavy"));
+    comb(&mut netlist, "inv_1", "chain.first".to_string(), &[a], mid);
+    comb(
+        &mut netlist,
+        "inv_1",
+        "chain.second".to_string(),
+        &[mid],
+        heavy,
+    );
+    for i in 0..readers {
+        let y = netlist.add_output(format!("y{i}"));
+        comb(&mut netlist, "inv_1", format!("chain.r{i}"), &[heavy], y);
+    }
+    netlist.rebuild_net_connectivity();
+    fit_to_library(&mut netlist, library).expect("the netlist fits the library");
+    let (design, _, repaired) = asic::place_and_repair(
+        &mut netlist,
+        library,
+        lef,
+        &tapped(0.5),
+        &RepairOptions::default(),
+    )
+    .expect("the design places");
+    assert_eq!(
+        (repaired.overloaded, repaired.resized, repaired.buffers),
+        (0, 0, 0)
+    );
+    (netlist, design)
+}
+
+#[test]
+fn a_driver_on_a_failing_path_is_replaced_by_the_cell_the_path_is_soonest_through() {
+    use skalp_place_route::asic::repair::speed_round;
+    // The fixture's inverters are all as quick as one another. Two
+    // more that are quicker the larger they are, as a PDK's are: half
+    // and a quarter of the delay for each femtofarad, with two and four
+    // times the input
+    let (mut library, mut lef) = (demo_library(), demo_lef());
+    for (size, share) in [("2", 0.5), ("4", 0.25)] {
+        let mut cell = library
+            .get_cell(&format!("demo_sc__inv_{size}"))
+            .unwrap()
+            .clone();
+        cell.name = format!("demo_sc__invq_{size}");
+        for arc in cell.timing.as_mut().unwrap().arcs.values_mut() {
+            arc.rise_slope_ps_per_ff *= share;
+            arc.fall_slope_ps_per_ff *= share;
+        }
+        let mut shape = lef.macros[&format!("demo_sc__inv_{size}")].clone();
+        shape.name = cell.name.clone();
+        lef.macros.insert(cell.name.clone(), shape);
+        library.add_cell(cell);
+    }
+    // Four inverter inputs and their wire: within what the smallest
+    // inverter drives in time, so load repair leaves the net alone
+    let (netlist, design) = placed_chain(4, &library, &lef);
+    let view = physical_netlist(&netlist, &library).expect("the netlist can be placed");
+    // The two inverters after a round of sizing, with these slacks on
+    // `mid` and `heavy` and paths sized that are below `below_ps`
+    let sized = |mid: Option<f64>, heavy: Option<f64>, below_ps: f64| {
+        let slack: Vec<Option<f64>> = design
+            .nets
+            .iter()
+            .map(|net| match net.name.as_str() {
+                "mid" => mid,
+                "heavy" => heavy,
+                _ => None,
+            })
+            .collect();
+        let mut changed = netlist.clone();
+        let round = speed_round(
+            &mut changed,
+            &library,
+            &view,
+            &design,
+            &lef,
+            &RepairOptions::default(),
+            &slack,
+            below_ps,
+        )
+        .expect("the round runs");
+        assert_eq!(round.buffers, 0);
+        let cells: Vec<String> = changed.cells[..2]
+            .iter()
+            .map(|cell| cell.cell_type.trim_start_matches("demo_sc__").to_string())
+            .collect();
+        assert_eq!(
+            round.resized,
+            cells.iter().filter(|cell| *cell != "inv_1").count()
+        );
+        (cells[0].clone(), cells[1].clone())
+    };
+    let cells = |first: &str, second: &str| (first.to_string(), second.to_string());
+    // A net that meets its timing keeps its driver, and so does one
+    // that fails by less than the paths this round is for
+    assert_eq!(
+        sized(Some(100.0), Some(100.0), 0.0),
+        cells("inv_1", "inv_1")
+    );
+    assert_eq!(
+        sized(Some(-100.0), Some(-100.0), -200.0),
+        cells("inv_1", "inv_1")
+    );
+    // The driver of a failing net gets the cell quickest into its load:
+    // the largest, where what drives it has time to spare
+    assert_eq!(sized(None, Some(-100.0), 0.0), cells("inv_1", "invq_4"));
+    assert_eq!(sized(Some(-100.0), None, 0.0), cells("invq_4", "inv_1"));
+    assert_eq!(
+        sized(Some(-100.0), Some(-300.0), -200.0),
+        cells("inv_1", "invq_4")
+    );
+    // Where the net before it fails too, a cell's heavier input costs
+    // the same path what it loads the cell before (5 ps for each
+    // femtofarad on the first inverter): the largest would gain 3.75 ps
+    // for each femtofarad of the net and cost 30, the middle one gains
+    // 2.5 and costs 10, which is more on four inverters' inputs
+    assert_eq!(
+        sized(Some(-100.0), Some(-100.0), 0.0),
+        cells("invq_4", "invq_2")
+    );
+}
+
 #[test]
 fn an_input_port_is_buffered_and_a_clock_is_left_for_its_tree() {
     let library = demo_library();
