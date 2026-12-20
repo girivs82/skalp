@@ -3197,6 +3197,12 @@ fn place_on_pdk(
                 );
             }
         }
+        if trees.no_room {
+            println!(
+                "   The rows have no room for the buffers of tighter trees: these are the \
+                 tightest that fit"
+            );
+        }
         for tree in &trees.trees {
             let levels: Vec<String> = tree
                 .levels

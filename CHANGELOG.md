@@ -298,6 +298,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the ALU's longest path is a chain of 38 of them. Buffers are not
   added for timing. `--no-timing-driven` turns sizing off together
   with placement for timing
+- **Dense builds route clean and finish** — the detailed router left
+  faults on builds made denser or at clock rates they fail (searched
+  over 109 of them: the ALUs and the FIFO on sky130, gf180mcu and IHP
+  at 50 and 65% utilization over a range of rates): 11 had one, now
+  none has.
+  - *Too little metal on a track with neighbours.* A pad smaller than
+    its layer's least area was lengthened along its track or reported;
+    between neighbours on the same track that were lengthened first
+    (sky130 met3: 0.71 um left where 0.8 were wanted) it now takes the
+    length there is and makes up the rest across the track
+    (0.655 by 0.370 um). 3 builds on sky130; a fourth, on IHP, is
+    clean now as well.
+  - *A pin under two vias on each other left unrouted.* Such vias
+    cannot follow a way that comes up from right under them (it would
+    close a ring), and that was the one way the search kept to their
+    place; a pin that nothing else reached had no way at all. The
+    search is made again with no wire through where the stacks stand.
+    4 builds on IHP (5 nets); on the standard IHP builds, 5 fewer
+    nets leave their global route.
+  - *A gap in a net's own metal left open.* A via pad laid beside
+    patches that its own way had just laid needed more pieces to join
+    it than the search allows a place (eight, with the same piece
+    counted once for every copy of a pad), and got none: 7 spacing
+    markers on one gf180mcu build. What is laid is now joined with
+    as many pieces as it takes, and a piece is laid once. The
+    repeated `RECT`s this wrote into routed DEF files are gone (the
+    only change on 15 of the 24 standard builds).
+  - *`Error: the rows have no room left`.* Placing again for timing
+    after cells were sized wider, and building clock trees again
+    tighter for a failing check, each stopped the build when the rows
+    were too full for it (2 gf180mcu builds at 65%). Both now keep
+    what fits and say so; only the first placement and the first
+    trees must fit.
+  The 24 standard builds are all clean as before; timing is unchanged
+  on sky130 and gf180mcu and within 0.02 ns on IHP
 - **A heavy net goes behind the buffer that reaches it soonest** —
   load repair put each group of a heavy net's readers behind the
   smallest buffer that drives the group within the transition target.

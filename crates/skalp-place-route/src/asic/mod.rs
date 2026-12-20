@@ -1467,6 +1467,9 @@ pub struct ClockTreeReport {
     /// again tighter: what they started from. The trees here are those
     /// of all rounds that fail the least.
     pub tightened: Option<Tightened>,
+    /// The rows had no room for the buffers of trees built again
+    /// tighter: the trees here are the tightest there was room for
+    pub no_room: bool,
 }
 
 /// Build the clock trees of a placed netlist (see [`clock_tree`]): the
@@ -1504,9 +1507,14 @@ pub fn build_clock_trees(
     // they are in
     let mut best: Option<(f64, usize, skalp_lir::GateNetlist, Placed)> = None;
     let mut first: Option<(f64, f64)> = None;
+    // The trees built last, when they were slower than asked and are
+    // being built again tighter: what stands if the rows have no room
+    // for the tighter ones
+    let mut last: Option<(skalp_lir::GateNetlist, Placed)> = None;
+    let mut no_room = false;
     loop {
         *netlist = start.0.clone();
-        let (mut placed, trees, ideal) = clock_tree_round(
+        let (mut placed, trees, ideal) = match clock_tree_round(
             netlist,
             library,
             lef,
@@ -1516,7 +1524,22 @@ pub fn build_clock_trees(
             &aims,
             constraints,
             timing_options,
-        )?;
+        ) {
+            Ok(round) => round,
+            // Tighter trees are more buffers. Where the rows have no
+            // room for them, the trees there was room for stand: those
+            // kept so far, or else the ones this round was to better.
+            // Only the first trees of all must fit
+            Err(AsicError::Full(_)) if best.is_some() || last.is_some() => {
+                no_room = true;
+                if best.is_none() {
+                    let (kept, placed) = last.take().expect("trees were built before");
+                    best = Some((0.0, for_timing, kept, placed));
+                }
+                break;
+            }
+            Err(error) => return Err(error),
+        };
         let measured = |net: &str| {
             placed
                 .timing
@@ -1553,8 +1576,17 @@ pub fn build_clock_trees(
         }
         if over {
             for_slew += 1;
+            placed.clock_trees = Some(ClockTreeReport {
+                max_slew_ps: slew_ps,
+                trees,
+                ideal,
+                tightened: None,
+                no_room: false,
+            });
+            last = Some((netlist.clone(), placed));
             continue;
         }
+        last = None;
         // Within its limit a tree is as light as it can be. A lighter
         // tree is a later and less even clock; that is worth buffers only
         // when a check fails with it. Then the clocks of the failing
@@ -1604,6 +1636,7 @@ pub fn build_clock_trees(
             trees,
             ideal,
             tightened: None,
+            no_room: false,
         });
         if !beyond && best.as_ref().is_none_or(|(least, ..)| short > *least) {
             best = Some((short, for_timing, netlist.clone(), placed));
@@ -1616,6 +1649,9 @@ pub fn build_clock_trees(
     }
     let (_, kept_round, kept, mut placed) = best.expect("a round was kept");
     *netlist = kept;
+    if let Some(report) = placed.clock_trees.as_mut() {
+        report.no_room = no_room;
+    }
     if for_timing > 0 {
         if let (Some(report), Some((setup_ps, hold_ps))) = (placed.clock_trees.as_mut(), first) {
             report.tightened = Some(Tightened {
@@ -2334,16 +2370,35 @@ pub fn place_for_timing(
             .map(|net| (net.name.clone(), net.weight))
             .collect();
         let mut candidate_netlist = trial.0.clone();
-        place_design(&mut candidate, lef, false)?;
+        // The cells sized for timing are wider, and placed anew they may
+        // not all find a row with room (the rows are in pieces between
+        // the taps): then the placement as it is stays
+        match place_design(&mut candidate, lef, false) {
+            Ok(_) => {}
+            Err(AsicError::Full(_)) => {
+                outcome.no_room = true;
+                break;
+            }
+            Err(error) => return Err(error),
+        }
         let mut candidate_repair = None;
         if let Some(repair_options) = repair_options {
-            let (design, repair) = repair_placed(
+            // A placement whose loads the rows have no room to repair
+            // is none to keep: the search ends on the best it measured
+            let (design, repair) = match repair_placed(
                 &mut candidate_netlist,
                 library,
                 lef,
                 candidate,
                 repair_options,
-            )?;
+            ) {
+                Ok(repaired) => repaired,
+                Err(AsicError::Full(_)) => {
+                    outcome.no_room = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
             candidate = design;
             candidate_repair = Some(repair);
         }
