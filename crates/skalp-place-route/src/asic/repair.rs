@@ -34,6 +34,12 @@
 //! Clock nets are left alone: a clock tree is built for them once the
 //! placement is settled, and mended on its routed wires by rules of its
 //! own (see `clock_tree`).
+//!
+//! A net within the slew target can still be slow: a small cell into
+//! thirty pins switches cleanly and late. That is no fault of the
+//! loads, and matters only where timing fails: [`speed_round`] sizes
+//! the drivers on failing paths for delay (see
+//! [`super::place_for_timing`]).
 
 use super::design::{Design, Terminals};
 use super::lef::{Lef, PinDirection};
@@ -323,6 +329,28 @@ fn centre(readers: &[Reader]) -> (i64, i64) {
     )
 }
 
+/// The other cells of the library that do what `entry` does, with the
+/// same pins: what it can be replaced by
+fn same_kind<'a>(
+    library: &'a TechLibrary,
+    entry: &'a LibraryCell,
+) -> impl Iterator<Item = &'a LibraryCell> {
+    let pins = |c: &LibraryCell| {
+        c.pins
+            .as_ref()
+            .map(|p| (p.clock.clone(), p.reset.clone(), p.reset_active_low))
+    };
+    library
+        .find_cells_by_function(&entry.function)
+        .into_iter()
+        .filter(move |other| {
+            other.name != entry.name
+                && other.inputs == entry.inputs
+                && other.outputs == entry.outputs
+                && pins(other) == pins(entry)
+        })
+}
+
 /// A change to make to the netlist
 enum Change {
     Resize {
@@ -368,6 +396,65 @@ pub fn repair_round(
     lef: &Lef,
     options: &RepairOptions,
     measured: Option<&[Option<NetSlew>]>,
+) -> Result<Round> {
+    round_of(netlist, library, view, design, lef, options, measured, None)
+}
+
+/// A faster driver must gain this share of the driver's own delay into
+/// its load, by the library's straight lines, to be worth the change:
+/// less is within what the lines leave out
+const SMALLEST_SPEED_GAIN: f64 = 0.02;
+
+/// One round of sizing for timing on a placed design: the same view,
+/// options and netlist as [`repair_round`]. `slack_ps` is the setup
+/// slack timing analysis found per net of the design
+/// ([`TimingReport::net_slack_ps`](super::timing::TimingReport::net_slack_ps)).
+///
+/// The driver of a net on a failing path (slack below `below_ps`: zero,
+/// or less for the paths that fail by most only) is replaced
+/// by the cell of the same function and pins through which the path is
+/// soonest by the library's straight lines: what the cell gains into
+/// the net's load as placed, less what its heavier inputs cost the
+/// cells that drive them where those are on a failing path too (the
+/// most any of its inputs costs). A cell is taken only if it drives
+/// the load within the slew target and gains more than
+/// a fiftieth of the driver's delay. Nets that meet
+/// their timing are left as they are: slack a design does not need is
+/// not worth the area. Loads are not repaired here: the caller repairs
+/// them after the round, since a stronger cell loads what drives it.
+#[allow(clippy::too_many_arguments)]
+pub fn speed_round(
+    netlist: &mut GateNetlist,
+    library: &TechLibrary,
+    view: &PhysicalNetlist,
+    design: &Design,
+    lef: &Lef,
+    options: &RepairOptions,
+    slack_ps: &[Option<f64>],
+    below_ps: f64,
+) -> Result<Round> {
+    round_of(
+        netlist,
+        library,
+        view,
+        design,
+        lef,
+        options,
+        None,
+        Some((slack_ps, below_ps)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn round_of(
+    netlist: &mut GateNetlist,
+    library: &TechLibrary,
+    view: &PhysicalNetlist,
+    design: &Design,
+    lef: &Lef,
+    options: &RepairOptions,
+    measured: Option<&[Option<NetSlew>]>,
+    late: Option<(&[Option<f64>], f64)>,
 ) -> Result<Round> {
     let slew_ps = repair_to_ps(library, options)?;
     let terminals = Terminals::of(design, lef);
@@ -418,6 +505,38 @@ pub fn repair_round(
     };
     let mut round = Round::default();
     let mut changes: Vec<Change> = Vec::new();
+
+    // For sizing: the nets each cell reads, by pin, and what drives each
+    // net (a cell of the library, or the port's stand-in)
+    let is_output = |component: usize, pin: &str| {
+        lef.macros
+            .get(&design.components[component].cell)
+            .and_then(|m| m.pins.get(pin))
+            .map(|p| p.direction)
+            == Some(PinDirection::Output)
+    };
+    let mut reads: HashMap<usize, Vec<(&str, usize)>> = HashMap::default();
+    let mut driven_by: Vec<Option<&LibraryCell>> = vec![None; design.nets.len()];
+    if late.is_some() {
+        for (n, net) in design.nets.iter().enumerate() {
+            for pin in &net.pins {
+                match pin {
+                    super::NetPin::Port(index) => {
+                        if design.pins[*index].is_input {
+                            driven_by[n] = port_cell;
+                        }
+                    }
+                    super::NetPin::Cell { component, pin } => {
+                        if is_output(*component, pin) {
+                            driven_by[n] = entry_of(*component);
+                        } else {
+                            reads.entry(*component).or_default().push((pin, n));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     for (n, net) in design.nets.iter().enumerate() {
         if net.is_clock {
@@ -484,6 +603,69 @@ pub fn repair_round(
         let Some(drive) = drive else {
             continue;
         };
+        if let Some((late, below_ps)) = late {
+            // Sizing for timing: only the driver of a net on a failing
+            // path, and only for a cell through which the path is sooner
+            let failing = |net: usize| {
+                late.get(net)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|s| s < below_ps)
+            };
+            let (Some(component), Some(entry)) = (driver, driver_entry) else {
+                continue;
+            };
+            let Some(now) = delay_ps(entry, load).filter(|_| failing(n)) else {
+                continue;
+            };
+            let input_ff = |cell: &LibraryCell, pin: &str| {
+                cell.drive
+                    .as_ref()
+                    .and_then(|d| d.pin_capacitance_ff.get(pin))
+                    .copied()
+                    .unwrap_or(0.0)
+            };
+            // What a cell's heavier inputs cost the failing paths that
+            // come to them: the most over its inputs
+            let cost = |other: &LibraryCell| -> f64 {
+                reads
+                    .get(&component)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, net)| failing(*net))
+                    .map(|(pin, net)| {
+                        let per_ff = driven_by[*net]
+                            .and_then(|d| Some(delay_ps(d, 1.0)? - delay_ps(d, 0.0)?))
+                            .unwrap_or(0.0);
+                        per_ff * (input_ff(other, pin) - input_ff(entry, pin))
+                    })
+                    .fold(0.0, f64::max)
+            };
+            let faster = same_kind(library, entry)
+                .filter(|other| repairer.placeable(other))
+                .filter(|other| {
+                    other
+                        .drive
+                        .as_ref()
+                        .is_some_and(|drive| drive.load_limit_ff(slew_ps) >= load)
+                })
+                .filter_map(|other| Some((now - delay_ps(other, load)? - cost(other), other)))
+                .filter(|(gain, _)| *gain > SMALLEST_SPEED_GAIN * now)
+                .max_by(|a, b| {
+                    let area = |c: &LibraryCell| c.area.unwrap_or(f64::MAX);
+                    a.0.total_cmp(&b.0)
+                        .then(area(b.1).total_cmp(&area(a.1)))
+                        .then(b.1.name.cmp(&a.1.name))
+                });
+            if let Some((_, faster)) = faster {
+                changes.push(Change::Resize {
+                    component,
+                    to: faster.name.clone(),
+                });
+                round.resized += 1;
+            }
+            continue;
+        }
         // The transition the straight line is read at for this net: the
         // target, less what the net was measured slower than the line
         // (a port's declared edge is no measure of what drives the port:
@@ -509,20 +691,7 @@ pub fn repair_round(
         // A stronger cell of the same function, the smallest that will do
         // and is no slower
         if let (Some(component), Some(entry)) = (driver, driver_entry) {
-            let same_pins = |other: &LibraryCell| {
-                let pins = |c: &LibraryCell| {
-                    c.pins
-                        .as_ref()
-                        .map(|p| (p.clock.clone(), p.reset.clone(), p.reset_active_low))
-                };
-                other.inputs == entry.inputs
-                    && other.outputs == entry.outputs
-                    && pins(other) == pins(entry)
-            };
-            let stronger = library
-                .find_cells_by_function(&entry.function)
-                .into_iter()
-                .filter(|other| other.name != entry.name && same_pins(other))
+            let stronger = same_kind(library, entry)
                 .filter(|other| repairer.placeable(other))
                 .filter(|other| {
                     other

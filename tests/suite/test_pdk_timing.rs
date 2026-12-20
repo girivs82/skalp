@@ -1698,6 +1698,7 @@ fn placing_for_timing_keeps_the_best_placement_it_measures() {
     let relaxed = TimingConstraints::uniform(10_000.0);
     let (_, easy) = place(&relaxed, true);
     assert_eq!(easy.for_timing.rounds, 0);
+    assert_eq!((easy.for_timing.sized, easy.for_timing.sized_ps), (0, None));
     let easy = easy.timing.unwrap();
     assert!(easy.setup.worst_ps.unwrap() > 0.0);
     // With a period its longest path does not fit, timing is worth wire:
@@ -1750,4 +1751,168 @@ fn placing_for_timing_keeps_the_best_placement_it_measures() {
         timed.design.hpwl(&lef) as f64 / timed.design.dbu as f64
     );
     assert!(timed.for_timing.wirelength_before_um > 0.0);
+}
+
+/// The fixture library with its larger sizes made quicker, as a PDK's
+/// are (in the fixture every size of a cell is as quick as the
+/// smallest): in the delay tables of a cell named `..._2`, `..._4` or
+/// `..._8`, what the load adds to the delay is a half, a quarter or an
+/// eighth of what it was
+fn library_with_quicker_sizes() -> TechLibrary {
+    let mut text = String::new();
+    let (mut size, mut delay) = (1.0, false);
+    for line in LIBERTY.lines() {
+        let trimmed = line.trim_start();
+        if let Some(name) = trimmed.strip_prefix("cell (\"") {
+            let name = name.split('"').next().unwrap();
+            size = name
+                .rsplit('_')
+                .next()
+                .and_then(|n| n.parse::<f64>().ok())
+                .unwrap_or(1.0);
+        }
+        if trimmed.contains(" (\"del_") || trimmed.contains(" (\"") && trimmed.ends_with('{') {
+            delay = trimmed.starts_with("cell_rise") || trimmed.starts_with("cell_fall");
+        }
+        match trimmed.strip_prefix("values(") {
+            Some(rest) if delay && size > 1.0 => {
+                let rows: Vec<String> = rest
+                    .trim_end_matches(");")
+                    .split('"')
+                    .filter(|row| row.contains(|c: char| c.is_ascii_digit()))
+                    .map(|row| {
+                        let values: Vec<f64> =
+                            row.split(',').map(|v| v.trim().parse().unwrap()).collect();
+                        let quicker: Vec<String> = values
+                            .iter()
+                            .map(|v| format!("{:.6}", values[0] + (v - values[0]) / size))
+                            .collect();
+                        format!("\"{}\"", quicker.join(", "))
+                    })
+                    .collect();
+                text.push_str(&format!("values({});\n", rows.join(", ")));
+            }
+            _ => {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+    }
+    assert_ne!(text.trim_end(), LIBERTY.trim_end());
+    let liberty = parse_liberty(&text).expect("the changed library parses");
+    import_liberty(&liberty, &[])
+        .expect("the changed library imports")
+        .0
+}
+
+#[test]
+fn cells_on_failing_paths_are_sized_for_timing_before_any_is_moved() {
+    let library = library_with_quicker_sizes();
+    let lef = lef();
+    let rules = rules();
+    let source = EXCEPTIONS
+        .replace("MULTICYCLE", "")
+        .replace("FALSE_PATH", "")
+        .replace("MAX_DELAY", "");
+    let hir = parse_and_build_hir(&source).expect("the design parses");
+    let mir = MirCompiler::new()
+        .compile(&hir)
+        .expect("the design compiles");
+    let module = mir.modules.first().expect("the design has a module");
+    let lir = lower_mir_module_to_lir(module).lir;
+    let mut mapped = synthesize(&lir, &library, SynthPreset::Balanced).netlist;
+    fit_to_library(&mut mapped, &library).expect("the netlist fits the library");
+    let options = TimingOptions {
+        rules: Some(&rules),
+        paths: 0,
+        propagated: false,
+        hold_short_of_ps: None,
+    };
+    let repair = asic::RepairOptions {
+        rules: Some(rules.clone()),
+        ..Default::default()
+    };
+    let place = |constraints: &TimingConstraints, timing_driven: bool| {
+        let mut netlist = mapped.clone();
+        let placed = asic::place_for_timing(
+            &mut netlist,
+            &library,
+            &lef,
+            &floorplan(),
+            Some(&repair),
+            constraints,
+            &options,
+            timing_driven,
+        )
+        .expect("the design places");
+        (netlist, placed)
+    };
+    let cells_of = |netlist: &GateNetlist| -> Vec<String> {
+        netlist.cells.iter().map(|c| c.cell_type.clone()).collect()
+    };
+    // A design that meets its timing keeps its cells: slack it does not
+    // need is not worth the area
+    let relaxed = TimingConstraints::uniform(10_000.0);
+    let (netlist, easy) = place(&relaxed, true);
+    assert_eq!((easy.for_timing.sized, easy.for_timing.sized_ps), (0, None));
+    assert_eq!(cells_of(&netlist), cells_of(&place(&relaxed, false).0));
+    let easy = easy.timing.unwrap();
+    // The first of these periods that fails a setup check
+    let logic = easy.longest_path_ps - 2_000.0;
+    let (constraints, plain_netlist, plain) = [1.4, 1.3, 1.2, 1.1, 1.0, 0.9, 0.8]
+        .iter()
+        .find_map(|factor| {
+            let constraints = TimingConstraints::uniform((factor * logic).round());
+            let (netlist, plain) = place(&constraints, false);
+            let worst = plain.timing.as_ref().unwrap().setup.worst_ps.unwrap();
+            (worst < 0.0).then_some((constraints, netlist, plain))
+        })
+        .expect("a period the design does not meet");
+    // Not asked to work for timing, nothing is sized
+    assert_eq!(
+        (plain.for_timing.sized, plain.for_timing.sized_ps),
+        (0, None)
+    );
+    let before = plain.for_timing.before_ps.unwrap();
+
+    let (netlist, timed) = place(&constraints, true);
+    let report = &timed.for_timing;
+    assert_eq!(report.before_ps, Some(before));
+    // Cells were replaced, each by another of its kind, and nothing
+    // else about the netlist changed
+    assert!(report.sized > 0 && !report.no_room, "{report:?}");
+    let (was, is) = (cells_of(&plain_netlist), cells_of(&netlist));
+    assert_eq!(was.len(), is.len());
+    let kind = |cell: &str| cell.rsplit_once('_').unwrap().0.to_string();
+    let changed: Vec<(&String, &String)> = was.iter().zip(&is).filter(|(a, b)| a != b).collect();
+    assert!(!changed.is_empty() && changed.len() <= report.sized);
+    for (was, is) in &changed {
+        assert_eq!(kind(was), kind(is));
+        // Quicker here means larger
+        let size = |cell: &str| cell.rsplit_once('_').unwrap().1.parse::<u32>().unwrap();
+        assert!(size(is) > size(was), "{was} became {is}");
+    }
+    // Every round kept was measured better than what it began from, and
+    // placement for timing went on from there
+    let sized = report.sized_ps.unwrap();
+    assert!(
+        sized.0 > before.0 || (sized.0 == before.0 && sized.1 > before.1),
+        "{sized:?} after {before:?}"
+    );
+    let after = report.after_ps.unwrap();
+    assert!(after.0 >= sized.0, "{after:?} after {sized:?}");
+    // What comes back is a legal placement of the netlist that comes
+    // back, timed as reported
+    assert_eq!(
+        asic::check::check(&timed.design, &lef),
+        Vec::<String>::new()
+    );
+    let settled = TimedDesign::of(&netlist, &constraints).unwrap().unwrap();
+    let again = analyze(&netlist, &library, &timed.design, &lef, &settled, &options).unwrap();
+    assert_eq!(again.setup.worst_ps, Some(after.0));
+    // Here the faster cells are enough: timing is met, and no cell was
+    // moved for it
+    assert!(sized.0 >= 0.0, "{report:?}");
+    assert_eq!(report.rounds, 0);
+    assert!(timed.design.nets.iter().all(|net| net.weight == 1.0));
 }
