@@ -188,10 +188,25 @@ fn clock_buffers_are_read_from_the_library_for_clocks_alone() {
         let cell = library.get_cell(name).unwrap_or_else(|| panic!("{name}"));
         assert_eq!(cell.function, CellFunction::ClkBuf);
         assert!(cell.tables.is_some() && cell.drive.is_some());
+        // and, barred from logic by the exclusion, no buffer for a
+        // heavy net either
+        assert!(!cell.buffers_loads, "{name}");
     }
     assert!(library
         .find_cells_by_function(&CellFunction::Buf)
         .is_empty());
+    // Named for clocks and barred by nothing (a library with no cells of
+    // its own for clock trees): still no cell for logic, and a buffer for
+    // a heavy net. The buffers not named stay what they were
+    let (free, _) = import_liberty_with(&liberty, &[], &clock_buffers, &[]).unwrap();
+    for name in CLOCK_BUFFERS {
+        let cell = free.get_cell(name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(cell.function, CellFunction::ClkBuf);
+        assert!(cell.buffers_loads, "{name}");
+    }
+    let plain = free.get_cell("demo_sc__buf_1").expect("an ordinary buffer");
+    assert_eq!(plain.function, CellFunction::Buf);
+    assert!(!plain.buffers_loads);
     assert!(library.get_cell("demo_sc__buf_1").is_none());
     // An inverter is no clock buffer, and the report says so
     let reason = |cell: &str| {

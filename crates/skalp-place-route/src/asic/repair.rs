@@ -16,7 +16,14 @@
 //!   with a second stage inside is strong and small, and late);
 //! - where no such cell is, the net's readers are split into
 //!   groups by where they are, each small enough for a buffer, and a
-//!   buffer is put in the middle of each group.
+//!   buffer is put in the middle of each group: of the buffers that
+//!   drive the group within the slew target, the one through which the
+//!   group is reached soonest, counting what its input adds to the
+//!   driver's delay (so never a delay cell where the library has a
+//!   buffer). The buffers are the library's ordinary ones and, of
+//!   those named for clock trees, the ones that nothing else keeps
+//!   from logic: a library with no cells of its own for clocks has
+//!   every buffer named for them.
 //!
 //! One call makes one round of changes and says where the new buffers
 //! belong; the caller places them and calls again, until a round changes
@@ -200,6 +207,48 @@ impl<'a> Repairer<'a> {
         entry.drive.as_ref().map(|d| d.load_limit_ff(self.slew_ps))
     }
 
+    /// The buffer for a load behind a driver: of those that drive the
+    /// load within the slew target, the one through which the load is
+    /// reached soonest, by the library's straight lines: what its input
+    /// adds to the driver's delay, and its own delay into the load. A
+    /// strong buffer is quick into its load and heavy on what drives
+    /// it; a delay cell drives a load in time and late. Among equals
+    /// (and where the library gives no delays) the smallest. `None`
+    /// where none drives the load in time.
+    fn fastest(&self, driver: Option<&LibraryCell>, load_ff: f64) -> Option<&'a LibraryCell> {
+        // Picoseconds the driver is later for each femtofarad more
+        let per_ff = driver
+            .and_then(|driver| Some(delay_ps(driver, 1.0)? - delay_ps(driver, 0.0)?))
+            .unwrap_or(0.0);
+        let late = |buffer: &LibraryCell| -> Option<f64> {
+            let input = buffer
+                .drive
+                .as_ref()
+                .and_then(|drive| drive.pin_capacitance_ff.get(buffer.inputs.first()?))
+                .copied()
+                .unwrap_or(0.0);
+            Some(per_ff * input + delay_ps(buffer, load_ff)?)
+        };
+        // Smallest first, so the first of the fastest is the smallest
+        let mut best: Option<(&'a LibraryCell, Option<f64>)> = None;
+        for (buffer, limit) in &self.buffers {
+            if *limit < load_ff {
+                continue;
+            }
+            let delay = late(buffer);
+            let better = match (&best, delay) {
+                (None, _) => true,
+                (Some((_, Some(least))), Some(delay)) => delay < *least - 1e-9,
+                (Some((_, None)), Some(_)) => true,
+                (Some(_), None) => false,
+            };
+            if better {
+                best = Some((buffer, delay));
+            }
+        }
+        best.map(|(buffer, _)| buffer)
+    }
+
     /// Whether the LEF has the cell, on the rows' site
     fn placeable(&self, entry: &LibraryCell) -> bool {
         let site = self.design.rows.first().map(|r| r.site.as_str());
@@ -324,11 +373,10 @@ pub fn repair_round(
     let terminals = Terminals::of(design, lef);
     let wires = WireModel::new(design, lef, &terminals, options.rules.as_ref())?;
     // What drives a port, as far as the library says
-    let port_drive = options
+    let port_cell = options
         .driving_cell
         .as_deref()
-        .and_then(|name| library.get_cell(name))
-        .and_then(|entry| entry.drive.as_ref());
+        .and_then(|name| library.get_cell(name));
 
     let mut repairer = Repairer {
         lef,
@@ -337,9 +385,14 @@ pub fn repair_round(
         slew_ps,
         buffers: Vec::new(),
     };
-    let mut buffers: Vec<(&LibraryCell, f64)> = library
-        .find_cells_by_function(&CellFunction::Buf)
-        .into_iter()
+    // The library's buffers, and of the ones named for clock trees
+    // those that nothing else keeps from logic: a library with no
+    // cells of its own for clocks has every buffer named for them, and
+    // nothing else left for a load but its delay cells
+    let mut buffers: Vec<(&LibraryCell, f64)> = [CellFunction::Buf, CellFunction::ClkBuf]
+        .iter()
+        .flat_map(|function| library.find_cells_by_function(function))
+        .filter(|entry| entry.function == CellFunction::Buf || entry.buffers_loads)
         .filter(|entry| entry.inputs.len() == 1 && entry.outputs.len() == 1)
         .filter(|entry| repairer.placeable(entry))
         .filter_map(|entry| Some((entry, repairer.limit(entry)?)))
@@ -353,11 +406,12 @@ pub fn repair_round(
     repairer.buffers = buffers;
     // With no cell named for it, a port is taken to drive what the
     // library's strongest buffer does
-    let port_drive = port_drive.or(repairer
+    let port_cell = port_cell.or(repairer
         .buffers
         .iter()
         .max_by(|a, b| a.1.total_cmp(&b.1))
-        .and_then(|(entry, _)| entry.drive.as_ref()));
+        .map(|(entry, _)| *entry));
+    let port_drive = port_cell.and_then(|entry| entry.drive.as_ref());
 
     let entry_of = |component: usize| -> Option<&LibraryCell> {
         library.get_cell(&netlist.cells.get(component)?.cell_type)
@@ -500,7 +554,7 @@ pub fn repair_round(
         }
 
         // Buffers: groups of readers, each within what the strongest
-        // buffer drives, each behind the smallest buffer that drives it
+        // buffer drives, each behind the buffer that reaches it soonest
         if repairer.buffers.is_empty() {
             round.stuck.push(net.name.clone());
             continue;
@@ -569,11 +623,12 @@ pub fn repair_round(
             }
             let group_load = repairer.load(Some(at), &group, &[], &own);
             let buffer = repairer
-                .buffers
-                .iter()
-                .find(|(_, limit)| *limit >= group_load)
-                .or(repairer.buffers.iter().max_by(|a, b| a.1.total_cmp(&b.1)))
-                .map(|(entry, _)| *entry)
+                .fastest(driver_entry.or(port_cell), group_load)
+                .or(repairer
+                    .buffers
+                    .iter()
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(entry, _)| *entry))
                 .expect("the library has a buffer");
             planned.push(Change::Buffer {
                 net: n,

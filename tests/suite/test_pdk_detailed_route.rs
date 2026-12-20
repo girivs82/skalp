@@ -55,7 +55,7 @@ fn wired() -> (Built, Wired) {
 fn wired_of(source: &str) -> (Built, Wired) {
     let liberty = parse_liberty(LIBERTY).expect("the library parses");
     let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
-    let library = import_liberty_with(&liberty, &[], &clock_buffers, &[])
+    let library = import_liberty_with(&liberty, &clock_buffers, &clock_buffers, &[])
         .expect("the library imports")
         .0;
     let built = build_on(library, lef(), source, None);
@@ -76,7 +76,7 @@ fn wired_on(lef_text: &str, source: &str) -> (Built, Wired) {
     let lef = lef.finish().expect("the LEF is complete");
     let liberty = parse_liberty(LIBERTY).expect("the library parses");
     let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
-    let library = import_liberty_with(&liberty, &[], &clock_buffers, &[])
+    let library = import_liberty_with(&liberty, &clock_buffers, &clock_buffers, &[])
         .expect("the library imports")
         .0;
     let built = build_on(library, lef, source, None);
@@ -733,7 +733,7 @@ fn wires_kept_through_a_repair_are_as_sound_as_new_ones() {
     let liberty = parse_liberty(LIBERTY).expect("the library parses");
     let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
     let build = || {
-        let library = import_liberty_with(&liberty, &[], &clock_buffers, &[])
+        let library = import_liberty_with(&liberty, &clock_buffers, &clock_buffers, &[])
             .expect("the library imports")
             .0;
         build_on(library, lef(), CHOICE, None)
@@ -860,7 +860,7 @@ fn a_net_just_within_the_transition_limit_is_repaired_with_a_margin() {
     let liberty = parse_liberty(LIBERTY).expect("the library parses");
     let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
     let build = || {
-        let library = import_liberty_with(&liberty, &[], &clock_buffers, &[])
+        let library = import_liberty_with(&liberty, &clock_buffers, &clock_buffers, &[])
             .expect("the library imports")
             .0;
         build_on(library, lef(), CHOICE, None)
@@ -1226,7 +1226,7 @@ fn a_way_onto_every_pin_is_held_free_until_its_net_is_routed() {
     for source in [SHIFT, CHOICE] {
         let liberty = parse_liberty(LIBERTY).expect("the library parses");
         let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
-        let library = import_liberty_with(&liberty, &[], &clock_buffers, &[])
+        let library = import_liberty_with(&liberty, &clock_buffers, &clock_buffers, &[])
             .expect("the library imports")
             .0;
         let built = build_on(library, lef(), source, None);
@@ -2166,7 +2166,7 @@ fn wired_with_rules(lef_text: &str, antennas: bool) -> (Built, Wired) {
     let lef = lef.finish().expect("the LEF is complete");
     let liberty = parse_liberty(LIBERTY).expect("the library parses");
     let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
-    let library = import_liberty_with(&liberty, &[], &clock_buffers, &[])
+    let library = import_liberty_with(&liberty, &clock_buffers, &clock_buffers, &[])
         .expect("the library imports")
         .0;
     let built = build_on(library, lef, CHOICE, None);
@@ -2452,7 +2452,7 @@ fn routed_with_a_diode(limit: f64, named: bool) -> (Built, skalp_place_route::as
         delay_buffers: &[],
         diodes: if named { &diodes } else { &[] },
     };
-    let library = import_liberty_keeping(&liberty, &[], &kept)
+    let library = import_liberty_keeping(&liberty, &clock_buffers, &kept)
         .expect("the library imports")
         .0;
     let mut built = build_on(library, lef, CHOICE, None);
