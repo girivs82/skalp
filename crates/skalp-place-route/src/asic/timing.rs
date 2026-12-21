@@ -252,6 +252,13 @@ pub struct TimingReport {
     /// later its driver could switch with every check still met), or
     /// `None` on no checked path
     pub net_slack_ps: Vec<Option<f64>>,
+    /// Per net of the design, per pin of the net in its order: the
+    /// setup slack at the pin in picoseconds (how much later the edge
+    /// could be there with every check beyond the pin still met), or
+    /// `None` on no checked path. At a net's driver it is the net's
+    /// slack; a reader with more than that is on no path as late as the
+    /// net's latest.
+    pub pin_slack_ps: Vec<Vec<Option<f64>>>,
     /// Per net of the design: the slowest transition its edges have.
     /// `None` for a net nothing drives or no edge reaches.
     pub net_slew_ps: Vec<Option<NetSlew>>,
@@ -2030,6 +2037,26 @@ impl<'a> Analysis<'a> {
             .collect()
     }
 
+    /// Each pin's setup slack, per net in the order of the net's pins:
+    /// the least, over every clock edge that launches data through it,
+    /// of how much later the edge could be at the pin
+    fn pin_slacks(&self, passes: &[Pass]) -> Vec<Vec<Option<f64>>> {
+        let mut slacks: Vec<Vec<Option<f64>>> = vec![Vec::new(); self.driver.len()];
+        for (pin, node) in self.pins.iter().enumerate() {
+            let mut least: Option<f64> = None;
+            for pass in passes {
+                for edge in [RISE, FALL] {
+                    let slack = pass.required[pin][edge] - pass.arrival[LATE][pin][edge];
+                    if slack.is_finite() {
+                        least = Some(least.map_or(slack, |l: f64| l.min(slack)));
+                    }
+                }
+            }
+            slacks[node.net].push(least);
+        }
+        slacks
+    }
+
     /// Per net: the slowest transition at its driver, and at any of
     /// its pins
     fn net_slews(&self) -> Vec<Option<NetSlew>> {
@@ -2401,6 +2428,7 @@ fn analyze_with(
         drawn: routed.is_some_and(|(_, wired)| wired.is_some()),
         propagated: options.propagated,
         net_slack_ps: analysis.net_slacks(&passes),
+        pin_slack_ps: analysis.pin_slacks(&passes),
         net_slew_ps: analysis.net_slews(),
         inputs: analysis.inputs(),
         longest_path_ps,

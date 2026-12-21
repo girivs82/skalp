@@ -1430,9 +1430,26 @@ fn criticality(slack_ps: Option<f64>, worst_ps: f64, longest_path_ps: f64) -> f6
     (critical * CRITICALITY_STEPS).round() / CRITICALITY_STEPS
 }
 
+/// A placement for timing may leave this share of the tracks its wires
+/// take over all crossings beyond what the crossings have, as global
+/// routing counts them: a detailed router finds those few a way by
+/// letting nets leave their plan. (Measured on sky130 and IHP: a build
+/// with 0.07% beyond routes as quickly as with none; one with 3% took
+/// three times as long; with about 5 to 7% the router did not finish
+/// in a quarter of an hour.)
+const MOST_WIRES_OVER: f64 = 0.01;
+
 /// A round must gain at least this much worst slack (or, at the same
 /// worst slack, total negative slack) to be kept, in picoseconds
 const SMALLEST_TIMING_GAIN_PS: f64 = 1.0;
+
+/// A step of changing cells for timing: faster cells, or buffers before
+/// the readers a failing net does not wait for
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    Size,
+    Part,
+}
 
 /// What placing for timing did
 #[derive(Debug, Clone, Default)]
@@ -1453,8 +1470,15 @@ pub struct TimingPlacementReport {
     /// and the worst setup slack and total negative slack that left
     pub sized: usize,
     pub sized_ps: Option<(f64, f64)>,
+    /// Buffers put before readers with slack to spare on failing nets
+    /// (see [`repair::part_round`]); `sized_ps` is what is left after
+    /// both
+    pub parted: usize,
     /// The rows had no room for the cells a round of sizing wanted
     pub no_room: bool,
+    /// A placement that timed better was not kept: its wires did not
+    /// fit the tracks, as global routing counts them
+    pub crowded: bool,
 }
 
 /// A netlist placed, with what each step reports
@@ -2214,7 +2238,10 @@ fn hold_rounds(
 /// sized for timing ([`repair::speed_round`]: each round replaces
 /// drivers by faster cells of their kind, repairs the loads and is
 /// kept if timing measures it better; a round that is not is tried
-/// again on the worse half of the failing paths), then placement again
+/// again on the worse half of the failing paths), then buffers take
+/// the readers with slack to spare off the nets that still fail
+/// ([`repair::part_round`], round by round in the same way) and the
+/// cells are sized once more; then placement again
 /// for timing. Each round of that
 /// the placed netlist is timed (see [`timing`]), every net's weight grows
 /// by how close its slack is to the worst, and the cells are placed again
@@ -2282,25 +2309,64 @@ pub fn place_for_timing(
         // sized: all that fail at first. A round that sized too many
         // at once (every stronger cell loads the one before it) is
         // not kept, and the next takes the worse half of the paths
+        //
+        // Then the loads: on the nets that still fail, the readers with
+        // slack to spare go behind buffers ([`repair::part_round`]),
+        // kept by the same measure; and the cells are sized once more
+        // for the loads that leaves them
+        let steps = [Step::Size, Step::Part, Step::Size];
+        let (mut at, mut over) = (0, false);
         let mut share = 0.0;
-        for _ in 0..MAX_SPEED_ROUNDS {
+        let mut rounds = 0;
+        let mut parted = false;
+        loop {
+            if over {
+                at += 1;
+                share = 0.0;
+                rounds = 0;
+                over = false;
+            }
+            let Some(step) = steps.get(at).copied() else {
+                break;
+            };
+            // Sizing again is for what the buffers changed
+            if rounds == MAX_SPEED_ROUNDS || (at == 2 && !parted) {
+                over = true;
+                continue;
+            }
+            rounds += 1;
             let Some(now) = timed.as_ref().filter(|now| figures(now).0 < 0.0) else {
                 break;
             };
             let best = figures(now);
             let mut candidate_netlist = netlist.clone();
-            let round = repair::speed_round(
-                &mut candidate_netlist,
-                library,
-                &view_of(netlist, library)?,
-                &design,
-                lef,
-                repair_options,
-                &now.net_slack_ps,
-                best.0 * share,
-            )?;
+            let view = view_of(netlist, library)?;
+            let round = match step {
+                Step::Size => repair::speed_round(
+                    &mut candidate_netlist,
+                    library,
+                    &view,
+                    &design,
+                    lef,
+                    repair_options,
+                    &now.net_slack_ps,
+                    best.0 * share,
+                )?,
+                Step::Part => repair::part_round(
+                    &mut candidate_netlist,
+                    library,
+                    &view,
+                    &design,
+                    lef,
+                    repair_options,
+                    &now.net_slack_ps,
+                    &now.pin_slack_ps,
+                    best.0 * share,
+                )?,
+            };
             if !round.changed() {
-                break;
+                over = true;
+                continue;
             }
             let view = view_of(&candidate_netlist, library)?;
             // Stronger cells are wider: where the rows have no room for
@@ -2328,9 +2394,10 @@ pub fn place_for_timing(
             };
             let (new_worst, new_total) = figures(&then);
             log::debug!(
-                "sizing for timing: {} cells (paths below {:.1} ps), setup {:.1} ps (was {:.1}), \
-                 total negative {:.1} (was {:.1})",
+                "{step:?} for timing: {} cells, {} buffers (paths below {:.1} ps), setup {:.1} ps \
+                 (was {:.1}), total negative {:.1} (was {:.1})",
                 round.resized,
+                round.buffers,
                 best.0 * share,
                 new_worst,
                 best.0,
@@ -2341,9 +2408,10 @@ pub fn place_for_timing(
                 || (new_worst >= best.0 && new_total > best.1 + SMALLEST_TIMING_GAIN_PS);
             if !better {
                 if share > 0.8 {
-                    break;
+                    over = true;
+                } else {
+                    share = (1.0 + share) / 2.0;
                 }
-                share = (1.0 + share) / 2.0;
                 continue;
             }
             *netlist = candidate_netlist;
@@ -2354,6 +2422,8 @@ pub fn place_for_timing(
                 total.unrepaired = repair.unrepaired;
             }
             outcome.sized += round.resized;
+            outcome.parted += round.buffers;
+            parted |= round.buffers > 0;
             outcome.sized_ps = Some((new_worst, new_total));
             timed = Some(then);
         }
@@ -2362,6 +2432,9 @@ pub fn place_for_timing(
     // or not, with the weights its timing added to
     let mut trial = (netlist.clone(), design.clone(), timed.clone());
     let mut round = 0;
+    // What global routing leaves beyond the tracks on the placement
+    // the rounds begin from: found when a round first asks
+    let mut over: Option<u64> = None;
     while round < MAX_TIMING_ROUNDS && timing_driven {
         // Timing that is met is not bought more slack with wire
         let enough = timed.as_ref().is_none_or(|best| figures(best).0 >= 0.0);
@@ -2438,6 +2511,34 @@ pub fn place_for_timing(
         let (new_worst, new_total) = figures(&then);
         let better = new_worst > best.0 + SMALLEST_TIMING_GAIN_PS
             || (new_worst >= best.0 && new_total > best.1 + SMALLEST_TIMING_GAIN_PS);
+        // Timing is bought with wire, and a placement whose wires no
+        // longer fit their tracks is none to keep (a detailed router
+        // takes such nets up over and over and may leave some
+        // unrouted): its nets are routed over the grid, and it may
+        // leave no more wires beyond the tracks of a crossing than
+        // the placement the rounds began from, or than the few a
+        // detailed router finds a way for ([`MOST_WIRES_OVER`])
+        let fits = |design: &Design| -> Result<(u64, u64)> {
+            let routed = route::route(design, lef, &route::RouteOptions::default())?;
+            let taken = routed.layer_use().iter().map(|layer| layer.usage).sum();
+            Ok((routed.overflow(), taken))
+        };
+        let better = better && {
+            let room = match over {
+                Some(room) => room,
+                None => *over.insert(fits(&design)?.0),
+            };
+            let (wanted, taken) = fits(&candidate)?;
+            let room = room.max((MOST_WIRES_OVER * taken as f64) as u64);
+            if wanted > room {
+                log::debug!(
+                    "placing for timing: round {round} times better ({new_worst:.1} ps) and is \
+                     not kept: {wanted} wires beyond the tracks of their crossings (at most {room})"
+                );
+                outcome.crowded = true;
+            }
+            wanted <= room
+        };
         if better {
             *netlist = candidate_netlist.clone();
             design = candidate.clone();
@@ -2457,6 +2558,10 @@ pub fn place_for_timing(
     // that refinement moves the cells of the critical paths back to where
     // the least wire is, and takes back what the weights bought.
     finish_report(&mut report, &design, lef);
+    log::debug!(
+        "for timing: the rows are filled to {:.1}%",
+        100.0 * design.utilization()
+    );
     outcome.after_ps = timed.as_ref().map(figures);
     Ok(Placed {
         design,

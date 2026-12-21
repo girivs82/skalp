@@ -1702,21 +1702,26 @@ fn placing_for_timing_keeps_the_best_placement_it_measures() {
     let easy = easy.timing.unwrap();
     assert!(easy.setup.worst_ps.unwrap() > 0.0);
     // With a period its longest path does not fit, timing is worth wire:
-    // the first of these periods that fails a setup check (the longest
-    // path starts at a port, a fifth of the period late)
+    // the first of these periods that still fails a setup check once
+    // buffers have taken what load they can off the failing paths (the
+    // longest path starts at a port, a fifth of the period late)
     let logic = easy.longest_path_ps - 2_000.0;
     assert!(logic > 100.0, "{logic}");
-    let (constraints, plain) = [1.4, 1.3, 1.2, 1.1, 1.0, 0.9, 0.8]
+    let (constraints, plain, netlist, timed) = [1.4, 1.3, 1.2, 1.1, 1.0, 0.9, 0.8]
         .iter()
         .find_map(|factor| {
             let period = (factor * logic).round();
             let constraints = TimingConstraints::uniform(period);
             let (_, plain) = place(&constraints, false);
-            let worst = plain.timing.as_ref().unwrap().setup.worst_ps.unwrap();
-            (worst < 0.0).then_some((constraints, plain))
+            let (netlist, timed) = place(&constraints, true);
+            let worst = timed.for_timing.sized_ps.or(timed.for_timing.before_ps)?.0;
+            (worst < 0.0).then_some((constraints, plain, netlist, timed))
         })
         .expect("a period the design does not meet");
-    let (netlist, timed) = place(&constraints, true);
+    // The fixture's sizes of a cell are all as quick as one another:
+    // no cell was sized
+    assert_eq!(timed.for_timing.sized, 0);
+    let cells = timed.for_timing.sized_ps.map(|f| f.0);
 
     // Without it: the placement for the least wire, timed
     assert_eq!(plain.for_timing.rounds, 0);
@@ -1728,9 +1733,12 @@ fn placing_for_timing_keeps_the_best_placement_it_measures() {
     let after = timed.timing.as_ref().unwrap().setup.worst_ps.unwrap();
     assert_eq!(timed.for_timing.after_ps.map(|f| f.0), Some(after));
     if timed.for_timing.rounds == 0 {
-        assert_eq!(after, before);
+        assert_eq!(after, cells.unwrap_or(before));
     } else {
-        assert!(after > before, "{after} after {before}");
+        assert!(
+            after > cells.unwrap_or(before),
+            "{after} after {cells:?}, {before}"
+        );
     }
     // What comes back is a legal placement of the netlist that comes
     // back, timed as reported. The weights it was placed with are still
@@ -1915,6 +1923,249 @@ fn cells_on_failing_paths_are_sized_for_timing_before_any_is_moved() {
     assert!(sized.0 >= 0.0, "{report:?}");
     assert_eq!(report.rounds, 0);
     assert!(timed.design.nets.iter().all(|net| net.weight == 1.0));
+}
+
+#[test]
+fn readers_with_slack_to_spare_are_buffered_for_timing() {
+    // The fixture's sizes of a cell are all as quick as one another:
+    // sizing has nothing to offer here, and what a failing path can
+    // gain is a lighter load on its cells
+    let library = library();
+    let lef = lef();
+    let rules = rules();
+    let source = EXCEPTIONS
+        .replace("MULTICYCLE", "")
+        .replace("FALSE_PATH", "")
+        .replace("MAX_DELAY", "");
+    let hir = parse_and_build_hir(&source).expect("the design parses");
+    let mir = MirCompiler::new()
+        .compile(&hir)
+        .expect("the design compiles");
+    let module = mir.modules.first().expect("the design has a module");
+    let lir = lower_mir_module_to_lir(module).lir;
+    let mut mapped = synthesize(&lir, &library, SynthPreset::Balanced).netlist;
+    fit_to_library(&mut mapped, &library).expect("the netlist fits the library");
+    let options = TimingOptions {
+        rules: Some(&rules),
+        paths: 0,
+        propagated: false,
+        hold_short_of_ps: None,
+    };
+    let repair = asic::RepairOptions {
+        rules: Some(rules.clone()),
+        ..Default::default()
+    };
+    let place = |constraints: &TimingConstraints, timing_driven: bool| {
+        let mut netlist = mapped.clone();
+        let placed = asic::place_for_timing(
+            &mut netlist,
+            &library,
+            &lef,
+            &floorplan(),
+            Some(&repair),
+            constraints,
+            &options,
+            timing_driven,
+        )
+        .expect("the design places");
+        (netlist, placed)
+    };
+    // A design that meets its timing gets no buffer
+    let relaxed = TimingConstraints::uniform(10_000.0);
+    let (netlist, easy) = place(&relaxed, true);
+    assert_eq!(
+        (easy.for_timing.parted, easy.for_timing.sized_ps),
+        (0, None)
+    );
+    assert_eq!(netlist.cells.len(), place(&relaxed, false).0.cells.len());
+    let easy = easy.timing.unwrap();
+    // The first of these periods that fails a setup check
+    let logic = easy.longest_path_ps - 2_000.0;
+    let (constraints, plain_netlist, plain) = [1.4, 1.3, 1.2, 1.1, 1.0, 0.9, 0.8]
+        .iter()
+        .find_map(|factor| {
+            let constraints = TimingConstraints::uniform((factor * logic).round());
+            let (netlist, plain) = place(&constraints, false);
+            let worst = plain.timing.as_ref().unwrap().setup.worst_ps.unwrap();
+            (worst < 0.0).then_some((constraints, netlist, plain))
+        })
+        .expect("a period the design does not meet");
+    // Not asked to work for timing, nothing is buffered for it
+    assert_eq!(plain.for_timing.parted, 0);
+    let before = plain.for_timing.before_ps.unwrap();
+
+    let (netlist, timed) = place(&constraints, true);
+    let report = &timed.for_timing;
+    assert_eq!(report.before_ps, Some(before));
+    assert!(report.parted > 0 && !report.no_room, "{report:?}");
+    assert_eq!(report.sized, 0, "{report:?}");
+    // The cells there were are as they were; each one more is a buffer
+    // that reads a net the design had and drives a net of its own,
+    // which cells that read the first net before now read
+    let was = plain_netlist.cells.len();
+    assert_eq!(netlist.cells.len(), was + report.parted);
+    for (old, new) in plain_netlist.cells.iter().zip(&netlist.cells) {
+        assert_eq!(
+            (&old.cell_type, &old.outputs),
+            (&new.cell_type, &new.outputs)
+        );
+    }
+    let nets = plain_netlist.nets.len();
+    for buffer in &netlist.cells[was..] {
+        assert!(buffer.cell_type.starts_with("demo_sc__buf_"), "{buffer:?}");
+        let (reads, drives) = (buffer.inputs[0], buffer.outputs[0]);
+        assert!((drives.0 as usize) >= nets, "{buffer:?}");
+        let moved: Vec<usize> = (0..was)
+            .filter(|c| netlist.cells[*c].inputs.contains(&drives))
+            .collect();
+        assert!(!moved.is_empty(), "{buffer:?}");
+        // Through any buffers put before this one, the net those cells
+        // read before
+        let mut source = reads;
+        while (source.0 as usize) >= nets {
+            let before = netlist.cells[was..]
+                .iter()
+                .find(|cell| cell.outputs[0] == source)
+                .expect("a new net is a buffer's");
+            source = before.inputs[0];
+        }
+        for cell in moved {
+            let slots: Vec<usize> = (0..netlist.cells[cell].inputs.len())
+                .filter(|slot| netlist.cells[cell].inputs[*slot] == drives)
+                .collect();
+            for slot in slots {
+                assert_eq!(plain_netlist.cells[cell].inputs[slot], source);
+            }
+        }
+    }
+    // Every round kept was measured better than what it began from
+    let parted = report.sized_ps.unwrap();
+    assert!(
+        parted.0 > before.0 || (parted.0 == before.0 && parted.1 > before.1),
+        "{parted:?} after {before:?}"
+    );
+    let after = report.after_ps.unwrap();
+    assert!(after.0 >= parted.0, "{after:?} after {parted:?}");
+    // What comes back is a legal placement of the netlist that comes
+    // back, timed as reported
+    assert_eq!(
+        asic::check::check(&timed.design, &lef),
+        Vec::<String>::new()
+    );
+    let settled = TimedDesign::of(&netlist, &constraints).unwrap().unwrap();
+    let again = analyze(&netlist, &library, &timed.design, &lef, &settled, &options).unwrap();
+    assert_eq!(again.setup.worst_ps, Some(after.0));
+    // Here the buffers are enough: timing is met, and no cell was
+    // moved for it
+    assert!(parted.0 >= 0.0, "{report:?}");
+    assert_eq!(report.rounds, 0);
+    assert!(timed.design.nets.iter().all(|net| net.weight == 1.0));
+    // A reader's slack is told beside its net's: the net's own at its
+    // driver, and no reader with less than that (but for the last
+    // digit of the sums)
+    let plain_timing = plain.timing.unwrap();
+    assert_eq!(plain_timing.pin_slack_ps.len(), plain.design.nets.len());
+    for ((net, slack), pins) in plain
+        .design
+        .nets
+        .iter()
+        .zip(&plain_timing.net_slack_ps)
+        .zip(&plain_timing.pin_slack_ps)
+    {
+        assert_eq!(pins.len(), net.pins.len());
+        if let Some(slack) = slack {
+            assert!(pins.contains(&Some(*slack)), "{}", net.name);
+            let least = pins.iter().flatten().copied().fold(f64::INFINITY, f64::min);
+            assert!(least > *slack - 1e-6, "{}: {least} under {slack}", net.name);
+        }
+    }
+}
+
+#[test]
+fn a_placement_for_timing_whose_wires_do_not_fit_the_tracks_is_not_kept() {
+    let library = library();
+    let rules = rules();
+    let source = EXCEPTIONS
+        .replace("MULTICYCLE", "")
+        .replace("FALSE_PATH", "")
+        .replace("MAX_DELAY", "");
+    let hir = parse_and_build_hir(&source).expect("the design parses");
+    let mir = MirCompiler::new()
+        .compile(&hir)
+        .expect("the design compiles");
+    let module = mir.modules.first().expect("the design has a module");
+    let lir = lower_mir_module_to_lir(module).lir;
+    let mut mapped = synthesize(&lir, &library, SynthPreset::Balanced).netlist;
+    fit_to_library(&mut mapped, &library).expect("the netlist fits the library");
+    let options = TimingOptions {
+        rules: Some(&rules),
+        paths: 0,
+        propagated: false,
+        hold_short_of_ps: None,
+    };
+    let repair = asic::RepairOptions {
+        rules: Some(rules.clone()),
+        ..Default::default()
+    };
+    let plan = FloorplanOptions {
+        utilization: 0.6,
+        ..floorplan()
+    };
+    // A period the design fails by a little with all that sizing and
+    // buffers do for it
+    let constraints = TimingConstraints::uniform(1_650.0);
+    let place = |lef: &Lef| {
+        let mut netlist = mapped.clone();
+        let placed = asic::place_for_timing(
+            &mut netlist,
+            &library,
+            lef,
+            &plan,
+            Some(&repair),
+            &constraints,
+            &options,
+            true,
+        )
+        .expect("the design places");
+        let over = asic::route::route(&placed.design, lef, &asic::route::RouteOptions::default())
+            .expect("the design routes")
+            .overflow();
+        (placed, over)
+    };
+    // On the fixture's tracks there is room: the design is placed
+    // again for timing, and that placement is kept
+    let (roomy, over) = place(&lef());
+    let report = &roomy.for_timing;
+    assert!(report.rounds > 0 && !report.crowded, "{report:?}");
+    assert_eq!(over, 0);
+    assert!(report.after_ps.unwrap().0 > report.sized_ps.unwrap().0);
+    assert!(roomy.design.nets.iter().any(|net| net.weight > 1.0));
+    // With a third of the tracks the wires do not all fit as it is,
+    // and less with what placing for timing adds to them: every
+    // placement that times better is refused, and the design stays as
+    // the cells' sizes and the buffers left it
+    let text = LEF
+        .replace("PITCH 0.34 ;", "PITCH 1.02 ;")
+        .replace("PITCH 0.46 ;", "PITCH 1.38 ;")
+        .replace("PITCH 0.68 ;", "PITCH 2.04 ;");
+    assert_ne!(text, LEF);
+    let mut coarse = Lef::default();
+    coarse
+        .read_text(&text, "demo_sc.lef")
+        .expect("the fixture reads");
+    let coarse = coarse.finish().expect("the fixture is complete");
+    let (tight, over) = place(&coarse);
+    let report = &tight.for_timing;
+    assert!(over > 0);
+    assert!(report.crowded, "{report:?}");
+    assert_eq!(report.rounds, 0);
+    assert_eq!(report.after_ps, report.sized_ps);
+    assert!(report.after_ps.unwrap().0 < 0.0, "{report:?}");
+    assert!(tight.design.nets.iter().all(|net| net.weight == 1.0));
+    assert_eq!(
+        asic::check::check(&tight.design, &coarse),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
