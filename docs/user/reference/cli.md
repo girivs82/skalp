@@ -759,7 +759,18 @@ round is refused for that the build says so:
 In rows too full to seat
 the cells again (those sized for timing are wider) or to repair the
 loads of a new placement, the rounds end there and the best placement
-so far stands. The gain is paid for with
+so far stands. Where the rows have no room for even one new placement,
+the cells added for timing may be what fills them: placing again is
+then tried from the design as it was before the last round of sizing
+or buffers that was kept, then before the one before, until there is
+room. What comes of it stands only if it times better than the design
+with all those cells as it was placed, and the build says what was
+taken back:
+
+```
+   0 cells sized and 35 buffers for timing were taken back: with them the rows had no room to place the design again
+```
+ The gain is paid for with
 longer wires on the nets that had time to spare, and the build prints
 both. The nets keep their weights for the rest of the build: the steps
 after it (measured load repair, clock trees, hold repair) put new cells

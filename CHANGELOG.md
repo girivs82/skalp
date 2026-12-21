@@ -354,6 +354,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   -0.016 to +0.126 ns); the 24 standard builds are byte for byte as
   before. Whether this was all of the Mac's difference is still to
   be run on the Mac.
+- **Cells for timing leave room to place again** — in rows nearly
+  full, the cells sized and the buffers added for timing could take
+  the room the design is placed again in, so that step no longer ran
+  and the build ended worse than before it had buffers (a gf180mcu
+  ALU at 110 MHz in rows 65% full: 0.40 ns). When placing again finds
+  no room in its first round, the latest sizes or buffers are now
+  taken back, round by round, until it has; what was placed again
+  stands only if it times better than all the cells did unplaced, and
+  the build says how many cells were taken back. That ALU has its
+  0.40 ns again (35 buffers taken back), and a gf180mcu hierarchical
+  ALU at 90 MHz gains 0.35 ns and now meets its timing (1 buffer).
+  One build loses: a gf180mcu hierarchical ALU at 80 MHz times 0.43
+  ns better as placed with 3 buffers taken back, but 0.23 ns worse on
+  its drawn wires (1.10 ns of slack, from 1.33). The other 106 dense
+  builds, the 24 standard ones, the 11 with tight clock transitions
+  and the 15 at rates they fail are byte for byte as before
 - **Buffers for timing** — a design that failed a setup check had the
   cells on its failing paths sized, and was then placed again; no
   buffer was added for timing. A failing net is as late as its latest
