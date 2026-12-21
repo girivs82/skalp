@@ -3311,6 +3311,29 @@ fn place_on_pdk(
             );
         }
     }
+    if let Some(sized) = wires
+        .as_ref()
+        .and_then(|wires| wires.sized.as_ref())
+        .filter(|sized| sized.rounds > 0)
+    {
+        println!(
+            "   On their routed wires the paths failed a setup check (worst slack {:.3} ns): {} \
+             cells on them replaced by faster ones, and the design routed again {} (worst \
+             slack {:.3} ns){}",
+            sized.before_ps.0 / 1000.0,
+            sized.sized,
+            match sized.rounds {
+                1 => "once".to_string(),
+                rounds => format!("{rounds} times"),
+            },
+            sized.after_ps.0 / 1000.0,
+            if sized.no_room {
+                "; the rows have no room for more"
+            } else {
+                ""
+            }
+        );
+    }
     if let Some(held) = wires
         .as_ref()
         .and_then(|wires| wires.hold.as_ref())

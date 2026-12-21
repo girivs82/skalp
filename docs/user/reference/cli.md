@@ -713,7 +713,35 @@ buffers left them.
 🎯 Sized for timing: 53 cells on failing paths replaced by faster ones and 20 buffers put before readers the paths do not wait for, worst setup slack -0.520 ns, from -1.174 ns
 ```
 
-`--no-timing-driven` turns this off together with placement for timing.
+All of that is decided on wires as placement estimates them. Once the
+wires are routed (drawn, unless `--no-detailed-route`),
+a path can fail by a little that met its timing before, or the other
+way round. Where a setup check fails on the wires, after the loads, the
+clock trees and the antennas are repaired on them, the cells on the
+failing paths are sized once more, by the slack each net has on its
+wires:
+
+- the cells stay where they are (one that is wider now takes the nearest
+  room in its row), the nets a round touched are routed again, the
+  others keep their wires, and the design is timed on the wires;
+- a round is kept only if that is better (worst setup slack, then total
+  negative slack) and nothing is the worse for it: no more nets slower
+  than the transition target, in the design or in its clock trees, and
+  no more nets without wires. A round that is not kept is tried on the
+  worse half of the failing paths, as before placement;
+- at most twelve rounds are routed, kept or not.
+
+```
+   On their routed wires the paths failed a setup check (worst slack -0.020 ns): 1 cells on them replaced by faster ones, and the design routed again once (worst slack 0.050 ns)
+```
+
+This is worth most where a path fails by tens of picoseconds: the
+library's figures say which cell should be faster into a load, and on
+drawn wires many a round they choose measures slower and is not kept. A
+design that fails by a large part of its clock period gains little
+here.
+
+`--no-timing-driven` turns all of this off together with placement for timing.
 
 **Placing for timing.** The first placement is for the least wire. When
 a setup check still fails after sizing, the design is then placed again

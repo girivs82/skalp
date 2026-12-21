@@ -716,6 +716,29 @@ pub struct Wires {
     /// done where a gate bore more metal than the antenna rules allow
     /// after the router had done what it could
     pub antennas: Option<AntennaRepair>,
+    /// With `repair_options`, on a design placed for timing that failed
+    /// a setup check on these wires: what sizing its cells again did
+    pub sized: Option<RoutedSizing>,
+}
+
+/// What sizing for timing on the wires did (see [`route_and_repair`])
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RoutedSizing {
+    /// Worst setup slack and total negative slack, in picoseconds, on
+    /// the wires before any cell was changed, and at the end
+    pub before_ps: (f64, f64),
+    pub after_ps: (f64, f64),
+    /// Rounds that were kept, and the cells they replaced by faster
+    /// ones of their kind
+    pub rounds: usize,
+    pub sized: usize,
+    /// Rounds routed and measured that were not kept
+    pub not_kept: usize,
+    /// The rows had no room for the cells a round wanted
+    pub no_room: bool,
+    /// The share of the worst slack below which the next round sizes a
+    /// path's cells (see [`place_for_timing`])
+    share: f64,
 }
 
 /// What putting antenna diodes beside gates did (see
@@ -922,6 +945,20 @@ impl Laying<'_> {
         earlier: Option<(&Design, &Laid)>,
         options: &TimingOptions,
     ) -> Result<Laid> {
+        self.lay_with(netlist, design, earlier, options, false)
+    }
+
+    /// The same; with `trial` the wires are drawn sparingly (see
+    /// [`wiring::WiringOptions::sparing`]): for a change that is given
+    /// up where its nets find no way
+    fn lay_with(
+        &self,
+        netlist: &skalp_lir::GateNetlist,
+        design: &Design,
+        earlier: Option<(&Design, &Laid)>,
+        options: &TimingOptions,
+        trial: bool,
+    ) -> Result<Laid> {
         // Each net of the design now is the net of that name then
         let then: Vec<Option<usize>> = match earlier {
             Some((before, _)) => {
@@ -979,7 +1016,10 @@ impl Laying<'_> {
                 design,
                 self.lef,
                 &routed,
-                &wiring::WiringOptions::default(),
+                &wiring::WiringOptions {
+                    sparing: trial,
+                    ..Default::default()
+                },
                 keep.as_ref(),
             )?;
             let wiring_seconds = started.elapsed().as_secs_f64();
@@ -1135,6 +1175,7 @@ pub fn route_and_repair(
     let mut report: Option<MeasuredRepair> = None;
     let mut clocks: Option<ClockRepair> = None;
     let mut antennas: Option<AntennaRepair> = None;
+    let mut sized: Option<RoutedSizing> = None;
     let mut laid = laying.lay(netlist, &placed.design, None, &options)?;
     loop {
         // Whether anything is slower than the target on these wires, and
@@ -1241,7 +1282,37 @@ pub fn route_and_repair(
             next = antenna_round(netlist, library, lef, &placed.design, &laid, &mut antennas)?;
         }
         let Some((candidate, design)) = next else {
-            break;
+            // With everything within its limits, the setup checks: the
+            // cells on the paths that fail on these wires, sized again
+            let (Some(repair_options), true) = (repair_options, placed.for_timing.timing_driven)
+            else {
+                break;
+            };
+            let aims = (
+                slew_ps.map(|(_, aim_ps)| aim_ps),
+                clock_slew_ps.map(|(_, aim_ps)| aim_ps),
+            );
+            let Some((candidate, design, sized_laid)) = sized_on_wires(
+                netlist,
+                library,
+                lef,
+                &placed.design,
+                &laid,
+                &laying,
+                repair_options,
+                aims,
+                &mut sized,
+            )?
+            else {
+                break;
+            };
+            *netlist = candidate;
+            placed.design = design;
+            finish_report(&mut placed.placement, &placed.design, lef);
+            placed.timing =
+                time_placed(netlist, library, lef, &placed.design, constraints, &options)?;
+            laid = sized_laid;
+            continue;
         };
         *netlist = candidate;
         let before = std::mem::replace(&mut placed.design, design);
@@ -1309,7 +1380,152 @@ pub fn route_and_repair(
         repair: report,
         hold: held,
         clocks,
+        sized,
     })
+}
+
+/// One kept round of sizing for timing on the wires of `design`, or
+/// `None` when the design meets its setup checks on them or no round
+/// that was tried is better.
+///
+/// A round is [`repair::speed_round`]'s, on the slack each net has on
+/// its wires: the drivers on the failing paths are replaced by faster
+/// cells of their kind. The cells stay where they are (one that is
+/// wider now takes the nearest room), the nets the round touched are
+/// routed again (sparingly: other nets' wires give way to them only so
+/// often, see [`wiring::WiringOptions::sparing`]) and the design is
+/// timed on its wires. The round is kept
+/// if that is better (worst setup slack, then total negative slack)
+/// and nothing is the worse for it: no more nets slower than the
+/// transitions they are repaired to (`aims`: the others', the clock
+/// trees'), no more nets without wires. A round that is not kept takes
+/// the worse half of the paths next, as before placement
+/// ([`place_for_timing`]); `so_far` counts all of them, over all calls,
+/// up to [`MAX_SPEED_ROUNDS`] routings.
+#[allow(clippy::too_many_arguments)]
+fn sized_on_wires(
+    netlist: &skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    design: &Design,
+    laid: &Laid,
+    laying: &Laying,
+    repair_options: &RepairOptions,
+    aims: (Option<f64>, Option<f64>),
+    so_far: &mut Option<RoutedSizing>,
+) -> Result<Option<(skalp_lir::GateNetlist, Design, Laid)>> {
+    let figures = |timing: &TimingReport| {
+        (
+            timing.setup.worst_ps.unwrap_or(f64::INFINITY),
+            timing.setup.total_negative_ps,
+        )
+    };
+    let Some(now) = laid.timing.as_ref().filter(|now| figures(now).0 < 0.0) else {
+        return Ok(None);
+    };
+    let best = figures(now);
+    let so_far = so_far.get_or_insert_with(|| RoutedSizing {
+        before_ps: best,
+        after_ps: best,
+        ..Default::default()
+    });
+    // What a round may not make worse
+    let slow = |design: &Design, timing: &TimingReport| {
+        (
+            aims.0
+                .map_or(0, |aim_ps| slow_nets(design, timing, aim_ps).len()),
+            aims.1
+                .map_or(0, |aim_ps| slow_among(design, timing, aim_ps, true).len()),
+        )
+    };
+    let unrouted = |laid: &Laid| laid.wired.as_ref().map_or(0, |wired| wired.unrouted.len());
+    let (slow_now, unrouted_now) = (slow(design, now), unrouted(laid));
+    let view = view_of(netlist, library)?;
+    while so_far.rounds + so_far.not_kept < MAX_SPEED_ROUNDS && !so_far.no_room {
+        let mut candidate = netlist.clone();
+        let round = repair::speed_round(
+            &mut candidate,
+            library,
+            &view,
+            design,
+            lef,
+            repair_options,
+            &now.net_slack_ps,
+            best.0 * so_far.share,
+        )?;
+        if !round.changed() {
+            break;
+        }
+        let next = match carry_over(
+            &view_of(&candidate, library)?,
+            lef,
+            design,
+            &round.hints,
+            &[],
+            true,
+        ) {
+            Ok(next) => next,
+            Err(AsicError::Full(_)) => {
+                so_far.no_room = true;
+                break;
+            }
+            Err(other) => return Err(other),
+        };
+        let violations = check::check(&next, lef);
+        if !violations.is_empty() {
+            return Err(AsicError::Design(format!(
+                "the placement is not legal after sizing for timing on the wires (a defect in \
+                 the placer): {}",
+                violations
+                    .iter()
+                    .take(5)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )));
+        }
+        let then = laying.lay_with(
+            &candidate,
+            &next,
+            Some((design, laid)),
+            &laying.options,
+            true,
+        )?;
+        let Some(timed) = then.timing.as_ref() else {
+            break;
+        };
+        let new = figures(timed);
+        let (slow_then, unrouted_then) = (slow(&next, timed), unrouted(&then));
+        log::debug!(
+            "sizing for timing on the wires: {} cells (paths below {:.1} ps), setup {:.1} ps \
+             (was {:.1}), total negative {:.1} (was {:.1}), slow nets {slow_then:?} (were \
+             {slow_now:?}), unrouted {unrouted_then} (were {unrouted_now})",
+            round.resized,
+            best.0 * so_far.share,
+            new.0,
+            best.0,
+            new.1,
+            best.1
+        );
+        let better = new.0 > best.0 + SMALLEST_TIMING_GAIN_PS
+            || (new.0 >= best.0 && new.1 > best.1 + SMALLEST_TIMING_GAIN_PS);
+        if better
+            && slow_then.0 <= slow_now.0
+            && slow_then.1 <= slow_now.1
+            && unrouted_then <= unrouted_now
+        {
+            so_far.rounds += 1;
+            so_far.sized += round.resized;
+            so_far.after_ps = new;
+            return Ok(Some((candidate, next, then)));
+        }
+        so_far.not_kept += 1;
+        if so_far.share > 0.8 {
+            break;
+        }
+        so_far.share = (1.0 + so_far.share) / 2.0;
+    }
+    Ok(None)
 }
 
 /// The wires of an earlier routing that a design changed since may
@@ -1484,6 +1700,9 @@ pub struct TimingPlacementReport {
     /// without them the design placed again times better (`sized` and
     /// `parted` do not count them)
     pub taken_back: (usize, usize),
+    /// Whether the design was placed for timing at all: the steps after
+    /// placement change cells for timing only where it was
+    pub timing_driven: bool,
 }
 
 /// A netlist placed, with what each step reports
@@ -2302,6 +2521,7 @@ pub fn place_for_timing(
     let mut outcome = TimingPlacementReport {
         before_ps: timed.as_ref().map(figures),
         wirelength_before_um: design.hpwl(lef) as f64 / design.dbu as f64,
+        timing_driven,
         ..Default::default()
     };
     // The design before each round of cells that was kept: what placing

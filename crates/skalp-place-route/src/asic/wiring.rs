@@ -176,6 +176,12 @@ pub struct WiringOptions {
     /// the antenna rules allow are routed again with a stretch of that
     /// layer kept free of them (see [`antenna`](super::antenna))
     pub antennas: bool,
+    /// Whether the take-ups allowed before wires block (`rounds` for
+    /// each net) count only the nets this pass routes itself, not those
+    /// whose wires it keeps: for a pass that tries a change of a few
+    /// nets and is given up if they find no way, where the whole
+    /// design's allowance would be spent on taking kept wires up in turn
+    pub sparing: bool,
 }
 
 impl Default for WiringOptions {
@@ -187,6 +193,7 @@ impl Default for WiringOptions {
             hold: true,
             give_way: true,
             antennas: true,
+            sparing: false,
         }
     }
 }
@@ -4356,7 +4363,7 @@ pub fn wire_keeping(
         .filter(|net| design.nets[*net].pins.len() >= 2)
         .collect();
     order.sort_by_key(|net| (reach(*net), *net));
-    let budget = options.rounds * order.len();
+    let mut budget = options.rounds * order.len();
     let mut nets: Vec<Option<NetWiring>> = vec![None; design.nets.len()];
     let mut unrouted: Vec<usize> = Vec::new();
     let mut astray = vec![false; design.nets.len()];
@@ -4391,6 +4398,9 @@ pub fn wire_keeping(
         );
     }
     order.retain(|net| !kept[*net]);
+    if options.sparing {
+        budget = options.rounds * order.len();
+    }
     // A way onto every pin of the nets to route is held free for it,
     // the pins with the fewest ways first: a wire laid over all the
     // ways onto a pin has to go again when the pin's net is routed
