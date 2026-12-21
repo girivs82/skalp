@@ -1398,7 +1398,8 @@ pub fn route_and_repair(
 /// if that is better (worst setup slack, then total negative slack)
 /// and nothing is the worse for it: no more nets slower than the
 /// transitions they are repaired to (`aims`: the others', the clock
-/// trees'), no more nets without wires. A round that is not kept takes
+/// trees'), no more nets without wires, no more gates that bear more
+/// metal than the antenna rules allow. A round that is not kept takes
 /// the worse half of the paths next, as before placement
 /// ([`place_for_timing`]); `so_far` counts all of them, over all calls,
 /// up to [`MAX_SPEED_ROUNDS`] routings.
@@ -1439,7 +1440,14 @@ fn sized_on_wires(
         )
     };
     let unrouted = |laid: &Laid| laid.wired.as_ref().map_or(0, |wired| wired.unrouted.len());
+    // Gates that bear more metal than the antenna rules allow
+    let over = |design: &Design, laid: &Laid| {
+        laid.wired
+            .as_ref()
+            .map_or(0, |wired| antenna::check(design, lef, wired).over())
+    };
     let (slow_now, unrouted_now) = (slow(design, now), unrouted(laid));
+    let over_now = over(design, laid);
     let view = view_of(netlist, library)?;
     while so_far.rounds + so_far.not_kept < MAX_SPEED_ROUNDS && !so_far.no_room {
         let mut candidate = netlist.clone();
@@ -1496,10 +1504,12 @@ fn sized_on_wires(
         };
         let new = figures(timed);
         let (slow_then, unrouted_then) = (slow(&next, timed), unrouted(&then));
+        let over_then = over(&next, &then);
         log::debug!(
             "sizing for timing on the wires: {} cells (paths below {:.1} ps), setup {:.1} ps \
              (was {:.1}), total negative {:.1} (was {:.1}), slow nets {slow_then:?} (were \
-             {slow_now:?}), unrouted {unrouted_then} (were {unrouted_now})",
+             {slow_now:?}), unrouted {unrouted_then} (were {unrouted_now}), gates over an antenna \
+             limit {over_then} (were {over_now})",
             round.resized,
             best.0 * so_far.share,
             new.0,
@@ -1513,6 +1523,7 @@ fn sized_on_wires(
             && slow_then.0 <= slow_now.0
             && slow_then.1 <= slow_now.1
             && unrouted_then <= unrouted_now
+            && over_then <= over_now
         {
             so_far.rounds += 1;
             so_far.sized += round.resized;

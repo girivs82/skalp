@@ -726,13 +726,21 @@ wires:
   others keep their wires, and the design is timed on the wires;
 - a round is kept only if that is better (worst setup slack, then total
   negative slack) and nothing is the worse for it: no more nets slower
-  than the transition target, in the design or in its clock trees, and
-  no more nets without wires. A round that is not kept is tried on the
+  than the transition target, in the design or in its clock trees, no
+  more nets without wires, and no more gates over an antenna limit. A round that is not kept is tried on the
   worse half of the failing paths, as before placement;
 - at most twelve rounds are routed, kept or not.
 
 ```
    On their routed wires the paths failed a setup check (worst slack -0.020 ns): 1 cells on them replaced by faster ones, and the design routed again once (worst slack 0.050 ns)
+```
+
+The rounds that were routed and not kept are counted on the same line
+(`; 3 more rounds were routed and not kept`), and where none was kept
+the line says that instead: their routing is part of the build's time.
+
+```
+   On their routed wires the paths failed a setup check (worst slack -0.557 ns): faster cells on them were routed in 4 rounds and not kept, being no better there or worse for a rule
 ```
 
 This is worth most where a path fails by tens of picoseconds: the
