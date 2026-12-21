@@ -3603,6 +3603,13 @@ fn place_on_pdk(
                 placed.for_timing.wirelength_before_um
             );
         }
+        if placed.for_timing.taken_back != (0, 0) {
+            println!(
+                "   {} cells sized and {} buffers for timing were taken back: with them the \
+                 rows had no room to place the design again",
+                placed.for_timing.taken_back.0, placed.for_timing.taken_back.1
+            );
+        }
         if placed.for_timing.crowded {
             println!(
                 "   A placement that timed better was not kept: its wires did not fit the \

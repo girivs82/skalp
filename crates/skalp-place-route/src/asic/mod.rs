@@ -1479,6 +1479,11 @@ pub struct TimingPlacementReport {
     /// A placement that timed better was not kept: its wires did not
     /// fit the tracks, as global routing counts them
     pub crowded: bool,
+    /// Cells sized and buffers added for timing that were taken back:
+    /// with them the rows had no room to place the design again, and
+    /// without them the design placed again times better (`sized` and
+    /// `parted` do not count them)
+    pub taken_back: (usize, usize),
 }
 
 /// A netlist placed, with what each step reports
@@ -2299,6 +2304,17 @@ pub fn place_for_timing(
         wirelength_before_um: design.hpwl(lef) as f64 / design.dbu as f64,
         ..Default::default()
     };
+    // The design before each round of cells that was kept: what placing
+    // again goes back to where the rows have no room for it with all
+    // of them
+    type State = (
+        skalp_lir::GateNetlist,
+        Design,
+        Option<TimingReport>,
+        Option<RepairReport>,
+        TimingPlacementReport,
+    );
+    let mut earlier: Vec<State> = Vec::new();
     // First the cells: while a setup check fails, the drivers on the
     // failing paths are replaced by faster cells of their kind, where
     // the library's lines say the path gains, the loads are repaired
@@ -2414,8 +2430,13 @@ pub fn place_for_timing(
                 }
                 continue;
             }
-            *netlist = candidate_netlist;
-            design = candidate;
+            earlier.push((
+                std::mem::replace(netlist, candidate_netlist),
+                std::mem::replace(&mut design, candidate),
+                timed.clone(),
+                repaired.clone(),
+                outcome.clone(),
+            ));
             if let Some(total) = repaired.as_mut() {
                 total.resized += repair.resized;
                 total.buffers += repair.buffers;
@@ -2428,129 +2449,177 @@ pub fn place_for_timing(
             timed = Some(then);
         }
     }
-    // What the search works on: the last placement tried, whether kept
-    // or not, with the weights its timing added to
-    let mut trial = (netlist.clone(), design.clone(), timed.clone());
-    let mut round = 0;
-    // What global routing leaves beyond the tracks on the placement
-    // the rounds begin from: found when a round first asks
-    let mut over: Option<u64> = None;
-    while round < MAX_TIMING_ROUNDS && timing_driven {
-        // Timing that is met is not bought more slack with wire
-        let enough = timed.as_ref().is_none_or(|best| figures(best).0 >= 0.0);
-        if enough {
-            break;
-        }
-        round += 1;
-        let Some(now) = trial.2.as_ref() else {
-            break;
-        };
-        let (worst, _) = figures(now);
-        if !worst.is_finite() || now.longest_path_ps <= 0.0 {
-            break;
-        }
-        // The same cells and floorplan, placed again with the nets on
-        // the paths nearest the worst pulled shorter. A net that stays
-        // critical round after round gains weight each time.
-        let mut candidate = trial.1.clone();
-        for (net, slack) in candidate.nets.iter_mut().zip(&now.net_slack_ps) {
-            let critical = criticality(*slack, worst, now.longest_path_ps);
-            net.weight *= analytic::weight_of(critical, CRITICAL_NET_GAIN, CRITICALITY_POWER);
-        }
-        let weights: HashMap<String, f64> = candidate
-            .nets
-            .iter()
-            .map(|net| (net.name.clone(), net.weight))
-            .collect();
-        let mut candidate_netlist = trial.0.clone();
-        // The cells sized for timing are wider, and placed anew they may
-        // not all find a row with room (the rows are in pieces between
-        // the taps): then the placement as it is stays
-        match place_design(&mut candidate, lef, false) {
-            Ok(_) => {}
-            Err(AsicError::Full(_)) => {
-                outcome.no_room = true;
+    // The cells sized wider and the buffers can leave the rows too full
+    // to place the design again. Then placing again is tried from the
+    // design as it was before the last round of them that was kept,
+    // and before the one before, until there is room; what comes of
+    // that stands if it times better than all the cells did unplaced
+    let mut unplaced: Option<State> = None;
+    loop {
+        // What the search works on: the last placement tried, whether kept
+        // or not, with the weights its timing added to
+        let mut trial = (netlist.clone(), design.clone(), timed.clone());
+        let mut round = 0;
+        // What global routing leaves beyond the tracks on the placement
+        // the rounds begin from: found when a round first asks
+        let mut over: Option<u64> = None;
+        // No placement was made at all: the rows had no room to place the
+        // cells again, or to repair the loads of the first new placement
+        let mut blocked = false;
+        while round < MAX_TIMING_ROUNDS && timing_driven {
+            // Timing that is met is not bought more slack with wire
+            let enough = timed.as_ref().is_none_or(|best| figures(best).0 >= 0.0);
+            if enough {
                 break;
             }
-            Err(error) => return Err(error),
-        }
-        let mut candidate_repair = None;
-        if let Some(repair_options) = repair_options {
-            // A placement whose loads the rows have no room to repair
-            // is none to keep: the search ends on the best it measured
-            let (design, repair) = match repair_placed(
-                &mut candidate_netlist,
-                library,
-                lef,
-                candidate,
-                repair_options,
-            ) {
-                Ok(repaired) => repaired,
+            round += 1;
+            let Some(now) = trial.2.as_ref() else {
+                break;
+            };
+            let (worst, _) = figures(now);
+            if !worst.is_finite() || now.longest_path_ps <= 0.0 {
+                break;
+            }
+            // The same cells and floorplan, placed again with the nets on
+            // the paths nearest the worst pulled shorter. A net that stays
+            // critical round after round gains weight each time.
+            let mut candidate = trial.1.clone();
+            for (net, slack) in candidate.nets.iter_mut().zip(&now.net_slack_ps) {
+                let critical = criticality(*slack, worst, now.longest_path_ps);
+                net.weight *= analytic::weight_of(critical, CRITICAL_NET_GAIN, CRITICALITY_POWER);
+            }
+            let weights: HashMap<String, f64> = candidate
+                .nets
+                .iter()
+                .map(|net| (net.name.clone(), net.weight))
+                .collect();
+            let mut candidate_netlist = trial.0.clone();
+            // The cells sized for timing are wider, and placed anew they may
+            // not all find a row with room (the rows are in pieces between
+            // the taps): then the placement as it is stays
+            match place_design(&mut candidate, lef, false) {
+                Ok(_) => {}
                 Err(AsicError::Full(_)) => {
                     outcome.no_room = true;
+                    blocked = round == 1;
                     break;
                 }
                 Err(error) => return Err(error),
-            };
-            candidate = design;
-            candidate_repair = Some(repair);
-        }
-        // Repair builds the design anew: the weights go back on by name
-        for net in &mut candidate.nets {
-            if let Some(weight) = weights.get(&net.name) {
-                net.weight = *weight;
             }
+            let mut candidate_repair = None;
+            if let Some(repair_options) = repair_options {
+                // A placement whose loads the rows have no room to repair
+                // is none to keep: the search ends on the best it measured
+                let (design, repair) = match repair_placed(
+                    &mut candidate_netlist,
+                    library,
+                    lef,
+                    candidate,
+                    repair_options,
+                ) {
+                    Ok(repaired) => repaired,
+                    Err(AsicError::Full(_)) => {
+                        outcome.no_room = true;
+                        blocked = round == 1;
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                };
+                candidate = design;
+                candidate_repair = Some(repair);
+            }
+            // Repair builds the design anew: the weights go back on by name
+            for net in &mut candidate.nets {
+                if let Some(weight) = weights.get(&net.name) {
+                    net.weight = *weight;
+                }
+            }
+            let Some(then) = time(&candidate_netlist, &candidate)? else {
+                break;
+            };
+            let best = timed
+                .as_ref()
+                .map(figures)
+                .unwrap_or((f64::NEG_INFINITY, 0.0));
+            let (new_worst, new_total) = figures(&then);
+            let better = new_worst > best.0 + SMALLEST_TIMING_GAIN_PS
+                || (new_worst >= best.0 && new_total > best.1 + SMALLEST_TIMING_GAIN_PS);
+            // Timing is bought with wire, and a placement whose wires no
+            // longer fit their tracks is none to keep (a detailed router
+            // takes such nets up over and over and may leave some
+            // unrouted): its nets are routed over the grid, and it may
+            // leave no more wires beyond the tracks of a crossing than
+            // the placement the rounds began from, or than the few a
+            // detailed router finds a way for ([`MOST_WIRES_OVER`])
+            let fits = |design: &Design| -> Result<(u64, u64)> {
+                let routed = route::route(design, lef, &route::RouteOptions::default())?;
+                let taken = routed.layer_use().iter().map(|layer| layer.usage).sum();
+                Ok((routed.overflow(), taken))
+            };
+            let better = better
+                && {
+                    let room = match over {
+                        Some(room) => room,
+                        None => *over.insert(fits(&design)?.0),
+                    };
+                    let (wanted, taken) = fits(&candidate)?;
+                    let room = room.max((MOST_WIRES_OVER * taken as f64) as u64);
+                    if wanted > room {
+                        log::debug!(
+                        "placing for timing: round {round} times better ({new_worst:.1} ps) and is \
+                         not kept: {wanted} wires beyond the tracks of their crossings (at most {room})"
+                    );
+                        outcome.crowded = true;
+                    }
+                    wanted <= room
+                };
+            if better {
+                *netlist = candidate_netlist.clone();
+                design = candidate.clone();
+                if let (Some(total), Some(round)) = (repaired.as_mut(), candidate_repair) {
+                    total.resized += round.resized;
+                    total.buffers += round.buffers;
+                    total.unrepaired = round.unrepaired;
+                }
+                timed = Some(then.clone());
+                outcome.rounds = round;
+            }
+            trial = (candidate_netlist, candidate, Some(then));
         }
-        let Some(then) = time(&candidate_netlist, &candidate)? else {
+        let Some(before) = earlier.pop().filter(|_| blocked) else {
             break;
         };
-        let best = timed
-            .as_ref()
-            .map(figures)
-            .unwrap_or((f64::NEG_INFINITY, 0.0));
-        let (new_worst, new_total) = figures(&then);
-        let better = new_worst > best.0 + SMALLEST_TIMING_GAIN_PS
-            || (new_worst >= best.0 && new_total > best.1 + SMALLEST_TIMING_GAIN_PS);
-        // Timing is bought with wire, and a placement whose wires no
-        // longer fit their tracks is none to keep (a detailed router
-        // takes such nets up over and over and may leave some
-        // unrouted): its nets are routed over the grid, and it may
-        // leave no more wires beyond the tracks of a crossing than
-        // the placement the rounds began from, or than the few a
-        // detailed router finds a way for ([`MOST_WIRES_OVER`])
-        let fits = |design: &Design| -> Result<(u64, u64)> {
-            let routed = route::route(design, lef, &route::RouteOptions::default())?;
-            let taken = routed.layer_use().iter().map(|layer| layer.usage).sum();
-            Ok((routed.overflow(), taken))
+        let all = (
+            std::mem::replace(netlist, before.0),
+            std::mem::replace(&mut design, before.1),
+            std::mem::replace(&mut timed, before.2),
+            std::mem::replace(&mut repaired, before.3),
+            std::mem::replace(&mut outcome, before.4),
+        );
+        unplaced.get_or_insert(all);
+    }
+    if let Some(all) = unplaced {
+        let of = |timed: &Option<TimingReport>| {
+            timed
+                .as_ref()
+                .map(figures)
+                .unwrap_or((f64::NEG_INFINITY, 0.0))
         };
-        let better = better && {
-            let room = match over {
-                Some(room) => room,
-                None => *over.insert(fits(&design)?.0),
-            };
-            let (wanted, taken) = fits(&candidate)?;
-            let room = room.max((MOST_WIRES_OVER * taken as f64) as u64);
-            if wanted > room {
-                log::debug!(
-                    "placing for timing: round {round} times better ({new_worst:.1} ps) and is \
-                     not kept: {wanted} wires beyond the tracks of their crossings (at most {room})"
-                );
-                outcome.crowded = true;
-            }
-            wanted <= room
-        };
-        if better {
-            *netlist = candidate_netlist.clone();
-            design = candidate.clone();
-            if let (Some(total), Some(round)) = (repaired.as_mut(), candidate_repair) {
-                total.resized += round.resized;
-                total.buffers += round.buffers;
-                total.unrepaired = round.unrepaired;
-            }
-            timed = Some(then.clone());
-            outcome.rounds = round;
+        let (placed, cells) = (of(&timed), of(&all.2));
+        if placed.0 > cells.0 || (placed.0 == cells.0 && placed.1 > cells.1) {
+            log::debug!(
+                "placing for timing: {} cells sized and {} buffers taken back to place again \
+                 (setup {:.1} ps placed again, {:.1} with them all)",
+                all.4.sized - outcome.sized,
+                all.4.parted - outcome.parted,
+                placed.0,
+                cells.0
+            );
+            outcome.taken_back = (all.4.sized - outcome.sized, all.4.parted - outcome.parted);
+            outcome.no_room = true;
+        } else {
+            (*netlist, design, timed, repaired, outcome) = all;
         }
-        trial = (candidate_netlist, candidate, Some(then));
     }
     // The weights stay on the nets of the placement that is kept. What
     // comes after (repairs, clock trees, delay cells) puts new cells into

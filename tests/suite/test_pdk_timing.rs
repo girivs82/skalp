@@ -2169,6 +2169,97 @@ fn a_placement_for_timing_whose_wires_do_not_fit_the_tracks_is_not_kept() {
 }
 
 #[test]
+fn cells_for_timing_that_leave_no_room_to_place_again_are_taken_back() {
+    // Buffers for timing fill the rows. Where they leave no room to
+    // place the design again, and the design placed again without the
+    // last of them times better than with them all as it stands, the
+    // last of them are taken back
+    let library = library();
+    let lef = lef();
+    let rules = rules();
+    let source = EXCEPTIONS
+        .replace("MULTICYCLE", "")
+        .replace("FALSE_PATH", "")
+        .replace("MAX_DELAY", "");
+    let hir = parse_and_build_hir(&source).expect("the design parses");
+    let mir = MirCompiler::new()
+        .compile(&hir)
+        .expect("the design compiles");
+    let module = mir.modules.first().expect("the design has a module");
+    let lir = lower_mir_module_to_lir(module).lir;
+    let mut mapped = synthesize(&lir, &library, SynthPreset::Balanced).netlist;
+    fit_to_library(&mut mapped, &library).expect("the netlist fits the library");
+    let options = TimingOptions {
+        rules: Some(&rules),
+        paths: 0,
+        propagated: false,
+        hold_short_of_ps: None,
+    };
+    let repair = asic::RepairOptions {
+        rules: Some(rules.clone()),
+        ..Default::default()
+    };
+    // A period the design fails by far, in rows three quarters full
+    let constraints = TimingConstraints::uniform(1_100.0);
+    let mut taken = 0;
+    for utilization in [0.76, 0.78] {
+        let plan = FloorplanOptions {
+            utilization,
+            ..floorplan()
+        };
+        let place = |timing_driven: bool| {
+            let mut netlist = mapped.clone();
+            let placed = asic::place_for_timing(
+                &mut netlist,
+                &library,
+                &lef,
+                &plan,
+                Some(&repair),
+                &constraints,
+                &options,
+                timing_driven,
+            )
+            .expect("the design places");
+            (netlist, placed)
+        };
+        let (plain_netlist, _) = place(false);
+        let (netlist, placed) = place(true);
+        let report = &placed.for_timing;
+        let (sized, buffers) = report.taken_back;
+        // The fixture's sizes of a cell are all as quick as one
+        // another: nothing is sized, and nothing sized taken back
+        assert_eq!((report.sized, sized), (0, 0), "{report:?}");
+        assert!(buffers > 0 && report.no_room, "{report:?}");
+        taken += buffers;
+        // The buffers that stayed are in the netlist, and no other
+        // (but what repairing the loads of the new placement added,
+        // which is a buffer too)
+        assert!(report.parted > 0, "{report:?}");
+        let was = plain_netlist.cells.len();
+        assert!(netlist.cells.len() >= was + report.parted);
+        for cell in &netlist.cells[was..] {
+            assert!(cell.cell_type.starts_with("demo_sc__buf_"), "{cell:?}");
+        }
+        // The design was placed again, which it could not be with
+        // them all, and that gained over the buffers that stayed
+        assert!(report.rounds > 0, "{report:?}");
+        let (after, cells) = (report.after_ps.unwrap(), report.sized_ps.unwrap());
+        assert!(after.0 > cells.0, "{after:?} after {cells:?}");
+        assert!(placed.design.nets.iter().any(|net| net.weight > 1.0));
+        // What comes back is a legal placement of the netlist that
+        // comes back, timed as reported
+        assert_eq!(
+            asic::check::check(&placed.design, &lef),
+            Vec::<String>::new()
+        );
+        let settled = TimedDesign::of(&netlist, &constraints).unwrap().unwrap();
+        let again = analyze(&netlist, &library, &placed.design, &lef, &settled, &options).unwrap();
+        assert_eq!(again.setup.worst_ps, Some(after.0));
+    }
+    assert!(taken > 0);
+}
+
+#[test]
 fn placing_for_timing_in_rows_with_no_room_keeps_the_placement_that_fits() {
     // Cells sized for timing are wider, and a placement made anew for
     // timing has to seat them all again and repair its loads: in rows
