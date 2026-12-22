@@ -4,8 +4,13 @@
 use super::design::{Component, Design, Orient, Row, Status, Terminals, Tracks};
 use super::lef::{Layer, Lef, MacroClass, PinUse};
 use super::power::PowerOptions;
+use super::wiring::Wired;
 use super::{AsicError, Result};
+
 use skalp_lir::pdk_netlist::PhysicalNetlist;
+
+/// A rectangle in the design's units: x0, y0, x1, y1
+type Shape = (i64, i64, i64, i64);
 
 /// What the floorplan is to be like
 #[derive(Debug, Clone)]
@@ -543,50 +548,190 @@ fn place_pins(design: &mut Design, lef: &Lef, wanted: &[(i64, i64)]) -> Result<(
     Ok(())
 }
 
+/// A fill cell: its name, its width, and its metal that is no pin, on
+/// the layers wires are drawn on (layer and rectangle)
+type FillCell<'a> = (&'a str, i64, Vec<(usize, Shape)>);
+
+/// What [`fill`] did
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Filled {
+    /// Fill cells put in
+    pub cells: usize,
+    /// Sites left free: every fill cell that fits there would bring
+    /// metal too near a wire
+    pub sites_left: usize,
+}
+
 /// A design with fill cells on every site of its rows that no cell
 /// stands on, for the layout that goes to the mask: a process wants
 /// its wells and implants unbroken along a row (IHP's sg13g2: an
 /// n-well gap of one site between two cells is narrower than the rule
 /// allows). `cells` are the names to use, with `*` for any text; a gap
-/// takes the widest that fits first. How many were put in.
+/// takes the widest that fits first, and of two as wide the one whose
+/// name was given first (decoupling cells before plain fill, say).
 ///
-/// The cells go in after the wires are drawn, so they may bring no
-/// metal of their own: only cells of class `CORE SPACER` whose pins are
-/// power and ground and that have no obstruction are taken.
-pub fn fill(design: &Design, lef: &Lef, cells: &[String]) -> Result<(Design, usize)> {
+/// The cells go in after the wires are drawn, so only cells of class
+/// `CORE SPACER` whose pins are power and ground are taken. One may
+/// have metal that is no pin (sky130's fill cells have the local
+/// interconnect of their rails, decoupling cells their capacitor's
+/// plates): such a cell is put only where that metal keeps its layer's
+/// distance from every wire of `wired`, and where it does not, a cell
+/// that does is taken, the widest first again. Without `wired` nothing
+/// is drawn and every cell fits.
+pub fn fill(
+    design: &Design,
+    lef: &Lef,
+    cells: &[String],
+    wired: Option<&Wired>,
+) -> Result<(Design, Filled)> {
     let dbu = design.dbu as f64;
-    let mut fills: Vec<(&str, i64)> = Vec::new();
+    // Name, width, and the cell's metal that is no pin, on the layers
+    // wires are drawn on: layer and rectangle
+    let mut fills: Vec<FillCell> = Vec::new();
+    // Which of the names given each was first matched by
+    let mut given: Vec<usize> = Vec::new();
     for cell in lef.macros.values() {
-        if !cells
+        let Some(by) = cells
             .iter()
-            .any(|pattern| skalp_lir::glob::glob_matches(pattern, &cell.name))
-        {
+            .position(|pattern| skalp_lir::glob::glob_matches(pattern, &cell.name))
+        else {
             continue;
-        }
-        let plain = cell.obstructions.is_empty()
-            && cell
-                .pins
-                .values()
-                .all(|pin| matches!(pin.pin_use, PinUse::Power | PinUse::Ground));
+        };
+        let plain = cell
+            .pins
+            .values()
+            .all(|pin| matches!(pin.pin_use, PinUse::Power | PinUse::Ground));
         if cell.class != MacroClass::Spacer || !plain {
             return Err(AsicError::Design(format!(
                 "`{}` cannot be a fill cell: it is put in after the wires are drawn, so it \
-                 must be of class CORE SPACER with no pin but power and ground and no \
-                 obstruction",
+                 must be of class CORE SPACER with no pin but power and ground",
                 cell.name
             )));
         }
-        fills.push((&cell.name, (cell.width * dbu).round() as i64));
+        let metal = cell
+            .obstructions
+            .iter()
+            .filter_map(|(layer, r)| {
+                let layer = lef.layers.iter().position(|l| &l.name == layer)?;
+                Some((
+                    layer,
+                    (
+                        design.to_dbu(r.x0),
+                        design.to_dbu(r.y0),
+                        design.to_dbu(r.x1),
+                        design.to_dbu(r.y1),
+                    ),
+                ))
+            })
+            .collect();
+        fills.push((&cell.name, (cell.width * dbu).round() as i64, metal));
+        given.push(by);
     }
     if fills.is_empty() {
         return Err(AsicError::Design(format!(
             "no cell of the LEF files is named {cells:?}: there is nothing to fill the rows with"
         )));
     }
-    // The widest first; of two as wide, by name
-    fills.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    // The widest first; of two as wide, the one named first, then by
+    // name
+    let mut order: Vec<usize> = (0..fills.len()).collect();
+    order.sort_by(|&a, &b| {
+        fills[b]
+            .1
+            .cmp(&fills[a].1)
+            .then(given[a].cmp(&given[b]))
+            .then(fills[a].0.cmp(fills[b].0))
+    });
+    let fills: Vec<FillCell> = order.into_iter().map(|i| fills[i].clone()).collect();
+
+    // The wires' metal on the layers a fill cell has metal on, by the
+    // rows it comes near
+    let layers: Vec<usize> = {
+        let mut layers: Vec<usize> = fills
+            .iter()
+            .flat_map(|(_, _, metal)| metal.iter().map(|(layer, _)| *layer))
+            .collect();
+        layers.sort_unstable();
+        layers.dedup();
+        layers
+    };
+    let reach = |layer: usize| design.to_dbu(lef.layers[layer].spacing.farthest());
+    let mut drawn: Vec<Vec<(usize, Shape)>> = vec![Vec::new(); design.rows.len()];
+    if let Some(wired) = wired.filter(|_| !layers.is_empty()) {
+        let mut note = |layer: usize, shape: Shape| {
+            if !layers.contains(&layer) {
+                return;
+            }
+            let reach = reach(layer);
+            for (index, row) in design.rows.iter().enumerate() {
+                if shape.1 < row.y + row.height + reach && shape.3 > row.y - reach {
+                    drawn[index].push((layer, shape));
+                }
+            }
+        };
+        for wiring in wired.nets.iter().flatten() {
+            for s in &wiring.segments {
+                let half = design.to_dbu(lef.layers[s.layer].width) / 2;
+                note(
+                    s.layer,
+                    (
+                        s.from.0.min(s.to.0) - half,
+                        s.from.1.min(s.to.1) - half,
+                        s.from.0.max(s.to.0) + half,
+                        s.from.1.max(s.to.1) + half,
+                    ),
+                );
+            }
+            for (layer, patch) in &wiring.patches {
+                note(*layer, *patch);
+            }
+            for via in &wiring.vias {
+                let Some(defined) = lef.vias.get(&wired.vias[via.via]) else {
+                    continue;
+                };
+                for (layer, r) in &defined.shapes {
+                    if let Some(layer) = lef.layers.iter().position(|l| &l.name == layer) {
+                        note(
+                            layer,
+                            (
+                                via.at.0 + design.to_dbu(r.x0),
+                                via.at.1 + design.to_dbu(r.y0),
+                                via.at.0 + design.to_dbu(r.x1),
+                                via.at.1 + design.to_dbu(r.y1),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Whether a cell's metal, the cell standing at `x` in `row`, keeps
+    // its layer's distance from every wire
+    let clear = |row: &Row, index: usize, x: i64, width: i64, metal: &[(usize, Shape)]| {
+        metal.iter().all(|(layer, (x0, y0, x1, y1))| {
+            let (x0, x1) = if row.orient.is_mirrored() {
+                (width - x1, width - x0)
+            } else {
+                (*x0, *x1)
+            };
+            let (y0, y1) = if row.orient.is_upside_down() {
+                (row.height - y1, row.height - y0)
+            } else {
+                (*y0, *y1)
+            };
+            let own = (x + x0, row.y + y0, x + x1, row.y + y1);
+            drawn[index]
+                .iter()
+                .filter(|(other, _)| other == layer)
+                .all(|(_, wire)| apart(&lef.layers[*layer], dbu, own, *wire))
+        })
+    };
+
     let mut filled = design.clone();
-    let mut count = 0;
+    let mut done = Filled {
+        cells: 0,
+        sites_left: 0,
+    };
     for (index, row) in design.rows.iter().enumerate() {
         let mut taken: Vec<(i64, i64)> = design
             .components
@@ -602,10 +747,8 @@ pub fn fill(design: &Design, lef: &Lef, cells: &[String]) -> Result<(Design, usi
             while at < from {
                 // On the row's sites, however a cell before it stands
                 let start = row.x + (at - row.x + row.step - 1) / row.step * row.step;
-                let Some(&(cell, width)) = fills
-                    .iter()
-                    .find(|(_, width)| width % row.step == 0 && start + width <= from)
-                else {
+                let fits = |width: i64| width % row.step == 0 && start + width <= from;
+                if !fills.iter().any(|(_, width, _)| fits(*width)) {
                     if start + row.step <= from {
                         return Err(AsicError::Design(format!(
                             "no fill cell is narrow enough for the {:.3} um left free at x = \
@@ -616,23 +759,57 @@ pub fn fill(design: &Design, lef: &Lef, cells: &[String]) -> Result<(Design, usi
                         )));
                     }
                     break;
+                }
+                let Some((cell, width, _)) = fills.iter().find(|(_, width, metal)| {
+                    fits(*width) && clear(row, index, start, *width, metal)
+                }) else {
+                    // A wire is in the way of every cell that fits
+                    // here: the site stays free, and the next is tried
+                    done.sites_left += 1;
+                    at = start + row.step;
+                    continue;
                 };
                 filled.components.push(Component {
-                    name: format!("FILL_{index}_{count}"),
+                    name: format!("FILL_{index}_{}", done.cells),
                     cell: cell.to_string(),
                     x: start,
                     y: row.y,
                     orient: row.orient,
                     status: Status::Placed,
-                    width,
+                    width: *width,
                     height: row.height,
                     physical_only: true,
                 });
-                count += 1;
+                done.cells += 1;
                 at = start + width;
             }
             at = at.max(to);
         }
     }
-    Ok((filled, count))
+    Ok((filled, done))
+}
+
+/// Whether two shapes of a layer are as far apart as its rule asks of
+/// shapes of their width that run so far beside each other
+fn apart(layer: &Layer, dbu: f64, a: Shape, b: Shape) -> bool {
+    let gap_x = (a.0.max(b.0) - a.2.min(b.2)) as f64 / dbu;
+    let gap_y = (a.1.max(b.1) - a.3.min(b.3)) as f64 / dbu;
+    if gap_x < 0.0 && gap_y < 0.0 {
+        return false;
+    }
+    let narrow = |s: Shape| ((s.2 - s.0).min(s.3 - s.1)) as f64 / dbu;
+    let width = narrow(a).max(narrow(b));
+    const EPS: f64 = 1e-9;
+    if gap_x >= 0.0 && gap_y >= 0.0 {
+        // Corner to corner
+        gap_x.hypot(gap_y) >= layer.spacing.between(width, 0.0) - EPS
+    } else {
+        // Side by side: the gap, and how far they run along it
+        let (gap, beside) = if gap_x >= 0.0 {
+            (gap_x, -gap_y)
+        } else {
+            (gap_y, -gap_x)
+        };
+        gap >= layer.spacing.between(width, beside) - EPS
+    }
 }

@@ -2652,3 +2652,245 @@ fn a_gate_no_other_way_relieves_gets_a_diode_beside_it() {
     // The design is timed with them: a diode is a load on its net
     assert!(wires.timing.is_some());
 }
+
+/// The fixture's LEF with fill cells added: `demo_sc__fill_1` and
+/// `demo_sc__fill_2` (one and two sites, no metal but their rails), and
+/// `demo_sc__cap_2` and `demo_sc__plate_2` (two sites) and
+/// `demo_sc__cap_1` (one), each with a bar of met1 that is no pin
+/// across its middle, as a decoupling cell has its plates
+fn lef_with_fill() -> Lef {
+    let cell = |name: &str, sites: usize, bar: Option<[f64; 4]>| {
+        let width = 0.46 * sites as f64;
+        let obs = bar.map_or(String::new(), |[x0, y0, x1, y1]| {
+            format!(
+                "  OBS\n    LAYER met1 ;\n      RECT {x0:.3} {y0:.3} {x1:.3} {y1:.3} ;\n  END\n"
+            )
+        });
+        format!(
+            "MACRO {name}\n  CLASS CORE SPACER ;\n  FOREIGN {name} ;\n  ORIGIN 0.000 0.000 ;\n  \
+             SIZE {width:.3} BY 2.720 ;\n  SYMMETRY X Y R90 ;\n  SITE demo_core ;\n  PIN VGND\n    \
+             DIRECTION INOUT ;\n    USE GROUND ;\n    SHAPE ABUTMENT ;\n    PORT\n      LAYER \
+             met1 ;\n        RECT 0.000 -0.240 {width:.3} 0.240 ;\n    END\n  END VGND\n  PIN \
+             VPWR\n    DIRECTION INOUT ;\n    USE POWER ;\n    SHAPE ABUTMENT ;\n    PORT\n      \
+             LAYER met1 ;\n        RECT 0.000 2.480 {width:.3} 2.960 ;\n    END\n  END \
+             VPWR\n{obs}END {name}\n\n"
+        )
+    };
+    let end = LEF.rfind("END LIBRARY").expect("the fixture ends");
+    let text = format!(
+        "{}{}{}{}{}{}{}",
+        &LEF[..end],
+        cell("demo_sc__cap_1", 1, Some(SMALL_BAR)),
+        cell("demo_sc__fill_1", 1, None),
+        cell("demo_sc__fill_2", 2, None),
+        cell("demo_sc__cap_2", 2, Some(CAP_BAR)),
+        cell("demo_sc__plate_2", 2, Some(CAP_BAR)),
+        &LEF[end..]
+    );
+    let mut lef = Lef::default();
+    lef.read_text(&text, "with_fill.lef")
+        .expect("the LEF reads");
+    lef.finish().expect("the LEF is complete")
+}
+
+/// The bar of met1 in the fixture's decoupling cells of two sites and
+/// of one, in microns
+const CAP_BAR: [f64; 4] = [0.07, 0.6, 0.85, 2.1];
+const SMALL_BAR: [f64; 4] = [0.07, 0.6, 0.39, 2.1];
+
+/// Every piece of met1 the nets' wires have: segments, patches and the
+/// vias' pads
+fn drawn_on_met1(built: &Built, wired: &Wired) -> Vec<Box> {
+    let design = &built.placed.design;
+    let lef = &built.lef;
+    let mut shapes = Vec::new();
+    for wiring in wired.nets.iter().flatten() {
+        for s in &wiring.segments {
+            let layer = &lef.layers[s.layer];
+            if layer.name != "met1" {
+                continue;
+            }
+            let half = design.to_dbu(layer.width) / 2;
+            shapes.push((
+                s.from.0.min(s.to.0) - half,
+                s.from.1.min(s.to.1) - half,
+                s.from.0.max(s.to.0) + half,
+                s.from.1.max(s.to.1) + half,
+            ));
+        }
+        for (layer, patch) in &wiring.patches {
+            if lef.layers[*layer].name == "met1" {
+                shapes.push(*patch);
+            }
+        }
+        for via in &wiring.vias {
+            for (layer, r) in &lef.vias[&wired.vias[via.via]].shapes {
+                if layer == "met1" {
+                    shapes.push((
+                        via.at.0 + design.to_dbu(r.x0),
+                        via.at.1 + design.to_dbu(r.y0),
+                        via.at.0 + design.to_dbu(r.x1),
+                        via.at.1 + design.to_dbu(r.y1),
+                    ));
+                }
+            }
+        }
+    }
+    shapes
+}
+
+#[test]
+fn a_fill_cell_with_metal_goes_only_where_its_metal_is_clear_of_the_wires() {
+    use skalp_place_route::asic::floorplan::fill;
+    let (built, wired) = wired_of(CHOICE);
+    let design = &built.placed.design;
+    let lef = lef_with_fill();
+    let names =
+        |patterns: &[&str]| -> Vec<String> { patterns.iter().map(|p| p.to_string()).collect() };
+    let met1 = drawn_on_met1(&built, &wired);
+    assert!(!met1.is_empty());
+    // The fixture's met1 keeps 0.14 um from other met1 (its shapes here
+    // are all narrower than the 3 um the wider rule begins at): whether
+    // the bar of a decoupling cell standing at a place in a row is that
+    // far from every piece of the wires
+    let spacing = 140i64;
+    let bar_of = |bar: [f64; 4], x: i64, y: i64, width: i64, height: i64, orient: &str| -> Box {
+        let [x0, y0, x1, y1] = bar.map(|um| (um * 1000.0).round() as i64);
+        let (x0, x1) = match orient {
+            "FN" | "S" => (width - x1, width - x0),
+            _ => (x0, x1),
+        };
+        let (y0, y1) = match orient {
+            "FS" | "S" => (height - y1, height - y0),
+            _ => (y0, y1),
+        };
+        (x + x0, y + y0, x + x1, y + y1)
+    };
+    let bar_at = |x: i64, y: i64, width: i64, height: i64, orient: &str| {
+        bar_of(CAP_BAR, x, y, width, height, orient)
+    };
+    let clear = |bar: Box| {
+        met1.iter().all(|wire| {
+            let dx = (bar.0.max(wire.0) - bar.2.min(wire.2)).max(0);
+            let dy = (bar.1.max(wire.1) - bar.3.min(wire.3)).max(0);
+            // Apart by the rule: beside each other across a gap, or
+            // corner to corner along the diagonal
+            (dx * dx + dy * dy) as f64 >= (spacing * spacing) as f64
+        })
+    };
+
+    // Decoupling cells first, plain fill where they do not fit
+    let (filled, done) = fill(
+        design,
+        &lef,
+        &names(&["demo_sc__cap_2", "demo_sc__fill_*"]),
+        Some(&wired),
+    )
+    .expect("the rows are filled");
+    assert_eq!(done.sites_left, 0, "a plain fill cell fits anywhere");
+    let added = &filled.components[design.components.len()..];
+    assert_eq!(added.len(), done.cells);
+    let count = |cell: &str| added.iter().filter(|c| c.cell == cell).count();
+    let (caps, twos, ones) = (
+        count("demo_sc__cap_2"),
+        count("demo_sc__fill_2"),
+        count("demo_sc__fill_1"),
+    );
+    assert_eq!(caps + twos + ones, done.cells);
+    assert!(caps > 0, "some places are clear of met1");
+    assert!(twos > 0, "and over some a wire runs");
+    // Every decoupling cell's bar is clear, and wherever a plain cell
+    // of two sites stands instead, the bar would not have been
+    for c in added {
+        let bar = bar_at(c.x, c.y, c.width, c.height, c.orient.name());
+        match c.cell.as_str() {
+            "demo_sc__cap_2" => assert!(clear(bar), "{} at {} {}", c.name, c.x, c.y),
+            "demo_sc__fill_2" => assert!(!clear(bar), "{} at {} {}", c.name, c.x, c.y),
+            _ => {}
+        }
+    }
+    // The rows are full: with the fill cells every site is some cell's
+    let sites = |components: &[skalp_place_route::asic::design::Component]| -> i64 {
+        components.iter().map(|c| c.width).sum()
+    };
+    let room: i64 = design.rows.iter().map(|r| r.sites * r.step).sum();
+    assert_eq!(sites(&filled.components), room);
+
+    // Without the wires every place is clear
+    let (unwired, blind) = fill(
+        design,
+        &lef,
+        &names(&["demo_sc__cap_2", "demo_sc__fill_*"]),
+        None,
+    )
+    .unwrap();
+    assert_eq!((blind.sites_left, blind.cells), (0, done.cells));
+    let unwired = &unwired.components[design.components.len()..];
+    assert_eq!(
+        unwired
+            .iter()
+            .filter(|c| c.cell == "demo_sc__cap_2")
+            .count(),
+        caps + twos
+    );
+
+    // Of two cells as wide, the one named first is taken
+    for (first, second) in [
+        ("demo_sc__cap_2", "demo_sc__plate_2"),
+        ("demo_sc__plate_2", "demo_sc__cap_2"),
+    ] {
+        let (filled, _) = fill(
+            design,
+            &lef,
+            &names(&[first, second, "demo_sc__fill_*"]),
+            Some(&wired),
+        )
+        .unwrap();
+        let added = &filled.components[design.components.len()..];
+        assert_eq!(added.iter().filter(|c| c.cell == first).count(), caps);
+        assert_eq!(added.iter().filter(|c| c.cell == second).count(), 0);
+    }
+
+    // With decoupling cells alone the sites a wire's metal comes too
+    // near stay free, and the count says so: none is put where it
+    // would short a wire
+    let (filled, alone) = fill(design, &lef, &names(&["demo_sc__cap_1"]), Some(&wired)).unwrap();
+    assert!(alone.sites_left > 0 && alone.cells > 0, "{alone:?}");
+    let added = &filled.components[design.components.len()..];
+    assert!(added.iter().all(|c| {
+        c.cell == "demo_sc__cap_1"
+            && clear(bar_of(
+                SMALL_BAR,
+                c.x,
+                c.y,
+                c.width,
+                c.height,
+                c.orient.name(),
+            ))
+    }));
+    assert_eq!(
+        sites(&filled.components) + alone.sites_left as i64 * design.rows[0].step,
+        room
+    );
+    // Each site left free is one where the cell's bar would not be
+    // clear
+    for row in &design.rows {
+        for site in 0..row.sites {
+            let x = row.x + site * row.step;
+            let taken = filled
+                .components
+                .iter()
+                .any(|c| c.y == row.y && c.x <= x && x < c.x + c.width);
+            if !taken {
+                let bar = bar_of(SMALL_BAR, x, row.y, row.step, row.height, row.orient.name());
+                assert!(!clear(bar), "the site at {x} {} is free", row.y);
+            }
+        }
+    }
+
+    // A cell with a pin that is not power or ground is no fill cell
+    let error = fill(design, &lef, &names(&["demo_sc__inv_1"]), Some(&wired))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("cannot be a fill cell"), "{error}");
+}

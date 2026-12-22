@@ -285,8 +285,10 @@ enum Commands {
         /// are drawn (with --lef), by name; `*` matches any text, and
         /// the option may be given more than once. Every site no cell
         /// stands on gets one in `design_routed.def`, the widest that
-        /// fits first. They must be of class CORE SPACER with no metal
-        /// but their power and ground pins
+        /// fits first, and of two as wide the one named first. They must
+        /// be of class CORE SPACER with no pin but power and ground; one
+        /// with other metal (a decoupling cell) is put only where that
+        /// metal is clear of the wires
         #[arg(long, value_name = "CELL")]
         fill_cell: Vec<String>,
 
@@ -3500,7 +3502,12 @@ fn place_on_pdk(
             let filled = if placement.fill_cells.is_empty() {
                 None
             } else {
-                Some(asic::floorplan::fill(&design, &lef, &placement.fill_cells)?)
+                Some(asic::floorplan::fill(
+                    &design,
+                    &lef,
+                    &placement.fill_cells,
+                    Some(wired),
+                )?)
             };
             fs::write(
                 &routed_def,
@@ -3600,8 +3607,15 @@ fn place_on_pdk(
             if !wired.unrouted.is_empty() {
                 println!("⚠️  {} nets could not be routed", wired.unrouted.len());
             }
-            if let Some((_, count)) = &filled {
-                println!("   {count} fill cells on the sites left free");
+            if let Some((_, filled)) = &filled {
+                println!("   {} fill cells on the sites left free", filled.cells);
+                if filled.sites_left > 0 {
+                    println!(
+                        "⚠️  {} sites are left without a fill cell: every one that fits there \
+                         has metal too near a wire",
+                        filled.sites_left
+                    );
+                }
             }
             match wired.violations.len() {
                 0 => println!("   No rule this router checks is broken"),

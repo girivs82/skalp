@@ -354,6 +354,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   -0.016 to +0.126 ns); the 24 standard builds are byte for byte as
   before. Whether this was all of the Mac's difference is still to
   be run on the Mac.
+- **Fill cells with metal of their own** — a fill cell had to have no
+  metal but its power and ground pins, so sky130's fill cells (which
+  carry the local interconnect of their rails as an obstruction) and
+  every PDK's decoupling cells were refused, and a sky130 layout had
+  its wells open at every free site: the n-well rules broken there and
+  LVS finding the wells in pieces. A fill cell may now have metal that
+  is no pin. Such a cell is put only where that metal keeps its
+  layer's spacing from every drawn wire, patch and via; where it does
+  not, the next cell that fits is taken, and a site none can take is
+  left free and counted. Of two cells as wide the one named first is
+  taken, so `--fill-cell '..decap_*' --fill-cell '..fill_*'` puts
+  decoupling cells wherever they fit.
 - **The routed design as GDS** — a build on a PDK ended at
   `design_routed.def`, and the GDS a layout is checked and made from
   had to come from Magic or KLayout. With `--cell-gds` (the PDK's cell
