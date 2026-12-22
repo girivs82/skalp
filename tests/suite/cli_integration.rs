@@ -2225,6 +2225,11 @@ impl Counter {
     let mut compared = 0;
     for entry in fs::read_dir(&plain).unwrap() {
         let name = entry.unwrap().file_name();
+        // The routing passes' report gives how long each pass took,
+        // which is of the run and not of the design
+        if name == "design_wiring.rpt" {
+            continue;
+        }
         assert_eq!(
             fs::read(plain.join(&name)).unwrap(),
             fs::read(cornered.join(&name)).unwrap(),
