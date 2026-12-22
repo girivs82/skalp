@@ -324,6 +324,8 @@ skalp build design.sk -t gates -o build/gates \
 | `--hold-margin <ns>` | How much later than its hold check asks the earliest data must come (default 0): delay is added to that, as room for what routing changes |
 | `--no-hold-repair` | Add no delay where data comes too early: hold violations are reported only |
 | `--no-global-route` | Do not route the nets over the routing grid: no congestion report, no `design.guide`, and timing stays that of the placement's estimated wires. See "Global routing" below |
+| `--cell-gds <file>` | The PDK's GDS file of its cells' layouts (`CELL_GDS` or `GDS_FILES` in a LibreLane PDK configuration). Repeatable. With `--gds-layer-map` the routed design is written as `design_routed.gds`. See "The layout as GDS" below |
+| `--gds-layer-map <file>` | The PDK's stream-out layer map: the GDS layer for the wires, vias, pins and pin names on each LEF layer (`KLAYOUT_DEF_LAYER_MAP` in a LibreLane PDK configuration) |
 | `--no-detailed-route` | Do not draw the routed nets' wires on the tracks: no `design_routed.def`. See "Detailed routing" below |
 | `--power-strap-pitch <microns>` | The most from one power strap to the next of the same net (default: ten row heights): as many straps as keep within it are spread evenly over the core. See "The power grid" below |
 | `--power-strap-width <microns>` | The least width of a power strap (default: what the layer and the vias need) |
@@ -1318,6 +1320,50 @@ timing from the routes alone (with `--no-detailed-route`) is of the ways
 the nets were given, not of wires as drawn. The clock trees are not
 balanced by wire length or by added delay, and hold repair does not
 look at the routed wires (see `--hold-margin`).
+
+**The layout as GDS.** With `--cell-gds` and `--gds-layer-map` the
+routed design is also written as `design_routed.gds`, the format a
+layout is checked and manufactured from:
+
+```bash
+# sky130
+    --cell-gds $PDK/libs.ref/sky130_fd_sc_hd/gds/sky130_fd_sc_hd.gds \
+    --gds-layer-map $PDK/libs.tech/klayout/tech/sky130A.map
+# gf180mcu
+    --cell-gds $PDK/libs.ref/$LIB/gds/$LIB.gds \
+    --gds-layer-map $PDK/libs.tech/klayout/tech/gf180mcu.map
+# IHP SG13G2
+    --cell-gds $PDK/libs.ref/sg13g2_stdcell/gds/sg13g2_stdcell.gds \
+    --gds-layer-map $PDK/libs.tech/klayout/tech/sg13g2.map
+```
+
+- the cells are the PDK's own: the structure of every cell in use (fill
+  cells and well taps too), and whatever it refers to, is copied out
+  of the cell files as it stands there, and no other. A cell the files
+  lack stops the build with its name;
+- the top structure has the design's name: a reference for every
+  component, turned as it is placed; every piece of wire, patch and via
+  of the nets and of the power grid as a rectangle; the die's outline;
+  and each pin of the design (the power grid's too) as its metal and
+  its name as text at the metal's middle;
+- which GDS layer each of those goes on is the layer map's to say, a
+  line for each LEF layer and kind of shape
+  (`met1 NET,SPNET,PIN,VIA 68 20`, `NAME met1/LABEL 68 5`,
+  `DIEAREA ALL 235 4`). A layer that carries wires or vias and has no
+  line stops the build: a layout with metal missing would not be the
+  design's. Pins on a layer with no line for them or their names are
+  left out, and the build says so;
+- the file is in the cell files' unit (a nanometre in the three PDKs).
+  That need not be the design's: gf180mcu's is half a nanometre, and
+  the design is written when each of its points lies on a whole one
+  (a point that does not stops the build). It carries no time of
+  writing, so the same design gives the same file.
+
+Laid flat, layer over layer, it is what KLayout's stream-out of
+`design_routed.def` gives with the same map (the form differs: KLayout
+keeps a structure for each kind of via and paths for the wires). Magic
+adds slivers of implant between abutting cells on sky130, which
+neither has.
 
 **Detailed routing.** After global routing the wires themselves are
 drawn, and `design_routed.def` holds the placed design with them

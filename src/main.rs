@@ -290,6 +290,21 @@ enum Commands {
         #[arg(long, value_name = "CELL")]
         fill_cell: Vec<String>,
 
+        /// The PDK's GDS file of its cells' layouts (with --lef); may be
+        /// given more than once. With it and --gds-layer-map the routed
+        /// design is written as `design_routed.gds`: the cells in use
+        /// copied from these files, and the design's own wires, vias,
+        /// pins and outline
+        #[arg(long, value_name = "FILE", requires = "gds_layer_map")]
+        cell_gds: Vec<PathBuf>,
+
+        /// The PDK's stream-out layer map: the GDS layer for the wires,
+        /// vias, pins and pin names on each layer of the LEF (the file
+        /// its own flows read; `KLAYOUT_DEF_LAYER_MAP` in a LibreLane
+        /// PDK configuration); needs --cell-gds
+        #[arg(long, value_name = "FILE", requires = "cell_gds")]
+        gds_layer_map: Option<PathBuf>,
+
         /// Antenna diodes of the Liberty library (with --lef), by name;
         /// `*` matches any text, and the option may be given more than
         /// once. Where a gate still bears more of its net's metal than
@@ -1321,6 +1336,8 @@ fn main() -> Result<()> {
             no_timing_driven,
             clock_buffer,
             fill_cell,
+            cell_gds,
+            gds_layer_map,
             diode_cell,
             hold_buffer,
             hold_margin,
@@ -1422,6 +1439,8 @@ fn main() -> Result<()> {
                     clock_tree: !no_clock_tree,
                     clock_buffers: clock_buffer,
                     fill_cells: fill_cell,
+                    cell_gds,
+                    gds_layer_map,
                     diode_cells: diode_cell,
                     max_clock_slew_ns: max_clock_slew,
                     hold_repair: !no_hold_repair,
@@ -2887,6 +2906,10 @@ struct PlacementBuildOptions {
     clock_buffers: Vec<String>,
     /// Cell-name patterns of the cells that fill the rows' free sites
     fill_cells: Vec<String>,
+    /// The PDK's GDS files of its cells, and its stream-out layer map:
+    /// with both the routed design is written as GDS
+    cell_gds: Vec<PathBuf>,
+    gds_layer_map: Option<PathBuf>,
     /// Cell-name patterns of the antenna diodes
     diode_cells: Vec<String>,
     /// The slowest transition a clock net may have, in nanoseconds
@@ -3486,6 +3509,44 @@ fn place_on_pdk(
                     wired,
                 ),
             )?;
+            let mut layout: Vec<String> = Vec::new();
+            if let Some(map) = &placement.gds_layer_map {
+                let name = map.display().to_string();
+                let map = asic::gds::LayerMap::read(
+                    &fs::read_to_string(map)
+                        .with_context(|| format!("reading the layer map {name}"))?,
+                    &name,
+                )?;
+                let mut cells = asic::gds::Cells::default();
+                for file in &placement.cell_gds {
+                    let name = file.display().to_string();
+                    cells.read(
+                        &fs::read(file).with_context(|| format!("reading the cell GDS {name}"))?,
+                        &name,
+                    )?;
+                }
+                let (bytes, report) = asic::gds::write_gds(
+                    filled.as_ref().map_or(&design, |(filled, _)| filled),
+                    wired,
+                    &lef,
+                    &map,
+                    &cells,
+                )?;
+                let gds = output_dir.join("design_routed.gds");
+                fs::write(&gds, bytes)?;
+                layout.push(format!(
+                    "   Layout written to {gds:?}: {} cells of the PDK placed {} times, {} \
+                     shapes of wires, vias and pins, {} pin names",
+                    report.cells, report.references, report.shapes, report.labels
+                ));
+                if !report.pins_left_out.is_empty() {
+                    layout.push(format!(
+                        "⚠️  The layer map has no GDS layer for the pins, or for their names, \
+                         on {}: the layout has the wires there without them",
+                        report.pins_left_out.join(", ")
+                    ));
+                }
+            }
             if let Some(report) = wiring_report {
                 fs::write(output_dir.join("design_wiring.rpt"), report)?;
             }
@@ -3595,6 +3656,9 @@ fn place_on_pdk(
                 }
             }
             println!("   Wires written to {routed_def:?}");
+            for line in layout {
+                println!("{line}");
+            }
             global_timing = wires.global_slack_ps;
         }
         routed_timing = wires.timing;

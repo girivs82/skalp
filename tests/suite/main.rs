@@ -151,6 +151,7 @@ mod test_paren_index_operand;
 mod test_partitionable_adder;
 mod test_pdk_clock_tree;
 mod test_pdk_detailed_route;
+mod test_pdk_gds;
 mod test_pdk_hold;
 mod test_pdk_liberty_flow;
 mod test_pdk_placement;

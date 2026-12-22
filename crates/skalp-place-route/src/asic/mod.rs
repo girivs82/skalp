@@ -40,6 +40,7 @@ pub mod def;
 pub mod design;
 pub mod detail;
 pub mod floorplan;
+pub mod gds;
 pub mod global;
 pub mod hold;
 pub mod lef;

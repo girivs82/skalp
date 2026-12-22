@@ -47,7 +47,7 @@ impl Choice {
 "#;
 
 /// The shift register placed with its clock tree, and its wires
-fn wired() -> (Built, Wired) {
+pub(super) fn wired() -> (Built, Wired) {
     wired_of(SHIFT)
 }
 
@@ -113,7 +113,11 @@ fn with_pins(redraw: impl Fn([f64; 4]) -> Vec<[f64; 4]>) -> String {
 }
 
 /// A cell's shape where the cell is placed
-fn placed(design: &Design, component: usize, r: &skalp_place_route::asic::lef::Rect) -> Box {
+pub(super) fn placed(
+    design: &Design,
+    component: usize,
+    r: &skalp_place_route::asic::lef::Rect,
+) -> Box {
     let c = &design.components[component];
     let (mut x0, mut x1) = (design.to_dbu(r.x0), design.to_dbu(r.x1));
     let (mut y0, mut y1) = (design.to_dbu(r.y0), design.to_dbu(r.y1));
