@@ -302,7 +302,7 @@ pub fn time_at_corner(
     // The corner alone: both kinds of check with its library
     let options = &TimingOptions {
         setup_library: None,
-        hold_library: None,
+        hold_libraries: &[],
         ..*options
     };
     match wires {
@@ -2464,7 +2464,11 @@ fn hold_rounds(
         // A delay cell is as slow as it is where hold is checked
         let round = hold::repair_round(
             &mut candidate,
-            timing_options.hold_library.unwrap_or(library),
+            timing_options
+                .hold_libraries
+                .first()
+                .copied()
+                .unwrap_or(library),
             &view,
             &placed.design,
             lef,

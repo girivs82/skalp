@@ -2858,7 +2858,7 @@ fn each_kind_of_check_is_timed_with_the_library_named_for_it() {
         &run.library,
         &TimingOptions {
             setup_library: Some(&slow),
-            hold_library: Some(&fast),
+            hold_libraries: &[&fast],
             ..plain
         },
     );
@@ -2927,7 +2927,7 @@ fn each_kind_of_check_is_timed_with_the_library_named_for_it() {
         &run.library,
         &TimingOptions {
             setup_library: Some(&slow),
-            hold_library: Some(&slow),
+            hold_libraries: &[&slow],
             ..plain
         },
     );
@@ -2949,12 +2949,97 @@ fn each_kind_of_check_is_timed_with_the_library_named_for_it() {
     let hold_only = timed(
         &run.library,
         &TimingOptions {
-            hold_library: Some(&fast),
+            hold_libraries: &[&fast],
             ..plain
         },
     );
     assert_eq!(hold_only.setup, own.setup);
     assert_eq!(hold_only.hold, at_fast.hold);
+
+    // Hold at two corners: each end as it is where it has the least to
+    // spare, and short by the most it is short anywhere. The second is
+    // one where the flip-flops are much faster and the gates are not,
+    // so that each is the worse one for some end.
+    let other = corner(1.0, |cells| {
+        for cell in cells.iter_mut() {
+            if cell.kind == "cell" && cell.name().contains("df") {
+                scale_tables(cell, 0.1);
+            }
+        }
+    });
+    let at_other = timed(&other, &plain);
+    let hold_at_two = timed(
+        &run.library,
+        &TimingOptions {
+            setup_library: Some(&slow),
+            hold_libraries: &[&fast, &other, &fast],
+            ..plain
+        },
+    );
+    assert_eq!(hold_at_two.setup, at_slow.setup);
+    assert_eq!(hold_at_two.pin_slack_ps, at_slow.pin_slack_ps);
+    assert_eq!(
+        hold_at_two.corners,
+        Some((
+            "demo_sc_x2".to_string(),
+            "demo_sc_x0.5, demo_sc_x1".to_string()
+        ))
+    );
+    assert!(hold_at_two.text().contains(
+        "hold checks with libraries demo_sc_x0.5, demo_sc_x1 (each end as it is where it has \
+         the least to spare).\n"
+    ));
+    assert_eq!(hold_at_two.hold.ends.len(), at_fast.hold.ends.len());
+    let (mut from_fast, mut from_slow) = (0, 0);
+    for there in &hold_at_two.hold.ends {
+        let (fast_end, slow_end) = (
+            end(&at_fast.hold.ends, &there.pin),
+            end(&at_other.hold.ends, &there.pin),
+        );
+        let worse = if slow_end.slack_ps < fast_end.slack_ps {
+            from_slow += 1;
+            slow_end
+        } else {
+            from_fast += 1;
+            fast_end
+        };
+        assert_eq!(there, worse, "{}", there.pin);
+    }
+    // In this design each corner is the worse one for some end
+    assert!(from_fast > 0 && from_slow > 0, "{from_fast}, {from_slow}");
+    let slacks: Vec<f64> = hold_at_two.hold.ends.iter().map(|e| e.slack_ps).collect();
+    assert!(slacks.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert_eq!(hold_at_two.hold.worst_ps, slacks.first().copied());
+    assert_eq!(
+        hold_at_two.hold.violations,
+        slacks.iter().filter(|slack| **slack < 0.0).count()
+    );
+    let shorts = |report: &TimingReport, name: &str| {
+        report
+            .hold_short
+            .iter()
+            .find(|short| short.end == name)
+            .map(|short| short.short_ps)
+    };
+    let mut names_short: Vec<&str> = at_fast
+        .hold_short
+        .iter()
+        .chain(&at_other.hold_short)
+        .map(|short| short.end.as_str())
+        .collect();
+    names_short.sort_unstable();
+    names_short.dedup();
+    assert_eq!(hold_at_two.hold_short.len(), names_short.len());
+    for name in names_short {
+        let most = shorts(&at_fast, name)
+            .unwrap_or(f64::MIN)
+            .max(shorts(&at_other, name).unwrap_or(f64::MIN));
+        assert_eq!(shorts(&hold_at_two, name), Some(most), "{name}");
+    }
+    assert!(hold_at_two
+        .hold_short
+        .windows(2)
+        .all(|pair| pair[0].short_ps >= pair[1].short_ps));
 
     // A library of other cells times nothing
     let gone = run.netlist.cells[0].cell_type.clone();
@@ -2964,7 +3049,7 @@ fn each_kind_of_check_is_timed_with_the_library_named_for_it() {
     let error = time(
         &run.library,
         &TimingOptions {
-            hold_library: Some(&without),
+            hold_libraries: &[&without],
             ..plain
         },
     )

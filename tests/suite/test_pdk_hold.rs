@@ -896,7 +896,7 @@ fn early_data_is_delayed_for_the_corner_hold_is_checked_at() {
         rules: Some(&built.rules),
         paths: 3,
         propagated: false,
-        hold_library: Some(&fast),
+        hold_libraries: &[&fast],
         ..Default::default()
     };
     let placed = asic::repair_hold(

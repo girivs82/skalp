@@ -237,7 +237,7 @@ skalp build design.sk -t gates -o build/gates \
 | `--library-exclude <file>` | Cells not to use: one name per line, `*` matches any text, `#` starts a comment. Repeatable. A flow's own lists (cells kept for clock trees, cells that fail DRC) go here |
 | `--corner <name>=<file.lib>` | With `--lef`: the PDK's Liberty file of the same cells at another corner. The finished design is timed again with it and the result written as `design_timing_<name>.rpt`. Repeatable (see "Timing at other corners") |
 | `--setup-corner <name>` | The `--corner` the setup checks are timed at while the design is built (sizing, buffers and placement for timing, load repair). Without it, the library of `--library` |
-| `--hold-corner <name>` | The `--corner` the hold checks are timed at while the design is built (hold repair). Without it, the library of `--library` |
+| `--hold-corner <name>` | A `--corner` the hold checks are timed at while the design is built (hold repair). Repeatable: each end is then checked where it has the least to spare. Without it, the library of `--library` |
 | `--library-frequency <MHz>` | The frequency of clocks whose domain declares none (`'clk: 100MHz` declares one). The logic is mapped to fit the fastest clock |
 
 It writes:
@@ -1358,7 +1358,8 @@ A corner named only with `--corner` is measured: nothing is sized,
 buffered or delayed for it.
 
 **Building for corners.** `--setup-corner <name>` and `--hold-corner
-<name>` each name one of the corners given. While the design is built,
+<name>` each name one of the corners given; `--hold-corner` may be
+given more than once. While the design is built,
 every step that times it then takes its setup checks (and each net's
 slack and transition times) from the setup corner's library and its
 hold checks from the hold corner's: cells are sized, readers buffered
@@ -1367,6 +1368,14 @@ corner, and hold repair adds delay where data is too early at the fast
 one, as far as the slow corner's setup checks leave room. Each corner
 is timed as a whole of its own, its data against its own clocks; the
 two are never mixed in one check.
+
+Hold is not always hardest at the fast corner. A slow corner makes a
+clock tree slower too, and an input that arrives at its stated time
+is then early against the clock that reads it (a gf180mcu FIFO built
+for hold at the fast corner alone failed one such check at the slow
+one by 0.08 ns). With `--hold-corner fast --hold-corner slow` every
+hold check is taken where it has the least to spare, and the ends
+short of it are repaired for the corner they are shortest at.
 
 ```bash
 skalp build design.sk -t gates -o build \
@@ -1422,8 +1431,15 @@ Limits:
 - The estimates that choose a faster cell or a buffer before it is
   timed are of `--library`; what is kept is decided by the timing at
   the corners.
-- Each step is timed once per library in use, so a build for two
-  corners spends about twice as long timing.
+- Each step is timed once per library in use, and a design that is
+  far from its slow corner goes through many more rounds of sizing:
+  over 39 builds on the three PDKs, building for a slow and a fast
+  corner took 2.5 to 3.5 times as long as building for one.
+- A slow corner far out of reach is not brought nearer by naming it.
+  Of 28 such builds that failed their slow corner built for the
+  typical one, 21 came out better at it built for it, and 7 worse (by
+  up to 1.7 ns, where sizing filled the rows): a design is first
+  mapped for a frequency its cells can reach at that corner.
 
 **The layout as GDS.** With `--cell-gds` and `--gds-layer-map` the
 routed design is also written as `design_routed.gds`, the format a

@@ -360,7 +360,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   buffers and placement for timing, load repair and hold repair then
   work on the paths that are slow at the slow corner and the data that
   is too early at the fast one; each corner is timed as a whole of its
-  own. On sky130 the example FIFO at 150 MHz, which failed the slow
+  own. `--hold-corner` may be given more than once: a slow corner
+  slows clock trees, and an input can be early against them there. On sky130 the example FIFO at 150 MHz, which failed the slow
   corner by 0.94 ns built for the typical one, meets all three.
 - **Timing at other corners** — a design was timed only with the
   library it was built with, one corner of process, voltage and

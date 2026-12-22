@@ -2289,8 +2289,9 @@ impl Counter {
     assert!(at("slow") < at("same"));
 
     // Built for its corners: setup checks timed at one while the design
-    // is built, hold checks at another. The build's own report is then
-    // of those, and each agrees with that corner's own report.
+    // is built, hold checks at two. The build's own report is then of
+    // those, and agrees with the corners' own reports: its setup with
+    // the one, its hold with the worse of the two.
     let built_for = temp_dir.path().join("built_for");
     let output = build(
         &built_for,
@@ -2301,14 +2302,16 @@ impl Counter {
             "slow".to_string(),
             "--hold-corner".to_string(),
             "same".to_string(),
+            "--hold-corner".to_string(),
+            "slow".to_string(),
         ],
     );
     let stdout = text(&output.stdout);
     assert!(output.status.success(), "{stdout}{}", text(&output.stderr));
     assert!(
         stdout.contains(
-            "The design was built for setup checks at corner slow and hold checks at corner \
-             same"
+            "The design was built for setup checks at corner slow and hold checks at corners \
+             same and slow"
         ),
         "{stdout}"
     );
@@ -2316,8 +2319,8 @@ impl Counter {
     let report = read("design_timing.rpt");
     assert!(
         report.contains(
-            "Setup checks are timed with library demo_sc_slow, hold checks with library \
-             demo_sc_tt."
+            "Setup checks are timed with library demo_sc_slow, hold checks with libraries \
+             demo_sc_tt, demo_sc_slow (each end as it is where it has the least to spare)."
         ),
         "{report}"
     );
@@ -2328,6 +2331,7 @@ impl Counter {
     assert_eq!(
         worst(&report, "Hold"),
         worst(&read("design_timing_same.rpt"), "Hold")
+            .min(worst(&read("design_timing_slow.rpt"), "Hold"))
     );
     // Built for the slow corner, it does no worse there than the
     // design built without it
