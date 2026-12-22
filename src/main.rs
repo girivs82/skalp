@@ -3516,7 +3516,16 @@ fn place_on_pdk(
                     wired,
                 ),
             )?;
+            // The laid-out design as a netlist, to compare a layout with
+            let laid_out = filled.as_ref().map_or(&design, |(filled, _)| filled);
             let mut layout: Vec<String> = Vec::new();
+            if laid_out.power.is_some() {
+                let powered = output_dir.join("design_routed_powered.v");
+                fs::write(&powered, asic::netlist::powered_verilog(laid_out, &lef)?)?;
+                layout.push(format!(
+                    "   Netlist with power, taps and fill cells (for LVS) written to {powered:?}"
+                ));
+            }
             if let Some(map) = &placement.gds_layer_map {
                 let name = map.display().to_string();
                 let map = asic::gds::LayerMap::read(

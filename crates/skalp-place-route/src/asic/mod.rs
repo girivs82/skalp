@@ -44,6 +44,7 @@ pub mod gds;
 pub mod global;
 pub mod hold;
 pub mod lef;
+pub mod netlist;
 pub mod power;
 pub mod repair;
 pub mod route;
