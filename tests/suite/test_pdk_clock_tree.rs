@@ -104,6 +104,7 @@ pub(crate) fn build_on(
         paths: usize::MAX,
         propagated: false,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let repair = asic::RepairOptions {
         rules: Some(rules.clone()),
@@ -742,6 +743,7 @@ fn on_wires(built: &Built, aim_ps: Option<f64>) -> (GateNetlist, Placed, asic::W
         paths: usize::MAX,
         propagated: false,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let limit_ps = built.placed.clock_trees.as_ref().unwrap().max_slew_ps;
     let repair = aim_ps.map(|aim_ps| asic::RepairOptions {
@@ -1304,6 +1306,7 @@ fn tighter_trees_the_rows_have_no_room_for_leave_the_trees_that_fit() {
         paths: usize::MAX,
         propagated: false,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let repair = asic::RepairOptions {
         rules: Some(rules.clone()),

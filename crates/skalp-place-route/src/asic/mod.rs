@@ -299,6 +299,12 @@ pub fn time_at_corner(
     options: &TimingOptions,
 ) -> Result<Option<TimingReport>> {
     corner_fits(netlist, library, corner)?;
+    // The corner alone: both kinds of check with its library
+    let options = &TimingOptions {
+        setup_library: None,
+        hold_library: None,
+        ..*options
+    };
     match wires {
         None => time_placed(netlist, corner, lef, design, constraints, options),
         Some((routed, None)) => {
@@ -327,44 +333,7 @@ pub fn corner_fits(
     library: &skalp_lir::TechLibrary,
     corner: &skalp_lir::TechLibrary,
 ) -> Result<()> {
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for cell in &netlist.cells {
-        if !seen.insert(cell.cell_type.as_str()) {
-            continue;
-        }
-        // A cell the build's own library does not time (a tap) is not
-        // timed at the corner either
-        let Some(built) = library.get_cell(&cell.cell_type) else {
-            continue;
-        };
-        let Some(there) = corner.get_cell(&cell.cell_type) else {
-            return Err(AsicError::Design(format!(
-                "library {} has no cell {}, which the design is built of: a corner is \
-                 timed with a library of the same cells",
-                corner.name, cell.cell_type
-            )));
-        };
-        if there.inputs != built.inputs || there.outputs != built.outputs {
-            return Err(AsicError::Design(format!(
-                "cell {} has other pins in library {} ({} into {}) than in {} ({} into {}): \
-                 a corner is timed with a library of the same cells",
-                cell.cell_type,
-                corner.name,
-                there.inputs.join(" "),
-                there.outputs.join(" "),
-                library.name,
-                built.inputs.join(" "),
-                built.outputs.join(" "),
-            )));
-        }
-        if built.tables.is_some() && there.tables.is_none() {
-            return Err(AsicError::Design(format!(
-                "cell {} has no timing tables in library {}",
-                cell.cell_type, corner.name
-            )));
-        }
-    }
-    Ok(())
+    timing::same_cells(netlist, library, corner)
 }
 
 /// A placement report's figures that repair changes
@@ -2492,9 +2461,10 @@ fn hold_rounds(
         };
         let mut candidate = netlist.clone();
         let view = view_of(&candidate, library)?;
+        // A delay cell is as slow as it is where hold is checked
         let round = hold::repair_round(
             &mut candidate,
-            library,
+            timing_options.hold_library.unwrap_or(library),
             &view,
             &placed.design,
             lef,

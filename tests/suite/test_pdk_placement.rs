@@ -1262,6 +1262,8 @@ const NO_RULES: TimingOptions = TimingOptions {
     paths: 1,
     propagated: false,
     hold_short_of_ps: None,
+    setup_library: None,
+    hold_library: None,
 };
 
 /// The slowest transition on any net of a timed design that is no

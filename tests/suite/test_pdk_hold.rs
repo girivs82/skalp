@@ -106,13 +106,29 @@ END demo_sc__dly_1
 /// then read as PDK flows have it, on a list of cells not to build logic
 /// from and named as a cell to add delay with
 fn library(with_delay_cell: bool) -> TechLibrary {
+    library_at(with_delay_cell, 1.0)
+}
+
+/// [`library`] as it would be at another corner: every delay and
+/// transition time `times` as long, but for the clock buffers, so that
+/// the clocks reach the flip-flops as far apart as they did while the
+/// data between them takes another time
+fn library_at(with_delay_cell: bool, times: f64) -> TechLibrary {
     let text = if with_delay_cell {
         let end = LIBERTY.rfind('}').expect("the library group closes");
         format!("{}{}{}", &LIBERTY[..end], DELAY_LIBERTY, &LIBERTY[end..])
     } else {
         LIBERTY.to_string()
     };
-    let liberty = parse_liberty(&text).expect("the library parses");
+    let mut liberty = parse_liberty(&text).expect("the library parses");
+    if times != 1.0 {
+        liberty.args = vec![format!("demo_sc_x{times}")];
+        for cell in &mut liberty.groups {
+            if !CLOCK_BUFFERS.contains(&cell.name()) {
+                super::test_pdk_timing::scale_tables(cell, times);
+            }
+        }
+    }
     let clock_buffers: Vec<String> = CLOCK_BUFFERS.iter().map(|s| s.to_string()).collect();
     let delay: Vec<String> = if with_delay_cell {
         vec![DELAY_CELL.to_string()]
@@ -159,6 +175,7 @@ fn repaired(built: &mut Built, margin_ps: f64) -> Placed {
         paths: 3,
         propagated: false,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     asic::repair_hold(
         &mut built.netlist,
@@ -293,6 +310,7 @@ fn timing_lists_the_short_ends_and_where_delay_could_go() {
             paths: 0,
             propagated: true,
             hold_short_of_ps: Some(margin),
+            ..Default::default()
         },
     )
     .expect("the design is timed");
@@ -366,6 +384,7 @@ fn timing_lists_the_short_ends_and_where_delay_could_go() {
             paths: 0,
             propagated: true,
             hold_short_of_ps: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -568,6 +587,7 @@ fn edges(
             paths: 0,
             propagated: true,
             hold_short_of_ps: Some(margin_ps),
+            ..Default::default()
         },
     )
     .expect("the design is timed");
@@ -673,6 +693,7 @@ fn routed(built: &mut Built, hold: Option<&HoldOptions>) -> asic::Wires {
         paths: 3,
         propagated: true,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     asic::route_and_repair(
         &mut built.netlist,
@@ -775,6 +796,7 @@ fn data_too_early_on_its_routed_wires_is_delayed_there() {
             paths: 3,
             propagated: true,
             hold_short_of_ps: None,
+            ..Default::default()
         },
     )
     .expect("the design is timed")
@@ -823,5 +845,123 @@ fn a_design_that_meets_hold_on_its_wires_is_routed_once() {
     assert_eq!(
         with.timing.as_ref().unwrap().hold.worst_ps,
         without.timing.as_ref().unwrap().hold.worst_ps
+    );
+}
+
+/// Hold repair with the hold checks timed at a fast corner adds delay
+/// where data is too early there, which the design's own library does
+/// not see
+#[test]
+fn early_data_is_delayed_for_the_corner_hold_is_checked_at() {
+    let fast = library_at(false, 0.5);
+    let at_fast = |built: &Built, placed: &Placed| {
+        asic::time_at_corner(
+            &built.netlist,
+            &built.library,
+            &fast,
+            &built.lef,
+            &placed.design,
+            None,
+            &built.constraints,
+            &TimingOptions {
+                rules: Some(&built.rules),
+                paths: 3,
+                propagated: true,
+                ..Default::default()
+            },
+        )
+        .expect("the design is timed")
+        .expect("the design has a clock")
+    };
+
+    // Repaired with its own library alone, the design has its margin
+    // there, and not with cells twice as fast between clocks that are
+    // as far apart
+    let margin = 0.0;
+    let mut own = early(false);
+    let placed_own = repaired(&mut own, margin);
+    let after_own = placed_own.timing.as_ref().unwrap();
+    assert!(after_own.hold.worst_ps.unwrap() >= margin);
+    assert_eq!(after_own.corners, None);
+    let own_at_fast = at_fast(&own, &placed_own);
+    assert!(
+        own_at_fast.hold.worst_ps.unwrap() < margin - 20.0 && own_at_fast.hold.violations > 0,
+        "{:?}",
+        own_at_fast.hold.worst_ps
+    );
+
+    // Repaired with the hold checks at the fast corner
+    let mut built = early(false);
+    let options = TimingOptions {
+        rules: Some(&built.rules),
+        paths: 3,
+        propagated: false,
+        hold_library: Some(&fast),
+        ..Default::default()
+    };
+    let placed = asic::repair_hold(
+        &mut built.netlist,
+        &built.library,
+        &built.lef,
+        built.placed.clone(),
+        &HoldOptions {
+            margin_ps: margin,
+            max_slew_ps: None,
+        },
+        &built.constraints,
+        &options,
+    )
+    .expect("hold is repaired");
+    let report = placed.hold.as_ref().expect("hold repair reports");
+    let after = placed.timing.as_ref().expect("the design is timed");
+    assert_eq!(
+        after.corners,
+        Some((built.library.name.clone(), "demo_sc_x0.5".to_string()))
+    );
+    // What it reports of hold is the fast corner's: what was short
+    // there before, and met there now
+    let before = early(false);
+    let before_at_fast = at_fast(&before, &before.placed);
+    let short = |timing: &asic::timing::TimingReport| {
+        timing
+            .hold
+            .ends
+            .iter()
+            .filter(|end| end.slack_ps < margin)
+            .count()
+    };
+    assert_eq!(report.short, short(&before_at_fast));
+    assert_eq!(report.worst_before_ps, before_at_fast.hold.worst_ps);
+    assert!(
+        after.hold.worst_ps.unwrap() >= margin,
+        "{:?} after {report:?}; own {:?}",
+        after.hold.worst_ps,
+        placed_own.hold
+    );
+    assert!(report.unrepaired.is_empty() && report.held_by_setup == 0);
+    // ... as the design timed at that corner alone says too
+    let alone = at_fast(&built, &placed);
+    assert_eq!(alone.hold.worst_ps, after.hold.worst_ps);
+    assert_eq!(short(&alone), 0);
+    // No setup check of the design's own library paid for it, and
+    // those are the setup figures reported
+    assert_eq!(after.setup.violations, 0, "{:?}", after.setup.worst_ps);
+    assert_ne!(after.setup.worst_ps, alone.setup.worst_ps);
+    // More data is too early with faster cells, and takes more delay
+    assert!(
+        report.short >= placed_own.hold.as_ref().unwrap().short,
+        "{} against {}",
+        report.short,
+        placed_own.hold.as_ref().unwrap().short
+    );
+    assert!(
+        added(&built).len() > added(&own).len(),
+        "{} against {}",
+        added(&built).len(),
+        added(&own).len()
+    );
+    assert_eq!(
+        asic::check::check(&placed.design, &built.lef),
+        Vec::<String>::new()
     );
 }

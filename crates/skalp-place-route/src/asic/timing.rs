@@ -125,6 +125,14 @@ pub struct TimingOptions<'a> {
     /// many picoseconds, with the places on its earliest path where delay
     /// could be added ([`TimingReport::hold_short`])
     pub hold_short_of_ps: Option<f64>,
+    /// The library the latest arrivals (the setup checks, the nets'
+    /// slack and transitions) are timed with, where it is not the one
+    /// the design is built with: the cells at a slow corner
+    pub setup_library: Option<&'a TechLibrary>,
+    /// The library the earliest arrivals (the hold checks) are timed
+    /// with, where it is not the one the design is built with: the
+    /// cells at a fast corner
+    pub hold_library: Option<&'a TechLibrary>,
 }
 
 /// One pin along a path
@@ -269,6 +277,11 @@ pub struct TimingReport {
     pub hold_short: Vec<HoldShort>,
     /// What the timed input ports are driven by
     pub inputs: Inputs,
+    /// Where the two kinds of check were timed with libraries of their
+    /// own ([`TimingOptions::setup_library`],
+    /// [`TimingOptions::hold_library`]): the name of the one the setup
+    /// checks were timed with, and of the one the hold checks were
+    pub corners: Option<(String, String)>,
 }
 
 /// The slowest transition the edges on a net have, in picoseconds
@@ -2341,6 +2354,112 @@ fn analyze_with(
     options: &TimingOptions,
     routed: Option<(&Routed, Option<&Wired>)>,
 ) -> Result<TimingReport> {
+    let late = options.setup_library.unwrap_or(library);
+    let early = options.hold_library.unwrap_or(library);
+    for other in [late, early] {
+        if !std::ptr::eq(other, library) {
+            same_cells(netlist, library, other)?;
+        }
+    }
+    if std::ptr::eq(late, early) {
+        // One library for both kinds of check: one analysis
+        let mut report = analyze_one(netlist, late, design, lef, timed, options, routed)?;
+        if !std::ptr::eq(late, library) {
+            report.corners = Some((late.name.clone(), early.name.clone()));
+        }
+        return Ok(report);
+    }
+    // A corner is a world of its own: the hold checks at the fast one
+    // are of its early data against its own clocks, not against the
+    // slow one's. So the design is timed once with each library, and
+    // each kind of check taken from its own.
+    let mut report = analyze_one(
+        netlist,
+        late,
+        design,
+        lef,
+        timed,
+        &TimingOptions {
+            hold_short_of_ps: None,
+            ..*options
+        },
+        routed,
+    )?;
+    let fast = analyze_one(netlist, early, design, lef, timed, options, routed)?;
+    report.hold = fast.hold;
+    report.hold_short = fast.hold_short;
+    // What an input on a path that is too early has to spare against
+    // setup is what it has where setup is checked
+    for end in &mut report.hold_short {
+        for at in &mut end.pins {
+            let index = design.nets[at.net].pins.iter().position(|pin| {
+                matches!(pin, NetPin::Cell { component, pin }
+                    if *component == at.component && *pin == at.pin)
+            });
+            at.setup_slack_ps = index
+                .and_then(|index| report.pin_slack_ps[at.net].get(index).copied().flatten())
+                .unwrap_or(f64::INFINITY);
+        }
+    }
+    report.corners = Some((late.name.clone(), early.name.clone()));
+    Ok(report)
+}
+
+/// Whether `other` is a library of the cells `netlist` is built of in
+/// `library`: each with the same pins, and with timing tables where
+/// `library` has them. A library of other cells would time another
+/// design.
+pub fn same_cells(netlist: &GateNetlist, library: &TechLibrary, other: &TechLibrary) -> Result<()> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for cell in &netlist.cells {
+        if !seen.insert(cell.cell_type.as_str()) {
+            continue;
+        }
+        // A cell the build's own library does not time (a tap) is not
+        // timed at the corner either
+        let Some(built) = library.get_cell(&cell.cell_type) else {
+            continue;
+        };
+        let Some(there) = other.get_cell(&cell.cell_type) else {
+            return Err(AsicError::Design(format!(
+                "library {} has no cell {}, which the design is built of: a corner is \
+                 timed with a library of the same cells",
+                other.name, cell.cell_type
+            )));
+        };
+        if there.inputs != built.inputs || there.outputs != built.outputs {
+            return Err(AsicError::Design(format!(
+                "cell {} has other pins in library {} ({} into {}) than in {} ({} into {}): \
+                 a corner is timed with a library of the same cells",
+                cell.cell_type,
+                other.name,
+                there.inputs.join(" "),
+                there.outputs.join(" "),
+                library.name,
+                built.inputs.join(" "),
+                built.outputs.join(" "),
+            )));
+        }
+        if built.tables.is_some() && there.tables.is_none() {
+            return Err(AsicError::Design(format!(
+                "cell {} has no timing tables in library {}",
+                cell.cell_type, other.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The design timed with one library
+fn analyze_one(
+    netlist: &GateNetlist,
+    library: &TechLibrary,
+    design: &Design,
+    lef: &Lef,
+    timed: &TimedDesign,
+    options: &TimingOptions,
+    routed: Option<(&Routed, Option<&Wired>)>,
+) -> Result<TimingReport> {
     if let Some(clock) = timed.clocks.iter().find(|c| c.period_ps < 1.0) {
         return Err(AsicError::Design(format!(
             "clock `{}` has a period of {} ps, which is no period to time against",
@@ -2436,6 +2555,7 @@ fn analyze_with(
             .hold_short_of_ps
             .map(|margin| analysis.hold_short(&worst[EARLY], &passes, margin))
             .unwrap_or_default(),
+        corners: None,
     })
 }
 
@@ -2453,7 +2573,7 @@ impl TimingReport {
         });
         let _ = writeln!(
             out,
-            "Clocks are {}; wires are {}{}.\n",
+            "Clocks are {}; wires are {}{}.{}\n",
             if self.propagated {
                 "followed through their trees"
             } else {
@@ -2470,6 +2590,16 @@ impl TimingReport {
                 " and the PDK's extraction rules"
             } else {
                 " as if each were alone (no extraction rules given)"
+            },
+            match &self.corners {
+                Some((setup, hold)) if setup == hold => {
+                    format!("\nThe cells are timed with library {setup}.")
+                }
+                Some((setup, hold)) => format!(
+                    "\nSetup checks are timed with library {setup}, hold checks with \
+                     library {hold}."
+                ),
+                None => String::new(),
             }
         );
         let inputs = &self.inputs;

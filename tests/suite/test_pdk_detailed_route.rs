@@ -750,6 +750,7 @@ fn wires_kept_through_a_repair_are_as_sound_as_new_ones() {
         paths: 1,
         propagated: true,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let wires = asic::route_and_repair(
         &mut built.netlist,
@@ -787,6 +788,7 @@ fn wires_kept_through_a_repair_are_as_sound_as_new_ones() {
         paths: 1,
         propagated: true,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let wires = asic::route_and_repair(
         &mut built.netlist,
@@ -876,6 +878,7 @@ fn a_net_just_within_the_transition_limit_is_repaired_with_a_margin() {
             paths: 1,
             propagated: true,
             hold_short_of_ps: None,
+            ..Default::default()
         };
         asic::route_and_repair(
             &mut built.netlist,
@@ -948,6 +951,7 @@ fn a_net_just_within_the_transition_limit_is_repaired_with_a_margin() {
         paths: 1,
         propagated: true,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     assert!(asic::route_and_repair(
         &mut built.netlist,
@@ -2516,6 +2520,7 @@ fn routed_with_a_diode(limit: f64, named: bool) -> (Built, skalp_place_route::as
         paths: 1,
         propagated: true,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let wires = asic::route_and_repair(
         &mut built.netlist,

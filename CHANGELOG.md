@@ -354,6 +354,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   -0.016 to +0.126 ns); the 24 standard builds are byte for byte as
   before. Whether this was all of the Mac's difference is still to
   be run on the Mac.
+- **Building for corners** — `--setup-corner <name>` and
+  `--hold-corner <name>` name the `--corner` whose library the setup
+  and the hold checks are timed with while the design is built. Sizing,
+  buffers and placement for timing, load repair and hold repair then
+  work on the paths that are slow at the slow corner and the data that
+  is too early at the fast one; each corner is timed as a whole of its
+  own. On sky130 the example FIFO at 150 MHz, which failed the slow
+  corner by 0.94 ns built for the typical one, meets all three.
 - **Timing at other corners** — a design was timed only with the
   library it was built with, one corner of process, voltage and
   temperature. `--corner <name>=<file.lib>` (repeatable) names the

@@ -79,6 +79,7 @@ fn time(mut netlist: GateNetlist, library: TechLibrary, constraints: &TimingCons
             paths: usize::MAX,
             propagated: false,
             hold_short_of_ps: None,
+            ..Default::default()
         },
     )
     .expect("the design is timed");
@@ -1268,6 +1269,7 @@ fn a_design_with_drawn_wires_is_timed_with_them() {
         paths: usize::MAX,
         propagated: false,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let time = |wired| {
         match wired {
@@ -1415,6 +1417,7 @@ fn a_routed_design_is_timed_with_the_wires_its_routes_lay() {
         paths: usize::MAX,
         propagated: false,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let report = asic::time_routed(
         &run.netlist,
@@ -1673,6 +1676,7 @@ fn placing_for_timing_keeps_the_best_placement_it_measures() {
         paths: 0,
         propagated: false,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let repair = asic::RepairOptions {
         rules: Some(rules.clone()),
@@ -1859,6 +1863,7 @@ fn cells_on_failing_paths_are_sized_for_timing_before_any_is_moved() {
         paths: 0,
         propagated: false,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let repair = asic::RepairOptions {
         rules: Some(rules.clone()),
@@ -1974,6 +1979,7 @@ fn readers_with_slack_to_spare_are_buffered_for_timing() {
         paths: 0,
         propagated: false,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let repair = asic::RepairOptions {
         rules: Some(rules.clone()),
@@ -2126,6 +2132,7 @@ fn a_placement_for_timing_whose_wires_do_not_fit_the_tracks_is_not_kept() {
         paths: 0,
         propagated: false,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let repair = asic::RepairOptions {
         rules: Some(rules.clone()),
@@ -2218,6 +2225,7 @@ fn cells_for_timing_that_leave_no_room_to_place_again_are_taken_back() {
         paths: 0,
         propagated: false,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let repair = asic::RepairOptions {
         rules: Some(rules.clone()),
@@ -2310,6 +2318,7 @@ fn placing_for_timing_in_rows_with_no_room_keeps_the_placement_that_fits() {
         paths: 0,
         propagated: false,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let repair = asic::RepairOptions {
         rules: Some(rules.clone()),
@@ -2384,6 +2393,7 @@ fn cells_on_paths_that_fail_on_their_wires_are_sized_again() {
         paths: 0,
         propagated: false,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let repair = asic::RepairOptions {
         rules: Some(rules.clone()),
@@ -2537,6 +2547,7 @@ fn a_round_of_sizing_the_estimate_times_worse_is_not_routed() {
         paths: 0,
         propagated: false,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let repair = asic::RepairOptions {
         rules: Some(rules.clone()),
@@ -2611,38 +2622,41 @@ fn a_round_of_sizing_the_estimate_times_worse_is_not_routed() {
     );
 }
 
+/// Every delay and every transition time of a Liberty group `times` as
+/// long: the cells as they would be at another corner
+pub(super) fn scale_tables(group: &mut skalp_lir::liberty::Group, times: f64) {
+    use skalp_lir::liberty::Value;
+    let table = [
+        "cell_rise",
+        "cell_fall",
+        "rise_transition",
+        "fall_transition",
+    ];
+    if table.contains(&group.kind.as_str()) {
+        for (name, value) in &mut group.attributes {
+            if let (true, Value::Complex(rows)) = (name == "values", value) {
+                for row in rows {
+                    let scaled: Vec<String> = row
+                        .split(',')
+                        .map(|v| format!("{:.6}", v.trim().parse::<f64>().unwrap() * times))
+                        .collect();
+                    *row = scaled.join(", ");
+                }
+            }
+        }
+    }
+    for inner in &mut group.groups {
+        scale_tables(inner, times);
+    }
+}
+
 /// The fixture library as it would be at another corner: every delay
 /// and every transition time `times` as long, and whatever else `alter`
 /// does to the cells
 fn corner(times: f64, alter: impl Fn(&mut Vec<skalp_lir::liberty::Group>)) -> TechLibrary {
-    use skalp_lir::liberty::{Group, Value};
-    fn scale(group: &mut Group, times: f64) {
-        let table = [
-            "cell_rise",
-            "cell_fall",
-            "rise_transition",
-            "fall_transition",
-        ];
-        if table.contains(&group.kind.as_str()) {
-            for (name, value) in &mut group.attributes {
-                if let (true, Value::Complex(rows)) = (name == "values", value) {
-                    for row in rows {
-                        let scaled: Vec<String> = row
-                            .split(',')
-                            .map(|v| format!("{:.6}", v.trim().parse::<f64>().unwrap() * times))
-                            .collect();
-                        *row = scaled.join(", ");
-                    }
-                }
-            }
-        }
-        for inner in &mut group.groups {
-            scale(inner, times);
-        }
-    }
     let mut liberty = parse_liberty(LIBERTY).expect("the fixture library parses");
     liberty.args = vec![format!("demo_sc_x{times}")];
-    scale(&mut liberty, times);
+    scale_tables(&mut liberty, times);
     alter(&mut liberty.groups);
     import_liberty(&liberty, &[])
         .expect("the corner's library imports")
@@ -2662,6 +2676,7 @@ fn a_finished_design_is_timed_again_with_a_corners_library() {
         paths: usize::MAX,
         propagated: false,
         hold_short_of_ps: None,
+        ..Default::default()
     };
     let at = |library: &TechLibrary, wires| {
         asic::time_at_corner(
@@ -2797,4 +2812,163 @@ fn a_finished_design_is_timed_again_with_a_corners_library() {
         error.contains(&format!("cell {turned} has other pins")),
         "{error}"
     );
+}
+
+#[test]
+fn each_kind_of_check_is_timed_with_the_library_named_for_it() {
+    use skalp_place_route::asic::design::NetPin;
+    let run = time_source(LINK);
+    let routed = route(&run.design, &run.lef, &RouteOptions::default()).expect("the design routes");
+    let rules = rules();
+    let (slow, fast) = (corner(2.0, |_| ()), corner(0.5, |_| ()));
+    // A margin that leaves ends short of their hold checks, to list
+    let margin = run.report.hold.worst_ps.unwrap() + 400.0;
+    let plain = TimingOptions {
+        rules: Some(&rules),
+        paths: usize::MAX,
+        propagated: false,
+        hold_short_of_ps: Some(margin),
+        ..Default::default()
+    };
+    let time = |library: &TechLibrary, options: &TimingOptions| {
+        asic::time_routed(
+            &run.netlist,
+            library,
+            &run.lef,
+            &run.design,
+            &routed,
+            &run.constraints,
+            options,
+        )
+    };
+    let timed = |library: &TechLibrary, options: &TimingOptions| {
+        time(library, options)
+            .expect("the design is timed")
+            .expect("the design has a clock")
+    };
+    let (at_slow, at_fast) = (timed(&slow, &plain), timed(&fast, &plain));
+    let own = timed(&run.library, &plain);
+    assert_eq!(own.corners, None);
+    assert!(!own.text().contains("timed with library"));
+
+    // Setup at the slow corner and hold at the fast one: what is of the
+    // latest data is the slow library's, what is of the earliest the
+    // fast one's
+    let both = timed(
+        &run.library,
+        &TimingOptions {
+            setup_library: Some(&slow),
+            hold_library: Some(&fast),
+            ..plain
+        },
+    );
+    assert_eq!(both.setup, at_slow.setup);
+    assert_eq!(both.net_slack_ps, at_slow.net_slack_ps);
+    assert_eq!(both.pin_slack_ps, at_slow.pin_slack_ps);
+    assert_eq!(both.net_slew_ps, at_slow.net_slew_ps);
+    assert_eq!(both.clocks, at_slow.clocks);
+    assert_eq!(both.longest_path_ps, at_slow.longest_path_ps);
+    assert_eq!(both.hold, at_fast.hold);
+    assert_ne!(both.setup, own.setup);
+    assert_ne!(both.hold, own.hold);
+    assert_eq!(
+        both.corners,
+        Some(("demo_sc_x2".to_string(), "demo_sc_x0.5".to_string()))
+    );
+    assert!(
+        both.text().contains(
+            "\nSetup checks are timed with library demo_sc_x2, hold checks with library \
+             demo_sc_x0.5.\n"
+        ),
+        "{}",
+        both.text()
+    );
+
+    // The ends short of their hold checks are the fast corner's, and so
+    // is the way to each; what an input on the way has to spare against
+    // setup is what it has at the slow corner
+    assert!(!both.hold_short.is_empty());
+    assert_eq!(both.hold_short.len(), at_fast.hold_short.len());
+    let mut tighter = 0;
+    for (short, fast_short) in both.hold_short.iter().zip(&at_fast.hold_short) {
+        assert_eq!(
+            (&short.end, short.short_ps),
+            (&fast_short.end, fast_short.short_ps)
+        );
+        assert_eq!(short.pins.len(), fast_short.pins.len());
+        for (at, fast_at) in short.pins.iter().zip(&fast_short.pins) {
+            assert_eq!(
+                (at.component, &at.pin, at.net, at.slew_ps, at.gain_ps),
+                (
+                    fast_at.component,
+                    &fast_at.pin,
+                    fast_at.net,
+                    fast_at.slew_ps,
+                    fast_at.gain_ps
+                )
+            );
+            let index = run.design.nets[at.net]
+                .pins
+                .iter()
+                .position(|pin| {
+                    matches!(pin, NetPin::Cell { component, pin }
+                        if *component == at.component && *pin == at.pin)
+                })
+                .expect("the pin is on its net");
+            let spare = at_slow.pin_slack_ps[at.net][index].unwrap_or(f64::INFINITY);
+            assert_eq!(at.setup_slack_ps, spare, "{}", short.end);
+            tighter += usize::from(at.setup_slack_ps < fast_at.setup_slack_ps - 1.0);
+        }
+    }
+    assert!(tighter > 0, "slow cells leave less to spare against setup");
+
+    // One library named for both is that library's own timing
+    let all_slow = timed(
+        &run.library,
+        &TimingOptions {
+            setup_library: Some(&slow),
+            hold_library: Some(&slow),
+            ..plain
+        },
+    );
+    assert_eq!(
+        all_slow.corners,
+        Some(("demo_sc_x2".to_string(), "demo_sc_x2".to_string()))
+    );
+    assert!(all_slow
+        .text()
+        .contains("\nThe cells are timed with library demo_sc_x2.\n"));
+    assert_eq!(
+        TimingReport {
+            corners: None,
+            ..all_slow
+        },
+        at_slow
+    );
+    // Only one named: the other kind stays with the design's own
+    let hold_only = timed(
+        &run.library,
+        &TimingOptions {
+            hold_library: Some(&fast),
+            ..plain
+        },
+    );
+    assert_eq!(hold_only.setup, own.setup);
+    assert_eq!(hold_only.hold, at_fast.hold);
+
+    // A library of other cells times nothing
+    let gone = run.netlist.cells[0].cell_type.clone();
+    let without = corner(0.5, |cells| {
+        cells.retain(|cell| !(cell.kind == "cell" && cell.name() == gone));
+    });
+    let error = time(
+        &run.library,
+        &TimingOptions {
+            hold_library: Some(&without),
+            ..plain
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains(&format!("has no cell {gone}")), "{error}");
 }
