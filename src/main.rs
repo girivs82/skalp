@@ -3007,6 +3007,12 @@ fn place_on_pdk(
         lef.read_tracks(&text, &path.display().to_string())?;
     }
     let lef = lef;
+    // A corner's library that is not of these cells is refused now, not
+    // after the design is built (it is asked again of the finished
+    // design, whose cells repair has changed)
+    for (_, corner) in corners {
+        asic::corner_fits(netlist, library, corner)?;
+    }
     let rules = placement
         .extraction_rules
         .as_deref()

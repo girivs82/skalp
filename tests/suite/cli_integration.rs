@@ -2303,4 +2303,21 @@ impl Counter {
         let stderr = text(&output.stderr);
         assert!(stderr.contains(message), "{corners:?}: {stderr}");
     }
+
+    // A library of other cells is refused before anything is placed
+    let other = temp_dir.path().join("other_sc.lib");
+    let cells = fs::read_to_string(&slow_path).unwrap();
+    assert!(cells.contains("demo_sc__"));
+    fs::write(&other, cells.replace("demo_sc__", "other_sc__")).unwrap();
+    let refused = temp_dir.path().join("other_cells");
+    let output = build(&refused, &[format!("slow={}", other.display())]);
+    assert!(!output.status.success());
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("library demo_sc_slow has no cell demo_sc__")
+            && stderr.contains("a corner is timed with a library of the same cells"),
+        "{stderr}"
+    );
+    assert!(!refused.join("design_placed.def").exists());
+    assert!(!refused.join("design_routed.def").exists());
 }

@@ -298,6 +298,35 @@ pub fn time_at_corner(
     constraints: &skalp_lir::timing_constraints::TimingConstraints,
     options: &TimingOptions,
 ) -> Result<Option<TimingReport>> {
+    corner_fits(netlist, library, corner)?;
+    match wires {
+        None => time_placed(netlist, corner, lef, design, constraints, options),
+        Some((routed, None)) => {
+            time_routed(netlist, corner, lef, design, routed, constraints, options)
+        }
+        Some((routed, Some(wired))) => time_wired(
+            netlist,
+            corner,
+            lef,
+            design,
+            routed,
+            wired,
+            constraints,
+            options,
+        ),
+    }
+}
+
+/// Whether `corner` is a library of the cells `netlist` is built of in
+/// `library`: each with the same pins, and with timing tables where the
+/// build's own library has them. [`time_at_corner`] asks this of the
+/// finished design; a flow can ask it of the netlist it starts from, to
+/// refuse a library of other cells before it has built anything.
+pub fn corner_fits(
+    netlist: &skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    corner: &skalp_lir::TechLibrary,
+) -> Result<()> {
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for cell in &netlist.cells {
         if !seen.insert(cell.cell_type.as_str()) {
@@ -335,22 +364,7 @@ pub fn time_at_corner(
             )));
         }
     }
-    match wires {
-        None => time_placed(netlist, corner, lef, design, constraints, options),
-        Some((routed, None)) => {
-            time_routed(netlist, corner, lef, design, routed, constraints, options)
-        }
-        Some((routed, Some(wired))) => time_wired(
-            netlist,
-            corner,
-            lef,
-            design,
-            routed,
-            wired,
-            constraints,
-            options,
-        ),
-    }
+    Ok(())
 }
 
 /// A placement report's figures that repair changes
