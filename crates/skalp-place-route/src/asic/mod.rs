@@ -734,6 +734,10 @@ pub struct RoutedSizing {
     pub sized: usize,
     /// Rounds routed and measured that were not kept
     pub not_kept: usize,
+    /// Rounds that were not routed: the same cells as a round tried
+    /// before, or clearly worse already with the wires as placement
+    /// estimates them
+    pub not_routed: usize,
     /// The rows had no room for the cells a round wanted
     pub no_room: bool,
     /// The share of the worst slack below which the next round sizes a
@@ -1384,6 +1388,17 @@ pub fn route_and_repair(
     })
 }
 
+/// A round of sizing on the wires is routed only if the wires as
+/// placement estimates them do not time it worse than the design as it
+/// is by more than this, in picoseconds: routing is the dear part of a
+/// round, and the estimate tells most of the rounds apart that are not
+/// kept. (Measured on 66 rounds of sky130, gf180mcu and IHP builds at
+/// rates they fail: the estimate and the wires agreed on a round's gain
+/// or loss within some 20 ps for all but two; of the 31 rounds the
+/// estimate timed worse by more than 6.8 ps none was kept, and the 16
+/// that were kept it timed between 2.6 ps worse and 120 ps better.)
+const MOST_ESTIMATED_LOSS_PS: f64 = 5.0;
+
 /// One kept round of sizing for timing on the wires of `design`, or
 /// `None` when the design meets its setup checks on them or no round
 /// that was tried is better.
@@ -1402,7 +1417,10 @@ pub fn route_and_repair(
 /// metal than the antenna rules allow. A round that is not kept takes
 /// the worse half of the paths next, as before placement
 /// ([`place_for_timing`]); `so_far` counts all of them, over all calls,
-/// up to [`MAX_SPEED_ROUNDS`] routings.
+/// up to [`MAX_SPEED_ROUNDS`] routings. A round is not routed at all
+/// where it changes the same cells as one already tried, or where the
+/// wires as estimated time it clearly worse
+/// ([`MOST_ESTIMATED_LOSS_PS`]).
 #[allow(clippy::too_many_arguments)]
 fn sized_on_wires(
     netlist: &skalp_lir::GateNetlist,
@@ -1449,6 +1467,20 @@ fn sized_on_wires(
     let (slow_now, unrouted_now) = (slow(design, now), unrouted(laid));
     let over_now = over(design, laid);
     let view = view_of(netlist, library)?;
+    // The worst setup slack with the wires as placement estimates them
+    let estimate = |netlist: &skalp_lir::GateNetlist, design: &Design| -> Result<f64> {
+        Ok(time_placed(
+            netlist,
+            library,
+            lef,
+            design,
+            laying.constraints,
+            &laying.options,
+        )?
+        .map_or(f64::INFINITY, |timing| figures(&timing).0))
+    };
+    let estimated_now = estimate(netlist, design)?;
+    let mut tried: Vec<Vec<String>> = Vec::new();
     while so_far.rounds + so_far.not_kept < MAX_SPEED_ROUNDS && !so_far.no_room {
         let mut candidate = netlist.clone();
         let round = repair::speed_round(
@@ -1492,6 +1524,32 @@ fn sized_on_wires(
                     .join("; ")
             )));
         }
+        // Routing is the dear part of a round: one that is the same
+        // as one tried, or that the wires as estimated already time
+        // clearly worse, is not routed
+        let cells: Vec<String> = candidate
+            .cells
+            .iter()
+            .map(|cell| cell.cell_type.clone())
+            .collect();
+        let estimated = estimate(&candidate, &next)?;
+        log::debug!(
+            "sizing for timing on the wires: {} cells (paths below {:.1} ps), by the estimate \
+             setup {:.1} ps (was {:.1})",
+            round.resized,
+            best.0 * so_far.share,
+            estimated,
+            estimated_now
+        );
+        if tried.contains(&cells) || estimated < estimated_now - MOST_ESTIMATED_LOSS_PS {
+            so_far.not_routed += 1;
+            if so_far.share > 0.8 {
+                break;
+            }
+            so_far.share = (1.0 + so_far.share) / 2.0;
+            continue;
+        }
+        tried.push(cells);
         let then = laying.lay_with(
             &candidate,
             &next,

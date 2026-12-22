@@ -1567,8 +1567,8 @@ mod tests {
     fn test_get_pass_sequence() {
         let engine = SynthEngine::with_preset(SynthPreset::Quick);
         let passes = engine.get_pass_sequence();
-        assert!(passes.contains(&"strash".to_string()));
-        assert!(passes.contains(&"dce".to_string()));
+        assert!(passes.iter().any(|i| i == "strash"));
+        assert!(passes.iter().any(|i| i == "dce"));
     }
 
     #[test]

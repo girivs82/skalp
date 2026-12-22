@@ -697,7 +697,7 @@ mod tests {
         tracker.link_property("REQ-001", "safety_prop");
 
         let req = tracker.get_requirement("REQ-001").unwrap();
-        assert!(req.properties.contains(&"safety_prop".to_string()));
+        assert!(req.properties.iter().any(|i| i == "safety_prop"));
 
         let reqs = tracker.get_requirements_by_property("safety_prop");
         assert_eq!(reqs.len(), 1);

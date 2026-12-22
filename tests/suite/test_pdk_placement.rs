@@ -645,8 +645,14 @@ fn a_group_is_put_behind_the_buffer_that_reaches_it_soonest() {
     let mut as_quick = library.clone();
     as_quick.add_cell(cell.clone());
     let cells = buffered_with(&as_quick);
-    assert!(cells.contains(&"demo_sc__dly_8".to_string()), "{cells:?}");
-    assert!(!cells.contains(&"demo_sc__buf_8".to_string()), "{cells:?}");
+    assert!(
+        cells.iter().any(|i: &String| i == "demo_sc__dly_8"),
+        "{cells:?}"
+    );
+    assert!(
+        !cells.iter().any(|i: &String| i == "demo_sc__buf_8"),
+        "{cells:?}"
+    );
 
     // A delay cell is such a one: it drives the load within the slew
     // target, small, and late. It is the smallest that will do, and it
@@ -657,7 +663,10 @@ fn a_group_is_put_behind_the_buffer_that_reaches_it_soonest() {
     }
     library.add_cell(cell);
     let cells = buffered_with(&library);
-    assert!(!cells.contains(&"demo_sc__dly_8".to_string()), "{cells:?}");
+    assert!(
+        !cells.iter().any(|i: &String| i == "demo_sc__dly_8"),
+        "{cells:?}"
+    );
     assert!(cells.iter().all(|c| c.starts_with("demo_sc__buf_")));
 }
 

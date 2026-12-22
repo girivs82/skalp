@@ -70,14 +70,23 @@ fn only_a_requested_top_gets_a_default_specialization() {
             .collect()
     };
     let plain = names(skalp_frontend::parse_and_build_compilation_context(&path).unwrap());
-    assert!(!plain.contains(&"Stepper_1".to_string()), "{plain:?}");
+    assert!(
+        !plain.iter().any(|i: &String| i == "Stepper_1"),
+        "{plain:?}"
+    );
 
     let ctx = skalp_frontend::parse_and_build_compilation_context_for_top(&path, None, "Stepper")
         .unwrap();
     assert_eq!(ctx.top_module.as_deref(), Some("Stepper_1"));
     let with_top = names(ctx);
-    assert!(with_top.contains(&"Stepper_1".to_string()), "{with_top:?}");
-    assert!(with_top.contains(&"Stepper_3".to_string()), "{with_top:?}");
+    assert!(
+        with_top.iter().any(|i: &String| i == "Stepper_1"),
+        "{with_top:?}"
+    );
+    assert!(
+        with_top.iter().any(|i: &String| i == "Stepper_3"),
+        "{with_top:?}"
+    );
 
     let ctx =
         skalp_frontend::parse_and_build_compilation_context_for_top(&path, None, "TripleStepper")

@@ -729,6 +729,13 @@ wires:
   than the transition target, in the design or in its clock trees, no
   more nets without wires, and no more gates over an antenna limit. A round that is not kept is tried on the
   worse half of the failing paths, as before placement;
+- routing is the dear part of a round, so a round is routed only if
+  it has a chance: not where it changes the same cells as a round
+  already tried, and not where the design with the wires as placement
+  estimates them is already more than 5 ps worse for it (on the rounds
+  measured, the estimate and the drawn wires agreed on what a round
+  gains or loses within some 20 ps, and no round the estimate timed
+  worse by more than 7 ps was better on its wires);
 - at most twelve rounds are routed, kept or not.
 
 ```
@@ -736,11 +743,13 @@ wires:
 ```
 
 The rounds that were routed and not kept are counted on the same line
-(`; 3 more rounds were routed and not kept`), and where none was kept
-the line says that instead: their routing is part of the build's time.
+(`; 3 more rounds were routed and not kept`), since their routing is
+part of the build's time, and so are those that were not routed. Where
+none was kept the line says that instead:
 
 ```
-   On their routed wires the paths failed a setup check (worst slack -0.557 ns): faster cells on them were routed in 4 rounds and not kept, being no better there or worse for a rule
+   On their routed wires the paths failed a setup check (worst slack -0.978 ns): faster cells on them were routed in 2 rounds and not kept, being no better there or worse for a rule; 2 rounds were not routed, being worse already on estimated wires or the same as one tried
+   On their routed wires the paths failed a setup check (worst slack -0.320 ns): no faster cells on them were worth routing; 4 rounds were not routed, being worse already on estimated wires or the same as one tried
 ```
 
 This is worth most where a path fails by tens of picoseconds: the

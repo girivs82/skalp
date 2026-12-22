@@ -790,7 +790,8 @@ mod tests {
         // High FIT cell should be more critical
         assert!(sensitivity
             .critical_parameters
-            .contains(&"high_fit_cell".to_string()));
+            .iter()
+            .any(|i| i == "high_fit_cell"));
     }
 
     #[test]

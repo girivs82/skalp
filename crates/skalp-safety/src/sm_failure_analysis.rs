@@ -1263,7 +1263,8 @@ mod tests {
         // Verify the unprotected cell is func3
         assert!(coverage
             .unprotected_cells
-            .contains(&"top.func3_unprotected".to_string()));
+            .iter()
+            .any(|i| i == "top.func3_unprotected"));
     }
 
     #[test]
@@ -1394,8 +1395,8 @@ mod tests {
         assert_eq!(redundant.len(), 1);
 
         let protectors = coverage.get_protectors("top.func1").unwrap();
-        assert!(protectors.contains(&"SM_A".to_string()));
-        assert!(protectors.contains(&"SM_B".to_string()));
+        assert!(protectors.iter().any(|i| i == "SM_A"));
+        assert!(protectors.iter().any(|i| i == "SM_B"));
     }
 
     #[test]
@@ -1418,11 +1419,11 @@ mod tests {
         let fanin = trace_fanin_cone(&netlist, "top.sm.voter", None);
 
         // Fanin of SM voter should include func2 and func1 (and the voter itself)
-        assert!(fanin.contains(&"top.sm.voter".to_string()));
-        assert!(fanin.contains(&"top.func2".to_string()));
-        assert!(fanin.contains(&"top.func1".to_string()));
+        assert!(fanin.iter().any(|i| i == "top.sm.voter"));
+        assert!(fanin.iter().any(|i| i == "top.func2"));
+        assert!(fanin.iter().any(|i| i == "top.func1"));
         // Should NOT include func3 (it's not in the fanin)
-        assert!(!fanin.contains(&"top.func3_unprotected".to_string()));
+        assert!(!fanin.iter().any(|i| i == "top.func3_unprotected"));
     }
 
     #[test]
@@ -1431,10 +1432,10 @@ mod tests {
         let fanout = trace_fanout_cone(&netlist, "top.func1", None);
 
         // Fanout of func1 should include func2 and SM voter (and func1 itself)
-        assert!(fanout.contains(&"top.func1".to_string()));
-        assert!(fanout.contains(&"top.func2".to_string()));
-        assert!(fanout.contains(&"top.sm.voter".to_string()));
+        assert!(fanout.iter().any(|i| i == "top.func1"));
+        assert!(fanout.iter().any(|i| i == "top.func2"));
+        assert!(fanout.iter().any(|i| i == "top.sm.voter"));
         // Should NOT include func3
-        assert!(!fanout.contains(&"top.func3_unprotected".to_string()));
+        assert!(!fanout.iter().any(|i| i == "top.func3_unprotected"));
     }
 }

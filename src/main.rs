@@ -1,4 +1,11 @@
 #![allow(unused_variables)]
+// The parser clap derives for `Commands` builds every subcommand's
+// options in one function, whose frame is large in a build that is not
+// optimized. It is called once, in `main`, and an attribute on the enum
+// does not reach the derived code. (The lint is new in Rust 1.102 and
+// unknown to the releases before it.)
+#![allow(unknown_lints)]
+#![allow(clippy::large_unopt_stack_frames)]
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -3314,7 +3321,7 @@ fn place_on_pdk(
     if let Some(sized) = wires
         .as_ref()
         .and_then(|wires| wires.sized.as_ref())
-        .filter(|sized| sized.rounds + sized.not_kept > 0)
+        .filter(|sized| sized.rounds + sized.not_kept + sized.not_routed > 0)
     {
         let tried = match sized.not_kept {
             0 => String::new(),
@@ -3326,11 +3333,21 @@ fn place_on_pdk(
         } else {
             ""
         };
+        let spared = match sized.not_routed {
+            0 => String::new(),
+            1 => "; 1 round was not routed, being worse already on estimated wires or the \
+                  same as one tried"
+                .to_string(),
+            rounds => format!(
+                "; {rounds} rounds were not routed, being worse already on estimated wires or \
+                 the same as one tried"
+            ),
+        };
         if sized.rounds > 0 {
             println!(
                 "   On their routed wires the paths failed a setup check (worst slack {:.3} \
                  ns): {} cells on them replaced by faster ones, and the design routed again {} \
-                 (worst slack {:.3} ns){tried}{no_room}",
+                 (worst slack {:.3} ns){tried}{spared}{no_room}",
                 sized.before_ps.0 / 1000.0,
                 sized.sized,
                 match sized.rounds {
@@ -3339,16 +3356,22 @@ fn place_on_pdk(
                 },
                 sized.after_ps.0 / 1000.0,
             );
-        } else {
+        } else if sized.not_kept > 0 {
             println!(
                 "   On their routed wires the paths failed a setup check (worst slack {:.3} \
                  ns): faster cells on them were routed in {} and not kept, being no better \
-                 there or worse for a rule{no_room}",
+                 there or worse for a rule{spared}{no_room}",
                 sized.before_ps.0 / 1000.0,
                 match sized.not_kept {
                     1 => "1 round".to_string(),
                     rounds => format!("{rounds} rounds"),
                 },
+            );
+        } else {
+            println!(
+                "   On their routed wires the paths failed a setup check (worst slack {:.3} \
+                 ns): no faster cells on them were worth routing{spared}{no_room}",
+                sized.before_ps.0 / 1000.0,
             );
         }
     }

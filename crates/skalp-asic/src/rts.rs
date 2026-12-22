@@ -877,7 +877,7 @@ impl ResetTreeSynthesizer {
         let mut total_delay = 0.0;
 
         for net in nets {
-            if net.sinks.contains(&sink_instance.to_string()) {
+            if net.sinks.iter().any(|i: &String| i == sink_instance) {
                 // Find the driver buffer
                 if let Some(buffer) = buffers.iter().find(|b| b.name == net.driver) {
                     total_delay += buffer.delay;

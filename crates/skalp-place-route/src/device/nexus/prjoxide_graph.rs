@@ -1494,22 +1494,26 @@ mod tests {
         };
         let output = drivers("R28C159_JPADDO_SEIO33_CORE_IOB");
         assert!(
-            output.contains(&"R28C158_JCIBMUXOUTC0".to_string()),
+            output.iter().any(|i: &String| i == "R28C158_JCIBMUXOUTC0"),
             "{output:?}"
         );
         assert!(
-            !output.contains(&"R28C158_JCIBMUXOUTB4".to_string()),
+            !output.iter().any(|i: &String| i == "R28C158_JCIBMUXOUTB4"),
             "{output:?}"
         );
         let tristate = drivers("R28C159_JPADDT_SEIO33_CORE_IOB");
         assert!(
-            tristate.contains(&"R28C158_JCIBMUXOUTB4".to_string()),
+            tristate
+                .iter()
+                .any(|i: &String| i == "R28C158_JCIBMUXOUTB4"),
             "{tristate:?}"
         );
         // Pad A's wiring is the same in both slots.
         let output_a = drivers("R28C159_JPADDO_SEIO33_CORE_IOA");
         assert!(
-            output_a.contains(&"R28C158_JCIBMUXOUTA0".to_string()),
+            output_a
+                .iter()
+                .any(|i: &String| i == "R28C158_JCIBMUXOUTA0"),
             "{output_a:?}"
         );
     }
