@@ -1365,6 +1365,23 @@ keeps a structure for each kind of via and paths for the wires). Magic
 adds slivers of implant between abutting cells on sky130, which
 neither has.
 
+**The netlist a layout is compared with.** Beside the routed DEF the
+build writes `design_routed_powered.v`: the design as laid out, for a
+layout-versus-schematic check (netgen, or a PDK's KLayout LVS deck).
+`design_gates.v` has the cells that compute and the nets between them;
+this file also has what only the layout has:
+
+- an instance for every component of the layout: the well taps and
+  the fill cells too, under the names the DEF gives them;
+- on every instance the power, ground and well pins of its cell
+  (`VPWR`, `VGND`, `VPB`, `VNB` on sky130), each on the net of the power
+  grid it is on;
+- the power grid's nets as ports of the module, before the design's
+  own, so the layout's power pins find their names.
+
+It is written whenever the design has a power grid (not with
+`--no-power-grid`).
+
 **Detailed routing.** After global routing the wires themselves are
 drawn, and `design_routed.def` holds the placed design with them
 (`+ ROUTED` on every net: pieces of wire on the layers' tracks, the

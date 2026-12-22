@@ -340,7 +340,7 @@ const VERILOG_KEYWORDS: &[&str] = &[
 /// A name as Verilog source: itself when it is a plain identifier, an
 /// escaped identifier (`\name `, which may hold any printable character)
 /// otherwise
-fn verilog_name(name: &str) -> String {
+pub fn verilog_name(name: &str) -> String {
     let mut chars = name.chars();
     let plain = chars
         .next()

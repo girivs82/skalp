@@ -713,3 +713,183 @@ fn a_cell_turned_any_of_the_eight_ways_is_laid_out_that_way() {
         assert_eq!(mark, wanted, "{}", component.orient.name());
     }
 }
+
+/// An instance: its name, its cell, and each pin with what it is on
+type Instance = (String, String, Vec<(String, String)>);
+
+/// The instances of a structural Verilog module as this test reads
+/// them: name, cell, and each pin with what it is on
+fn instances(text: &str) -> Vec<Instance> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim().strip_suffix(");")?;
+            let (head, pins) = line.split_once(" (")?;
+            let (cell, name) = head.split_once(' ')?;
+            if cell == "module" {
+                return None;
+            }
+            let pins = pins
+                .split(", ")
+                .filter(|pin| !pin.is_empty())
+                .map(|pin| {
+                    let (pin, net) = pin
+                        .strip_prefix('.')
+                        .and_then(|pin| pin.strip_suffix(')'))
+                        .and_then(|pin| pin.split_once('('))
+                        .unwrap_or_else(|| panic!("a pin: `{pin}`"));
+                    (pin.to_string(), net.to_string())
+                })
+                .collect();
+            Some((name.trim().to_string(), cell.to_string(), pins))
+        })
+        .collect()
+}
+
+#[test]
+fn the_netlist_for_lvs_has_every_cell_of_the_layout_with_its_power() {
+    use skalp_place_route::asic::design::NetPin;
+    use skalp_place_route::asic::lef::PinUse;
+    use skalp_place_route::asic::netlist::powered_verilog;
+    use skalp_place_route::asic::power::{PowerGrid, PowerNet};
+
+    let (built, _) = wired();
+    let lef = &built.lef;
+    let mut design = built.placed.design.clone();
+
+    // Without a power grid there is nothing to put the power pins on
+    design.power = None;
+    let error = powered_verilog(&design, lef).unwrap_err().to_string();
+    assert!(error.contains("no power grid"), "{error}");
+
+    // Two nets, and the cells' power pins on them
+    let mut grid = PowerGrid {
+        nets: vec![
+            PowerNet {
+                name: "VPWR".to_string(),
+                ground: false,
+                pins: Vec::new(),
+            },
+            PowerNet {
+                name: "VGND".to_string(),
+                ground: true,
+                pins: Vec::new(),
+            },
+        ],
+        ..PowerGrid::default()
+    };
+    grid.connect(&design.components, lef);
+    design.power = Some(grid);
+
+    let text = powered_verilog(&design, lef).expect("it is written");
+    let found = instances(&text);
+
+    // One instance for each component, physical-only ones too, in their
+    // order, of its cell
+    assert_eq!(found.len(), design.components.len());
+    assert!(design.components.iter().any(|c| c.physical_only) || design.components.len() > 10);
+    // A name that is no plain identifier is written escaped: a
+    // backslash before it and a space after. The design's own names
+    // have DEF's backslash before each bracket, which is not part of
+    // the name.
+    let escaped = |name: &str| -> String {
+        let name = name.replace('\\', "");
+        if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            name
+        } else {
+            format!("\\{name} ")
+        }
+    };
+    let name_of = |net: usize| -> String {
+        // A net with a pin of the design on it goes by that pin
+        match design.pins.iter().find(|pin| pin.net == net) {
+            Some(pin) => pin.name.clone(),
+            None => escaped(&design.nets[net].name),
+        }
+    };
+    assert!(
+        design.nets.iter().any(|net| net.name.contains('\\')),
+        "the fixture has a net with a bracket in its name"
+    );
+    let mut power_pins = 0;
+    for (index, (component, (name, cell, pins))) in design.components.iter().zip(&found).enumerate()
+    {
+        assert_eq!((name, cell), (&component.name, &component.cell));
+        // What the design says its pins are on: the nets, and for the
+        // power and ground pins the grid's net of that kind
+        let mut wanted: Vec<(String, String)> = Vec::new();
+        for (pin_name, pin) in &lef.macros[&component.cell].pins {
+            match pin.pin_use {
+                PinUse::Power => wanted.push((pin_name.clone(), "VPWR".to_string())),
+                PinUse::Ground => wanted.push((pin_name.clone(), "VGND".to_string())),
+                _ => {
+                    let net = design.nets.iter().position(|net| {
+                        net.pins.iter().any(|p| {
+                            matches!(p, NetPin::Cell { component: c, pin: n }
+                                if *c == index && n == pin_name)
+                        })
+                    });
+                    if let Some(net) = net {
+                        wanted.push((pin_name.clone(), name_of(net)));
+                    }
+                }
+            }
+        }
+        power_pins += wanted
+            .iter()
+            .filter(|(_, net)| net == "VPWR" || net == "VGND")
+            .count();
+        assert_eq!(pins, &wanted, "{name}");
+    }
+    assert_eq!(power_pins, 2 * design.components.len());
+
+    // The module has the power nets and the design's pins as its ports,
+    // a bus where every bit of a name is there
+    let header: String = text
+        .lines()
+        .skip_while(|line| !line.starts_with("module "))
+        .take_while(|line| !line.starts_with(");"))
+        .skip(1)
+        .map(|line| line.trim().trim_end_matches(',').to_string() + " ")
+        .collect();
+    let ports: Vec<&str> = header.split_whitespace().collect();
+    assert_eq!(&ports[..2], ["VPWR", "VGND"]);
+    assert!(text.contains(&format!("module {} (", design.name)));
+    assert!(text.contains("  inout VPWR;\n  inout VGND;\n"));
+    for pin in &design.pins {
+        let base = pin.name.split('[').next().unwrap();
+        assert!(ports.contains(&base), "{} in {ports:?}", pin.name);
+        let direction = if pin.is_input { "input" } else { "output" };
+        assert!(
+            text.lines().any(|line| {
+                line.starts_with(&format!("  {direction} ")) && line.ends_with(&format!(" {base};"))
+            }),
+            "{direction} {base}"
+        );
+    }
+    let buses = design.pins.iter().filter(|p| p.name.contains('[')).count();
+    assert!(buses > 0, "the fixture has a bus");
+    assert_eq!(
+        ports.len(),
+        2 + design.pins.len() - buses
+            + design
+                .pins
+                .iter()
+                .filter(|p| p.name.ends_with("[0]"))
+                .count()
+    );
+    // Every net that is no port and has pins is a wire, once
+    for (index, net) in design.nets.iter().enumerate() {
+        let wires = text
+            .lines()
+            .filter(|line| *line == format!("  wire {};", escaped(&net.name)))
+            .count();
+        let port = design.pins.iter().any(|pin| pin.net == index);
+        assert_eq!(
+            wires,
+            usize::from(!port && !net.pins.is_empty()),
+            "{}",
+            net.name
+        );
+    }
+    assert!(text.ends_with("endmodule\n"));
+}
