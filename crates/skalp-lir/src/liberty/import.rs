@@ -1524,7 +1524,7 @@ mod tests {
         assert_eq!(aoi.function, CellFunction::Aoi21);
         // Aoi21 is ~((a & b) | c): the AND pair first, either way round
         assert_eq!(aoi.inputs[2], "B1");
-        assert!(aoi.inputs[..2].contains(&"A1".to_string()));
+        assert!(aoi.inputs[..2].iter().any(|i: &String| i == "A1"));
         assert_eq!(aoi.outputs, ["Y"]);
 
         let mux = cell("demo__mux2_1");

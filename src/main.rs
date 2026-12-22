@@ -1,4 +1,11 @@
 #![allow(unused_variables)]
+// The parser clap derives for `Commands` builds every subcommand's
+// options in one function, whose frame is large in a build that is not
+// optimized. It is called once, in `main`, and an attribute on the enum
+// does not reach the derived code. (The lint is new in Rust 1.102 and
+// unknown to the releases before it.)
+#![allow(unknown_lints)]
+#![allow(clippy::large_unopt_stack_frames)]
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

@@ -1,7 +1,7 @@
-/// Integration tests for the VHDL frontend.
-///
-/// Tests 1-3 exercise the full pipeline: VHDL -> HIR -> MIR -> SIR -> simulation
-/// Tests 4-5 verify HIR structure from parse + lower without simulation
+//! Integration tests for the VHDL frontend.
+//!
+//! Tests 1-3 exercise the full pipeline: VHDL -> HIR -> MIR -> SIR -> simulation
+//! Tests 4-5 verify HIR structure from parse + lower without simulation
 
 // ========================================================================
 // Parse-only tests (VHDL -> HIR, no simulation)

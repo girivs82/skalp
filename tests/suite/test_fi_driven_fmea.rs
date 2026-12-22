@@ -156,7 +156,7 @@ mod fi_driven_fmea_tests {
 
         let effects = monitor.check_effects(&signals);
         assert!(
-            !effects.contains(&"tmr_failure_undetected".to_string()),
+            !effects.iter().any(|i| i == "tmr_failure_undetected"),
             "TMR failure should be detected when fault_detected is set"
         );
         println!("   ✅ TMR disagreement properly detected - no safety effect");
@@ -165,7 +165,7 @@ mod fi_driven_fmea_tests {
         signals.insert("fault_detected".to_string(), 0u64);
         let effects = monitor.check_effects(&signals);
         assert!(
-            effects.contains(&"tmr_failure_undetected".to_string()),
+            effects.iter().any(|i| i == "tmr_failure_undetected"),
             "TMR failure should be flagged when not detected"
         );
         println!("   ✅ TMR disagreement undetected - safety effect triggered!");

@@ -1365,7 +1365,8 @@ mod tests {
         assert!(hard.tied_low(Kind::SerdesQuad).len() > 500);
         assert!(hard
             .tied_low(Kind::RefclkMux)
-            .contains(&"CLKSEL0".to_string()));
+            .iter()
+            .any(|i| i == "CLKSEL0"));
     }
 
     /// A device with one controller wired to lanes 0-3 (quad 0) and two

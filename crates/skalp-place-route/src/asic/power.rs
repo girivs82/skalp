@@ -940,7 +940,7 @@ mod tests {
             .map(|n| (n.name.as_str(), n.ground))
             .collect();
         assert_eq!(names, [("VPWR", false), ("VGND", true)]);
-        assert!(grid.nets[0].pins.contains(&"VPWR".to_string()));
+        assert!(grid.nets[0].pins.iter().any(|i| i == "VPWR"));
         // A rail between every two rows and one at each end, by turns
         let rails: Vec<&PowerWire> = grid.wires.iter().filter(|w| w.rail).collect();
         assert_eq!(rails.len(), design.rows.len() + 1);

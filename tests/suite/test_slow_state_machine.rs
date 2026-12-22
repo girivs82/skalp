@@ -1,8 +1,8 @@
-/// Test BMC equivalence checking for slow state machines
-///
-/// This tests whether BMC can find equivalence issues in state machines
-/// that would require millions of cycles to reach certain states through
-/// normal simulation (like PCIe link training).
+//! Test BMC equivalence checking for slow state machines
+//!
+//! This tests whether BMC can find equivalence issues in state machines
+//! that would require millions of cycles to reach certain states through
+//! normal simulation (like PCIe link training).
 
 #[test]
 fn test_slow_fsm_bmc_equivalence() {

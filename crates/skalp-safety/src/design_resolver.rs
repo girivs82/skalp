@@ -780,14 +780,15 @@ mod tests {
         let children = index.get_children("top");
         assert!(children.is_some());
         let children = children.unwrap();
-        assert!(children.contains(&"top.brake_main".to_string()));
-        assert!(children.contains(&"top.brake_aux".to_string()));
+        assert!(children.iter().any(|i| i == "top.brake_main"));
+        assert!(children.iter().any(|i| i == "top.brake_aux"));
 
         let sub_children = index.get_children("top.brake_main");
         assert!(sub_children.is_some());
         assert!(sub_children
             .unwrap()
-            .contains(&"top.brake_main.crc".to_string()));
+            .iter()
+            .any(|i| i == "top.brake_main.crc"));
     }
 
     #[test]

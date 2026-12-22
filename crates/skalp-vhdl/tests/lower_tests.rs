@@ -1647,12 +1647,12 @@ end entity bounded_generic;
     match &entity.generics[0].param_type {
         HirGenericType::TypeWithBounds(bounds) => {
             assert!(
-                bounds.contains(&"discrete".to_string()),
+                bounds.iter().any(|i: &String| i == "discrete"),
                 "expected 'discrete' bound, got {:?}",
                 bounds
             );
             assert!(
-                bounds.contains(&"range".to_string()),
+                bounds.iter().any(|i: &String| i == "range"),
                 "expected 'range' bound, got {:?}",
                 bounds
             );
