@@ -1767,8 +1767,16 @@ fn placing_for_timing_keeps_the_best_placement_it_measures() {
 /// `..._8`, what the load adds to the delay is a half, a quarter or an
 /// eighth of what it was
 fn library_with_quicker_sizes() -> TechLibrary {
+    library_with_sizes(1.0)
+}
+
+/// The same, and the edges the larger sizes drive are `edges` times as
+/// slow as the smallest size's: quicker through themselves, by the
+/// library's lines, and slower for the cells behind them
+fn library_with_sizes(edges: f64) -> TechLibrary {
     let mut text = String::new();
     let (mut size, mut delay) = (1.0, false);
+    let mut edge = false;
     for line in LIBERTY.lines() {
         let trimmed = line.trim_start();
         if let Some(name) = trimmed.strip_prefix("cell (\"") {
@@ -1781,6 +1789,7 @@ fn library_with_quicker_sizes() -> TechLibrary {
         }
         if trimmed.contains(" (\"del_") || trimmed.contains(" (\"") && trimmed.ends_with('{') {
             delay = trimmed.starts_with("cell_rise") || trimmed.starts_with("cell_fall");
+            edge = trimmed.starts_with("rise_transition") || trimmed.starts_with("fall_transition");
         }
         match trimmed.strip_prefix("values(") {
             Some(rest) if delay && size > 1.0 => {
@@ -1796,6 +1805,21 @@ fn library_with_quicker_sizes() -> TechLibrary {
                             .map(|v| format!("{:.6}", values[0] + (v - values[0]) / size))
                             .collect();
                         format!("\"{}\"", quicker.join(", "))
+                    })
+                    .collect();
+                text.push_str(&format!("values({});\n", rows.join(", ")));
+            }
+            Some(rest) if edge && size > 1.0 && edges != 1.0 => {
+                let rows: Vec<String> = rest
+                    .trim_end_matches(");")
+                    .split('"')
+                    .filter(|row| row.contains(|c: char| c.is_ascii_digit()))
+                    .map(|row| {
+                        let slower: Vec<String> = row
+                            .split(',')
+                            .map(|v| format!("{:.6}", edges * v.trim().parse::<f64>().unwrap()))
+                            .collect();
+                        format!("\"{}\"", slower.join(", "))
                     })
                     .collect();
                 text.push_str(&format!("values({});\n", rows.join(", ")));
@@ -2485,4 +2509,104 @@ fn cells_on_paths_that_fail_on_their_wires_are_sized_again() {
             );
         }
     }
+}
+
+#[test]
+fn a_round_of_sizing_the_estimate_times_worse_is_not_routed() {
+    // Larger sizes that are quicker through themselves, by the
+    // library's lines, and drive edges twice as slow: the cells behind
+    // one are the slower for it, which the lines do not say and timing
+    // analysis does
+    let library = library_with_sizes(2.0);
+    let lef = lef();
+    let rules = rules();
+    let source = EXCEPTIONS
+        .replace("MULTICYCLE", "")
+        .replace("FALSE_PATH", "")
+        .replace("MAX_DELAY", "");
+    let hir = parse_and_build_hir(&source).expect("the design parses");
+    let mir = MirCompiler::new()
+        .compile(&hir)
+        .expect("the design compiles");
+    let module = mir.modules.first().expect("the design has a module");
+    let lir = lower_mir_module_to_lir(module).lir;
+    let mut mapped = synthesize(&lir, &library, SynthPreset::Balanced).netlist;
+    fit_to_library(&mut mapped, &library).expect("the netlist fits the library");
+    let options = TimingOptions {
+        rules: Some(&rules),
+        paths: 0,
+        propagated: false,
+        hold_short_of_ps: None,
+    };
+    let repair = asic::RepairOptions {
+        rules: Some(rules.clone()),
+        ..Default::default()
+    };
+    let relaxed = TimingConstraints::uniform(10_000.0);
+    let mut placed_netlist = mapped.clone();
+    let placed = asic::place_for_timing(
+        &mut placed_netlist,
+        &library,
+        &lef,
+        &floorplan(),
+        Some(&repair),
+        &relaxed,
+        &options,
+        true,
+    )
+    .expect("the design places");
+    let logic = placed.timing.as_ref().unwrap().longest_path_ps - 2_000.0;
+    // Routed against a clock it fails on its wires
+    let constraints = TimingConstraints::uniform((1.2 * logic).round());
+    let route = |timing_driven: bool| {
+        let mut netlist = placed_netlist.clone();
+        let mut placed = placed.clone();
+        placed.for_timing.timing_driven = timing_driven;
+        let wires = asic::route_and_repair(
+            &mut netlist,
+            &library,
+            &lef,
+            &mut placed,
+            Some(&repair),
+            None,
+            &constraints,
+            &options,
+            true,
+        )
+        .expect("the design routes");
+        (netlist, placed, wires)
+    };
+    let (_, plain_placed, plain) = route(false);
+    let before = plain.timing.as_ref().unwrap();
+    assert!(before.setup.worst_ps.unwrap() < 0.0);
+    assert_eq!(plain.passes.len(), 1);
+
+    let (netlist, routed, wires) = route(true);
+    // Rounds of faster cells were looked at, on fewer paths each time,
+    // and none was routed: the wires were drawn once
+    let sized = wires.sized.as_ref().expect("the cells were looked at");
+    assert!(sized.not_routed > 0, "{sized:?}");
+    assert_eq!((sized.rounds, sized.sized, sized.not_kept), (0, 0, 0));
+    assert_eq!(sized.before_ps, sized.after_ps);
+    assert_eq!(wires.passes.len(), 1);
+    // The design is as it was routed without them
+    let cells_of = |netlist: &GateNetlist| -> Vec<String> {
+        netlist.cells.iter().map(|c| c.cell_type.clone()).collect()
+    };
+    assert_eq!(cells_of(&netlist), cells_of(&placed_netlist));
+    let place_of = |placed: &asic::Placed| -> Vec<(String, i64, i64)> {
+        placed
+            .design
+            .components
+            .iter()
+            .map(|c| (c.name.clone(), c.x, c.y))
+            .collect()
+    };
+    assert_eq!(place_of(&routed), place_of(&plain_placed));
+    let after = wires.timing.as_ref().unwrap();
+    assert_eq!(after.setup.worst_ps, before.setup.worst_ps);
+    assert_eq!(
+        wires.wired.as_ref().unwrap().nets,
+        plain.wired.as_ref().unwrap().nets
+    );
 }

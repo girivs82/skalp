@@ -354,6 +354,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   -0.016 to +0.126 ns); the 24 standard builds are byte for byte as
   before. Whether this was all of the Mac's difference is still to
   be run on the Mac.
+- **A round of sizing on the wires is routed only if it has a chance** —
+  sizing on the routed wires routed every round it tried, and most
+  were not kept: on 124 builds at rates they fail or in dense rows,
+  120 rounds were routed for nothing beside the 22 that were kept. A
+  round is now timed first with the wires as placement estimates them,
+  and not routed where that is already more than 5 ps worse than the
+  design as it is, or where it changes the same cells as a round
+  already tried (measured on 66 rounds: the estimate and the drawn
+  wires agreed on a round's gain or loss within some 20 ps for all but
+  two, and none of the 31 rounds the estimate timed worse by more than
+  7 ps was better on its wires). The same 22 rounds are kept, 28 are
+  still routed and not kept, and every one of the 159 layouts (24
+  standard, 11 with tight clock transitions, 15 at failing rates, 109
+  dense) is byte for byte as before. The build says how many rounds
+  it did not route
 - **Cells sized for timing on their routed wires** — sizing for timing
   was decided on wires as placement estimates them, and a path that met
   its timing there can fail by a little once its wires are drawn. Where
