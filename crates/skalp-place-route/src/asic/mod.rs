@@ -2413,7 +2413,13 @@ fn hold_rounds(
         |timing: &TimingReport| -> f64 { timing.hold_short.iter().map(|end| end.short_ps).sum() };
     let mut report = HoldReport {
         margin_ps: options.margin_ps,
-        short: timed.hold_short.len(),
+        // An end short at several corners is one end
+        short: timed
+            .hold_short
+            .iter()
+            .map(|end| end.end.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
         worst_before_ps: timed.hold.worst_ps,
         ..Default::default()
     };
@@ -2581,7 +2587,12 @@ fn hold_rounds(
     }
     cells.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     report.cells = cells;
-    report.unrepaired = timed.hold_short.iter().map(|end| end.end.clone()).collect();
+    report.unrepaired = Vec::new();
+    for end in &timed.hold_short {
+        if !report.unrepaired.contains(&end.end) {
+            report.unrepaired.push(end.end.clone());
+        }
+    }
     if report.unrepaired.is_empty() {
         report.held_by_setup = 0;
         report.no_room = false;

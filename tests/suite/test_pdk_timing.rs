@@ -3014,32 +3014,37 @@ fn each_kind_of_check_is_timed_with_the_library_named_for_it() {
         hold_at_two.hold.violations,
         slacks.iter().filter(|slack| **slack < 0.0).count()
     );
-    let shorts = |report: &TimingReport, name: &str| {
-        report
-            .hold_short
-            .iter()
-            .find(|short| short.end == name)
-            .map(|short| short.short_ps)
-    };
-    let mut names_short: Vec<&str> = at_fast
+    // An end short of its check is listed for each corner it is short
+    // at, with the way to it there: the earliest way is not the same
+    // at every corner
+    let mut listed = hold_at_two.hold_short.clone();
+    let mut each: Vec<_> = at_fast
         .hold_short
         .iter()
         .chain(&at_other.hold_short)
-        .map(|short| short.end.as_str())
+        .cloned()
         .collect();
-    names_short.sort_unstable();
-    names_short.dedup();
-    assert_eq!(hold_at_two.hold_short.len(), names_short.len());
-    for name in names_short {
-        let most = shorts(&at_fast, name)
-            .unwrap_or(f64::MIN)
-            .max(shorts(&at_other, name).unwrap_or(f64::MIN));
-        assert_eq!(shorts(&hold_at_two, name), Some(most), "{name}");
+    assert!(!at_other.hold_short.is_empty() && each.len() > at_fast.hold_short.len());
+    for short in listed.iter_mut().chain(&mut each) {
+        // (what its inputs have to spare against setup is the setup
+        // library's, checked above)
+        for at in &mut short.pins {
+            at.setup_slack_ps = 0.0;
+        }
     }
+    let order = |a: &asic::timing::HoldShort, b: &asic::timing::HoldShort| {
+        b.short_ps
+            .total_cmp(&a.short_ps)
+            .then(a.end.cmp(&b.end))
+            .then(a.pins.len().cmp(&b.pins.len()))
+    };
+    each.sort_by(order);
     assert!(hold_at_two
         .hold_short
         .windows(2)
         .all(|pair| pair[0].short_ps >= pair[1].short_ps));
+    listed.sort_by(order);
+    assert_eq!(listed, each);
 
     // A library of other cells times nothing
     let gone = run.netlist.cells[0].cell_type.clone();

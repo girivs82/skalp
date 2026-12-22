@@ -276,7 +276,10 @@ pub struct TimingReport {
     /// The longest any checked path takes, in picoseconds
     pub longest_path_ps: f64,
     /// With [`TimingOptions::hold_short_of_ps`]: the ends short of their
-    /// hold check by that measure, the worst first
+    /// hold check by that measure, the worst first. Timed with several
+    /// libraries for hold ([`TimingOptions::hold_libraries`]), an end is
+    /// listed once for each it is short with, each with its own way to
+    /// it
     pub hold_short: Vec<HoldShort>,
     /// What the timed input ports are driven by
     pub inputs: Inputs,
@@ -2436,9 +2439,11 @@ fn analyze_with(
 }
 
 /// The hold checks of a design timed with several libraries, as one:
-/// each end as it is where its data is earliest against its check, and
-/// each end that is short as it is where it is shortest. One library's
-/// are returned as they are.
+/// each end as it is where its data is earliest against its check. An
+/// end that is short of its check is listed once for each library it
+/// is short with: the earliest way to it is not the same way at every
+/// corner, and delay on the one does not make the other later. One
+/// library's are returned as they are.
 fn worst_holds(mut holds: Vec<(Slacks, Vec<HoldShort>)>) -> (Slacks, Vec<HoldShort>) {
     if holds.len() == 1 {
         return holds.remove(0);
@@ -2446,7 +2451,6 @@ fn worst_holds(mut holds: Vec<(Slacks, Vec<HoldShort>)>) -> (Slacks, Vec<HoldSho
     let mut ends: Vec<Endpoint> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::default();
     let mut short: Vec<HoldShort> = Vec::new();
-    let mut short_at: HashMap<String, usize> = HashMap::default();
     for (slacks, shorts) in holds {
         for end in slacks.ends {
             match at.get(&end.pin) {
@@ -2461,19 +2465,7 @@ fn worst_holds(mut holds: Vec<(Slacks, Vec<HoldShort>)>) -> (Slacks, Vec<HoldSho
                 }
             }
         }
-        for end in shorts {
-            match short_at.get(&end.end) {
-                Some(&index) => {
-                    if end.short_ps > short[index].short_ps {
-                        short[index] = end;
-                    }
-                }
-                None => {
-                    short_at.insert(end.end.clone(), short.len());
-                    short.push(end);
-                }
-            }
-        }
+        short.extend(shorts);
     }
     // The worst first, as one library's are
     ends.sort_by(|a, b| a.slack_ps.total_cmp(&b.slack_ps).then(a.pin.cmp(&b.pin)));
