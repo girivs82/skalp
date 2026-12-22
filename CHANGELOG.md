@@ -354,6 +354,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   -0.016 to +0.126 ns); the 24 standard builds are byte for byte as
   before. Whether this was all of the Mac's difference is still to
   be run on the Mac.
+- **Cells sized for timing on their routed wires** — sizing for timing
+  was decided on wires as placement estimates them, and a path that met
+  its timing there can fail by a little once its wires are drawn. Where
+  a setup check fails on the wires, the cells on the failing paths are
+  now sized once more by the slack each net has there: the cells stay
+  in place, the nets a round touched are routed again, and the round is
+  kept only if timing on the wires is better and no net is slower than
+  its transition target, left without wires or over an antenna limit
+  for it; at most twelve rounds are routed, and the build says how many
+  were routed and not kept. Routing for such a trial takes other nets up only
+  as often as it has nets of its own to route
+  (`WiringOptions::sparing`): with the whole design's allowance one
+  dense sky130 ALU did not finish in a quarter of an hour. Of 15 builds
+  at rates they fail, 4 gain and 2 that failed by 12 and 20 ps now meet
+  their timing (a gf180mcu hierarchical ALU at 90 MHz and IHP's FIFO at
+  500 MHz); of 109 dense builds 15 gain (0.001 to 0.137 ns) and 2 more
+  meet theirs. None loses, and all route clean. This helps a path that
+  fails by tens of picoseconds; a design that fails by much more gains
+  little, since most rounds the library's figures choose measure slower
+  on drawn wires and are not kept. Those trials cost time: the 15
+  builds at failing rates take 8% longer in sum (314 s from 290, one
+  after another on one machine), and the worst case seen, a sky130 ALU
+  at 180 MHz, 48 seconds instead of 35 for no gain. The 24
+  standard builds and the 11 with tight clock transitions meet their
+  timing and are byte for byte as before
 - **Cells for timing leave room to place again** — in rows nearly
   full, the cells sized and the buffers added for timing could take
   the room the design is placed again in, so that step no longer ran

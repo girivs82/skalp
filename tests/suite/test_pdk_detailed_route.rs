@@ -1316,6 +1316,57 @@ fn a_kept_net_in_the_way_gives_up_only_a_part_too() {
     assert!(same >= again.kept);
 }
 
+#[test]
+fn a_sparing_pass_takes_nets_up_only_as_often_as_it_has_nets_of_its_own() {
+    use skalp_place_route::asic::wiring::{wire_keeping, Keep};
+    // Crowded as above, and with one take-up allowed for each net
+    let crowding = WiringOptions {
+        hold: false,
+        give_way: false,
+        rounds: 1,
+        ..WiringOptions::default()
+    };
+    let (built, _) = wired_of(CHOICE);
+    let design = &built.placed.design;
+    let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
+    let wired = wire(design, &built.lef, &routed, &crowding).expect("the wires are drawn");
+    // One net loses its wires and is drawn again among the wires of the
+    // others, which are kept
+    let run = |net: usize, sparing: bool| {
+        let mut nets = wired.nets.clone();
+        nets[net] = None;
+        let keep = Keep {
+            vias: wired.vias.clone(),
+            nets,
+            astray: vec![false; design.nets.len()],
+            parts: wired.parts.clone(),
+        };
+        let options = WiringOptions {
+            sparing,
+            ..crowding
+        };
+        wire_keeping(design, &built.lef, &routed, &options, Some(&keep))
+            .expect("the wires are drawn")
+    };
+    // The first net that finds its way again only by taking up a net
+    // that takes up another in turn. The pass may take nets up as often
+    // as the whole design has nets, and all of them are routed
+    let (net, plain) = (0..wired.nets.len())
+        .filter(|net| wired.nets[*net].is_some() && design.nets[*net].pins.len() >= 2)
+        .map(|net| (net, run(net, false)))
+        .find(|(_, drawn)| drawn.reroutes > 1)
+        .expect("a net that is in the way of two when drawn again");
+    assert_eq!(plain.unrouted, Vec::<usize>::new());
+    sound(&built, &plain);
+    // Sparing, the pass may as often as it has nets to route itself:
+    // once. After that wires block, and the net with no way among them
+    // is left unrouted, for whoever tried the change to give it up
+    let sparing = run(net, true);
+    assert_eq!(sparing.reroutes, 1);
+    assert_eq!(sparing.unrouted.len(), 1);
+    assert!(sparing.kept >= plain.kept);
+}
+
 /// The nets with a wire or a via where their global route does not plan
 /// one, and how many places were measured. Measured from the wires as
 /// written: a net is planned in the grid cells its route passes, as

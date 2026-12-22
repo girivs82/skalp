@@ -3311,6 +3311,47 @@ fn place_on_pdk(
             );
         }
     }
+    if let Some(sized) = wires
+        .as_ref()
+        .and_then(|wires| wires.sized.as_ref())
+        .filter(|sized| sized.rounds + sized.not_kept > 0)
+    {
+        let tried = match sized.not_kept {
+            0 => String::new(),
+            1 => "; 1 more round was routed and not kept".to_string(),
+            rounds => format!("; {rounds} more rounds were routed and not kept"),
+        };
+        let no_room = if sized.no_room {
+            "; the rows have no room for more"
+        } else {
+            ""
+        };
+        if sized.rounds > 0 {
+            println!(
+                "   On their routed wires the paths failed a setup check (worst slack {:.3} \
+                 ns): {} cells on them replaced by faster ones, and the design routed again {} \
+                 (worst slack {:.3} ns){tried}{no_room}",
+                sized.before_ps.0 / 1000.0,
+                sized.sized,
+                match sized.rounds {
+                    1 => "once".to_string(),
+                    rounds => format!("{rounds} times"),
+                },
+                sized.after_ps.0 / 1000.0,
+            );
+        } else {
+            println!(
+                "   On their routed wires the paths failed a setup check (worst slack {:.3} \
+                 ns): faster cells on them were routed in {} and not kept, being no better \
+                 there or worse for a rule{no_room}",
+                sized.before_ps.0 / 1000.0,
+                match sized.not_kept {
+                    1 => "1 round".to_string(),
+                    rounds => format!("{rounds} rounds"),
+                },
+            );
+        }
+    }
     if let Some(held) = wires
         .as_ref()
         .and_then(|wires| wires.hold.as_ref())

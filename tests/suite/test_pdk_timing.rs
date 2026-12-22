@@ -2337,3 +2337,152 @@ fn placing_for_timing_in_rows_with_no_room_keeps_the_placement_that_fits() {
     }
     assert!(full > 0, "no utilization left the rows without room");
 }
+
+#[test]
+fn cells_on_paths_that_fail_on_their_wires_are_sized_again() {
+    let library = library_with_quicker_sizes();
+    let lef = lef();
+    let rules = rules();
+    let source = EXCEPTIONS
+        .replace("MULTICYCLE", "")
+        .replace("FALSE_PATH", "")
+        .replace("MAX_DELAY", "");
+    let hir = parse_and_build_hir(&source).expect("the design parses");
+    let mir = MirCompiler::new()
+        .compile(&hir)
+        .expect("the design compiles");
+    let module = mir.modules.first().expect("the design has a module");
+    let lir = lower_mir_module_to_lir(module).lir;
+    let mut mapped = synthesize(&lir, &library, SynthPreset::Balanced).netlist;
+    fit_to_library(&mut mapped, &library).expect("the netlist fits the library");
+    let options = TimingOptions {
+        rules: Some(&rules),
+        paths: 0,
+        propagated: false,
+        hold_short_of_ps: None,
+    };
+    let repair = asic::RepairOptions {
+        rules: Some(rules.clone()),
+        ..Default::default()
+    };
+    // Placed for a clock it meets with room: no cell is sized there
+    let relaxed = TimingConstraints::uniform(10_000.0);
+    let mut placed_netlist = mapped.clone();
+    let placed = asic::place_for_timing(
+        &mut placed_netlist,
+        &library,
+        &lef,
+        &floorplan(),
+        Some(&repair),
+        &relaxed,
+        &options,
+        true,
+    )
+    .expect("the design places");
+    assert!(placed.for_timing.timing_driven);
+    assert_eq!(placed.for_timing.sized, 0);
+    let logic = placed.timing.as_ref().unwrap().longest_path_ps - 2_000.0;
+    // Routed, and timed on its wires against `constraints`: as a design
+    // placed for timing, or as one that was not
+    let route = |constraints: &TimingConstraints, timing_driven: bool| {
+        let mut netlist = placed_netlist.clone();
+        let mut placed = placed.clone();
+        placed.for_timing.timing_driven = timing_driven;
+        let wires = asic::route_and_repair(
+            &mut netlist,
+            &library,
+            &lef,
+            &mut placed,
+            Some(&repair),
+            None,
+            constraints,
+            &options,
+            true,
+        )
+        .expect("the design routes");
+        (netlist, placed, wires)
+    };
+    let cells_of = |netlist: &GateNetlist| -> Vec<String> {
+        netlist.cells.iter().map(|c| c.cell_type.clone()).collect()
+    };
+    // A design that meets its timing on its wires keeps its cells
+    let (netlist, _, wires) = route(&relaxed, true);
+    assert_eq!(wires.sized, None);
+    assert_eq!(cells_of(&netlist), cells_of(&placed_netlist));
+    // The first of these periods that fails a setup check on the wires
+    let (constraints, plain_netlist, plain) = [1.4, 1.3, 1.2, 1.1, 1.0, 0.9, 0.8]
+        .iter()
+        .find_map(|factor| {
+            let constraints = TimingConstraints::uniform((factor * logic).round());
+            let (netlist, _, wires) = route(&constraints, false);
+            let worst = wires.timing.as_ref().unwrap().setup.worst_ps.unwrap();
+            (worst < 0.0).then_some((constraints, netlist, wires))
+        })
+        .expect("a period the design does not meet");
+    // Not placed for timing, it is not sized for timing either
+    assert_eq!(plain.sized, None);
+    assert_eq!(cells_of(&plain_netlist), cells_of(&placed_netlist));
+    let before = plain.timing.as_ref().unwrap();
+    let before = (
+        before.setup.worst_ps.unwrap(),
+        before.setup.total_negative_ps,
+    );
+
+    let (netlist, routed, wires) = route(&constraints, true);
+    let sized = wires.sized.as_ref().expect("the cells were looked at");
+    assert_eq!(sized.before_ps, before);
+    assert!(sized.rounds > 0 && sized.sized > 0, "{sized:?}");
+    assert!(!sized.no_room, "{sized:?}");
+    // Every round kept was measured better on its wires than what it
+    // began from
+    assert!(
+        sized.after_ps.0 > before.0
+            || (sized.after_ps.0 == before.0 && sized.after_ps.1 > before.1),
+        "{sized:?}"
+    );
+    // The wires that come back are those of the netlist that comes back,
+    // and its timing is the one reported
+    let timing = wires.timing.as_ref().unwrap();
+    assert_eq!(
+        (
+            timing.setup.worst_ps.unwrap(),
+            timing.setup.total_negative_ps
+        ),
+        sized.after_ps
+    );
+    let drawn = wires.wired.as_ref().unwrap();
+    assert_eq!(drawn.unrouted, Vec::<usize>::new());
+    assert_eq!(drawn.nets.len(), routed.design.nets.len());
+    // Each pass after the first drew only what a round touched
+    assert_eq!(wires.passes.len(), 1 + sized.rounds + sized.not_kept);
+    assert!(wires.passes[1..].iter().all(|pass| pass.kept > 0));
+    // Cells were replaced, each by a larger one of its kind, and nothing
+    // else about the netlist changed
+    let (was, is) = (cells_of(&plain_netlist), cells_of(&netlist));
+    assert_eq!(was.len(), is.len());
+    let changed: Vec<(&String, &String)> = was.iter().zip(&is).filter(|(a, b)| a != b).collect();
+    assert!(!changed.is_empty() && changed.len() <= sized.sized);
+    for (was, is) in &changed {
+        let kind = |cell: &str| cell.rsplit_once('_').unwrap().0.to_string();
+        let size = |cell: &str| cell.rsplit_once('_').unwrap().1.parse::<u32>().unwrap();
+        assert_eq!(kind(was), kind(is));
+        assert!(size(is) > size(was), "{was} became {is}");
+    }
+    // The placement is legal, and no cell that kept its width moved
+    assert_eq!(
+        asic::check::check(&routed.design, &lef),
+        Vec::<String>::new()
+    );
+    let then = placed.design.component_index();
+    for c in &routed.design.components {
+        let old = &placed.design.components[then[c.name.as_str()]];
+        if c.width == old.width {
+            assert_eq!(
+                (c.x, c.y, c.orient),
+                (old.x, old.y, old.orient),
+                "{}",
+                c.name
+            );
+        }
+    }
+}
