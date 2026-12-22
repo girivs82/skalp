@@ -184,6 +184,16 @@ enum Commands {
         #[arg(long, value_name = "PATH")]
         library_exclude: Vec<PathBuf>,
 
+        /// Another Liberty library of the same cells, as `NAME=PATH`:
+        /// the PDK's library for a corner of process, voltage and
+        /// temperature other than the one of --library (a slow one for
+        /// setup, a fast one for hold). The finished design is timed
+        /// again with it, on the same wires, and the result written as
+        /// `design_timing_NAME.rpt`. Nothing is repaired for a corner.
+        /// May be given more than once. Needs --lef
+        #[arg(long, value_name = "NAME=PATH", requires = "lef")]
+        corner: Vec<String>,
+
         /// Frequency in MHz of the clocks whose domain declares none
         /// (`'clk: 100MHz` declares one), for mapping onto a Liberty
         /// library and the timing constraints (SDC) written beside the
@@ -1324,6 +1334,7 @@ fn main() -> Result<()> {
             collect_training_data,
             library,
             library_exclude,
+            corner,
             library_frequency,
             driving_cell,
             lef,
@@ -1429,6 +1440,7 @@ fn main() -> Result<()> {
                 library_frequency,
                 &PlacementBuildOptions {
                     driving_cell,
+                    corners: corner,
                     lef,
                     tracks,
                     utilization_percent: utilization,
@@ -2464,6 +2476,47 @@ fn build_design(
                     .context("Failed to load default technology library")?
             };
 
+            // The same cells at other corners, to time the finished design
+            // with: read as the library itself is, so they hold the same
+            // cells
+            let mut corners: Vec<(String, skalp_lir::TechLibrary)> = Vec::new();
+            for corner in &placement.corners {
+                let Some((name, path)) = corner.split_once('=') else {
+                    anyhow::bail!(
+                        "--corner {corner}: a corner is given as NAME=PATH, such as \
+                         slow=cells_ss_100C_1v60.lib"
+                    );
+                };
+                let plain = !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                if !plain {
+                    anyhow::bail!(
+                        "--corner {corner}: the name goes into the report's file name, so \
+                         it is letters, digits, `_` and `-`"
+                    );
+                }
+                if corners.iter().any(|(other, _)| other == name) {
+                    anyhow::bail!("--corner {name} is given twice");
+                }
+                if !is_liberty {
+                    anyhow::bail!("--corner times the design with a Liberty (.lib) --library");
+                }
+                let exclude = read_cell_lists(library_exclude)?;
+                let (library, _) = skalp_lir::liberty::import_liberty_file_keeping(
+                    Path::new(path),
+                    &exclude,
+                    &skalp_lir::liberty::Kept {
+                        clock_buffers: &placement.clock_buffers,
+                        delay_buffers: &placement.hold_buffers,
+                        diodes: &placement.diode_cells,
+                    },
+                )
+                .with_context(|| format!("Failed to read Liberty library {path:?}"))?;
+                corners.push((name.to_string(), library));
+            }
+
             // What the top entity declares of its timing: the mapper sizes
             // the logic for its fastest clock, and it all goes into the SDC
             // file. The flag is the frequency of clocks that declare none.
@@ -2806,6 +2859,7 @@ fn build_design(
                     clocks_through_trees = place_on_pdk(
                         &mut optimized_netlist,
                         &library,
+                        &corners,
                         placement,
                         &timing_constraints.clone().with_made_clocks(&made_clocks),
                         output_dir,
@@ -2881,6 +2935,9 @@ fn build_design(
 
 /// What `skalp build` was told about placing the design on a PDK's cells
 struct PlacementBuildOptions {
+    /// Further libraries to time the finished design with, each as
+    /// `NAME=PATH`
+    corners: Vec<String>,
     /// The library cell taken to drive the input ports that do not say
     /// how sharp their edges are
     driving_cell: Option<String>,
@@ -2937,6 +2994,7 @@ struct PlacementBuildOptions {
 fn place_on_pdk(
     netlist: &mut skalp_lir::GateNetlist,
     library: &skalp_lir::TechLibrary,
+    corners: &[(String, skalp_lir::TechLibrary)],
     placement: &PlacementBuildOptions,
     constraints: &skalp_lir::timing_constraints::TimingConstraints,
     output_dir: &Path,
@@ -3452,6 +3510,8 @@ fn place_on_pdk(
     }
     // Whether the wires fit: every net's way over the routing grid
     let mut routed_timing: Option<asic::TimingReport> = None;
+    // The finished design timed with each corner's library
+    let mut at_corners: Vec<(&str, &skalp_lir::TechLibrary, asic::TimingReport)> = Vec::new();
     // Worst setup and hold slack with the global routes' wires, where
     // the report is of the wires as drawn
     let mut global_timing: Option<(Option<f64>, Option<f64>)> = None;
@@ -3685,6 +3745,24 @@ fn place_on_pdk(
             global_timing = wires.global_slack_ps;
         }
         routed_timing = wires.timing;
+        if let Some(timing) = &routed_timing {
+            for (name, corner) in corners {
+                let report = asic::time_at_corner(
+                    netlist,
+                    library,
+                    corner,
+                    &lef,
+                    &design,
+                    Some((&routed, drawn.as_ref())),
+                    constraints,
+                    &asic::TimingOptions {
+                        propagated: timing.propagated,
+                        ..timing_options
+                    },
+                )?;
+                at_corners.extend(report.map(|report| (name.as_str(), corner, report)));
+            }
+        }
         // The wires for other tools: as drawn where they are, else as
         // the routes lay them
         let terminals = asic::Terminals::of(&design, &lef);
@@ -3715,6 +3793,25 @@ fn place_on_pdk(
     let estimated = routed_timing
         .is_some()
         .then_some((placed_timing.setup.worst_ps, placed_timing.hold.worst_ps));
+    if routed_timing.is_none() {
+        // Not routed: the corners too are of the wires as estimated
+        for (name, corner) in corners {
+            let report = asic::time_at_corner(
+                netlist,
+                library,
+                corner,
+                &lef,
+                &design,
+                None,
+                constraints,
+                &asic::TimingOptions {
+                    propagated: placed_timing.propagated,
+                    ..timing_options
+                },
+            )?;
+            at_corners.extend(report.map(|report| (name.as_str(), corner, report)));
+        }
+    }
     let timing = routed_timing.unwrap_or(placed_timing);
     let after = if timing.drawn {
         "detailed routing"
@@ -3845,6 +3942,43 @@ fn place_on_pdk(
             "⚠️  The placed design does not meet its timing: see {report_path:?} for the \
              worst paths"
         );
+    }
+    // The same design and wires with each corner's cells
+    for (name, corner, at) in &at_corners {
+        let path = output_dir.join(format!("design_timing_{name}.rpt"));
+        fs::write(
+            &path,
+            format!(
+                "Corner {name}: library {} (the design was built with {}); the cells and \
+                 the wires are those of the finished design\n{}",
+                corner.name,
+                library.name,
+                at.text()
+            ),
+        )?;
+        fs::write(
+            output_dir.join(format!("design_timing_{name}.csv")),
+            at.ends_csv(),
+        )?;
+        let slack = |slacks: &asic::timing::Slacks| match slacks.worst_ps {
+            Some(worst) => format!(
+                "{:.3} ns, {} of {} ends fail",
+                worst / 1e3,
+                slacks.violations,
+                slacks.ends.len()
+            ),
+            None => "nothing to check".to_string(),
+        };
+        println!(
+            "⏱️  At corner {name} (library {}), same cells and wires: setup {}; hold {}",
+            corner.name,
+            slack(&at.setup),
+            slack(&at.hold)
+        );
+        println!("   Written to {path:?}");
+        if at.setup.violations + at.hold.violations > 0 {
+            eprintln!("⚠️  The design does not meet its timing at corner {name}: see {path:?}");
+        }
     }
     Ok(clock_trees.is_some())
 }

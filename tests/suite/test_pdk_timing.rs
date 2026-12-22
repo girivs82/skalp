@@ -2610,3 +2610,191 @@ fn a_round_of_sizing_the_estimate_times_worse_is_not_routed() {
         plain.wired.as_ref().unwrap().nets
     );
 }
+
+/// The fixture library as it would be at another corner: every delay
+/// and every transition time `times` as long, and whatever else `alter`
+/// does to the cells
+fn corner(times: f64, alter: impl Fn(&mut Vec<skalp_lir::liberty::Group>)) -> TechLibrary {
+    use skalp_lir::liberty::{Group, Value};
+    fn scale(group: &mut Group, times: f64) {
+        let table = [
+            "cell_rise",
+            "cell_fall",
+            "rise_transition",
+            "fall_transition",
+        ];
+        if table.contains(&group.kind.as_str()) {
+            for (name, value) in &mut group.attributes {
+                if let (true, Value::Complex(rows)) = (name == "values", value) {
+                    for row in rows {
+                        let scaled: Vec<String> = row
+                            .split(',')
+                            .map(|v| format!("{:.6}", v.trim().parse::<f64>().unwrap() * times))
+                            .collect();
+                        *row = scaled.join(", ");
+                    }
+                }
+            }
+        }
+        for inner in &mut group.groups {
+            scale(inner, times);
+        }
+    }
+    let mut liberty = parse_liberty(LIBERTY).expect("the fixture library parses");
+    liberty.args = vec![format!("demo_sc_x{times}")];
+    scale(&mut liberty, times);
+    alter(&mut liberty.groups);
+    import_liberty(&liberty, &[])
+        .expect("the corner's library imports")
+        .0
+}
+
+#[test]
+fn a_finished_design_is_timed_again_with_a_corners_library() {
+    use skalp_place_route::asic::wiring::{wire, WiringOptions};
+    let run = time_source(LINK);
+    let routed = route(&run.design, &run.lef, &RouteOptions::default()).expect("the design routes");
+    let wired = wire(&run.design, &run.lef, &routed, &WiringOptions::default())
+        .expect("the wires are drawn");
+    let rules = rules();
+    let options = TimingOptions {
+        rules: Some(&rules),
+        paths: usize::MAX,
+        propagated: false,
+        hold_short_of_ps: None,
+    };
+    let at = |library: &TechLibrary, wires| {
+        asic::time_at_corner(
+            &run.netlist,
+            &run.library,
+            library,
+            &run.lef,
+            &run.design,
+            wires,
+            &run.constraints,
+            &options,
+        )
+    };
+    let timed = |library: &TechLibrary, wires| {
+        at(library, wires)
+            .expect("the design is timed")
+            .expect("the design has a clock")
+    };
+    let drawn = Some((&routed, Some(&wired)));
+
+    // With the library it was built with, the corner is the design's
+    // own timing: on the wires as drawn, as routed, and as estimated
+    let own = asic::time_wired(
+        &run.netlist,
+        &run.library,
+        &run.lef,
+        &run.design,
+        &routed,
+        &wired,
+        &run.constraints,
+        &options,
+    )
+    .unwrap()
+    .unwrap();
+    let same = timed(&run.library, drawn);
+    assert!(same.drawn);
+    assert_eq!(same.text(), own.text());
+    assert_eq!(same.ends_csv(), own.ends_csv());
+    let global = timed(&run.library, Some((&routed, None)));
+    assert!(global.routed && !global.drawn);
+    let estimated = timed(&run.library, None);
+    assert!(!estimated.routed);
+    assert_eq!(estimated.text(), run.report.text());
+
+    // Cells half as fast: the data comes later at every end, the latest
+    // of it (checked for setup) and the earliest (checked for hold);
+    // cells twice as fast, sooner. The clocks are ideal here, so no
+    // clock moves; what a check asks moves only with the data's edge.
+    let (slow, fast) = (corner(2.0, |_| ()), corner(0.5, |_| ()));
+    let (slower, faster) = (timed(&slow, drawn), timed(&fast, drawn));
+    assert!(slower.drawn && faster.drawn);
+    for (corner, ends, own_ends, later) in [
+        (&slower, &slower.setup.ends, &own.setup.ends, true),
+        (&slower, &slower.hold.ends, &own.hold.ends, true),
+        (&faster, &faster.setup.ends, &own.setup.ends, false),
+        (&faster, &faster.hold.ends, &own.hold.ends, false),
+    ] {
+        assert_eq!(corner.unreached, 0);
+        assert_eq!(names(ends), {
+            let mut both = names(ends);
+            both.retain(|name| names(own_ends).contains(name));
+            both
+        });
+        assert_eq!(ends.len(), own_ends.len());
+        let mut moved = 0;
+        for there in ends {
+            let here = end(own_ends, &there.pin);
+            // The same check between the same clocks
+            assert_eq!(
+                (&there.launch, &there.capture),
+                (&here.launch, &here.capture),
+                "{}",
+                there.pin
+            );
+            if later {
+                assert!(there.arrival_ps >= here.arrival_ps - 1e-6, "{}", there.pin);
+            } else {
+                assert!(there.arrival_ps <= here.arrival_ps + 1e-6, "{}", there.pin);
+            }
+            moved += usize::from((there.arrival_ps - here.arrival_ps).abs() > 1.0);
+        }
+        assert!(moved * 2 > ends.len(), "{moved} of {}", ends.len());
+    }
+    assert!(slower.setup.worst_ps < own.setup.worst_ps);
+    assert!(faster.hold.worst_ps < own.hold.worst_ps);
+
+    // A library that is not of the same cells cannot say how this
+    // design fares: one of its cells missing, or with other pins
+    let used = |inputs: usize| {
+        run.netlist
+            .cells
+            .iter()
+            .map(|cell| cell.cell_type.clone())
+            .find(|name| {
+                run.library
+                    .get_cell(name)
+                    .is_some_and(|cell| cell.inputs.len() >= inputs && cell.tables.is_some())
+            })
+            .expect("the design has such a cell")
+    };
+    let gone = used(1);
+    let without = corner(2.0, |cells| {
+        cells.retain(|cell| !(cell.kind == "cell" && cell.name() == gone));
+    });
+    let error = at(&without, drawn).unwrap_err().to_string();
+    assert!(
+        error.contains(&format!("has no cell {gone}")) && error.contains("demo_sc_x2"),
+        "{error}"
+    );
+    // (another cell under its name, as a library of another release
+    // of the cells might have)
+    let turned = used(2);
+    let pins = |name: &str| run.library.get_cell(name).unwrap().inputs.clone();
+    let other = run
+        .library
+        .iter_cells()
+        .find(|(_, cell)| cell.tables.is_some() && cell.inputs.len() > pins(&turned).len())
+        .map(|(name, _)| name.clone())
+        .expect("the library has a cell with more inputs");
+    let other_pins = corner(2.0, |cells| {
+        let mut copy = cells
+            .iter()
+            .find(|cell| cell.kind == "cell" && cell.name() == other)
+            .unwrap()
+            .clone();
+        copy.args = vec![turned.clone()];
+        cells.retain(|cell| !(cell.kind == "cell" && cell.name() == turned));
+        cells.push(copy);
+    });
+    assert_ne!(other_pins.get_cell(&turned).unwrap().inputs, pins(&turned));
+    let error = at(&other_pins, drawn).unwrap_err().to_string();
+    assert!(
+        error.contains(&format!("cell {turned} has other pins")),
+        "{error}"
+    );
+}

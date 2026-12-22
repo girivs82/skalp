@@ -354,6 +354,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   -0.016 to +0.126 ns); the 24 standard builds are byte for byte as
   before. Whether this was all of the Mac's difference is still to
   be run on the Mac.
+- **Timing at other corners** — a design was timed only with the
+  library it was built with, one corner of process, voltage and
+  temperature. `--corner <name>=<file.lib>` (repeatable) names the
+  PDK's library of the same cells at another: the finished design is
+  timed again with it, same cells, places, wires and constraints, and
+  the result is printed and written as `design_timing_<name>.rpt` and
+  `.csv`. Nothing is repaired for a corner yet; a library of other
+  cells is refused.
 - **A netlist with power for layout-versus-schematic checks** — the
   gate netlist has no power pins, no well taps and no fill cells, so
   an LVS tool given it and the layout found devices and nets the
