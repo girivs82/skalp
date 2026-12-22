@@ -220,6 +220,15 @@ impl Spacing {
         row.get(column).or(row.last()).copied().unwrap_or(0.0)
     }
 
+    /// The largest distance the rule asks of any two shapes
+    pub fn farthest(&self) -> f64 {
+        self.rows
+            .iter()
+            .flat_map(|(_, row)| row.iter())
+            .copied()
+            .fold(0.0, f64::max)
+    }
+
     /// The spacing between two wires of the layer's least width
     pub fn least(&self) -> f64 {
         self.rows
