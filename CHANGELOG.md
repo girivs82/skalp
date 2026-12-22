@@ -354,6 +354,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   -0.016 to +0.126 ns); the 24 standard builds are byte for byte as
   before. Whether this was all of the Mac's difference is still to
   be run on the Mac.
+- **The routed design as GDS** — a build on a PDK ended at
+  `design_routed.def`, and the GDS a layout is checked and made from
+  had to come from Magic or KLayout. With `--cell-gds` (the PDK's cell
+  layouts) and `--gds-layer-map` (its stream-out layer map, the file
+  its own flows read) the build writes `design_routed.gds` itself: the
+  structures of the cells in use copied as they stand in the PDK's
+  file, and a top structure with a reference for every component, the
+  wires, patches and vias of the nets and of the power grid, the pins
+  with their names and the die's outline, each on the GDS layer the
+  map gives. A cell without a layout, or a layer of wires or vias the
+  map has no line for, stops the build. The same design gives the same
+  file.
 - **A round of sizing on the wires is routed only if it has a chance** —
   sizing on the routed wires routed every round it tried, and most
   were not kept: on 124 builds at rates they fail or in dense rows,
