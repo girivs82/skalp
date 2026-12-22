@@ -235,6 +235,7 @@ skalp build design.sk -t gates -o build/gates \
 |--------|---------|
 | `--library <file.lib>` | The PDK's Liberty file for the corner to map at |
 | `--library-exclude <file>` | Cells not to use: one name per line, `*` matches any text, `#` starts a comment. Repeatable. A flow's own lists (cells kept for clock trees, cells that fail DRC) go here |
+| `--corner <name>=<file.lib>` | With `--lef`: the PDK's Liberty file of the same cells at another corner. The finished design is timed again with it and the result written as `design_timing_<name>.rpt`. Repeatable (see "Timing at other corners") |
 | `--library-frequency <MHz>` | The frequency of clocks whose domain declares none (`'clk: 100MHz` declares one). The logic is mapped to fit the fastest clock |
 
 It writes:
@@ -1318,8 +1319,53 @@ the placement does not fit its wires there, and a lower `--utilization`
 is the remedy today (placement does not yet move cells for room). The
 timing from the routes alone (with `--no-detailed-route`) is of the ways
 the nets were given, not of wires as drawn. The clock trees are not
-balanced by wire length or by added delay, and hold repair does not
-look at the routed wires (see `--hold-margin`).
+balanced by wire length or by added delay.
+
+**Timing at other corners.** A PDK gives its cells' timing for several
+corners of process, voltage and temperature, one Liberty file each.
+`--library` is the corner the design is built at (mapped, sized,
+repaired, its clock trees built); `--corner <name>=<file.lib>` names
+another, and may be given more than once:
+
+```bash
+skalp build design.sk -t gates -o build \
+    --library $LIB/sky130_fd_sc_hd__tt_025C_1v80.lib \
+    --corner slow=$LIB/sky130_fd_sc_hd__ss_100C_1v60.lib \
+    --corner fast=$LIB/sky130_fd_sc_hd__ff_n40C_1v95.lib \
+    --lef ... --library-frequency 100
+```
+
+```
+⏱️  Timing after detailed routing (clocks through their trees):
+   Setup: worst slack 1.098 ns, 0 of 68 ends fail
+   Hold: worst slack 1.896 ns, 0 of 68 ends fail
+⏱️  At corner slow (library sky130_fd_sc_hd__ss_100C_1v60), same cells and wires: setup -5.214 ns, 18 of 68 ends fail; hold 1.953 ns, 0 of 68 ends fail
+⏱️  At corner fast (library sky130_fd_sc_hd__ff_n40C_1v95), same cells and wires: setup 3.566 ns, 0 of 68 ends fail; hold 1.932 ns, 0 of 68 ends fail
+```
+
+When the build is done, the finished design is timed once more with
+each corner's library: the same cells, in the same places, on the same
+wires, against the same constraints, with the clocks through their
+trees as that corner's cells make them. Each corner gets a report of
+its own, `design_timing_<name>.rpt` and `.csv`, in the form of
+`design_timing.rpt` under a line that names its library. A slow corner
+is where setup checks are hardest to meet, a fast one where hold
+checks are.
+
+What this is and is not:
+
+- It is a measurement of the design as built. Nothing is sized,
+  buffered or delayed for a corner: a design that must meet a slow
+  corner today is built at it (`--library` the slow file, the typical
+  and fast ones as corners), and its hold slack read at the fast one.
+- A corner's library must hold the cells the design is built of, with
+  the same pins; the same `--library-exclude` lists apply to it. A
+  library of other cells is refused.
+- The wires are weighed as for the build itself (`--extraction-rules`):
+  one set of rules, so no corner of the metal. A PDK's minimum and
+  maximum wire corners are not read.
+- A corner's report is of setup and hold checks. Its library's
+  transition and capacitance limits are not checked.
 
 **The layout as GDS.** With `--cell-gds` and `--gds-layer-map` the
 routed design is also written as `design_routed.gds`, the format a

@@ -2106,3 +2106,223 @@ impl Counter {
     let left_out = fs::read_to_string(out.join("liberty_cells_left_out.txt")).unwrap();
     assert!(!left_out.contains("demo_sc__diode_2"), "{left_out}");
 }
+
+/// With `--corner` the finished design is timed again with another
+/// library of the same cells, and nothing else changes
+#[test]
+fn test_build_times_the_finished_design_at_each_corner() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = temp_dir.path().join("counter.sk");
+    fs::write(
+        &source,
+        r#"
+entity Counter {
+    in clk: clock
+    in rst: reset
+    in enable: bit
+    in step: bit[8]
+    out count: bit[8]
+}
+
+impl Counter {
+    signal c: bit[8] = 0
+    on(clk.rise) {
+        if (rst) {
+            c = 0
+        } else if (enable) {
+            c = c + step
+        }
+    }
+    count = c
+}
+"#,
+    )
+    .unwrap();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdk");
+    let (library, lef) = (fixtures.join("demo_sc.lib"), fixtures.join("demo_sc.lef"));
+    // The library at a slow corner: every delay and transition time
+    // twice as long
+    let mut slow = String::new();
+    let mut scaled = 0;
+    let mut table = false;
+    for line in fs::read_to_string(&library).unwrap().lines() {
+        let trimmed = line.trim_start();
+        if trimmed.ends_with('{') {
+            table = [
+                "cell_rise",
+                "cell_fall",
+                "rise_transition",
+                "fall_transition",
+            ]
+            .iter()
+            .any(|kind| trimmed.starts_with(kind));
+        }
+        match trimmed.strip_prefix("values(") {
+            Some(rows) if table => {
+                let rows: Vec<String> = rows
+                    .trim_end_matches(");")
+                    .split('"')
+                    .filter(|row| row.contains(|c: char| c.is_ascii_digit()))
+                    .map(|row| {
+                        let twice: Vec<String> = row
+                            .split(',')
+                            .map(|v| format!("{:.6}", v.trim().parse::<f64>().unwrap() * 2.0))
+                            .collect();
+                        format!("\"{}\"", twice.join(", "))
+                    })
+                    .collect();
+                slow.push_str(&format!("values({});\n", rows.join(", ")));
+                scaled += 1;
+            }
+            _ if trimmed.starts_with("library (") => slow.push_str("library (demo_sc_slow) {\n"),
+            _ => {
+                slow.push_str(line);
+                slow.push('\n');
+            }
+        }
+    }
+    assert!(scaled > 100, "{scaled} tables");
+    let slow_path = temp_dir.path().join("demo_sc_slow.lib");
+    fs::write(&slow_path, slow).unwrap();
+
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let build = |out: &Path, corners: &[String]| {
+        let mut command = Command::new(skalp_binary());
+        command
+            .arg("build")
+            .arg(&source)
+            .args(["-t", "gates", "--library-frequency", "50", "-o"])
+            .arg(out)
+            .arg("--library")
+            .arg(&library)
+            .arg("--lef")
+            .arg(&lef)
+            .args(["--utilization", "50", "--tap-cell", "demo_sc__tap_1"])
+            .args(["--tap-distance", "13"]);
+        for corner in corners {
+            command.args(["--corner", corner]);
+        }
+        command.output().expect("Failed to execute command")
+    };
+    let (plain, cornered) = (
+        temp_dir.path().join("plain"),
+        temp_dir.path().join("corners"),
+    );
+    let output = build(&plain, &[]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(!text(&output.stdout).contains("At corner"));
+    let output = build(
+        &cornered,
+        &[
+            format!("slow={}", slow_path.display()),
+            format!("same={}", library.display()),
+        ],
+    );
+    let stdout = text(&output.stdout);
+    assert!(output.status.success(), "{stdout}{}", text(&output.stderr));
+
+    // The design is the one built without them, file for file
+    let mut compared = 0;
+    for entry in fs::read_dir(&plain).unwrap() {
+        let name = entry.unwrap().file_name();
+        // The routing passes' report gives how long each pass took,
+        // which is of the run and not of the design
+        if name == "design_wiring.rpt" {
+            continue;
+        }
+        assert_eq!(
+            fs::read(plain.join(&name)).unwrap(),
+            fs::read(cornered.join(&name)).unwrap(),
+            "{name:?}"
+        );
+        compared += 1;
+    }
+    assert!(plain.join("design_routed.def").exists() && compared > 8);
+    assert!(!plain.join("design_timing_slow.rpt").exists());
+
+    // A corner that is the build's own library reads as the build's
+    // own timing, under a line that says what it is of
+    let worst = |report: &str, kind: &str| -> f64 {
+        report
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{kind}: worst slack ")))
+            .and_then(|rest| rest.split(' ').next()?.parse().ok())
+            .unwrap_or_else(|| panic!("{kind} in\n{report}"))
+    };
+    let own = fs::read_to_string(cornered.join("design_timing.rpt")).unwrap();
+    let same = fs::read_to_string(cornered.join("design_timing_same.rpt")).unwrap();
+    let (head, body) = same.split_once('\n').unwrap();
+    assert_eq!(
+        head,
+        "Corner same: library demo_sc_tt (the design was built with demo_sc_tt); the cells and \
+         the wires are those of the finished design"
+    );
+    assert_eq!(body, own);
+    assert_eq!(
+        fs::read(cornered.join("design_timing_same.csv")).unwrap(),
+        fs::read(cornered.join("design_timing.csv")).unwrap()
+    );
+
+    // With cells half as fast the setup checks have less to spare
+    let slow = fs::read_to_string(cornered.join("design_timing_slow.rpt")).unwrap();
+    assert!(slow.starts_with("Corner slow: library demo_sc_slow (the design was built with"));
+    assert!(worst(&slow, "Setup") < worst(&own, "Setup") - 0.1, "{slow}");
+    assert!(cornered.join("design_timing_slow.csv").exists());
+    let line = stdout
+        .lines()
+        .find(|line| line.contains("At corner slow (library demo_sc_slow)"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(
+        line.contains(&format!("setup {:.3} ns", worst(&slow, "Setup")))
+            && line.contains(&format!("hold {:.3} ns", worst(&slow, "Hold"))),
+        "{line}\n{slow}"
+    );
+    // In the order they were given
+    let at = |name: &str| stdout.find(&format!("At corner {name} ")).unwrap();
+    assert!(at("slow") < at("same"));
+
+    // What is no corner
+    for (corners, message) in [
+        (vec![slow_path.display().to_string()], "NAME=PATH"),
+        (
+            vec![format!("a/b={}", slow_path.display())],
+            "letters, digits",
+        ),
+        (
+            vec![
+                format!("slow={}", slow_path.display()),
+                format!("slow={}", library.display()),
+            ],
+            "--corner slow is given twice",
+        ),
+        (
+            vec![format!(
+                "slow={}",
+                temp_dir.path().join("none.lib").display()
+            )],
+            "Failed to read Liberty library",
+        ),
+    ] {
+        let output = build(&temp_dir.path().join("refused"), &corners);
+        assert!(!output.status.success(), "{corners:?}");
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains(message), "{corners:?}: {stderr}");
+    }
+
+    // A library of other cells is refused before anything is placed
+    let other = temp_dir.path().join("other_sc.lib");
+    let cells = fs::read_to_string(&slow_path).unwrap();
+    assert!(cells.contains("demo_sc__"));
+    fs::write(&other, cells.replace("demo_sc__", "other_sc__")).unwrap();
+    let refused = temp_dir.path().join("other_cells");
+    let output = build(&refused, &[format!("slow={}", other.display())]);
+    assert!(!output.status.success());
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("library demo_sc_slow has no cell demo_sc__")
+            && stderr.contains("a corner is timed with a library of the same cells"),
+        "{stderr}"
+    );
+    assert!(!refused.join("design_placed.def").exists());
+    assert!(!refused.join("design_routed.def").exists());
+}

@@ -277,6 +277,96 @@ pub fn time_wired(
     }
 }
 
+/// Time a finished design against another library of the same cells: a
+/// corner of the process, voltage and temperature other than the one
+/// the design was built at. The wires are those of the design as it is
+/// (`wires`: its global routes, and the drawn wires where there are
+/// any; as placement estimates them without).
+///
+/// Nothing is changed for the corner; this says how the design that
+/// was built would fare there. The corner's library must have every
+/// cell of the netlist, with the same pins and with timing tables, or
+/// its figures would be of another design.
+#[allow(clippy::too_many_arguments)]
+pub fn time_at_corner(
+    netlist: &skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    corner: &skalp_lir::TechLibrary,
+    lef: &Lef,
+    design: &Design,
+    wires: Option<(&route::Routed, Option<&wiring::Wired>)>,
+    constraints: &skalp_lir::timing_constraints::TimingConstraints,
+    options: &TimingOptions,
+) -> Result<Option<TimingReport>> {
+    corner_fits(netlist, library, corner)?;
+    match wires {
+        None => time_placed(netlist, corner, lef, design, constraints, options),
+        Some((routed, None)) => {
+            time_routed(netlist, corner, lef, design, routed, constraints, options)
+        }
+        Some((routed, Some(wired))) => time_wired(
+            netlist,
+            corner,
+            lef,
+            design,
+            routed,
+            wired,
+            constraints,
+            options,
+        ),
+    }
+}
+
+/// Whether `corner` is a library of the cells `netlist` is built of in
+/// `library`: each with the same pins, and with timing tables where the
+/// build's own library has them. [`time_at_corner`] asks this of the
+/// finished design; a flow can ask it of the netlist it starts from, to
+/// refuse a library of other cells before it has built anything.
+pub fn corner_fits(
+    netlist: &skalp_lir::GateNetlist,
+    library: &skalp_lir::TechLibrary,
+    corner: &skalp_lir::TechLibrary,
+) -> Result<()> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for cell in &netlist.cells {
+        if !seen.insert(cell.cell_type.as_str()) {
+            continue;
+        }
+        // A cell the build's own library does not time (a tap) is not
+        // timed at the corner either
+        let Some(built) = library.get_cell(&cell.cell_type) else {
+            continue;
+        };
+        let Some(there) = corner.get_cell(&cell.cell_type) else {
+            return Err(AsicError::Design(format!(
+                "library {} has no cell {}, which the design is built of: a corner is \
+                 timed with a library of the same cells",
+                corner.name, cell.cell_type
+            )));
+        };
+        if there.inputs != built.inputs || there.outputs != built.outputs {
+            return Err(AsicError::Design(format!(
+                "cell {} has other pins in library {} ({} into {}) than in {} ({} into {}): \
+                 a corner is timed with a library of the same cells",
+                cell.cell_type,
+                corner.name,
+                there.inputs.join(" "),
+                there.outputs.join(" "),
+                library.name,
+                built.inputs.join(" "),
+                built.outputs.join(" "),
+            )));
+        }
+        if built.tables.is_some() && there.tables.is_none() {
+            return Err(AsicError::Design(format!(
+                "cell {} has no timing tables in library {}",
+                cell.cell_type, corner.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// A placement report's figures that repair changes
 fn finish_report(report: &mut PlacementReport, design: &Design, lef: &Lef) {
     report.cells = design
