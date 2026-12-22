@@ -1353,14 +1353,17 @@ layout is checked and manufactured from:
   line stops the build: a layout with metal missing would not be the
   design's. Pins on a layer with no line for them or their names are
   left out, and the build says so;
-- the file is in the cell files' unit (a nanometre in the three PDKs),
-  which must be a whole part of the LEF's; and it carries no time of
+- the file is in the cell files' unit (a nanometre in the three PDKs).
+  That need not be the design's: gf180mcu's is half a nanometre, and
+  the design is written when each of its points lies on a whole one
+  (a point that does not stops the build). It carries no time of
   writing, so the same design gives the same file.
 
-Laid flat, layer over layer, it is what the PDK's own stream-out of
-`design_routed.def` gives. It differs in form: KLayout keeps a
-structure for each kind of via and paths for the wires, and Magic adds
-slivers of implant between abutting cells on sky130.
+Laid flat, layer over layer, it is what KLayout's stream-out of
+`design_routed.def` gives with the same map (the form differs: KLayout
+keeps a structure for each kind of via and paths for the wires). Magic
+adds slivers of implant between abutting cells on sky130, which
+neither has.
 
 **Detailed routing.** After global routing the wires themselves are
 drawn, and `design_routed.def` holds the placed design with them

@@ -341,10 +341,14 @@ pub struct GdsReport {
 /// for each component, the wires and vias of `wired`, the power grid,
 /// the pins and the die's outline, on the GDS layers `map` gives.
 ///
+/// The file is in the cells' unit, which need not be the design's: a
+/// design in half nanometres goes into a file in nanometres when every
+/// point of it lies on a whole one.
+///
 /// It fails, writing nothing, when a cell in use is not in `cells`, when
 /// `map` has no GDS layer for a layer that carries wires or vias (such a
-/// file would be a chip with metal missing), or when the cells' unit is
-/// not a whole part of the design's.
+/// file would be a chip with metal missing), or when a point of the
+/// design is not on the cells' grid.
 pub fn write_gds(
     design: &Design,
     wired: &Wired,
@@ -359,19 +363,17 @@ pub fn write_gds(
                 .to_string(),
         ));
     };
-    // GDS units in one of the design's
+    // GDS units in one of the design's, as a fraction: `per_micron` of
+    // the cells' in `design.dbu` of the design's
     let per_micron = (1e-6 / cells.unit_m).round();
-    if (per_micron * cells.unit_m / 1e-6 - 1.0).abs() > 1e-9
-        || per_micron as i64 % design.dbu != 0
-        || per_micron < 1.0
-    {
+    if (per_micron * cells.unit_m / 1e-6 - 1.0).abs() > 1e-9 || per_micron < 1.0 {
         return Err(AsicError::Design(format!(
-            "the cell GDS has a database unit of {:e} m; the design is in units of 1/{} micron, \
-             which is not a whole number of those",
-            cells.unit_m, design.dbu
+            "the cell GDS has a database unit of {:e} m, which is not a whole part of a micron",
+            cells.unit_m
         )));
     }
-    let scale = per_micron as i64 / design.dbu;
+    let common = gcd(per_micron as i64, design.dbu);
+    let scale = (per_micron as i64 / common, design.dbu / common);
 
     // The cells in use, and what they refer to, each once, in the order
     // first met
@@ -421,6 +423,7 @@ pub fn write_gds(
         labels: 0,
         without: Vec::new(),
         pins_left_out: Vec::new(),
+        off_grid: None,
     };
 
     for layer in &map.die {
@@ -440,8 +443,8 @@ pub fn write_gds(
             Orient::E => (false, 270, 0, w),
             Orient::FN => (true, 180, w, 0),
             Orient::FS => (true, 0, 0, h),
-            Orient::FW => (true, 270, h, w),
-            Orient::FE => (true, 90, 0, 0),
+            Orient::FW => (true, 90, 0, 0),
+            Orient::FE => (true, 270, h, w),
         };
         top.record(SREF, &[]);
         top.record(SNAME, &padded(&component.cell));
@@ -539,6 +542,14 @@ pub fn write_gds(
         )));
     }
 
+    if let Some((x, y)) = top.off_grid {
+        return Err(AsicError::Design(format!(
+            "the cell GDS has a database unit of {:e} m, and the design, in units of 1/{} \
+             micron, has a point that is not a whole number of those: ({x} {y})",
+            cells.unit_m, design.dbu
+        )));
+    }
+
     let mut out = Vec::new();
     record(&mut out, HEADER, &600i16.to_be_bytes());
     // No time of writing: the same design gives the same file
@@ -575,8 +586,8 @@ pub fn write_gds(
 /// The top structure as it is written
 struct Top<'a> {
     out: Vec<u8>,
-    /// GDS units in one of the design's
-    scale: i64,
+    /// GDS units in one of the design's: so many in so many
+    scale: (i64, i64),
     map: &'a LayerMap,
     shapes: usize,
     labels: usize,
@@ -584,6 +595,8 @@ struct Top<'a> {
     /// that must have one
     without: Vec<(String, Kind)>,
     pins_left_out: Vec<String>,
+    /// A point of the design that is not on the file's grid, if any
+    off_grid: Option<(i64, i64)>,
 }
 
 impl Top<'_> {
@@ -593,11 +606,15 @@ impl Top<'_> {
 
     fn points(&mut self, points: &[(i64, i64)]) {
         let mut data = Vec::with_capacity(points.len() * 8);
+        let (times, over) = self.scale;
         for (x, y) in points {
+            if (x * times % over != 0 || y * times % over != 0) && self.off_grid.is_none() {
+                self.off_grid = Some((*x, *y));
+            }
             // A chip of two metres a side is beyond what the format
             // counts to; so is one beyond what is made
-            data.extend_from_slice(&((x * self.scale) as i32).to_be_bytes());
-            data.extend_from_slice(&((y * self.scale) as i32).to_be_bytes());
+            data.extend_from_slice(&((x * times / over) as i32).to_be_bytes());
+            data.extend_from_slice(&((y * times / over) as i32).to_be_bytes());
         }
         self.record(XY, &data);
     }
@@ -651,6 +668,14 @@ impl Top<'_> {
             self.record(ENDEL, &[]);
             self.labels += 1;
         }
+    }
+}
+
+fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
     }
 }
 

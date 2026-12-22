@@ -501,6 +501,63 @@ fn cells_in_a_finer_unit_take_the_design_to_their_unit() {
         assert_eq!((a.1 .0 * 2, a.1 .1 * 2), b.1);
     }
 
+    // Cells in a coarser unit than the design's (gf180mcu's DEF is in
+    // half nanometres, its cells in nanometres) take a design whose
+    // every point is on their grid, and no other
+    let mut halved = design.clone();
+    halved.dbu = 2000;
+    let double = |(a, b, c, d): Box| (a * 2, b * 2, c * 2, d * 2);
+    halved.die = double(halved.die);
+    for c in &mut halved.components {
+        (c.x, c.y, c.width, c.height) = (c.x * 2, c.y * 2, c.width * 2, c.height * 2);
+    }
+    for pin in &mut halved.pins {
+        (pin.x, pin.y, pin.shape) = (pin.x * 2, pin.y * 2, double(pin.shape));
+    }
+    if let Some(grid) = &mut halved.power {
+        for wire in &mut grid.wires {
+            wire.shape = double(wire.shape);
+        }
+        for via in &mut grid.vias {
+            for (_, shape) in &mut via.shapes {
+                *shape = double(*shape);
+            }
+        }
+        for join in &mut grid.joins {
+            join.at = (join.at.0 * 2, join.at.1 * 2);
+        }
+        for (_, _, shape) in &mut grid.pins {
+            *shape = double(*shape);
+        }
+    }
+    let mut doubled = wired.clone();
+    for wiring in doubled.nets.iter_mut().flatten() {
+        for s in &mut wiring.segments {
+            (s.from, s.to) = ((s.from.0 * 2, s.from.1 * 2), (s.to.0 * 2, s.to.1 * 2));
+        }
+        for via in &mut wiring.vias {
+            via.at = (via.at.0 * 2, via.at.1 * 2);
+        }
+        for (_, patch) in &mut wiring.patches {
+            *patch = double(*patch);
+        }
+    }
+    let same = write_gds(&halved, &doubled, lef, &map(), &coarse)
+        .unwrap()
+        .0;
+    assert_eq!(
+        same,
+        write_gds(design, &wired, lef, &map(), &coarse).unwrap().0
+    );
+    halved.components[0].x += 1;
+    let error = write_gds(&halved, &doubled, lef, &map(), &coarse)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("in units of 1/2000 micron, has a point that is not a whole number"),
+        "{error}"
+    );
+
     // Cells in two units cannot go into one file
     let error = fine
         .read(&cell_file(lef, NANOMETRES, 1), "other.gds")
@@ -631,9 +688,10 @@ fn a_cell_turned_any_of_the_eight_ways_is_laid_out_that_way() {
     for (component, (cell, mirrored, angle, at)) in design.components.iter().zip(&top.refs).take(8)
     {
         // The mark at the cell's origin is 10 wide and 20 high. Turned
-        // as DEF defines each way, the cell's outline (as wide as the
-        // cell is high when it lies on its side) has its lower left
-        // corner where the component is placed.
+        // each way, the cell's outline (as wide as the cell is high
+        // when it lies on its side) has its lower left corner where the
+        // component is placed. The eight cases are as KLayout's
+        // stream-out of a DEF lays a cell of each of the three PDKs.
         let (x, y, w, h) = (component.x, component.y, component.width, component.height);
         let wanted = match component.orient {
             Orient::N => (x, y, x + 10, y + 20),
@@ -642,10 +700,10 @@ fn a_cell_turned_any_of_the_eight_ways_is_laid_out_that_way() {
             Orient::E => (x, y + w - 10, x + 20, y + w),
             Orient::FN => (x + w - 10, y, x + w, y + 20),
             Orient::FS => (x, y + h - 20, x + 10, y + h),
-            // Mirrored left to right first, then turned as W and E are:
-            // the origin ends at the upper right, or stays
-            Orient::FW => (x + h - 20, y + w - 10, x + h, y + w),
-            Orient::FE => (x, y, x + 20, y + 10),
+            // Mirrored top to bottom first, then turned as W and E are:
+            // the origin stays, or ends at the upper right
+            Orient::FW => (x, y, x + 20, y + 10),
+            Orient::FE => (x + h - 20, y + w - 10, x + h, y + w),
         };
         let (below, _, _, origin) = &file.structures[cell].refs[0];
         let mark = moved(

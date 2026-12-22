@@ -370,8 +370,10 @@ fn turn(orient: Orient, (x, y): (i64, i64)) -> (i64, i64) {
         Orient::E => (y, -x),
         Orient::FN => (-x, y),
         Orient::FS => (x, -y),
-        Orient::FW => (-y, -x),
-        Orient::FE => (y, x),
+        // Mirrored top to bottom, then turned as W and E are (what
+        // KLayout and OpenROAD read the two as)
+        Orient::FW => (y, x),
+        Orient::FE => (-y, -x),
     }
 }
 
