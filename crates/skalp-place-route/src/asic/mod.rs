@@ -299,6 +299,12 @@ pub fn time_at_corner(
     options: &TimingOptions,
 ) -> Result<Option<TimingReport>> {
     corner_fits(netlist, library, corner)?;
+    // The corner alone: both kinds of check with its library
+    let options = &TimingOptions {
+        setup_library: None,
+        hold_libraries: &[],
+        ..*options
+    };
     match wires {
         None => time_placed(netlist, corner, lef, design, constraints, options),
         Some((routed, None)) => {
@@ -327,44 +333,7 @@ pub fn corner_fits(
     library: &skalp_lir::TechLibrary,
     corner: &skalp_lir::TechLibrary,
 ) -> Result<()> {
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for cell in &netlist.cells {
-        if !seen.insert(cell.cell_type.as_str()) {
-            continue;
-        }
-        // A cell the build's own library does not time (a tap) is not
-        // timed at the corner either
-        let Some(built) = library.get_cell(&cell.cell_type) else {
-            continue;
-        };
-        let Some(there) = corner.get_cell(&cell.cell_type) else {
-            return Err(AsicError::Design(format!(
-                "library {} has no cell {}, which the design is built of: a corner is \
-                 timed with a library of the same cells",
-                corner.name, cell.cell_type
-            )));
-        };
-        if there.inputs != built.inputs || there.outputs != built.outputs {
-            return Err(AsicError::Design(format!(
-                "cell {} has other pins in library {} ({} into {}) than in {} ({} into {}): \
-                 a corner is timed with a library of the same cells",
-                cell.cell_type,
-                corner.name,
-                there.inputs.join(" "),
-                there.outputs.join(" "),
-                library.name,
-                built.inputs.join(" "),
-                built.outputs.join(" "),
-            )));
-        }
-        if built.tables.is_some() && there.tables.is_none() {
-            return Err(AsicError::Design(format!(
-                "cell {} has no timing tables in library {}",
-                cell.cell_type, corner.name
-            )));
-        }
-    }
-    Ok(())
+    timing::same_cells(netlist, library, corner)
 }
 
 /// A placement report's figures that repair changes
@@ -2297,6 +2266,11 @@ trait HoldGround {
         before: &Design,
         margin_ps: f64,
     ) -> Result<Option<TimingReport>>;
+    /// Whether what was last tried has a way for every wire the design
+    /// had one for: a round whose nets find none is taken back
+    fn fits(&self) -> bool {
+        true
+    }
     /// What was last tried is the design from now on
     fn keep(&mut self);
     /// Rounds at most, the ones taken back counted
@@ -2394,7 +2368,10 @@ impl HoldGround for OnWires<'_, '_> {
         before: &Design,
         margin_ps: f64,
     ) -> Result<Option<TimingReport>> {
-        let laid = self.laying.lay(
+        // Drawn sparingly, as any change that may be taken back: the
+        // wires of the other nets give way to the round's own only so
+        // often, and a round whose nets then have no way does not fit
+        let laid = self.laying.lay_with(
             netlist,
             design,
             Some((before, &self.laid)),
@@ -2402,10 +2379,18 @@ impl HoldGround for OnWires<'_, '_> {
                 hold_short_of_ps: Some(margin_ps),
                 ..self.laying.options
             },
+            true,
         )?;
         let timing = laid.timing.clone();
         self.tried = Some(laid);
         Ok(timing)
+    }
+
+    fn fits(&self) -> bool {
+        let unrouted = |laid: &Laid| laid.wired.as_ref().map_or(0, |wired| wired.unrouted.len());
+        self.tried
+            .as_ref()
+            .is_none_or(|tried| unrouted(tried) <= unrouted(&self.laid))
     }
 
     fn keep(&mut self) {
@@ -2444,7 +2429,13 @@ fn hold_rounds(
         |timing: &TimingReport| -> f64 { timing.hold_short.iter().map(|end| end.short_ps).sum() };
     let mut report = HoldReport {
         margin_ps: options.margin_ps,
-        short: timed.hold_short.len(),
+        // An end short at several corners is one end
+        short: timed
+            .hold_short
+            .iter()
+            .map(|end| end.end.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
         worst_before_ps: timed.hold.worst_ps,
         ..Default::default()
     };
@@ -2492,9 +2483,14 @@ fn hold_rounds(
         };
         let mut candidate = netlist.clone();
         let view = view_of(&candidate, library)?;
+        // A delay cell is as slow as it is where hold is checked
         let round = hold::repair_round(
             &mut candidate,
-            library,
+            timing_options
+                .hold_libraries
+                .first()
+                .copied()
+                .unwrap_or(library),
             &view,
             &placed.design,
             lef,
@@ -2572,6 +2568,13 @@ fn hold_rounds(
             -then.setup.total_negative_ps,
             -setup_floor_ps
         );
+        if !ground.fits() {
+            // Its cells' wires found no way among the others: half as
+            // many
+            log::debug!("hold repair: the round's wires found no way");
+            limit = Some(round.area / 2);
+            continue;
+        }
         if then.setup.total_negative_ps < setup_floor_ps - SMALLEST_HOLD_GAIN_PS {
             // More delay than there was room for: again, with less
             trust /= 2.0;
@@ -2607,7 +2610,12 @@ fn hold_rounds(
     }
     cells.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     report.cells = cells;
-    report.unrepaired = timed.hold_short.iter().map(|end| end.end.clone()).collect();
+    report.unrepaired = Vec::new();
+    for end in &timed.hold_short {
+        if !report.unrepaired.contains(&end.end) {
+            report.unrepaired.push(end.end.clone());
+        }
+    }
     if report.unrepaired.is_empty() {
         report.held_by_setup = 0;
         report.no_room = false;

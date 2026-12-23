@@ -2199,8 +2199,15 @@ impl Counter {
             .arg(&lef)
             .args(["--utilization", "50", "--tap-cell", "demo_sc__tap_1"])
             .args(["--tap-distance", "13"]);
-        for corner in corners {
-            command.args(["--corner", corner]);
+        // Each a corner, but for what is an option of its own with
+        // its value
+        let mut rest = corners.iter();
+        while let Some(corner) = rest.next() {
+            if corner.starts_with("--") {
+                command.arg(corner).arg(rest.next().unwrap());
+            } else {
+                command.args(["--corner", corner]);
+            }
         }
         command.output().expect("Failed to execute command")
     };
@@ -2280,6 +2287,73 @@ impl Counter {
     // In the order they were given
     let at = |name: &str| stdout.find(&format!("At corner {name} ")).unwrap();
     assert!(at("slow") < at("same"));
+
+    // Built for its corners: setup checks timed at one while the design
+    // is built, hold checks at two. The build's own report is then of
+    // those, and agrees with the corners' own reports: its setup with
+    // the one, its hold with the worse of the two.
+    let built_for = temp_dir.path().join("built_for");
+    let output = build(
+        &built_for,
+        &[
+            format!("slow={}", slow_path.display()),
+            format!("same={}", library.display()),
+            "--setup-corner".to_string(),
+            "slow".to_string(),
+            "--hold-corner".to_string(),
+            "same".to_string(),
+            "--hold-corner".to_string(),
+            "slow".to_string(),
+        ],
+    );
+    let stdout = text(&output.stdout);
+    assert!(output.status.success(), "{stdout}{}", text(&output.stderr));
+    assert!(
+        stdout.contains(
+            "The design was built for setup checks at corner slow and hold checks at corners \
+             same and slow"
+        ),
+        "{stdout}"
+    );
+    let read = |name: &str| fs::read_to_string(built_for.join(name)).unwrap();
+    let report = read("design_timing.rpt");
+    assert!(
+        report.contains(
+            "Setup checks are timed with library demo_sc_slow, hold checks with libraries \
+             demo_sc_tt, demo_sc_slow (each end as it is where it has the least to spare)."
+        ),
+        "{report}"
+    );
+    assert_eq!(
+        worst(&report, "Setup"),
+        worst(&read("design_timing_slow.rpt"), "Setup")
+    );
+    assert_eq!(
+        worst(&report, "Hold"),
+        worst(&read("design_timing_same.rpt"), "Hold")
+            .min(worst(&read("design_timing_slow.rpt"), "Hold"))
+    );
+    // Built for the slow corner, it does no worse there than the
+    // design built without it
+    assert!(
+        worst(&report, "Setup") >= worst(&slow, "Setup") - 0.02,
+        "{report}"
+    );
+    let output = build(
+        &temp_dir.path().join("unnamed"),
+        &[
+            format!("slow={}", slow_path.display()),
+            "--hold-corner".to_string(),
+            "fast".to_string(),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr)
+            .contains("--hold-corner fast: no --corner has that name (there is slow)"),
+        "{}",
+        text(&output.stderr)
+    );
 
     // What is no corner
     for (corners, message) in [

@@ -125,6 +125,17 @@ pub struct TimingOptions<'a> {
     /// many picoseconds, with the places on its earliest path where delay
     /// could be added ([`TimingReport::hold_short`])
     pub hold_short_of_ps: Option<f64>,
+    /// The library the latest arrivals (the setup checks, the nets'
+    /// slack and transitions) are timed with, where it is not the one
+    /// the design is built with: the cells at a slow corner
+    pub setup_library: Option<&'a TechLibrary>,
+    /// The libraries the earliest arrivals (the hold checks) are timed
+    /// with, where not the one the design is built with: the cells at
+    /// a fast corner, and at any other where data can be too early (a
+    /// slow one makes clock trees slower, and an input that comes at
+    /// its stated time early against them). With several, each end's
+    /// hold check is the worst of them. Empty for the design's own.
+    pub hold_libraries: &'a [&'a TechLibrary],
 }
 
 /// One pin along a path
@@ -265,10 +276,19 @@ pub struct TimingReport {
     /// The longest any checked path takes, in picoseconds
     pub longest_path_ps: f64,
     /// With [`TimingOptions::hold_short_of_ps`]: the ends short of their
-    /// hold check by that measure, the worst first
+    /// hold check by that measure, the worst first. Timed with several
+    /// libraries for hold ([`TimingOptions::hold_libraries`]), an end is
+    /// listed once for each it is short with, each with its own way to
+    /// it
     pub hold_short: Vec<HoldShort>,
     /// What the timed input ports are driven by
     pub inputs: Inputs,
+    /// Where the two kinds of check were timed with libraries of their
+    /// own ([`TimingOptions::setup_library`],
+    /// [`TimingOptions::hold_libraries`]): the name of the one the setup
+    /// checks were timed with, and of the one the hold checks were
+    /// (of each, with `, ` between, where they were several)
+    pub corners: Option<(String, String)>,
 }
 
 /// The slowest transition the edges on a net have, in picoseconds
@@ -2341,6 +2361,179 @@ fn analyze_with(
     options: &TimingOptions,
     routed: Option<(&Routed, Option<&Wired>)>,
 ) -> Result<TimingReport> {
+    let late = options.setup_library.unwrap_or(library);
+    // Each library the hold checks are timed with, once
+    let mut early: Vec<&TechLibrary> = Vec::new();
+    for &other in options.hold_libraries {
+        if !early.iter().any(|known| std::ptr::eq(*known, other)) {
+            early.push(other);
+        }
+    }
+    if early.is_empty() {
+        early.push(library);
+    }
+    for &other in std::iter::once(&late).chain(&early) {
+        if !std::ptr::eq(other, library) {
+            same_cells(netlist, library, other)?;
+        }
+    }
+    let names = |early: &[&TechLibrary]| {
+        early
+            .iter()
+            .map(|library| library.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if early.len() == 1 && std::ptr::eq(late, early[0]) {
+        // One library for both kinds of check: one analysis
+        let mut report = analyze_one(netlist, late, design, lef, timed, options, routed)?;
+        if !std::ptr::eq(late, library) {
+            report.corners = Some((late.name.clone(), names(&early)));
+        }
+        return Ok(report);
+    }
+    // A corner is a world of its own: the hold checks at the fast one
+    // are of its early data against its own clocks, not against the
+    // slow one's. So the design is timed once with each library, and
+    // each kind of check taken from its own.
+    let mut report = None;
+    let mut holds: Vec<(Slacks, Vec<HoldShort>)> = Vec::new();
+    for &other in &early {
+        let timed_there = analyze_one(netlist, other, design, lef, timed, options, routed)?;
+        holds.push((timed_there.hold.clone(), timed_there.hold_short.clone()));
+        if std::ptr::eq(other, late) {
+            report = Some(timed_there);
+        }
+    }
+    let mut report = match report {
+        Some(report) => report,
+        None => analyze_one(
+            netlist,
+            late,
+            design,
+            lef,
+            timed,
+            &TimingOptions {
+                hold_short_of_ps: None,
+                ..*options
+            },
+            routed,
+        )?,
+    };
+    (report.hold, report.hold_short) = worst_holds(holds);
+    // What an input on a path that is too early has to spare against
+    // setup is what it has where setup is checked
+    for end in &mut report.hold_short {
+        for at in &mut end.pins {
+            let index = design.nets[at.net].pins.iter().position(|pin| {
+                matches!(pin, NetPin::Cell { component, pin }
+                    if *component == at.component && *pin == at.pin)
+            });
+            at.setup_slack_ps = index
+                .and_then(|index| report.pin_slack_ps[at.net].get(index).copied().flatten())
+                .unwrap_or(f64::INFINITY);
+        }
+    }
+    report.corners = Some((late.name.clone(), names(&early)));
+    Ok(report)
+}
+
+/// The hold checks of a design timed with several libraries, as one:
+/// each end as it is where its data is earliest against its check. An
+/// end that is short of its check is listed once for each library it
+/// is short with: the earliest way to it is not the same way at every
+/// corner, and delay on the one does not make the other later. One
+/// library's are returned as they are.
+fn worst_holds(mut holds: Vec<(Slacks, Vec<HoldShort>)>) -> (Slacks, Vec<HoldShort>) {
+    if holds.len() == 1 {
+        return holds.remove(0);
+    }
+    let mut ends: Vec<Endpoint> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::default();
+    let mut short: Vec<HoldShort> = Vec::new();
+    for (slacks, shorts) in holds {
+        for end in slacks.ends {
+            match at.get(&end.pin) {
+                Some(&index) => {
+                    if end.slack_ps < ends[index].slack_ps {
+                        ends[index] = end;
+                    }
+                }
+                None => {
+                    at.insert(end.pin.clone(), ends.len());
+                    ends.push(end);
+                }
+            }
+        }
+        short.extend(shorts);
+    }
+    // The worst first, as one library's are
+    ends.sort_by(|a, b| a.slack_ps.total_cmp(&b.slack_ps).then(a.pin.cmp(&b.pin)));
+    short.sort_by(|a, b| b.short_ps.total_cmp(&a.short_ps).then(a.end.cmp(&b.end)));
+    let slacks = Slacks {
+        worst_ps: ends.first().map(|end| end.slack_ps),
+        total_negative_ps: ends.iter().map(|end| end.slack_ps.min(0.0)).sum(),
+        violations: ends.iter().filter(|end| end.slack_ps < 0.0).count(),
+        ends,
+    };
+    (slacks, short)
+}
+
+/// Whether `other` is a library of the cells `netlist` is built of in
+/// `library`: each with the same pins, and with timing tables where
+/// `library` has them. A library of other cells would time another
+/// design.
+pub fn same_cells(netlist: &GateNetlist, library: &TechLibrary, other: &TechLibrary) -> Result<()> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for cell in &netlist.cells {
+        if !seen.insert(cell.cell_type.as_str()) {
+            continue;
+        }
+        // A cell the build's own library does not time (a tap) is not
+        // timed at the corner either
+        let Some(built) = library.get_cell(&cell.cell_type) else {
+            continue;
+        };
+        let Some(there) = other.get_cell(&cell.cell_type) else {
+            return Err(AsicError::Design(format!(
+                "library {} has no cell {}, which the design is built of: a corner is \
+                 timed with a library of the same cells",
+                other.name, cell.cell_type
+            )));
+        };
+        if there.inputs != built.inputs || there.outputs != built.outputs {
+            return Err(AsicError::Design(format!(
+                "cell {} has other pins in library {} ({} into {}) than in {} ({} into {}): \
+                 a corner is timed with a library of the same cells",
+                cell.cell_type,
+                other.name,
+                there.inputs.join(" "),
+                there.outputs.join(" "),
+                library.name,
+                built.inputs.join(" "),
+                built.outputs.join(" "),
+            )));
+        }
+        if built.tables.is_some() && there.tables.is_none() {
+            return Err(AsicError::Design(format!(
+                "cell {} has no timing tables in library {}",
+                cell.cell_type, other.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The design timed with one library
+fn analyze_one(
+    netlist: &GateNetlist,
+    library: &TechLibrary,
+    design: &Design,
+    lef: &Lef,
+    timed: &TimedDesign,
+    options: &TimingOptions,
+    routed: Option<(&Routed, Option<&Wired>)>,
+) -> Result<TimingReport> {
     if let Some(clock) = timed.clocks.iter().find(|c| c.period_ps < 1.0) {
         return Err(AsicError::Design(format!(
             "clock `{}` has a period of {} ps, which is no period to time against",
@@ -2436,6 +2629,7 @@ fn analyze_with(
             .hold_short_of_ps
             .map(|margin| analysis.hold_short(&worst[EARLY], &passes, margin))
             .unwrap_or_default(),
+        corners: None,
     })
 }
 
@@ -2453,7 +2647,7 @@ impl TimingReport {
         });
         let _ = writeln!(
             out,
-            "Clocks are {}; wires are {}{}.\n",
+            "Clocks are {}; wires are {}{}.{}\n",
             if self.propagated {
                 "followed through their trees"
             } else {
@@ -2470,6 +2664,20 @@ impl TimingReport {
                 " and the PDK's extraction rules"
             } else {
                 " as if each were alone (no extraction rules given)"
+            },
+            match &self.corners {
+                Some((setup, hold)) if setup == hold => {
+                    format!("\nThe cells are timed with library {setup}.")
+                }
+                Some((setup, hold)) if hold.contains(", ") => format!(
+                    "\nSetup checks are timed with library {setup}, hold checks with \
+                     libraries {hold} (each end as it is where it has the least to spare)."
+                ),
+                Some((setup, hold)) => format!(
+                    "\nSetup checks are timed with library {setup}, hold checks with \
+                     library {hold}."
+                ),
+                None => String::new(),
             }
         );
         let inputs = &self.inputs;

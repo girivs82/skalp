@@ -194,6 +194,21 @@ enum Commands {
         #[arg(long, value_name = "NAME=PATH", requires = "lef")]
         corner: Vec<String>,
 
+        /// The --corner whose library the setup checks are timed with
+        /// while the design is built: cells are sized and placed, and
+        /// loads repaired, for the paths that are slow there. Without
+        /// it, with the library of --library
+        #[arg(long, value_name = "NAME", requires = "corner")]
+        setup_corner: Option<String>,
+
+        /// A --corner whose library the hold checks are timed with
+        /// while the design is built: hold repair adds delay where data
+        /// is too early there. May be given more than once: each end
+        /// is then checked where it has the least to spare. Without
+        /// it, with the library of --library
+        #[arg(long, value_name = "NAME", requires = "corner")]
+        hold_corner: Vec<String>,
+
         /// Frequency in MHz of the clocks whose domain declares none
         /// (`'clk: 100MHz` declares one), for mapping onto a Liberty
         /// library and the timing constraints (SDC) written beside the
@@ -1335,6 +1350,8 @@ fn main() -> Result<()> {
             library,
             library_exclude,
             corner,
+            setup_corner,
+            hold_corner,
             library_frequency,
             driving_cell,
             lef,
@@ -1441,6 +1458,8 @@ fn main() -> Result<()> {
                 &PlacementBuildOptions {
                     driving_cell,
                     corners: corner,
+                    setup_corner,
+                    hold_corner,
                     lef,
                     tracks,
                     utilization_percent: utilization,
@@ -2938,6 +2957,10 @@ struct PlacementBuildOptions {
     /// Further libraries to time the finished design with, each as
     /// `NAME=PATH`
     corners: Vec<String>,
+    /// The corners, by name, that the setup and the hold checks are
+    /// timed at while the design is built
+    setup_corner: Option<String>,
+    hold_corner: Vec<String>,
     /// The library cell taken to drive the input ports that do not say
     /// how sharp their edges are
     driving_cell: Option<String>,
@@ -3047,11 +3070,39 @@ fn place_on_pdk(
         driving_cell: placement.driving_cell.clone(),
         margin: placement.slew_margin_percent / 100.0,
     });
+    let corner_named = |option: &str, name: &String| {
+        corners
+            .iter()
+            .find(|(corner, _)| corner == name)
+            .map(|(_, library)| library)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{option} {name}: no --corner has that name (there {} {})",
+                    if corners.len() == 1 { "is" } else { "are" },
+                    corners
+                        .iter()
+                        .map(|(corner, _)| corner.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+    };
+    let hold_libraries = placement
+        .hold_corner
+        .iter()
+        .map(|name| corner_named("--hold-corner", name))
+        .collect::<Result<Vec<_>>>()?;
     let timing_options = asic::TimingOptions {
         rules: rules.as_ref(),
         paths: 5,
         propagated: false,
         hold_short_of_ps: None,
+        setup_library: placement
+            .setup_corner
+            .as_ref()
+            .map(|name| corner_named("--setup-corner", name))
+            .transpose()?,
+        hold_libraries: &hold_libraries,
     };
     let mut placed = asic::place_for_timing(
         netlist,
@@ -3907,6 +3958,19 @@ fn place_on_pdk(
         }
     } else {
         println!("⏱️  Timing after {after} (ideal clocks):");
+    }
+    if timing.corners.is_some() {
+        let at = |names: &[String]| match names {
+            [] => format!("with library {}", library.name),
+            [name] => format!("at corner {name}"),
+            names => format!("at corners {}", names.join(" and ")),
+        };
+        println!(
+            "   The design was built for setup checks {} and hold checks {}; the figures \
+             below are of those",
+            at(placement.setup_corner.as_slice()),
+            at(&placement.hold_corner)
+        );
     }
     for (name, slacks) in [("Setup", &timing.setup), ("Hold", &timing.hold)] {
         match slacks.worst_ps {
