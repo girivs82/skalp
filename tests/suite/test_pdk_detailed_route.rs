@@ -2899,3 +2899,32 @@ fn a_fill_cell_with_metal_goes_only_where_its_metal_is_clear_of_the_wires() {
         .to_string();
     assert!(error.contains("cannot be a fill cell"), "{error}");
 }
+
+#[test]
+fn a_net_kept_off_a_layer_for_its_gate_crosses_it_within_its_plan() {
+    use skalp_place_route::asic::antenna;
+    // A net with too much of a layer on a gate keeps a stretch of the
+    // layer free of its wires and crosses it on the layer that runs the
+    // same way above. Its plan has to reach that high there: with the
+    // layers of its global route alone it finds no way in its plan,
+    // and is routed wherever there is room, at any price to the others
+    for limit in [120.0, 150.0] {
+        let (built, plain) = wired_under(limit, false);
+        let before = antenna::check(&built.placed.design, &built.lef, &plain);
+        assert!(!before.findings.is_empty());
+        let (_, wired) = wired_under(limit, true);
+        assert!(wired.for_antennas > 0);
+        let mut again: Vec<usize> = before.findings.iter().map(|f| f.net).collect();
+        again.sort_unstable();
+        again.dedup();
+        let left_its_plan: Vec<&str> = again
+            .iter()
+            .filter(|net| wired.astray.contains(net) && !plain.astray.contains(net))
+            .map(|net| built.placed.design.nets[*net].name.as_str())
+            .collect();
+        // One does at either limit, the clock; seven of the twelve
+        // found at the tighter limit do with plans as the global routes
+        // gave them
+        assert!(left_its_plan.len() <= 1, "limit {limit}: {left_its_plan:?}");
+    }
+}
