@@ -1151,6 +1151,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Synthesis with the default preset slowed far more than a design
+  grew: every resubstitution was proved over the whole logic back to
+  the registers, thousands of nodes for each candidate in a datapath.
+  A proof now takes in a window of the 2,000 nodes nearest the
+  substitution, the nodes beyond it free. A chain of four
+  floating-point multiply-accumulate units (19,500 cells on sky130)
+  synthesizes in 234 s where it took 936, with the same cell count;
+  designs whose cones fit the window come out as before.
+  `examples/asic_scale/` has the designs this was measured on.
 - The ASIC router left two via pads of one net corner to corner with
   an edge of each on one line, their corners nearer than the layer's
   spacing (0.095 um on sky130 met1, where 0.14 is asked): with no
