@@ -363,6 +363,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   own. `--hold-corner` may be given more than once: a slow corner
   slows clock trees, and an input can be early against them there. On sky130 the example FIFO at 150 MHz, which failed the slow
   corner by 0.94 ns built for the typical one, meets all three.
+  An end short of hold at several corners is repaired on its path at
+  each. A round of hold repair on the routed wires is now drawn as
+  other changes that may be taken back are, and is taken back when the
+  wires of its cells find no way among those drawn: one such round
+  kept a build for a hold margin out of reach routing for over 45
+  minutes; it finishes in 5.
 - **Timing at other corners** — a design was timed only with the
   library it was built with, one corner of process, voltage and
   temperature. `--corner <name>=<file.lib>` (repeatable) names the

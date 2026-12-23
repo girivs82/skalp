@@ -2266,6 +2266,11 @@ trait HoldGround {
         before: &Design,
         margin_ps: f64,
     ) -> Result<Option<TimingReport>>;
+    /// Whether what was last tried has a way for every wire the design
+    /// had one for: a round whose nets find none is taken back
+    fn fits(&self) -> bool {
+        true
+    }
     /// What was last tried is the design from now on
     fn keep(&mut self);
     /// Rounds at most, the ones taken back counted
@@ -2363,7 +2368,10 @@ impl HoldGround for OnWires<'_, '_> {
         before: &Design,
         margin_ps: f64,
     ) -> Result<Option<TimingReport>> {
-        let laid = self.laying.lay(
+        // Drawn sparingly, as any change that may be taken back: the
+        // wires of the other nets give way to the round's own only so
+        // often, and a round whose nets then have no way does not fit
+        let laid = self.laying.lay_with(
             netlist,
             design,
             Some((before, &self.laid)),
@@ -2371,10 +2379,18 @@ impl HoldGround for OnWires<'_, '_> {
                 hold_short_of_ps: Some(margin_ps),
                 ..self.laying.options
             },
+            true,
         )?;
         let timing = laid.timing.clone();
         self.tried = Some(laid);
         Ok(timing)
+    }
+
+    fn fits(&self) -> bool {
+        let unrouted = |laid: &Laid| laid.wired.as_ref().map_or(0, |wired| wired.unrouted.len());
+        self.tried
+            .as_ref()
+            .is_none_or(|tried| unrouted(tried) <= unrouted(&self.laid))
     }
 
     fn keep(&mut self) {
@@ -2552,6 +2568,13 @@ fn hold_rounds(
             -then.setup.total_negative_ps,
             -setup_floor_ps
         );
+        if !ground.fits() {
+            // Its cells' wires found no way among the others: half as
+            // many
+            log::debug!("hold repair: the round's wires found no way");
+            limit = Some(round.area / 2);
+            continue;
+        }
         if then.setup.total_negative_ps < setup_floor_ps - SMALLEST_HOLD_GAIN_PS {
             // More delay than there was room for: again, with less
             trust /= 2.0;

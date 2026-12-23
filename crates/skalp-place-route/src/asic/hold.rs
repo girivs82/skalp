@@ -44,7 +44,7 @@ use super::lef::Lef;
 use super::timing::{HoldPin, TimingReport};
 use super::wires::{ExtractionRules, WireModel};
 use super::Result;
-use crate::collections::HashMap;
+use crate::collections::{HashMap, HashSet};
 use skalp_lir::gate_netlist::{Cell, CellId, GateNet, GateNetId, GateNetlist};
 use skalp_lir::pdk_netlist::{instance_name, PhysicalNetlist};
 use skalp_lir::tech_library::{CellFunction, DelayArc, LibraryCell, TechLibrary};
@@ -597,6 +597,9 @@ pub fn repair_round(
     }
     // What is left has no input with enough to spare: the one with the
     // most takes what it has
+    // An end short at several corners is in the list once for each, and
+    // is one end stuck
+    let mut stuck: HashSet<&str> = HashSet::default();
     for (end, short) in timing.hold_short.iter().enumerate() {
         if served[end] {
             continue;
@@ -632,10 +635,13 @@ pub fn repair_round(
                     chosen.push((index, need_ps));
                 }
             }
-            None if on_path().next().is_none() => round.stuck += 1,
+            None if on_path().next().is_none() => {
+                stuck.insert(short.end.as_str());
+            }
             None => {}
         }
     }
+    round.stuck = stuck.len();
 
     // Where room is short the ends that are short by the most come first
     chosen.sort_by(|a, b| b.1.total_cmp(&a.1));

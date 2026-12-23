@@ -965,3 +965,117 @@ fn early_data_is_delayed_for_the_corner_hold_is_checked_at() {
         Vec::<String>::new()
     );
 }
+
+/// A round of repair on the wires adds cells among wires that are
+/// drawn. Where the tracks are few, the wires of a round's cells may
+/// find no way among them: such a round is taken back and tried with
+/// fewer cells, so that the design ends with every wire it had, rather
+/// than with hold checks met on wires that are not there. (Without
+/// that, this design has the same round, one net of it without a way,
+/// drawn four times over.)
+#[test]
+fn a_round_on_the_wires_whose_wires_find_no_way_is_taken_back() {
+    // The tracks of the second and the third layer further apart
+    let mut lef = Lef::default();
+    lef.read_text(
+        &LEF.replace("PITCH 0.46 ;", "PITCH 1.38 ;")
+            .replace("PITCH 0.68 ;", "PITCH 1.36 ;"),
+        "demo_sc.lef",
+    )
+    .expect("the fixture reads");
+    let lef = lef.finish().expect("the fixture is complete");
+    let mut built = build_on(
+        library(false),
+        lef,
+        &SHIFT
+            .replace("400MHz", "1000MHz")
+            .replace("bit[64]", "bit[24]"),
+        Some(2000.0),
+    );
+    let wires = routed(
+        &mut built,
+        Some(&HoldOptions {
+            margin_ps: 300.0,
+            max_slew_ps: None,
+        }),
+    );
+    // As routed first, every net has its wires
+    assert_eq!(wires.passes[0].unrouted, 0, "{:?}", wires.passes);
+    // A round was drawn that left nets without a way, and the round
+    // drawn after each such has fewer nets
+    let nets = |pass: &asic::WiringPass| pass.nets + pass.unrouted;
+    let mut without_a_way = 0;
+    for pair in wires.passes.windows(2) {
+        if pair[0].unrouted > 0 {
+            without_a_way += 1;
+            assert!(nets(&pair[1]) < nets(&pair[0]), "{:?}", wires.passes);
+        }
+    }
+    assert!(without_a_way > 0, "{:?}", wires.passes);
+    // None of those is the design: that has all its wires, and they
+    // break no rule
+    let wired = wires.wired.as_ref().expect("the wires were drawn");
+    assert_eq!(wired.unrouted, Vec::<usize>::new());
+    assert!(wired.violations.is_empty(), "{:?}", wired.violations);
+    let design = &built.placed.design;
+    for (net, drawn) in design.nets.iter().zip(&wired.nets) {
+        assert_eq!(net.pins.len() >= 2, drawn.is_some(), "{}", net.name);
+    }
+    assert_eq!(asic::check::check(design, &built.lef), Vec::<String>::new());
+    // Rounds with fewer cells fitted, and are kept
+    let held = wires.hold.as_ref().expect("hold repair reports");
+    assert!(held.rounds >= 1 && held.added() > 0, "{held:?}");
+    assert_eq!(added(&built).len(), held.added());
+}
+
+/// An end whose data is too early at two corners is one end: in the
+/// count of the ends that were short, of those nothing could delay
+/// without a setup check failing, and of those left short. Two corners
+/// with the same library say of every end what one of them says.
+#[test]
+fn an_end_short_at_two_corners_is_counted_once() {
+    let (fast, twin) = (library_at(false, 0.5), library_at(false, 0.5));
+    // A margin of twice the clock's period: more than any setup check
+    // leaves room for
+    let repair = |corners: &[&TechLibrary]| {
+        let mut built = early(false);
+        let options = TimingOptions {
+            rules: Some(&built.rules),
+            paths: 3,
+            propagated: false,
+            hold_libraries: corners,
+            ..Default::default()
+        };
+        asic::repair_hold(
+            &mut built.netlist,
+            &built.library,
+            &built.lef,
+            built.placed.clone(),
+            &HoldOptions {
+                margin_ps: 2000.0,
+                max_slew_ps: None,
+            },
+            &built.constraints,
+            &options,
+        )
+        .expect("hold is repaired as far as it can be")
+    };
+    let (one, two) = (repair(&[&fast]), repair(&[&fast, &twin]));
+    let (at_one, at_two) = (
+        one.timing.as_ref().expect("the design is timed"),
+        two.timing.as_ref().expect("the design is timed"),
+    );
+    // Each end short of the margin is listed for each corner ...
+    assert!(!at_one.hold_short.is_empty());
+    assert_eq!(at_two.hold_short.len(), 2 * at_one.hold_short.len());
+    // ... and counted as the one end it is
+    let (one, two) = (
+        one.hold.as_ref().expect("hold repair reports"),
+        two.hold.as_ref().expect("hold repair reports"),
+    );
+    assert!(one.held_by_setup > 0, "{one:?}");
+    assert_eq!(two.short, one.short);
+    assert_eq!(two.held_by_setup, one.held_by_setup);
+    assert_eq!(two.unrepaired, one.unrepaired);
+    assert_eq!(two.cells, one.cells);
+}
