@@ -1074,7 +1074,13 @@ impl Shapes {
             });
         }
         if x0 == x1 || y0 == y1 {
-            return false;
+            // Corner to corner with one edge of each on one line: the
+            // corners are as far apart as the two are, with no space
+            // between that metal could cover. Closed by a piece of the
+            // net's metal that reaches from the one corner to the other
+            return !own.iter().any(|r| {
+                r.0 < r.2 && r.1 < r.3 && r.0 <= x0 && r.1 <= y0 && r.2 >= x1 && r.3 >= y1
+            });
         }
         // Face to face: closed by one piece of the net's metal from
         // edge to edge. Several pieces that cover the space between
@@ -4723,6 +4729,18 @@ mod tests {
         // Two that only share an edge's line have nothing between them
         let beside = (470, 60, 700, 200);
         assert!(!shapes.open_between(0, wire, beside, &[wire, beside]));
+        // Two pads corner to corner, an edge of each on one line, 95
+        // apart: their corners are too near, though no space lies
+        // between them. A piece of the net's metal from corner to
+        // corner joins them; one beside the line does not
+        let (low, high) = ((0, 0, 320, 260), (320, 355, 610, 585));
+        assert!(shapes.open_between(0, low, high, &[low, high]));
+        assert!(shapes.open_between(0, high, low, &[low, high]));
+        assert!(!shapes.open_between(0, low, high, &[low, high, (250, 0, 390, 585)]));
+        assert!(shapes.open_between(0, low, high, &[low, high, (20, 0, 160, 340)]));
+        let (left, right) = ((0, 0, 260, 320), (355, 320, 585, 610));
+        assert!(shapes.open_between(0, left, right, &[left, right]));
+        assert!(!shapes.open_between(0, left, right, &[left, right, (0, 250, 585, 390)]));
         // Far enough apart, nothing is asked
         let far = (140, -200, 370, 60);
         assert!(!shapes.open_between(0, wire, far, &[wire, far]));

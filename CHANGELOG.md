@@ -1151,6 +1151,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The ASIC router left two via pads of one net corner to corner with
+  an edge of each on one line, their corners nearer than the layer's
+  spacing (0.095 um on sky130 met1, where 0.14 is asked): with no
+  space between them to measure, the two were taken as apart. They are
+  now joined by a bar, as pads across a corner are, and the router's
+  own check reports any left so.
 - `reset<'clk>` parses, alone or after a polarity
   (`reset(active_low)<'clk>`), and gives the port its domain, so a reset's
   `input_delay` can name its clock in an entity with several
