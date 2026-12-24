@@ -1276,6 +1276,33 @@ struct Stub {
 const FROM_TREE: u32 = u32::MAX;
 const FROM_STUB: u32 = 1 << 31;
 
+/// What a run of the router's searches came to, for its debug line
+#[derive(Clone, Default)]
+struct Effort {
+    /// Searches within the cells of a pin's own stretch of the global
+    /// route, within the net's whole plan, and anywhere
+    near: usize,
+    planned: usize,
+    wide: usize,
+    /// The searches anywhere that found no way, and what all of them
+    /// took
+    wide_failed: usize,
+    wide_time: std::time::Duration,
+    /// Places taken off the heap: by all searches, and by those anywhere
+    places: u64,
+    wide_places: u64,
+    /// The net one routing of which took longest
+    slowest: Option<(usize, std::time::Duration)>,
+}
+
+impl Effort {
+    fn slowest(&mut self, net: usize, time: std::time::Duration) {
+        if self.slowest.is_none_or(|(_, longest)| time > longest) {
+            self.slowest = Some((net, time));
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Router<'a> {
     design: &'a Design,
@@ -1319,6 +1346,8 @@ struct Router<'a> {
     /// and rectangle), so that a gate of it bears less of that layer's
     /// metal (see [`antenna_bar`])
     bars: Vec<Vec<(usize, Box)>>,
+    /// What the searches have come to
+    effort: Effort,
     /// Per net with antenna diodes on it: each diode's pin and the pin
     /// of the gate nearest it, as the net counts its pins (see
     /// [`gates_of_diodes`])
@@ -1746,6 +1775,7 @@ impl<'a> Router<'a> {
             via_cost: (options.via * pitch as f64).round() as i64,
             hard: false,
             bars: vec![Vec::new(); design.nets.len()],
+            effort: Effort::default(),
             diodes: gates_of_diodes(design, lef),
             reach: vec![false; design.nets.len()],
             best: vec![0; places],
@@ -2547,7 +2577,9 @@ impl Router<'_> {
         let stacked_source = tree.is_empty() && sources.iter().any(|stub| stub.vias.len() == 2);
         let mut finish: Vec<(i64, u32)> = vec![(i64::MAX, 0); targets.len()];
         let mut found: Option<usize> = None;
+        let mut popped = 0u64;
         while let Some(Reverse((_, cost, id))) = heap.pop() {
+            popped += 1;
             if id >= FINISH {
                 found = Some((id - FINISH) as usize);
                 break;
@@ -2777,6 +2809,7 @@ impl Router<'_> {
         self.best = best;
         self.from = from;
         self.stamp = stamp;
+        self.effort.places += popped;
         way
     }
 
@@ -3364,6 +3397,7 @@ impl Router<'_> {
                 other.sort_unstable();
                 other.dedup();
                 if tree.is_empty() || !from.is_empty() {
+                    self.effort.near += 1;
                     way = self.search(
                         net as u32,
                         &from,
@@ -3378,6 +3412,8 @@ impl Router<'_> {
                 }
             }
             if way.is_none() {
+                let from_here = std::time::Instant::now();
+                let places = self.effort.places;
                 way = self.search(
                     net as u32,
                     &tree,
@@ -3389,15 +3425,25 @@ impl Router<'_> {
                         stacks: &stacks,
                     },
                 );
+                if wide {
+                    self.effort.wide += 1;
+                    self.effort.wide_places += self.effort.places - places;
+                    self.effort.wide_time += from_here.elapsed();
+                    self.effort.wide_failed += usize::from(way.is_none());
+                } else {
+                    self.effort.planned += 1;
+                }
             }
             let Some(way) = way else {
                 log::debug!(
                     "net {}: no way to its pin {k} from {} places drawn and {} ways onto its \
-                     driver, over {} ways onto the pin (anywhere: {wide})",
+                     driver, over {} ways onto the pin (anywhere: {wide}, {} stretches of a layer \
+                     kept free)",
                     self.design.nets[net].name,
                     tree.len(),
                     stubs[driver].len(),
-                    stubs[k].len()
+                    stubs[k].len(),
+                    self.bars[net].len()
                 );
                 self.take_up(net);
                 return None;
@@ -4502,12 +4548,25 @@ pub fn wire_keeping(
             // finds one by taking up another, at any price, and none would
             // ever leave. And so may one taken up by a net it took up: the
             // two do not both fit where they meet, and would take turns
+            let began = std::time::Instant::now();
             let planned = if (router.taken_up[net] as usize) < options.rounds && !turns[net] {
                 router.route_net(net, routed, false)
             } else {
                 None
             };
             let way = planned.or_else(|| router.route_net(net, routed, true));
+            let spent = began.elapsed();
+            router.effort.slowest(net, spent);
+            if spent.as_secs() >= 5 {
+                log::debug!(
+                    "net {}: {:.1} s to route ({} pins, {} stretches of a layer kept free, {})",
+                    design.nets[net].name,
+                    spent.as_secs_f64(),
+                    design.nets[net].pins.len(),
+                    router.bars[net].len(),
+                    if way.is_some() { "routed" } else { "no way" }
+                );
+            }
             match way {
                 Some((wiring, victims, outside)) => {
                     nets[net] = Some(wiring);
@@ -4649,6 +4708,25 @@ pub fn wire_keeping(
         if queue.is_empty() {
             break;
         }
+    }
+    {
+        let effort = &router.effort;
+        log::debug!(
+            "searches: {} near a pin's own cells, {} in the net's plan, {} anywhere ({:.1} s, {} \
+             found no way); {} places taken off the heap, {} of them anywhere; the slowest net: \
+             {} ({:.1} s)",
+            effort.near,
+            effort.planned,
+            effort.wide,
+            effort.wide_time.as_secs_f64(),
+            effort.wide_failed,
+            effort.places,
+            effort.wide_places,
+            effort
+                .slowest
+                .map_or("none", |(net, _)| design.nets[net].name.as_str()),
+            effort.slowest.map_or(0.0, |(_, time)| time.as_secs_f64())
+        );
     }
     unrouted.sort_unstable();
     unrouted.dedup();
