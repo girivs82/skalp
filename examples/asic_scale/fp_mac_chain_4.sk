@@ -1,0 +1,126 @@
+// A design for the ASIC flow at scale: 4 single-precision floating-point
+// multiply-accumulate units in a chain, about 33,000 cells on sky130
+// with `--optimize quick`. The three files of this folder differ only in
+// the number of units (1, 4, 16); see README.md.
+
+use skalp::numeric::fp::{fp32, FpAdd, FpMul};
+use skalp::numeric::formats::{IEEE754_32};
+
+// ============================================================================
+// The unit
+// ============================================================================
+
+/// MAC (Multiply-Accumulate) unit that works with any FP format
+entity FpMAC<const F: FloatFormat> {
+    in clk: clock
+    in a: fp<F>
+    in b: fp<F>
+    in c: fp<F>
+    in enable: bit
+    out result: fp<F>
+}
+
+impl FpMAC<const F: FloatFormat> {
+    signal product: fp<F>
+    signal product_flags: bit[5]
+
+    // Multiply a * b
+    inst multiplier = FpMul<F> {
+        a: a,
+        b: b,
+    }
+    product = multiplier.result
+    product_flags = multiplier.flags
+
+    signal sum: fp<F>
+    signal sum_flags: bit[5]
+
+    // Add c
+    inst adder = FpAdd<F> {
+        a: product,
+        b: c,
+    }
+    sum = adder.result
+    sum_flags = adder.flags
+
+    // Register output
+    signal accumulator: fp<F> = fp<F>::ZERO
+
+    on(clk.rise) {
+        if enable {
+            accumulator = sum
+        }
+    }
+
+    result = accumulator
+}
+
+/// 4 multiply-accumulate units, each adding its product to the one before, with every input registered
+entity MacChain4 {
+    in clk: clock
+    in reset: bit
+    in a0: fp32
+    in b0: fp32
+    in a1: fp32
+    in b1: fp32
+    in a2: fp32
+    in b2: fp32
+    in a3: fp32
+    in b3: fp32
+    in c: fp32
+    out result: fp32
+}
+
+impl MacChain4 {
+    signal rc: fp32 = fp32::ZERO
+    signal ra0: fp32 = fp32::ZERO
+    signal rb0: fp32 = fp32::ZERO
+    signal ra1: fp32 = fp32::ZERO
+    signal rb1: fp32 = fp32::ZERO
+    signal ra2: fp32 = fp32::ZERO
+    signal rb2: fp32 = fp32::ZERO
+    signal ra3: fp32 = fp32::ZERO
+    signal rb3: fp32 = fp32::ZERO
+
+    on(clk.rise) {
+        rc = c
+        ra0 = a0
+        rb0 = b0
+        ra1 = a1
+        rb1 = b1
+        ra2 = a2
+        rb2 = b2
+        ra3 = a3
+        rb3 = b3
+    }
+
+    inst mac0 = FpMAC<IEEE754_32> {
+        clk: clk,
+        a: ra0,
+        b: rb0,
+        c: rc,
+        enable: !reset,
+    }
+    inst mac1 = FpMAC<IEEE754_32> {
+        clk: clk,
+        a: ra1,
+        b: rb1,
+        c: mac0.result,
+        enable: !reset,
+    }
+    inst mac2 = FpMAC<IEEE754_32> {
+        clk: clk,
+        a: ra2,
+        b: rb2,
+        c: mac1.result,
+        enable: !reset,
+    }
+    inst mac3 = FpMAC<IEEE754_32> {
+        clk: clk,
+        a: ra3,
+        b: rb3,
+        c: mac2.result,
+        enable: !reset,
+    }
+    result = mac3.result
+}

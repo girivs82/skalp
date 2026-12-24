@@ -321,33 +321,52 @@ impl<'a> CnfGenerator<'a> {
 ///
 /// `kind` and `lits` follow the pattern numbering of the resubstitution pass.
 /// An undecided proof counts as not equal.
+///
+/// The proof is over a window of at most `window` nodes: those nearest the
+/// node and the pattern's nodes, breadth first through their fanin. A node
+/// the window does not reach is a free variable of the proof, as a latch's
+/// output is. That can only lose a proof, never make a wrong one: what holds
+/// for every value of the window's leaves holds for the values the logic
+/// below gives them. A cone that fits the window is proved whole.
 pub(super) fn prove_resub(
     aig: &Aig,
     target: AigNodeId,
     kind: u8,
     lits: &[AigLit],
     conflict_limit: u64,
+    window: usize,
 ) -> bool {
     // Size the solver for the cones in the proof, not the whole design: up
     // to the latches, whose outputs are free variables of the proof
     // ([`CnfGenerator::add_cone`]). (Counting on through each latch's data
     // took in most of a module's state logic, and the solver then held, and
     // decided, tens of thousands of variables no clause mentions: 2.5 ms a
-    // proof, 90% of the resubstitution passes' time.)
+    // proof, 90% of the resubstitution passes' time.) And no further than
+    // the window: in a datapath the cone of a node is the logic back to the
+    // registers, thousands of nodes for a multiplier, and a proof over all
+    // of it for every candidate was most of the time of synthesis.
     let mut cone = HashSet::new();
-    let mut pending: Vec<AigNodeId> = lits.iter().map(|lit| lit.node).collect();
-    pending.push(target);
-    while let Some(node) = pending.pop() {
-        if !cone.insert(node) {
+    let mut pending: std::collections::VecDeque<AigNodeId> = std::iter::once(target)
+        .chain(lits.iter().map(|lit| lit.node))
+        .collect();
+    // The nodes reached past the window: free variables
+    let mut beyond: Vec<AigNodeId> = Vec::new();
+    while let Some(node) = pending.pop_front() {
+        if cone.contains(&node) {
             continue;
         }
+        if cone.len() == window {
+            beyond.push(node);
+            continue;
+        }
+        cone.insert(node);
         match aig.get_node(node) {
             Some(AigNode::And { left, right }) => {
-                pending.push(left.node);
-                pending.push(right.node);
+                pending.push_back(left.node);
+                pending.push_back(right.node);
             }
             Some(AigNode::Barrier { data, .. }) => {
-                pending.push(data.node);
+                pending.push_back(data.node);
             }
             _ => {}
         }
@@ -355,7 +374,7 @@ pub(super) fn prove_resub(
     const PATTERN_VARS: u32 = 16;
     let mut cnf = CnfGenerator {
         aig,
-        solver: Solver::new(cone.len() as u32 + PATTERN_VARS),
+        solver: Solver::new((cone.len() + beyond.len()) as u32 + PATTERN_VARS),
         node_to_var: IndexMap::new(),
         next_var: 0,
         free_nodes: Vec::new(),
@@ -363,6 +382,12 @@ pub(super) fn prove_resub(
     cnf.solver.set_conflict_limit(conflict_limit);
 
     let mut visited = HashSet::new();
+    for node in beyond {
+        if visited.insert(node) {
+            let var = cnf.get_var(node);
+            cnf.free_nodes.push((node, var));
+        }
+    }
     cnf.add_cone(target, &mut visited);
     for lit in lits {
         cnf.add_cone(lit.node, &mut visited);
@@ -969,6 +994,49 @@ mod tests {
 
         let and_result = sig1.and(&sig2);
         assert_eq!(and_result.patterns[0], 0);
+    }
+
+    /// A proof over a window holds what it proves, and gives up what
+    /// needs the logic the window does not reach.
+    #[test]
+    fn a_resubstitution_is_proved_over_a_window_of_its_cone() {
+        let mut aig = Aig::new("test".to_string());
+        let inputs: Vec<AigLit> = (0..12)
+            .map(|i| AigLit::new(aig.add_input(format!("i{i}"), None)))
+            .collect();
+        let y = AigLit::new(aig.add_input("y".to_string(), None));
+        // The same AND of twelve inputs, built from either end
+        let mut up = inputs[0];
+        for &input in &inputs[1..] {
+            up = aig.add_and(up, input);
+        }
+        let mut down = inputs[11];
+        for &input in inputs[..11].iter().rev() {
+            down = aig.add_and(input, down);
+        }
+        assert_ne!(up.node, down.node);
+        let target = aig.add_and(up, y);
+        let divisor = aig.add_and(down, y);
+        assert_ne!(target.node, divisor.node);
+        // Equal (pattern 0), which takes both chains whole to see
+        let whole = 1000;
+        assert!(prove_resub(&aig, target.node, 0, &[divisor], 1000, whole));
+        assert!(!prove_resub(&aig, target.node, 0, &[divisor], 1000, 8));
+        // The AND of its own two fanins (pattern 1) needs nothing below
+        // them: proved in a window of the three
+        assert!(prove_resub(&aig, target.node, 1, &[up, y], 1000, 3));
+        // What is not so is not proved, in any window
+        for window in [3, 8, whole] {
+            assert!(!prove_resub(
+                &aig,
+                target.node,
+                1,
+                &[down, inputs[0]],
+                1000,
+                window
+            ));
+            assert!(!prove_resub(&aig, target.node, 0, &[up], 1000, window));
+        }
     }
 
     #[test]

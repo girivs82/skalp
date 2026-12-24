@@ -1,0 +1,87 @@
+// A design for the ASIC flow at scale: 1 single-precision floating-point
+// multiply-accumulate unit in a chain, about 8,000 cells on sky130
+// with `--optimize quick`. The three files of this folder differ only in
+// the number of units (1, 4, 16); see README.md.
+
+use skalp::numeric::fp::{fp32, FpAdd, FpMul};
+use skalp::numeric::formats::{IEEE754_32};
+
+// ============================================================================
+// The unit
+// ============================================================================
+
+/// MAC (Multiply-Accumulate) unit that works with any FP format
+entity FpMAC<const F: FloatFormat> {
+    in clk: clock
+    in a: fp<F>
+    in b: fp<F>
+    in c: fp<F>
+    in enable: bit
+    out result: fp<F>
+}
+
+impl FpMAC<const F: FloatFormat> {
+    signal product: fp<F>
+    signal product_flags: bit[5]
+
+    // Multiply a * b
+    inst multiplier = FpMul<F> {
+        a: a,
+        b: b,
+    }
+    product = multiplier.result
+    product_flags = multiplier.flags
+
+    signal sum: fp<F>
+    signal sum_flags: bit[5]
+
+    // Add c
+    inst adder = FpAdd<F> {
+        a: product,
+        b: c,
+    }
+    sum = adder.result
+    sum_flags = adder.flags
+
+    // Register output
+    signal accumulator: fp<F> = fp<F>::ZERO
+
+    on(clk.rise) {
+        if enable {
+            accumulator = sum
+        }
+    }
+
+    result = accumulator
+}
+
+/// 1 multiply-accumulate unit, each adding its product to the one before, with every input registered
+entity MacChain1 {
+    in clk: clock
+    in reset: bit
+    in a0: fp32
+    in b0: fp32
+    in c: fp32
+    out result: fp32
+}
+
+impl MacChain1 {
+    signal rc: fp32 = fp32::ZERO
+    signal ra0: fp32 = fp32::ZERO
+    signal rb0: fp32 = fp32::ZERO
+
+    on(clk.rise) {
+        rc = c
+        ra0 = a0
+        rb0 = b0
+    }
+
+    inst mac0 = FpMAC<IEEE754_32> {
+        clk: clk,
+        a: ra0,
+        b: rb0,
+        c: rc,
+        enable: !reset,
+    }
+    result = mac0.result
+}

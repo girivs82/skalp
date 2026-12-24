@@ -30,6 +30,11 @@ use indexmap::IndexMap;
 const MAX_DIVISORS: usize = 150;
 /// Solver effort spent proving one substitution; unproved ones are dropped.
 const PROOF_CONFLICT_LIMIT: u64 = 1000;
+/// The most nodes of a substitution's cone its proof takes in (see
+/// [`super::fraig::prove_resub`]). On a floating-point multiplier and
+/// adder (cones of up to 12,600 nodes) the proofs took 141 s of 200 whole;
+/// 13 s within this window, for 0.3% more cells.
+const PROOF_WINDOW: usize = 2000;
 
 /// Resubstitution pass
 pub struct Resub {
@@ -796,7 +801,14 @@ impl Pass for Resub {
                         .iter()
                         .map(|&(node, inverted)| AigLit { node, inverted })
                         .collect();
-                    if !super::fraig::prove_resub(aig, *target, kind, &lits, PROOF_CONFLICT_LIMIT) {
+                    if !super::fraig::prove_resub(
+                        aig,
+                        *target,
+                        kind,
+                        &lits,
+                        PROOF_CONFLICT_LIMIT,
+                        PROOF_WINDOW,
+                    ) {
                         continue;
                     }
 

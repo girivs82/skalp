@@ -3117,6 +3117,31 @@ impl Router<'_> {
             }
         }
 
+        // A stretch of a layer kept free of the net's wires has to be
+        // crossed on another layer that runs the same way: the second
+        // above. The plan reaches that high where the stretch lies and
+        // one cell round it, where the wire goes up and comes down.
+        for &(layer, bar) in &self.bars[net] {
+            let Some(g) = self.grids.iter().position(|grid| grid.layer == layer) else {
+                continue;
+            };
+            let over = ((g + 2).min(self.grids.len() - 1)) as i8;
+            for row in 0..self.rows {
+                for column in 0..self.columns {
+                    let x = self.origin.0 + column as i64 * self.side;
+                    let y = self.origin.1 + row as i64 * self.side;
+                    let near = x - self.side < bar.2
+                        && bar.0 < x + 2 * self.side
+                        && y - self.side < bar.3
+                        && bar.1 < y + 2 * self.side;
+                    let cell = &mut high[row * self.columns + column];
+                    if near && *cell >= 0 {
+                        *cell = (*cell).max(over);
+                    }
+                }
+            }
+        }
+
         // That is the net's plan; with `wide` it may go beyond it
         let plan = high;
         let high = if wide {
@@ -4318,6 +4343,21 @@ fn antenna_bar(wiring: &NetWiring, layer: usize, horizontal: bool, share: f64) -
     })
 }
 
+/// Whether a net that keeps the stretches `bars` (layer and band) free
+/// of its wires would have no layer left to cross `bar` on: every one
+/// of `same_way`, the other routing layers that run as the bar's does,
+/// is kept free of the net somewhere in the bar already. With no other
+/// layer that runs the same way there never was one, and the bar is
+/// for the router to try.
+fn no_layer_left(bars: &[(usize, Box)], bar: Box, same_way: &[usize]) -> bool {
+    !same_way.is_empty()
+        && same_way.iter().all(|other| {
+            bars.iter().any(|(barred, old)| {
+                barred == other && old.0 < bar.2 && bar.0 < old.2 && old.1 < bar.3 && bar.1 < old.3
+            })
+        })
+}
+
 /// Draw the wires of a design whose nets have their global routes
 pub fn wire(design: &Design, lef: &Lef, routed: &Routed, options: &WiringOptions) -> Result<Wired> {
     wire_keeping(design, lef, routed, options, None)
@@ -4579,6 +4619,24 @@ pub fn wire_keeping(
             let Some(bar) = antenna_bar(wiring, layer, horizontal, share) else {
                 continue;
             };
+            // The stretch is crossed on another layer that runs the
+            // same way. Where the net keeps every one of those free
+            // there already, it has none left to cross on: its wires
+            // would find no way, or one far from its plan at any price.
+            // The net stays as it is, and its gate is reported.
+            let same_way: Vec<usize> = router
+                .grids
+                .iter()
+                .map(|grid| grid.layer)
+                .filter(|other| {
+                    *other != layer && lef.layers[*other].direction == lef.layers[layer].direction
+                })
+                .collect();
+            let closed = no_layer_left(&router.bars[net], bar, &same_way);
+            if closed {
+                no_bars[net] = true;
+                continue;
+            }
             router.bars[net].push((layer, bar));
             if nets[net].is_some() {
                 router.take_up(net);
@@ -4636,6 +4694,34 @@ pub fn wire_keeping(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stretch_with_no_layer_left_to_cross_it_on_is_not_kept_free() {
+        const FAR: i64 = i64::MAX / 4;
+        // Five routing layers, 1 to 5, the even ones upright. A band
+        // across the upright layers from y 100 to 300
+        let band = |low: i64, high: i64| (-FAR, low, FAR, high);
+        let strip = |low: i64, high: i64| (low, -FAR, high, FAR);
+        // Nothing kept free yet: layer 4 is there to cross on
+        assert!(!no_layer_left(&[], band(100, 300), &[4]));
+        // Layer 4 kept free somewhere in the band: none is left
+        assert!(no_layer_left(&[(4, band(250, 400))], band(100, 300), &[4]));
+        // ... but beside the band it is no matter, nor is a strip of a
+        // layer that runs the other way
+        assert!(!no_layer_left(&[(4, band(300, 400))], band(100, 300), &[4]));
+        assert!(!no_layer_left(
+            &[(3, strip(0, 50)), (5, strip(0, 50))],
+            band(100, 300),
+            &[4]
+        ));
+        // Of the three level layers one is left while one is free
+        let bars = [(3, strip(0, 200))];
+        assert!(!no_layer_left(&bars, strip(100, 300), &[3, 5]));
+        let bars = [(3, strip(0, 200)), (5, strip(150, 160))];
+        assert!(no_layer_left(&bars, strip(100, 300), &[3, 5]));
+        // No other layer runs the same way: the router is left to try
+        assert!(!no_layer_left(&bars, strip(100, 300), &[]));
+    }
 
     #[test]
     fn the_largest_rectangles_within_metal_reach_over_its_pieces() {
