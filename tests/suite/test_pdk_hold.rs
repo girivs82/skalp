@@ -978,7 +978,7 @@ fn a_round_on_the_wires_whose_wires_find_no_way_is_taken_back() {
     // The tracks of the second and the third layer further apart
     let mut lef = Lef::default();
     lef.read_text(
-        &LEF.replace("PITCH 0.46 ;", "PITCH 1.38 ;")
+        &LEF.replace("PITCH 0.46 ;", "PITCH 1.84 ;")
             .replace("PITCH 0.68 ;", "PITCH 1.36 ;"),
         "demo_sc.lef",
     )

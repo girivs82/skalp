@@ -1160,6 +1160,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   synthesizes in 234 s where it took 936, with the same cell count;
   designs whose cones fit the window come out as before.
   `examples/asic_scale/` has the designs this was measured on.
+- The ASIC router searched the whole chip for every pin of a net that
+  was let go of its plan (taken up too often, or with no way inside
+  it): minutes for one clock net of a hundred pins on a 120,000-cell
+  design, each time it was routed again. Such a net now goes pin by
+  pin: a pin with a way near its own stretch of the global route takes
+  it (on any layer for a net taken up too often), and only a pin left
+  without is searched for further: first round the net (16 grid cells
+  beyond its pins), then, unless the net keeps a stretch of a layer
+  free for a gate, over the whole chip. On a 33,000-cell design 2,483
+  whole-chip searches become one, with the same result. The
+  router's debug log now ends each pass with its searches and names
+  every net that took five seconds or more.
 - The ASIC router could run for hours on a design with long wires
   from its ports: a net with too much of a layer's metal on a gate
   keeps a stretch of that layer free of its wires, and the grid cells

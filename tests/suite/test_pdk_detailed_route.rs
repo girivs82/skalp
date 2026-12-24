@@ -1506,6 +1506,11 @@ fn a_net_taken_up_too_often_may_leave_its_plan() {
         wire(&built.placed.design, &built.lef, &routed, &options).expect("the wires are drawn");
     let (beyond, _) = beyond_their_plan(&built, &wired, &routed);
     assert!(!beyond.is_empty(), "no net left its plan");
+    // Each of them found its way near its own stretch of its global
+    // route, on a layer above its plan's: none had to be searched for
+    // over the whole chip (111 searches were, when a net let go was
+    // searched for there at once)
+    assert_eq!(wired.searched_anywhere, 0);
     for net in &beyond {
         assert!(
             wired.astray.contains(net),
@@ -1555,6 +1560,9 @@ fn a_net_taken_up_by_one_it_took_up_may_leave_its_plan_at_once() {
         turns.reroutes
     );
     assert!(!yielding.astray.is_empty());
+    // ... near their own stretches of their global routes, with no
+    // search over the whole chip
+    assert_eq!(yielding.searched_anywhere, 0);
     // Only a net that was taken up is let go, and those outside their
     // plans are the ones reported
     assert!(yielding.astray.len() <= yielding.reroutes);
