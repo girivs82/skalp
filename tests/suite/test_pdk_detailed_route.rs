@@ -1506,6 +1506,11 @@ fn a_net_taken_up_too_often_may_leave_its_plan() {
         wire(&built.placed.design, &built.lef, &routed, &options).expect("the wires are drawn");
     let (beyond, _) = beyond_their_plan(&built, &wired, &routed);
     assert!(!beyond.is_empty(), "no net left its plan");
+    // Each of them found its way near its own stretch of its global
+    // route, on a layer above its plan's: none had to be searched for
+    // over the whole chip (111 searches were, when a net let go was
+    // searched for there at once)
+    assert_eq!(wired.searched_anywhere, 0);
     for net in &beyond {
         assert!(
             wired.astray.contains(net),
@@ -1555,6 +1560,9 @@ fn a_net_taken_up_by_one_it_took_up_may_leave_its_plan_at_once() {
         turns.reroutes
     );
     assert!(!yielding.astray.is_empty());
+    // ... near their own stretches of their global routes, with no
+    // search over the whole chip
+    assert_eq!(yielding.searched_anywhere, 0);
     // Only a net that was taken up is let go, and those outside their
     // plans are the ones reported
     assert!(yielding.astray.len() <= yielding.reroutes);
@@ -2927,4 +2935,46 @@ fn a_net_kept_off_a_layer_for_its_gate_crosses_it_within_its_plan() {
         // gave them
         assert!(left_its_plan.len() <= 1, "limit {limit}: {left_its_plan:?}");
     }
+}
+
+#[test]
+fn a_net_left_without_a_way_pin_by_pin_is_routed_as_one() {
+    // A net let go of its plan is searched for pin by pin, near each
+    // pin first. The ways its first pins take there are the net's own
+    // metal, which its later wires keep their distance from too, and
+    // may leave a later pin no way at all. Such a net is routed once
+    // more as one, every pin searched for over the whole chip from all
+    // that is drawn.
+    //
+    // With a third of the tracks on two layers many nets of this
+    // design have no way at all; one of them, `n98_inv_buf0`, has one
+    // only when it is routed as one.
+    let text = LEF
+        .replace("PITCH 0.46 ;", "PITCH 1.38 ;")
+        .replace("PITCH 0.68 ;", "PITCH 1.36 ;");
+    let mut lef = Lef::default();
+    lef.read_text(&text, "demo_sc.lef").expect("the LEF reads");
+    let lef = lef.finish().expect("the LEF is complete");
+    let liberty = parse_liberty(LIBERTY).expect("the library parses");
+    let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
+    let library = import_liberty_with(&liberty, &clock_buffers, &clock_buffers, &[])
+        .expect("the library imports")
+        .0;
+    let built = build_on(library, lef, CHOICE, None);
+    let design = &built.placed.design;
+    let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
+    let wired =
+        wire(design, &built.lef, &routed, &WiringOptions::default()).expect("the wires are drawn");
+    // The tracks are too few for the design
+    assert!(!wired.unrouted.is_empty());
+    let net = design
+        .nets
+        .iter()
+        .position(|net| net.name == "n98_inv_buf0")
+        .expect("the net is in the design");
+    assert!(design.nets[net].pins.len() > 2);
+    assert!(wired.nets[net].is_some(), "{:?}", wired.unrouted);
+    assert!(!wired.unrouted.contains(&net));
+    // What is drawn breaks no rule
+    assert!(wired.violations.is_empty(), "{:?}", wired.violations);
 }

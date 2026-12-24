@@ -371,6 +371,10 @@ pub struct Wired {
     /// routed so and have their wires without
     pub for_antennas: usize,
     pub antennas_left: Vec<usize>,
+    /// How often a pin's way was searched for over the whole chip, from
+    /// all its net had drawn: no way was left for it near its own
+    /// stretch of the net's global route
+    pub searched_anywhere: usize,
     dbu: i64,
     layers: Vec<String>,
     /// Per via: the layer of its lower metal
@@ -1276,6 +1280,45 @@ struct Stub {
 const FROM_TREE: u32 = u32::MAX;
 const FROM_STUB: u32 = 1 << 31;
 
+/// Where a pin of a net is searched for before the net's whole ground
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Near {
+    /// In its own cells of the net's plan: the cells of its stretch of
+    /// the global route, on the layers the plan allows there
+    InPlan,
+    /// In those cells on every layer: for a net let go of its plan
+    OnEveryLayer,
+    /// Not near the pin at all
+    Nowhere,
+}
+
+/// What a run of the router's searches came to, for its debug line
+#[derive(Clone, Default)]
+struct Effort {
+    /// Searches within the cells of a pin's own stretch of the global
+    /// route, within the net's whole plan, and anywhere
+    near: usize,
+    planned: usize,
+    wide: usize,
+    /// The searches anywhere that found no way, and what all of them
+    /// took
+    wide_failed: usize,
+    wide_time: std::time::Duration,
+    /// Places taken off the heap: by all searches, and by those anywhere
+    places: u64,
+    wide_places: u64,
+    /// The net one routing of which took longest
+    slowest: Option<(usize, std::time::Duration)>,
+}
+
+impl Effort {
+    fn slowest(&mut self, net: usize, time: std::time::Duration) {
+        if self.slowest.is_none_or(|(_, longest)| time > longest) {
+            self.slowest = Some((net, time));
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Router<'a> {
     design: &'a Design,
@@ -1319,6 +1362,8 @@ struct Router<'a> {
     /// and rectangle), so that a gate of it bears less of that layer's
     /// metal (see [`antenna_bar`])
     bars: Vec<Vec<(usize, Box)>>,
+    /// What the searches have come to
+    effort: Effort,
     /// Per net with antenna diodes on it: each diode's pin and the pin
     /// of the gate nearest it, as the net counts its pins (see
     /// [`gates_of_diodes`])
@@ -1746,6 +1791,7 @@ impl<'a> Router<'a> {
             via_cost: (options.via * pitch as f64).round() as i64,
             hard: false,
             bars: vec![Vec::new(); design.nets.len()],
+            effort: Effort::default(),
             diodes: gates_of_diodes(design, lef),
             reach: vec![false; design.nets.len()],
             best: vec![0; places],
@@ -2547,7 +2593,9 @@ impl Router<'_> {
         let stacked_source = tree.is_empty() && sources.iter().any(|stub| stub.vias.len() == 2);
         let mut finish: Vec<(i64, u32)> = vec![(i64::MAX, 0); targets.len()];
         let mut found: Option<usize> = None;
+        let mut popped = 0u64;
         while let Some(Reverse((_, cost, id))) = heap.pop() {
+            popped += 1;
             if id >= FINISH {
                 found = Some((id - FINISH) as usize);
                 break;
@@ -2777,6 +2825,7 @@ impl Router<'_> {
         self.best = best;
         self.from = from;
         self.stamp = stamp;
+        self.effort.places += popped;
         way
     }
 
@@ -3030,11 +3079,14 @@ impl Router<'_> {
     /// `None` when a pin cannot be reached or no way is left.
     /// With `wide` the net may use the whole chip and every layer, not
     /// only what is near its global route.
+    /// Before that each of its pins is searched for near the pin, as
+    /// `first` says.
     fn route_net(
         &mut self,
         net: usize,
         routed: &Routed,
         wide: bool,
+        first: Near,
     ) -> Option<(NetWiring, Vec<u32>, bool)> {
         // The ways held for its pins were held for now: its own wires
         // are measured against its own metal, and nothing of it may lie
@@ -3149,6 +3201,35 @@ impl Router<'_> {
         } else {
             plan.clone()
         };
+        // Round the net: `None` where that is the whole chip
+        let around: Option<Vec<i8>> = wide
+            .then(|| {
+                let (mut c0, mut r0, mut c1, mut r1) = (usize::MAX, usize::MAX, 0, 0);
+                for stub in stubs.iter().flatten() {
+                    let cell = self.cell(self.point(stub.place));
+                    let (column, row) = (cell % self.columns, cell / self.columns);
+                    (c0, r0) = (c0.min(column), r0.min(row));
+                    (c1, r1) = (c1.max(column), r1.max(row));
+                }
+                let (c0, r0) = (c0.saturating_sub(AROUND), r0.saturating_sub(AROUND));
+                let (c1, r1) = (c1 + AROUND, r1 + AROUND);
+                if c0 == 0 && r0 == 0 && c1 + 1 >= self.columns && r1 + 1 >= self.rows {
+                    return None;
+                }
+                Some(
+                    (0..cells)
+                        .map(|cell| {
+                            let (column, row) = (cell % self.columns, cell / self.columns);
+                            if (c0..=c1).contains(&column) && (r0..=r1).contains(&row) {
+                                highest
+                            } else {
+                                -1
+                            }
+                        })
+                        .collect(),
+                )
+            })
+            .flatten();
 
         // The net's global route is a tree from its driver, and the
         // wire is drawn as that tree: the pins are joined going outward
@@ -3325,7 +3406,16 @@ impl Router<'_> {
                     }
                 }
             }
-            if way.is_none() && !wide && !through[k].is_empty() {
+            // A net that may go anywhere does so pin by pin, and near
+            // the pin first. One that found no way in its plan
+            // ([`Near::InPlan`]): each pin that has a way within its own
+            // cells of the plan takes it. One taken up too often to
+            // keep to its plan: each pin is searched for in its own
+            // cells on every layer. Only the pins left without are
+            // searched for over the whole chip, from all the net has
+            // drawn. (All of a clock net's hundred pins searched for
+            // so took minutes, each time the net was routed again.)
+            if way.is_none() && first != Near::Nowhere && !through[k].is_empty() {
                 let mut own = vec![false; cells];
                 for &cell in &through[k] {
                     own[cell] = true;
@@ -3349,10 +3439,14 @@ impl Router<'_> {
                         }
                     }
                 }
-                let within: Vec<i8> = high
+                let within: Vec<i8> = plan
                     .iter()
                     .zip(&near)
-                    .map(|(&high, &near)| if near { high } else { -1 })
+                    .map(|(&planned, &beside)| match beside {
+                        true if first == Near::OnEveryLayer => highest,
+                        true => planned,
+                        false => -1,
+                    })
                     .collect();
                 let (from, mut other): (Vec<u32>, Vec<u32>) = tree
                     .iter()
@@ -3364,6 +3458,7 @@ impl Router<'_> {
                 other.sort_unstable();
                 other.dedup();
                 if tree.is_empty() || !from.is_empty() {
+                    self.effort.near += 1;
                     way = self.search(
                         net as u32,
                         &from,
@@ -3378,26 +3473,68 @@ impl Router<'_> {
                 }
             }
             if way.is_none() {
+                let from_here = std::time::Instant::now();
+                let places = self.effort.places;
+                // Anywhere is first anywhere round the net: the cells
+                // its pins lie in, those between them and some more
+                // all round ([`AROUND`]). A net that keeps a stretch of
+                // a layer free for a gate has to find its way there:
+                // the stretch is not worth a search of the whole chip,
+                // which on a large one takes a minute to find nothing.
+                // Any other net with no way there is searched for over
+                // all of it.
+                let ground = match &around {
+                    Some(around) if wide && first != Near::Nowhere => around,
+                    _ => &high,
+                };
                 way = self.search(
                     net as u32,
                     &tree,
                     &stubs[driver],
                     &stubs[k],
-                    &high,
+                    ground,
                     KeepOff {
                         places: &[],
                         stacks: &stacks,
                     },
                 );
+                if way.is_none()
+                    && wide
+                    && first != Near::Nowhere
+                    && around.is_some()
+                    && self.bars[net].is_empty()
+                {
+                    way = self.search(
+                        net as u32,
+                        &tree,
+                        &stubs[driver],
+                        &stubs[k],
+                        &high,
+                        KeepOff {
+                            places: &[],
+                            stacks: &stacks,
+                        },
+                    );
+                }
+                if wide {
+                    self.effort.wide += 1;
+                    self.effort.wide_places += self.effort.places - places;
+                    self.effort.wide_time += from_here.elapsed();
+                    self.effort.wide_failed += usize::from(way.is_none());
+                } else {
+                    self.effort.planned += 1;
+                }
             }
             let Some(way) = way else {
                 log::debug!(
                     "net {}: no way to its pin {k} from {} places drawn and {} ways onto its \
-                     driver, over {} ways onto the pin (anywhere: {wide})",
+                     driver, over {} ways onto the pin (anywhere: {wide}, {} stretches of a layer \
+                     kept free)",
                     self.design.nets[net].name,
                     tree.len(),
                     stubs[driver].len(),
-                    stubs[k].len()
+                    stubs[k].len(),
+                    self.bars[net].len()
                 );
                 self.take_up(net);
                 return None;
@@ -4292,6 +4429,12 @@ fn gates_of_diodes(design: &Design, lef: &Lef) -> Vec<Vec<(usize, usize)>> {
         .collect()
 }
 
+/// How many grid cells of the global routes beyond the cells of its
+/// pins a net that may go anywhere is searched for first: far enough to
+/// go round whatever is in its way, and on a large chip a small part
+/// of it
+const AROUND: usize = 16;
+
 /// How often the gates are measured against the antenna rules and the
 /// nets of those that bear too much routed again
 const ANTENNA_ROUNDS: usize = 6;
@@ -4502,12 +4645,40 @@ pub fn wire_keeping(
             // finds one by taking up another, at any price, and none would
             // ever leave. And so may one taken up by a net it took up: the
             // two do not both fit where they meet, and would take turns
-            let planned = if (router.taken_up[net] as usize) < options.rounds && !turns[net] {
-                router.route_net(net, routed, false)
+            let began = std::time::Instant::now();
+            let in_plan = (router.taken_up[net] as usize) < options.rounds && !turns[net];
+            let planned = if in_plan {
+                router.route_net(net, routed, false, Near::InPlan)
             } else {
                 None
             };
-            let way = planned.or_else(|| router.route_net(net, routed, true));
+            let near = if in_plan {
+                Near::InPlan
+            } else {
+                Near::OnEveryLayer
+            };
+            let mut way = planned.or_else(|| router.route_net(net, routed, true, near));
+            // The ways its first pins took near themselves may leave a
+            // later pin none at all (they are the net's own metal, and
+            // its wires keep their distance from that too). Such a net
+            // is routed as one, every pin searched for over the whole
+            // chip from all that is drawn. Not for a stretch of a layer
+            // kept free: that net has its way without the stretch.
+            if way.is_none() && router.bars[net].is_empty() {
+                way = router.route_net(net, routed, true, Near::Nowhere);
+            }
+            let spent = began.elapsed();
+            router.effort.slowest(net, spent);
+            if spent.as_secs() >= 5 {
+                log::debug!(
+                    "net {}: {:.1} s to route ({} pins, {} stretches of a layer kept free, {})",
+                    design.nets[net].name,
+                    spent.as_secs_f64(),
+                    design.nets[net].pins.len(),
+                    router.bars[net].len(),
+                    if way.is_some() { "routed" } else { "no way" }
+                );
+            }
             match way {
                 Some((wiring, victims, outside)) => {
                     nets[net] = Some(wiring);
@@ -4650,6 +4821,25 @@ pub fn wire_keeping(
             break;
         }
     }
+    {
+        let effort = &router.effort;
+        log::debug!(
+            "searches: {} near a pin's own cells, {} in the net's plan, {} anywhere ({:.1} s, {} \
+             found no way); {} places taken off the heap, {} of them anywhere; the slowest net: \
+             {} ({:.1} s)",
+            effort.near,
+            effort.planned,
+            effort.wide,
+            effort.wide_time.as_secs_f64(),
+            effort.wide_failed,
+            effort.places,
+            effort.wide_places,
+            effort
+                .slowest
+                .map_or("none", |(net, _)| design.nets[net].name.as_str()),
+            effort.slowest.map_or(0.0, |(_, time)| time.as_secs_f64())
+        );
+    }
     unrouted.sort_unstable();
     unrouted.dedup();
     for net in 0..design.nets.len() {
@@ -4685,6 +4875,7 @@ pub fn wire_keeping(
         kept: kept.iter().filter(|kept| **kept).count(),
         for_antennas,
         antennas_left: (0..design.nets.len()).filter(|net| no_bars[*net]).collect(),
+        searched_anywhere: router.effort.wide,
         dbu: design.dbu,
         layers: lef.layers.iter().map(|layer| layer.name.clone()).collect(),
         via_layers: router.vias.iter().map(|via| via.slots[0]).collect(),
