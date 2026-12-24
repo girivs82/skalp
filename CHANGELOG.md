@@ -1169,7 +1169,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without is searched for further: first round the net (16 grid cells
   beyond its pins), then, unless the net keeps a stretch of a layer
   free for a gate, over the whole chip. On a 33,000-cell design 2,483
-  whole-chip searches become one, with the same result. The
+  whole-chip searches become one, with the same result. A net left
+  without a way so is routed once more as one, as before. The
   router's debug log now ends each pass with its searches and names
   every net that took five seconds or more.
 - The ASIC router could run for hours on a design with long wires
