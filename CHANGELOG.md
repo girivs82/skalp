@@ -377,6 +377,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the result is printed and written as `design_timing_<name>.rpt` and
   `.csv`. Nothing is repaired for a corner yet; a library of other
   cells is refused.
+- **Power from the pad ring to the core** — a chip's core had its
+  power grid and its ring had supply pads, but no metal ran from the
+  one to the other: the DEF and the netlist said one net, the layout
+  had two pieces. With `core_supply` in the pad ring's file the grid
+  is now joined to the rails those pins make round the ring: wires on
+  the grid's top layer go out from the straps over the pads to the
+  highest rail of their net the pads' blocked metal lets them reach,
+  with vias down onto it. A net no wire of which reaches a rail stops
+  the build with the reason.
 - **A pad ring round the core** — a build on a PDK made a block, its
   ports pins on the core's edge; a chip of its own needs pad cells
   round the core, and placing them, their corners and fillers was
@@ -387,8 +396,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   filled, the core stands in the middle, each port's net is routed to
   its pad's pin, and the DEF, the GDS and the netlist for LVS carry
   the ring with the chip's pins (`<port>_PAD`) on the pads' bond
-  side. Not yet: metal from the supply pads to the core's power grid,
-  timing through the pads, bond pads, the seal ring and density fill.
+  side. Not yet: timing through the pads, bond pads, the seal ring
+  and density fill.
 - **A netlist with power for layout-versus-schematic checks** — the
   gate netlist has no power pins, no well taps and no fill cells, so
   an LVS tool given it and the layout found devices and nets the

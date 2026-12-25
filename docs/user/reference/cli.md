@@ -1578,6 +1578,24 @@ skalp build counter.sk -t gates ... \
   for a track is drawn on along its own line past the pad's edge to a
   via there, and a pin that lies across its layer's tracks (on the
   left and right sides) is drawn on to the next track outside;
+- the core's power grid takes its supply from the ring. The pads,
+  fillers and corners carry the core's supply round the chip on rails
+  of their own, the pins `core_supply` names (on IHP `vdd` and `vss`,
+  on Metal3 to TopMetal1 along the pads' inner edge). From the grid's
+  top layer a wire goes out to them wherever a strap points at the
+  ring: the top layer's straps are drawn on at both ends, and over
+  each end of the straps below a piece of the top layer is laid and
+  joined to it. A wire runs as far as the ring's cells leave the top
+  layer free, to the highest rail of its net it gets over, and is
+  joined to it there with as many cuts as fit (on IHP a TopMetal2
+  wire over the pads' TopMetal1 rails; on a supply pad that has the
+  net on the top layer itself the wire runs into that). The pads'
+  blocked metal and their other pins are kept off by each layer's
+  spacing; a wire that finds no rail it can be joined to is left out,
+  and a build in which a net gets none stops and says so. Such a ring
+  can still be built without `core_supply`, its grid not joined to
+  the pads. The wires are in the DEF as `IOWIRE` shapes of the grid's
+  nets, and the build's summary of the grid counts them;
 - the outputs carry the ring. `design_routed.def` has the pads,
   corners and fillers as fixed components, each port's net on its
   pad's core pin, and for each port a chip pin `<port>_PAD`
@@ -1592,11 +1610,10 @@ skalp build counter.sk -t gates ... \
 What a pad ring does not do yet, each a step of its own on the way to
 a chip that can be made:
 
-- **the core's supply is not joined to the supply pads.** The power
-  grid spans the core; the pads named by `core_supply` carry the same
-  net names, so the netlist and the DEF say they are one net, but no
-  metal runs from the pads' rails to the grid's straps. A layout
-  check for opens finds that;
+- the wires that take the supply to the core are as wide as the
+  grid's straps and as many as the straps that point at the ring.
+  Nothing sizes them, or the number of supply pads, by the current
+  the core draws;
 - **pads are not timed.** Timing starts and ends at the pads' core
   pins, with the constraints and the drive the ports were given. A
   pad's own delay (its Liberty file) is not read. `design.sdc`, the

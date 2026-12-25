@@ -231,6 +231,8 @@ west
             .arg("--lef")
             .arg(fixtures.join("demo_sc.lef"))
             .arg("--lef")
+            .arg(fixtures.join("demo_top.lef"))
+            .arg("--lef")
             .arg(fixtures.join("demo_io.lef"))
             .args(["--utilization", "40"])
             .args(["--tap-cell", "demo_sc__tap_1", "--tap-distance", "13"])
@@ -279,6 +281,28 @@ west
         "- count_PAD[3] ( PIN count_PAD[3] ) ( u_c3 pad ) + USE SIGNAL ;",
     ] {
         assert!(def.contains(line), "the DEF lacks `{line}`");
+    }
+    // The core's grid takes its supply from the pads' rails: wires of
+    // both nets go out to them on the top layer
+    assert!(
+        stdout.contains("joined to the pad ring's rails: VPWR by ")
+            && !stdout.contains("VPWR by 0")
+            && !stdout.contains("VGND by 0"),
+        "{stdout}"
+    );
+    for net in ["VPWR", "VGND"] {
+        let nets = &def[def
+            .find("\nSPECIALNETS ")
+            .expect("the DEF has special nets")..];
+        let begin = nets
+            .find(&format!("\n    - {net} "))
+            .unwrap_or_else(|| panic!("the DEF has no special net {net}"));
+        let end = begin + nets[begin..].find(" ;\n").expect("the net ends");
+        assert!(
+            nets[begin..end].contains("met5 2000 + SHAPE IOWIRE"),
+            "{}",
+            &nets[begin..end]
+        );
     }
     // Each port's net runs from its pad's pin on the core's side, and
     // has wires

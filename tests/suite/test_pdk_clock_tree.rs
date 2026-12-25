@@ -20,7 +20,7 @@ use skalp_place_route::asic::{self, FloorplanOptions, Lef, Placed};
 
 pub(crate) const LIBERTY: &str = include_str!("../fixtures/pdk/demo_sc.lib");
 pub(crate) const LEF: &str = include_str!("../fixtures/pdk/demo_sc.lef");
-const RULES: &str = include_str!("../fixtures/pdk/demo_sc.rules");
+pub(crate) const RULES: &str = include_str!("../fixtures/pdk/demo_sc.rules");
 
 /// The buffers kept for clock trees
 const CLOCK_BUFFERS: [&str; 2] = ["demo_sc__buf_4", "demo_sc__buf_8"];
@@ -106,7 +106,20 @@ pub(crate) fn build_in(
     clock_slew_ps: Option<f64>,
     floorplan: FloorplanOptions,
 ) -> Built {
-    let rules = ExtractionRules::read_text(RULES, "demo_sc.rules").expect("the rules read");
+    build_with(library, lef, RULES, source, clock_slew_ps, floorplan)
+}
+
+/// The same with extraction rules of the caller's: those of a LEF with
+/// more layers than `demo_sc.lef` has
+pub(crate) fn build_with(
+    library: TechLibrary,
+    lef: Lef,
+    rules: &str,
+    source: &str,
+    clock_slew_ps: Option<f64>,
+    floorplan: FloorplanOptions,
+) -> Built {
+    let rules = ExtractionRules::read_text(rules, "demo_sc.rules").expect("the rules read");
     let hir = parse_and_build_hir(source).expect("the design parses");
     let mir = MirCompiler::new()
         .compile(&hir)

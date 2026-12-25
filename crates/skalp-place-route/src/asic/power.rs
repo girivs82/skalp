@@ -26,6 +26,13 @@
 //!   [`PowerOptions::width_um`] asks, and as its vias need: one cut with
 //!   its metal around it must fit across the strap.
 //!
+//! - **Pads.** Inside a pad ring whose file names the pins that carry
+//!   the core's supply (`core_supply`), the grid is joined to those
+//!   pins' rails in the ring's cells: from the top layer wires go out
+//!   over the pads wherever a strap points at them (see [`join_ring`]).
+//!   A net of which no wire gets to a rail is an error, not a grid
+//!   left open.
+//!
 //! The grid is metal like any other: it goes into the DEF (special nets,
 //! their vias, a pin for each net on its topmost strap), and routing and
 //! wire estimates count it among the metal that is there before any net
@@ -33,12 +40,19 @@
 //!
 //! Not done: sizing the straps by the current they carry (no power
 //! analysis feeds this yet), rings around the core, macros and their
-//! pins, and more than one supply.
+//! pins, and more than one supply. The wires to the pads are as wide as
+//! the straps, not sized by the pads' current.
 
 use super::design::{Component, Design};
 use super::lef::{Cut, Direction, Lef, PinUse};
+use super::pads::{sheet_round_pins, Ring, Side};
 use super::{AsicError, Result};
+use std::collections::HashMap;
 use std::fmt::Write as _;
+
+/// What DEF calls a wire that takes a supply from the pads to the
+/// core's grid
+pub const TO_THE_PADS: &str = "IOWIRE";
 
 /// A box: x0, y0, x1, y1, in database units
 type Box = (i64, i64, i64, i64);
@@ -190,7 +204,14 @@ impl PowerGrid {
             }
         }
         for layer in layers {
-            let on: Vec<&PowerWire> = self.wires.iter().filter(|w| w.layer == layer).collect();
+            let on: Vec<&PowerWire> = self
+                .wires
+                .iter()
+                .filter(|w| w.layer == layer && w.drawn != TO_THE_PADS)
+                .collect();
+            if on.is_empty() {
+                continue;
+            }
             let width = on
                 .iter()
                 .map(|w| (w.shape.2 - w.shape.0).min(w.shape.3 - w.shape.1))
@@ -219,6 +240,25 @@ impl PowerGrid {
             .map(|join| self.vias[join.via].shapes.len().saturating_sub(2))
             .sum();
         let _ = writeln!(out, "  {} vias, {cuts} cuts", self.joins.len());
+        let out_to = |net: usize| {
+            self.wires
+                .iter()
+                .filter(|w| w.net == net && w.drawn == TO_THE_PADS)
+                .count()
+        };
+        if (0..self.nets.len()).any(|net| out_to(net) > 0) {
+            let each: Vec<String> = self
+                .nets
+                .iter()
+                .enumerate()
+                .map(|(net, of)| format!("{} by {}", of.name, out_to(net)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "  joined to the pad ring's rails: {} wires",
+                each.join(", ")
+            );
+        }
         out
     }
 }
@@ -579,6 +619,351 @@ fn strap_places(
     places
 }
 
+/// The pad ring's metal as it lies on the chip, for a grid that is to
+/// reach the pads' supply rails
+struct RingMetal {
+    /// By layer, the cells' pins: the grid's net a pin is on (a pin of
+    /// the core's supply), or none, and the shape
+    pins: HashMap<String, Vec<(Option<usize>, Box)>>,
+    /// By layer (cut layers too), the cells' blocked sheets
+    sheets: HashMap<String, Vec<Box>>,
+}
+
+impl RingMetal {
+    fn of(design: &Design, ring: &Ring, lef: &Lef) -> Self {
+        let mut pins: HashMap<String, Vec<(Option<usize>, Box)>> = HashMap::new();
+        let mut sheets: HashMap<String, Vec<Box>> = HashMap::new();
+        for c in &ring.cells {
+            let Some(cell) = lef.macros.get(&c.cell) else {
+                continue;
+            };
+            let lies = |rect: &super::lef::Rect| {
+                c.placed((
+                    design.to_dbu(rect.x0),
+                    design.to_dbu(rect.y0),
+                    design.to_dbu(rect.x1),
+                    design.to_dbu(rect.y1),
+                ))
+            };
+            for pin in cell.pins.values() {
+                let net = ring
+                    .supplies
+                    .iter()
+                    .find(|supply| supply.core && supply.pin == pin.name)
+                    .map(|supply| usize::from(supply.ground));
+                for (layer, rect) in &pin.shapes {
+                    pins.entry(layer.clone())
+                        .or_default()
+                        .push((net, lies(rect)));
+                }
+            }
+            for (layer, rect) in &cell.obstructions {
+                sheets.entry(layer.clone()).or_default().push(lies(rect));
+            }
+        }
+        RingMetal { pins, sheets }
+    }
+
+    /// The pins of `net` on a layer
+    fn own(&self, net: usize, layer: &str) -> Vec<Box> {
+        self.pins
+            .get(layer)
+            .into_iter()
+            .flatten()
+            .filter(|(of, _)| *of == Some(net))
+            .map(|(_, shape)| *shape)
+            .collect()
+    }
+
+    /// What `net` must keep off on a layer: the pins that are not its
+    /// own, and the blocked sheets but for what lies within `clearance`
+    /// of its own pins (a pad's LEF blocks a layer as one sheet, its
+    /// pins' metal under it)
+    fn blocked(&self, net: usize, layer: &str, clearance: i64) -> Vec<Box> {
+        let own = self.own(net, layer);
+        let mut blocked: Vec<Box> = self
+            .pins
+            .get(layer)
+            .into_iter()
+            .flatten()
+            .filter(|(of, _)| *of != Some(net))
+            .map(|(_, shape)| *shape)
+            .collect();
+        for sheet in self.sheets.get(layer).into_iter().flatten() {
+            let near: Vec<Box> = own
+                .iter()
+                .filter(|pin| {
+                    pin.0 - clearance < sheet.2
+                        && pin.2 + clearance > sheet.0
+                        && pin.1 - clearance < sheet.3
+                        && pin.3 + clearance > sheet.1
+                })
+                .copied()
+                .collect();
+            blocked.extend(sheet_round_pins(*sheet, &near, clearance).0);
+        }
+        blocked
+    }
+}
+
+/// Whether `shape` lies wholly on the metal of `pieces`
+fn covered(shape: Box, pieces: &[Box]) -> bool {
+    let mut rest = vec![shape];
+    for piece in pieces {
+        let mut cut = Vec::new();
+        for (x0, y0, x1, y1) in rest {
+            if piece.0 >= x1 || piece.2 <= x0 || piece.1 >= y1 || piece.3 <= y0 {
+                cut.push((x0, y0, x1, y1));
+                continue;
+            }
+            let (low, high) = (piece.1.max(y0), piece.3.min(y1));
+            for part in [
+                (x0, y0, x1, low),
+                (x0, high, x1, y1),
+                (x0, low, piece.0.min(x1), high),
+                (piece.2.max(x0), low, x1, high),
+            ] {
+                if part.0 < part.2 && part.1 < part.3 {
+                    cut.push(part);
+                }
+            }
+        }
+        rest = cut;
+        if rest.is_empty() {
+            return true;
+        }
+    }
+    rest.is_empty()
+}
+
+/// A box as a side of the ring sees it: across the way out first (low,
+/// high), then along it (near, far), the way out counting up. The same
+/// turn takes a box so seen back to the chip.
+fn seen_from(side: Side, (x0, y0, x1, y1): Box) -> Box {
+    match side {
+        Side::North => (x0, y0, x1, y1),
+        Side::South => (x0, -y1, x1, -y0),
+        Side::East => (y0, x0, y1, x1),
+        Side::West => (y0, -x1, y1, -x0),
+    }
+}
+
+fn on_the_chip(side: Side, (a0, d0, a1, d1): Box) -> Box {
+    match side {
+        Side::North => (a0, d0, a1, d1),
+        Side::South => (a0, -d1, a1, -d0),
+        Side::East => (d0, a0, d1, a1),
+        Side::West => (-d1, a0, -d0, a1),
+    }
+}
+
+/// A strap of the grid that points at a side of the ring: its net, the
+/// span it takes across the way out, and where it ends (as the side
+/// sees it)
+struct Outward {
+    net: usize,
+    side: Side,
+    across: (i64, i64),
+    from: i64,
+    /// The strap below that the wire out is to be joined to first, when
+    /// it is not the strap's own layer that goes out
+    over: Option<(usize, Box)>,
+}
+
+/// Join the grid to the core's supply rails in the pad ring.
+///
+/// The pads, fillers and corners of a ring carry the core's supply
+/// round the chip on rails of their own, pins of every cell that meet
+/// side by side. From the grid's top layer a wire goes out to them
+/// wherever a strap points at the ring: the straps of the top layer
+/// are drawn on at both ends, and over each end of the straps below a
+/// piece of the top layer is laid along it and joined to it. A wire
+/// goes out as far as the ring's cells leave the top layer free, to the
+/// highest rail of its net it gets over: a rail on the top layer itself
+/// it runs into, one below it is joined to through vias, where the
+/// cells' blocked metal and the other pins leave room for every pad
+/// and cut. A wire that reaches no rail is not drawn.
+///
+/// Returns how many wires each net was joined by.
+#[allow(clippy::too_many_arguments)]
+fn join_ring(
+    design: &Design,
+    ring: &Ring,
+    lef: &Lef,
+    top: usize,
+    outward: &[Outward],
+    vias: &mut Vias,
+    wires: &mut Vec<PowerWire>,
+    joins: &mut Vec<Join>,
+) -> [usize; 2] {
+    let dbu = design.dbu as f64;
+    let metal = RingMetal::of(design, ring, lef);
+    let clearance_of = |layer: &str| -> i64 {
+        if let Some(found) = lef.layers.iter().find(|l| l.name == layer) {
+            return (found.spacing.farthest() * dbu).round() as i64;
+        }
+        lef.layers
+            .iter()
+            .filter_map(|l| l.cut_above.as_ref())
+            .find(|cut| cut.name == layer)
+            .map_or(0, |cut| {
+                (cut.most_spacing.max(cut.spacing) * dbu).round() as i64
+            })
+    };
+    let top_name = lef.layers[top].name.as_str();
+    let top_clearance = clearance_of(top_name);
+    let apart = |a: Box, b: Box, by: i64| {
+        a.0 - by >= b.2 || a.2 + by <= b.0 || a.1 - by >= b.3 || a.3 + by <= b.1
+    };
+    let mut blocked: HashMap<(usize, String), Vec<Box>> = HashMap::new();
+    let mut joined = [0usize; 2];
+    for out in outward {
+        let net = out.net;
+        let mut blocked_on = |layer: &str| -> Vec<Box> {
+            blocked
+                .entry((net, layer.to_string()))
+                .or_insert_with(|| metal.blocked(net, layer, clearance_of(layer)))
+                .clone()
+        };
+        // How far out the top layer is free
+        let (a0, a1) = out.across;
+        let mut limit = seen_from(out.side, ring.die).3;
+        for shape in blocked_on(top_name) {
+            let (b0, near, b1, far) = seen_from(out.side, shape);
+            if b0 < a1 + top_clearance && b1 > a0 - top_clearance && far > out.from {
+                limit = limit.min(near - top_clearance);
+            }
+        }
+        // The rails of the net the wire gets over, the highest first
+        // and of those the nearest
+        let mut rails: Vec<(usize, i64, i64)> = Vec::new();
+        for layer in (0..=top).rev() {
+            let name = lef.layers[layer].name.as_str();
+            let own = metal.own(net, name);
+            let mut here: Vec<(usize, i64, i64)> = Vec::new();
+            for pin in &own {
+                let (b0, near, b1, far) = seen_from(out.side, *pin);
+                if b0 >= a1 || b1 <= a0 || near < out.from || near >= limit {
+                    continue;
+                }
+                let rail = (layer, near, far);
+                let whole = on_the_chip(out.side, (a0, near, a1, far));
+                if !here.contains(&rail) && covered(whole, &own) {
+                    here.push(rail);
+                }
+            }
+            here.sort_by_key(|rail| rail.1);
+            rails.extend(here);
+        }
+        for (layer, near, far) in rails {
+            let end = far.min(limit);
+            if end <= near {
+                continue;
+            }
+            let had = vias.vias.len();
+            // Other metal of the grid on the top layer is kept off
+            let clear_of_the_grid = |shape: Box| {
+                wires.iter().all(|other| {
+                    if other.net == net || other.layer != top_name {
+                        return true;
+                    }
+                    // By the layer's rule for the wider of the two and
+                    // the length they run side by side
+                    let narrow = |s: Box| (s.2 - s.0).min(s.3 - s.1);
+                    let beside = (shape.2.min(other.shape.2) - shape.0.max(other.shape.0))
+                        .max(shape.3.min(other.shape.3) - shape.1.max(other.shape.1));
+                    let rule = lef.layers[top].spacing.between(
+                        narrow(shape).max(narrow(other.shape)) as f64 / dbu,
+                        beside as f64 / dbu,
+                    );
+                    apart(shape, other.shape, (rule * dbu).round() as i64)
+                })
+            };
+            let mut laid: Vec<Join> = Vec::new();
+            let mut wire = on_the_chip(out.side, (a0, out.from, a1, end));
+            let mut fits = true;
+            if let Some((lower, below)) = out.over {
+                // A piece along the strap below, as long as it is wide,
+                // and the two joined under it
+                let (b0, _, b1, _) = seen_from(out.side, below);
+                let back = out.from - (a1 - a0);
+                wire = on_the_chip(out.side, (a0, back, a1, end));
+                let area = on_the_chip(out.side, (a0.max(b0), back, a1.min(b1), out.from));
+                let confined = if out.side.is_horizontal() {
+                    Confined::AcrossX
+                } else {
+                    Confined::AcrossY
+                };
+                // The pad above may reach beyond the strap below where
+                // the wire is the wider of the two
+                let stack = vias
+                    .stack(lower, top, area, confined, confined)
+                    .or_else(|_| vias.stack(lower, top, area, confined, Confined::Free));
+                match stack {
+                    Ok((stack, at)) => {
+                        for &via in &stack {
+                            for (name, (a, b, c, d)) in &vias.vias[via].shapes {
+                                let shape = (at.0 + a, at.1 + b, at.0 + c, at.1 + d);
+                                if name == top_name {
+                                    let (s0, _, s1, _) = seen_from(out.side, shape);
+                                    fits = fits && s0 >= a0 && s1 <= a1 && clear_of_the_grid(shape);
+                                }
+                            }
+                        }
+                        laid.extend(stack.into_iter().map(|via| Join { net, via, at }));
+                    }
+                    Err(_) => fits = false,
+                }
+            }
+            fits = fits && clear_of_the_grid(wire);
+            if fits && layer < top {
+                // Down to the rail: the rail runs along the side, the
+                // wire across it
+                let area = on_the_chip(out.side, (a0, near, a1, end));
+                let (along, across) = if out.side.is_horizontal() {
+                    (Confined::AcrossY, Confined::AcrossX)
+                } else {
+                    (Confined::AcrossX, Confined::AcrossY)
+                };
+                match vias.stack(layer, top, area, along, across) {
+                    Ok((stack, at)) => {
+                        let rail_name = lef.layers[layer].name.as_str();
+                        let own = metal.own(net, rail_name);
+                        for &via in &stack {
+                            for (name, (a, b, c, d)) in &vias.vias[via].shapes {
+                                let shape = (at.0 + a, at.1 + b, at.0 + c, at.1 + d);
+                                let by = clearance_of(name);
+                                let free = blocked_on(name)
+                                    .iter()
+                                    .all(|other| apart(shape, *other, by));
+                                let on_the_rail = name != rail_name || covered(shape, &own);
+                                fits = fits && free && on_the_rail;
+                            }
+                        }
+                        laid.extend(stack.into_iter().map(|via| Join { net, via, at }));
+                    }
+                    Err(_) => fits = false,
+                }
+            }
+            if !fits {
+                vias.vias.truncate(had);
+                continue;
+            }
+            wires.push(PowerWire {
+                net,
+                layer: top_name.to_string(),
+                rail: false,
+                drawn: TO_THE_PADS.to_string(),
+                shape: wire,
+            });
+            joins.extend(laid);
+            joined[net] += 1;
+            break;
+        }
+    }
+    joined
+}
+
 /// Lay the power grid of a floorplanned design: its rails as the rows
 /// have them, straps above, and the vias between
 pub fn build(design: &Design, lef: &Lef, options: &PowerOptions) -> Result<PowerGrid> {
@@ -795,6 +1180,7 @@ pub fn build(design: &Design, lef: &Lef, options: &PowerOptions) -> Result<Power
 
     // Straps along the rails on the layer above, joining those below
     let mut pins: Vec<(usize, String, Box)> = Vec::new();
+    let mut upper_straps: Vec<(bool, Box)> = Vec::new();
     if let Some(upper) = upper {
         let rows = strap_places(
             (y0, y1),
@@ -804,6 +1190,7 @@ pub fn build(design: &Design, lef: &Lef, options: &PowerOptions) -> Result<Power
         );
         for &(ground, y) in &rows {
             let shape = (x0, y - upper_width / 2, x1, y + upper_width / 2);
+            upper_straps.push((ground, shape));
             wires.push(PowerWire {
                 net: net_of(ground),
                 layer: lef.layers[upper].name.clone(),
@@ -829,6 +1216,81 @@ pub fn build(design: &Design, lef: &Lef, options: &PowerOptions) -> Result<Power
         for &(ground, shape) in &lower_straps {
             if !pins.iter().any(|(net, ..)| *net == net_of(ground)) {
                 pins.push((net_of(ground), lef.layers[lower].name.clone(), shape));
+            }
+        }
+    }
+    // In a pad ring the grid takes its supply from the pads' rails
+    if let Some(ring) = design
+        .ring
+        .as_ref()
+        .filter(|ring| ring.supplies.iter().any(|supply| supply.core))
+    {
+        let mut outward: Vec<Outward> = Vec::new();
+        match upper {
+            Some(_) => {
+                for &(ground, (sx0, sy0, sx1, sy1)) in &upper_straps {
+                    for (side, from) in [(Side::East, sx1), (Side::West, -sx0)] {
+                        outward.push(Outward {
+                            net: net_of(ground),
+                            side,
+                            across: (sy0, sy1),
+                            from,
+                            over: None,
+                        });
+                    }
+                }
+                // Over the ends of the straps below, a piece as wide as
+                // either layer asks
+                let width = lower_width.max(upper_width);
+                for &(ground, below) in &lower_straps {
+                    let middle = (below.0 + below.2) / 2;
+                    for (side, from) in [(Side::North, below.3), (Side::South, -below.1)] {
+                        outward.push(Outward {
+                            net: net_of(ground),
+                            side,
+                            across: (middle - width / 2, middle + width / 2),
+                            from,
+                            over: Some((lower, below)),
+                        });
+                    }
+                }
+            }
+            None => {
+                for &(ground, (sx0, sy0, sx1, sy1)) in &lower_straps {
+                    for (side, from) in [(Side::North, sy1), (Side::South, -sy0)] {
+                        outward.push(Outward {
+                            net: net_of(ground),
+                            side,
+                            across: (sx0, sx1),
+                            from,
+                            over: None,
+                        });
+                    }
+                }
+            }
+        }
+        let joined = join_ring(
+            design,
+            ring,
+            lef,
+            upper.unwrap_or(lower),
+            &outward,
+            &mut vias,
+            &mut wires,
+            &mut joins,
+        );
+        for supply in ring.supplies.iter().filter(|supply| supply.core) {
+            if joined[net_of(supply.ground)] == 0 {
+                return Err(AsicError::Power(format!(
+                    "no strap of `{}` reaches the pad ring's `{}` rails: on `{}`, the grid's top \
+                     layer, the ring's cells leave no way from the core to a `{}` pin that a via \
+                     could be set on. Without `core_supply` in the pad ring's file the grid is \
+                     built without being joined to the pads",
+                    nets[net_of(supply.ground)].name,
+                    supply.pin,
+                    lef.layers[upper.unwrap_or(lower)].name,
+                    supply.pin
+                )));
             }
         }
     }
@@ -1338,5 +1800,264 @@ mod tests {
             .filter(|(now, before)| now.shape.3 - now.shape.1 > before.shape.3 - before.shape.1)
             .count();
         assert!(longer > 0);
+    }
+    /// The demo cells' LEF with the demo pads', and with the two thick
+    /// layers above when asked
+    fn chip_lef(top: bool) -> Lef {
+        let mut lef = Lef::default();
+        lef.read_text(
+            include_str!("../../../../tests/fixtures/pdk/demo_sc.lef"),
+            "demo_sc.lef",
+        )
+        .expect("the cells read");
+        if top {
+            lef.read_text(
+                include_str!("../../../../tests/fixtures/pdk/demo_top.lef"),
+                "demo_top.lef",
+            )
+            .expect("the top layers read");
+        }
+        lef.read_text(
+            include_str!("../../../../tests/fixtures/pdk/demo_io.lef"),
+            "demo_io.lef",
+        )
+        .expect("the pads read");
+        lef.finish().expect("the LEF is complete")
+    }
+
+    /// A ring for the mesh of `side`, with a supply pad on every side
+    fn ring_of(side: usize, core_supply: bool) -> super::super::pads::PadRingOptions {
+        use super::super::pads::{PadRingOptions, PadSpec};
+        let pad = |name: String, cell: &str, port: Option<String>| PadSpec {
+            name,
+            cell: format!("demo_io__{cell}"),
+            port,
+            pin: None,
+        };
+        let mut west: Vec<PadSpec> = (0..side)
+            .map(|i| pad(format!("u_in_{i}"), "in", Some(format!("in[{i}]"))))
+            .collect();
+        west.push(pad("u_vdd_w".into(), "vdd", None));
+        let mut east: Vec<PadSpec> = (0..side)
+            .map(|i| pad(format!("u_out_{i}"), "out", Some(format!("out[{i}]"))))
+            .collect();
+        east.push(pad("u_vss_e".into(), "vss", None));
+        PadRingOptions {
+            site: "demo_io".into(),
+            corner_site: "demo_io_corner".into(),
+            corner: "demo_io__corner".into(),
+            fillers: vec![
+                "demo_io__fill_20".into(),
+                "demo_io__fill_5".into(),
+                "demo_io__fill_1".into(),
+            ],
+            edge_spacing_um: 140.0,
+            core_power_pin: core_supply.then(|| "vdd".into()),
+            core_ground_pin: core_supply.then(|| "vss".into()),
+            south: vec![pad("u_vdd".into(), "vdd", None)],
+            north: vec![pad("u_vss".into(), "vss", None)],
+            west,
+            east,
+        }
+    }
+
+    /// The pins and blocked sheets of the ring's cells as they lie:
+    /// layer, box, the cell, and the pin's name (none for a sheet)
+    fn ring_shapes<'d>(
+        design: &'d Design,
+        lef: &'d Lef,
+    ) -> Vec<(&'d str, Box, usize, Option<&'d str>)> {
+        let ring = design.ring.as_ref().expect("a ring");
+        let mut shapes = Vec::new();
+        for (index, c) in ring.cells.iter().enumerate() {
+            let cell = &lef.macros[&c.cell];
+            let lies = |r: &super::super::lef::Rect| {
+                c.placed((
+                    design.to_dbu(r.x0),
+                    design.to_dbu(r.y0),
+                    design.to_dbu(r.x1),
+                    design.to_dbu(r.y1),
+                ))
+            };
+            for pin in cell.pins.values() {
+                for (layer, rect) in &pin.shapes {
+                    shapes.push((layer.as_str(), lies(rect), index, Some(pin.name.as_str())));
+                }
+            }
+            for (layer, rect) in &cell.obstructions {
+                shapes.push((layer.as_str(), lies(rect), index, None));
+            }
+        }
+        shapes
+    }
+
+    #[test]
+    fn in_a_pad_ring_the_grid_takes_its_supply_from_the_pads_rails() {
+        let lef = chip_lef(true);
+        let options = FloorplanOptions {
+            pads: Some(ring_of(6, true)),
+            ..with_grid()
+        };
+        let design = floorplan(&mesh(6), &lef, &options).expect("the chip has a floorplan");
+        let grid = design.power.as_ref().expect("a grid is laid");
+        let ring = design.ring.as_ref().expect("a ring");
+        let shapes = ring_shapes(&design, &lef);
+        // Straps up the core on met4 and along it on met5, the top
+        // layer; from it the wires to the pads
+        let out: Vec<&PowerWire> = grid.wires.iter().filter(|w| w.drawn == "IOWIRE").collect();
+        assert!(out.iter().all(|w| w.layer == "met5" && !w.rail));
+        let (x0, y0, x1, y1) = design.core();
+        for net in 0..2 {
+            // To every side of the ring
+            let sides = [
+                out.iter()
+                    .filter(|w| w.net == net && w.shape.0 < x0)
+                    .count(),
+                out.iter()
+                    .filter(|w| w.net == net && w.shape.2 > x1)
+                    .count(),
+                out.iter()
+                    .filter(|w| w.net == net && w.shape.1 < y0)
+                    .count(),
+                out.iter()
+                    .filter(|w| w.net == net && w.shape.3 > y1)
+                    .count(),
+            ];
+            assert!(sides.iter().all(|&count| count > 0), "{sides:?}");
+        }
+        // What is joined to what, by this test's own arithmetic: metal
+        // of one layer that overlaps or meets along an edge, the shapes
+        // of one via, the shapes of one pin of one cell
+        for (net, pin) in [(0usize, "vdd"), (1, "vss")] {
+            let mut metal: Vec<(&str, Box)> = Vec::new();
+            let mut group: Vec<usize> = Vec::new();
+            let mut groups = 0;
+            for wire in grid.wires.iter().filter(|w| w.net == net) {
+                metal.push((wire.layer.as_str(), wire.shape));
+                group.push(groups);
+                groups += 1;
+            }
+            let wires = metal.len();
+            for join in grid.joins.iter().filter(|j| j.net == net) {
+                for (layer, (a, b, c, d)) in &grid.vias[join.via].shapes {
+                    let lies = (join.at.0 + a, join.at.1 + b, join.at.0 + c, join.at.1 + d);
+                    metal.push((layer.as_str(), lies));
+                    group.push(groups);
+                }
+                groups += 1;
+            }
+            let mut cells: Vec<usize> = Vec::new();
+            for &(layer, shape, cell, name) in &shapes {
+                if name == Some(pin) {
+                    metal.push((layer, shape));
+                    group.push(groups + cell);
+                    cells.push(metal.len() - 1);
+                }
+            }
+            let meet = |a: Box, b: Box| {
+                let (w, h) = (a.2.min(b.2) - a.0.max(b.0), a.3.min(b.3) - a.1.max(b.1));
+                (w > 0 && h >= 0) || (w >= 0 && h > 0)
+            };
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for i in 0..metal.len() {
+                    for j in 0..i {
+                        if group[i] != group[j]
+                            && metal[i].0 == metal[j].0
+                            && meet(metal[i].1, metal[j].1)
+                        {
+                            let (from, to) = (group[i], group[j]);
+                            for g in group.iter_mut().filter(|g| **g == from) {
+                                *g = to;
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            // Every rail and strap of the net with every `pin` of the
+            // ring's cells
+            let first = group[0];
+            assert!(
+                group[..wires].iter().all(|g| *g == first),
+                "{pin}: the grid is in pieces"
+            );
+            assert!(
+                cells.iter().all(|&i| group[i] == first),
+                "{pin}: {} of {} pins of the ring are not joined to the grid",
+                cells.iter().filter(|&&i| group[i] != first).count(),
+                cells.len()
+            );
+            // Outside the core the net's metal keeps the layer's
+            // spacing from every pin that is not its own, lies under no
+            // blocked sheet but beside its own pins, and its cuts are
+            // on its own pins
+            let gap =
+                |a: Box, b: Box| (a.0.max(b.0) - a.2.min(b.2)).max(a.1.max(b.1) - a.3.min(b.3));
+            let own: Vec<(&str, Box)> = shapes
+                .iter()
+                .filter(|s| s.3 == Some(pin))
+                .map(|s| (s.0, s.1))
+                .collect();
+            for &(layer, shape) in &metal[..cells[0]] {
+                if inside(shape, ring.inside) {
+                    continue;
+                }
+                let Some(rule) = lef.layers.iter().find(|l| l.name == layer) else {
+                    continue;
+                };
+                let least = (rule.spacing.least() * design.dbu as f64).round() as i64;
+                for &(other, there, _, name) in &shapes {
+                    if other != layer || name == Some(pin) {
+                        continue;
+                    }
+                    let on_its_own = own.iter().any(|(l, o)| *l == layer && overlap(*o, shape));
+                    match name {
+                        Some(name) => assert!(
+                            gap(shape, there) >= least,
+                            "{pin} on {layer} at {shape:?} is {} from `{name}` at {there:?}",
+                            gap(shape, there)
+                        ),
+                        None => assert!(
+                            gap(shape, there) >= least || on_its_own,
+                            "{pin} on {layer} at {shape:?} under blocked metal at {there:?}"
+                        ),
+                    }
+                }
+            }
+        }
+        // The ring's supplies are on the grid's nets
+        assert!(grid.nets[0].pins.iter().any(|p| p == "vdd"));
+        assert!(grid.nets[1].pins.iter().any(|p| p == "vss"));
+        // And the grid in a DEF says so
+        let def = write_def(&design);
+        assert!(def.contains("+ SHAPE IOWIRE"));
+    }
+
+    #[test]
+    fn a_ring_whose_rails_the_grid_cannot_reach_is_said() {
+        // Without the thick layers met3 is the top: the pads' supply
+        // rail lies on it nearest the core, and the ground's behind it
+        let lef = chip_lef(false);
+        let options = FloorplanOptions {
+            pads: Some(ring_of(6, true)),
+            ..with_grid()
+        };
+        let message = floorplan(&mesh(6), &lef, &options)
+            .expect_err("the ground's rails are out of reach")
+            .to_string();
+        assert!(
+            message.contains("no strap of `VGND` reaches the pad ring's `vss` rails"),
+            "{message}"
+        );
+        // A ring whose file names no supply for the core is left alone
+        let options = FloorplanOptions {
+            pads: Some(ring_of(6, false)),
+            ..with_grid()
+        };
+        let design = floorplan(&mesh(6), &lef, &options).expect("a floorplan");
+        let grid = design.power.as_ref().expect("a grid is laid");
+        assert!(grid.wires.iter().all(|w| w.drawn != "IOWIRE"));
     }
 }

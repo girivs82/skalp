@@ -1,7 +1,12 @@
 # Made-up pad cells for tests of the pad ring, beside demo_sc.lef: an
 # input and an output pad, supply pads, a corner and fillers, 180 um
 # deep with the bond edge at y = 0 and the core's side at y = 180, and
-# the core supply's rails on met3 along that side
+# the core supply's rails along that side: on met3, and on met4 the
+# other way round (ground nearest the core), under a met5 the pads leave
+# free there, as IHP's sg13g2 pads have them on TopMetal1 under
+# TopMetal2. met4 and met5 are demo_top.lef's. The corner takes the
+# rails round inside itself: its pins are their ends at its two inner
+# edges
 
 VERSION 5.8 ;
 BUSBITCHARS "[]" ;
@@ -31,7 +36,11 @@ MACRO demo_io__corner
     USE POWER ;
     PORT
       LAYER met3 ;
-        RECT 0.000 160.000 180.000 178.000 ;
+        RECT 178.000 160.000 180.000 178.000 ;
+        RECT 160.000 178.000 178.000 180.000 ;
+      LAYER met4 ;
+        RECT 178.000 140.000 180.000 158.000 ;
+        RECT 140.000 178.000 158.000 180.000 ;
     END
   END vdd
   PIN vss
@@ -39,7 +48,11 @@ MACRO demo_io__corner
     USE GROUND ;
     PORT
       LAYER met3 ;
-        RECT 0.000 140.000 180.000 158.000 ;
+        RECT 178.000 140.000 180.000 158.000 ;
+        RECT 140.000 178.000 158.000 180.000 ;
+      LAYER met4 ;
+        RECT 178.000 160.000 180.000 178.000 ;
+        RECT 160.000 178.000 178.000 180.000 ;
     END
   END vss
   OBS
@@ -48,7 +61,11 @@ MACRO demo_io__corner
     LAYER met2 ;
       RECT 0.000 0.000 180.000 180.000 ;
     LAYER met3 ;
-      RECT 0.000 0.000 180.000 178.000 ;
+      RECT 0.000 0.000 180.000 180.000 ;
+    LAYER met4 ;
+      RECT 0.000 0.000 180.000 180.000 ;
+    LAYER met5 ;
+      RECT 0.000 0.000 180.000 180.000 ;
     LAYER via ;
       RECT 0.000 0.000 180.000 180.000 ;
     LAYER via2 ;
@@ -69,6 +86,8 @@ MACRO demo_io__fill_1
     PORT
       LAYER met3 ;
         RECT 0.000 160.000 1.000 178.000 ;
+      LAYER met4 ;
+        RECT 0.000 140.000 1.000 158.000 ;
     END
   END vdd
   PIN vss
@@ -77,6 +96,8 @@ MACRO demo_io__fill_1
     PORT
       LAYER met3 ;
         RECT 0.000 140.000 1.000 158.000 ;
+      LAYER met4 ;
+        RECT 0.000 160.000 1.000 178.000 ;
     END
   END vss
   OBS
@@ -86,6 +107,10 @@ MACRO demo_io__fill_1
       RECT 0.000 0.000 1.000 180.000 ;
     LAYER met3 ;
       RECT 0.000 0.000 1.000 178.000 ;
+    LAYER met4 ;
+      RECT 0.000 0.000 1.000 178.000 ;
+    LAYER met5 ;
+      RECT 0.000 0.000 1.000 132.000 ;
     LAYER via ;
       RECT 0.000 0.000 1.000 180.000 ;
     LAYER via2 ;
@@ -106,6 +131,8 @@ MACRO demo_io__fill_5
     PORT
       LAYER met3 ;
         RECT 0.000 160.000 5.000 178.000 ;
+      LAYER met4 ;
+        RECT 0.000 140.000 5.000 158.000 ;
     END
   END vdd
   PIN vss
@@ -114,6 +141,8 @@ MACRO demo_io__fill_5
     PORT
       LAYER met3 ;
         RECT 0.000 140.000 5.000 158.000 ;
+      LAYER met4 ;
+        RECT 0.000 160.000 5.000 178.000 ;
     END
   END vss
   OBS
@@ -123,6 +152,10 @@ MACRO demo_io__fill_5
       RECT 0.000 0.000 5.000 180.000 ;
     LAYER met3 ;
       RECT 0.000 0.000 5.000 178.000 ;
+    LAYER met4 ;
+      RECT 0.000 0.000 5.000 178.000 ;
+    LAYER met5 ;
+      RECT 0.000 0.000 5.000 132.000 ;
     LAYER via ;
       RECT 0.000 0.000 5.000 180.000 ;
     LAYER via2 ;
@@ -143,6 +176,8 @@ MACRO demo_io__fill_20
     PORT
       LAYER met3 ;
         RECT 0.000 160.000 20.000 178.000 ;
+      LAYER met4 ;
+        RECT 0.000 140.000 20.000 158.000 ;
     END
   END vdd
   PIN vss
@@ -151,6 +186,8 @@ MACRO demo_io__fill_20
     PORT
       LAYER met3 ;
         RECT 0.000 140.000 20.000 158.000 ;
+      LAYER met4 ;
+        RECT 0.000 160.000 20.000 178.000 ;
     END
   END vss
   OBS
@@ -160,6 +197,10 @@ MACRO demo_io__fill_20
       RECT 0.000 0.000 20.000 180.000 ;
     LAYER met3 ;
       RECT 0.000 0.000 20.000 178.000 ;
+    LAYER met4 ;
+      RECT 0.000 0.000 20.000 178.000 ;
+    LAYER met5 ;
+      RECT 0.000 0.000 20.000 132.000 ;
     LAYER via ;
       RECT 0.000 0.000 20.000 180.000 ;
     LAYER via2 ;
@@ -198,6 +239,8 @@ MACRO demo_io__in
     PORT
       LAYER met3 ;
         RECT 0.000 160.000 80.000 178.000 ;
+      LAYER met4 ;
+        RECT 0.000 140.000 80.000 158.000 ;
     END
   END vdd
   PIN vss
@@ -206,6 +249,8 @@ MACRO demo_io__in
     PORT
       LAYER met3 ;
         RECT 0.000 140.000 80.000 158.000 ;
+      LAYER met4 ;
+        RECT 0.000 160.000 80.000 178.000 ;
     END
   END vss
   OBS
@@ -215,6 +260,10 @@ MACRO demo_io__in
       RECT 0.000 0.000 80.000 180.000 ;
     LAYER met3 ;
       RECT 0.000 0.000 80.000 178.000 ;
+    LAYER met4 ;
+      RECT 0.000 0.000 80.000 178.000 ;
+    LAYER met5 ;
+      RECT 0.000 0.000 80.000 132.000 ;
     LAYER via ;
       RECT 0.000 0.000 80.000 180.000 ;
     LAYER via2 ;
@@ -253,6 +302,8 @@ MACRO demo_io__out
     PORT
       LAYER met3 ;
         RECT 0.000 160.000 80.000 178.000 ;
+      LAYER met4 ;
+        RECT 0.000 140.000 80.000 158.000 ;
     END
   END vdd
   PIN vss
@@ -261,6 +312,8 @@ MACRO demo_io__out
     PORT
       LAYER met3 ;
         RECT 0.000 140.000 80.000 158.000 ;
+      LAYER met4 ;
+        RECT 0.000 160.000 80.000 178.000 ;
     END
   END vss
   OBS
@@ -270,6 +323,10 @@ MACRO demo_io__out
       RECT 0.000 0.000 80.000 180.000 ;
     LAYER met3 ;
       RECT 0.000 0.000 80.000 178.000 ;
+    LAYER met4 ;
+      RECT 0.000 0.000 80.000 178.000 ;
+    LAYER met5 ;
+      RECT 0.000 0.000 80.000 132.000 ;
     LAYER via ;
       RECT 0.000 0.000 80.000 180.000 ;
     LAYER via2 ;
@@ -322,6 +379,8 @@ MACRO demo_io__inout
     PORT
       LAYER met3 ;
         RECT 0.000 160.000 80.000 178.000 ;
+      LAYER met4 ;
+        RECT 0.000 140.000 80.000 158.000 ;
     END
   END vdd
   PIN vss
@@ -330,6 +389,8 @@ MACRO demo_io__inout
     PORT
       LAYER met3 ;
         RECT 0.000 140.000 80.000 158.000 ;
+      LAYER met4 ;
+        RECT 0.000 160.000 80.000 178.000 ;
     END
   END vss
   OBS
@@ -339,6 +400,10 @@ MACRO demo_io__inout
       RECT 0.000 0.000 80.000 180.000 ;
     LAYER met3 ;
       RECT 0.000 0.000 80.000 178.000 ;
+    LAYER met4 ;
+      RECT 0.000 0.000 80.000 178.000 ;
+    LAYER met5 ;
+      RECT 0.000 0.000 80.000 132.000 ;
     LAYER via ;
       RECT 0.000 0.000 80.000 180.000 ;
     LAYER via2 ;
@@ -359,6 +424,8 @@ MACRO demo_io__vdd
     PORT
       LAYER met3 ;
         RECT 0.000 160.000 80.000 178.000 ;
+      LAYER met4 ;
+        RECT 0.000 140.000 80.000 158.000 ;
     END
   END vdd
   PIN vss
@@ -367,6 +434,8 @@ MACRO demo_io__vdd
     PORT
       LAYER met3 ;
         RECT 0.000 140.000 80.000 158.000 ;
+      LAYER met4 ;
+        RECT 0.000 160.000 80.000 178.000 ;
     END
   END vss
   OBS
@@ -376,6 +445,10 @@ MACRO demo_io__vdd
       RECT 0.000 0.000 80.000 180.000 ;
     LAYER met3 ;
       RECT 0.000 0.000 80.000 178.000 ;
+    LAYER met4 ;
+      RECT 0.000 0.000 80.000 178.000 ;
+    LAYER met5 ;
+      RECT 0.000 0.000 80.000 132.000 ;
     LAYER via ;
       RECT 0.000 0.000 80.000 180.000 ;
     LAYER via2 ;
@@ -396,6 +469,8 @@ MACRO demo_io__vss
     PORT
       LAYER met3 ;
         RECT 0.000 160.000 80.000 178.000 ;
+      LAYER met4 ;
+        RECT 0.000 140.000 80.000 158.000 ;
     END
   END vdd
   PIN vss
@@ -404,6 +479,8 @@ MACRO demo_io__vss
     PORT
       LAYER met3 ;
         RECT 0.000 140.000 80.000 158.000 ;
+      LAYER met4 ;
+        RECT 0.000 160.000 80.000 178.000 ;
     END
   END vss
   OBS
@@ -413,6 +490,10 @@ MACRO demo_io__vss
       RECT 0.000 0.000 80.000 180.000 ;
     LAYER met3 ;
       RECT 0.000 0.000 80.000 178.000 ;
+    LAYER met4 ;
+      RECT 0.000 0.000 80.000 178.000 ;
+    LAYER met5 ;
+      RECT 0.000 0.000 80.000 132.000 ;
     LAYER via ;
       RECT 0.000 0.000 80.000 180.000 ;
     LAYER via2 ;
