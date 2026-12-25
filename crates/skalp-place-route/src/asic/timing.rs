@@ -163,8 +163,40 @@ struct PadArc {
     cell: String,
     /// The most the pad's output may drive, in femtofarads
     max_ff: Option<f64>,
+    /// The pad's arc with its transition times as the cells' library
+    /// measures them
     arc: DelayArc,
     pin_ff: [[f64; 2]; 2],
+    /// What a transition time of the pads' library is in the cells'
+    /// library's measure, as a share of it (0.75 where the pads state
+    /// 10% to 90% of the swing and the cells 20% to 80%)
+    to_cells: f64,
+    /// The slowest edge the pads' library allows at the pad's input
+    /// pin and at its output, in its own measure
+    max_in_ps: Option<f64>,
+    max_out_ps: Option<f64>,
+}
+
+/// A pad's arc with every transition time (the tables' first axis, the
+/// transition tables' values) in the cells' library's measure
+fn in_the_cells_measure(arc: &DelayArc, to_cells: f64) -> DelayArc {
+    let mut arc = arc.clone();
+    for table in [&mut arc.cell_rise, &mut arc.cell_fall]
+        .into_iter()
+        .flatten()
+    {
+        table.slew_ps.iter_mut().for_each(|at| *at *= to_cells);
+    }
+    for table in [&mut arc.rise_transition, &mut arc.fall_transition]
+        .into_iter()
+        .flatten()
+    {
+        table.slew_ps.iter_mut().for_each(|at| *at *= to_cells);
+        for row in &mut table.values_ps {
+            row.iter_mut().for_each(|value| *value *= to_cells);
+        }
+    }
+    arc
 }
 
 /// The pads of a design whose paths begin and end at its bond pads
@@ -179,6 +211,11 @@ pub struct PadsReport {
     /// drives (`a` for an input's net inside, `q_PAD` for an output's
     /// bond pad), its load and the most allowed, in femtofarads
     pub overloaded: Vec<(String, f64, f64)>,
+    /// Pad pins with a slower edge than the pads' library allows: the
+    /// pin (`q` for the core's net at an output's pad, `q_PAD` for a
+    /// bond pad), its transition time and the slowest allowed, in
+    /// picoseconds as the pads' library measures them
+    pub slow: Vec<(String, f64, f64)>,
 }
 
 /// One pin along a path
@@ -702,6 +739,9 @@ impl<'a> Analysis<'a> {
                     library.name
                 ))
             })?;
+        // The two libraries may measure a transition time between
+        // other points of the swing
+        let to_cells = Swing::of(of_pads).ramp(1.0) / Swing::of(library).ramp(1.0);
         for seat in &ring.ports {
             let cell = &ring.cells[seat.cell].cell;
             let port = &design.pins[seat.port];
@@ -751,8 +791,15 @@ impl<'a> Analysis<'a> {
                 PadArc {
                     cell: cell.clone(),
                     max_ff,
-                    arc: arc.clone(),
+                    arc: in_the_cells_measure(arc, to_cells),
                     pin_ff,
+                    to_cells,
+                    max_in_ps: tables
+                        .pin_max_transition_ps
+                        .get(from)
+                        .copied()
+                        .or(of_pads.max_transition_ps),
+                    max_out_ps: of_pads.max_transition_ps,
                 },
             );
         }
@@ -772,18 +819,54 @@ impl<'a> Analysis<'a> {
         ports.sort();
         for &port in ports {
             let (pad, pin) = (&self.port_pad[&port], &self.design.pins[port]);
+            let at = self
+                .pins
+                .iter()
+                .position(|node| matches!(node.on, On::Port(on) if on == port));
+            let bond = super::pads::bond_name(&pin.name);
+            // The edges at the pad's two pins, in its library's measure
+            let (edge_in, edge_out) = if pin.is_input {
+                let stated = match self.port_drive.get(&port) {
+                    Some(Drive::Transition(picoseconds)) => *picoseconds,
+                    _ => 0.0,
+                };
+                let inside = at.map_or(0.0, |node| {
+                    self.slew[LATE][node][RISE].max(self.slew[LATE][node][FALL])
+                });
+                ((&bond, stated), (&pin.name, inside / pad.to_cells))
+            } else {
+                let (mut inside, mut outside) = (0.0_f64, 0.0_f64);
+                for edge in [RISE, FALL] {
+                    let slew = at.map_or(0.0, |node| self.slew[LATE][node][edge]);
+                    let out = if pad.arc.sense == ArcSense::Inverted {
+                        1 - edge
+                    } else {
+                        edge
+                    };
+                    inside = inside.max(slew);
+                    if let Some(table) = slew_table(&pad.arc, out) {
+                        outside = outside.max(table.at(slew, self.pad_load_ff));
+                    }
+                }
+                (
+                    (&pin.name, inside / pad.to_cells),
+                    (&bond, outside / pad.to_cells),
+                )
+            };
+            for ((name, slew), limit) in [(edge_in, pad.max_in_ps), (edge_out, pad.max_out_ps)] {
+                if let Some(limit) = limit.filter(|limit| slew > *limit) {
+                    report.slow.push((name.clone(), slew, limit));
+                }
+            }
             let load_ff = if pin.is_input {
                 report.inputs += 1;
                 // The whole of the port's net
-                self.pins
-                    .iter()
-                    .position(|node| matches!(node.on, On::Port(on) if on == port))
-                    .map_or(0.0, |node| {
-                        let net = self.pins[node].net;
-                        self.load[LATE][net][RISE]
-                            .total_ff
-                            .max(self.load[LATE][net][FALL].total_ff)
-                    })
+                at.map_or(0.0, |node| {
+                    let net = self.pins[node].net;
+                    self.load[LATE][net][RISE]
+                        .total_ff
+                        .max(self.load[LATE][net][FALL].total_ff)
+                })
             } else {
                 report.outputs += 1;
                 self.pad_load_ff
@@ -792,7 +875,7 @@ impl<'a> Analysis<'a> {
                 let name = if pin.is_input {
                     pin.name.clone()
                 } else {
-                    super::pads::bond_name(&pin.name)
+                    bond.clone()
                 };
                 report.overloaded.push((name, load_ff, max_ff));
             }
@@ -807,8 +890,9 @@ impl<'a> Analysis<'a> {
         let Some(pad) = self.port_pad.get(&port) else {
             return 0.0;
         };
+        // Said as the pads' library measures an edge at a bond pad
         let stated = match self.port_drive.get(&port) {
-            Some(Drive::Transition(picoseconds)) => *picoseconds,
+            Some(Drive::Transition(picoseconds)) => *picoseconds * pad.to_cells,
             _ => 0.0,
         };
         delay_table(&pad.arc, edge).map_or(0.0, |table| {
@@ -1410,6 +1494,7 @@ impl<'a> Analysis<'a> {
                     // pad drives the port's net
                     _ if self.port_pad.contains_key(&port) => {
                         let arc = &self.port_pad[&port].arc;
+                        let stated = stated * self.port_pad[&port].to_cells;
                         for which in [LATE, EARLY] {
                             for edge in [RISE, FALL] {
                                 if let Some(table) = slew_table(arc, edge) {
@@ -2991,6 +3076,15 @@ impl TimingReport {
                      {:.3} pF.\n",
                     load_ff / 1e3,
                     max_ff / 1e3
+                );
+            }
+            for (pin, slew_ps, max_ps) in &pads.slow {
+                let _ = writeln!(
+                    out,
+                    "The edge at the pad's pin {pin} takes {:.3} ns, and the pads' library \
+                     allows {:.3} ns.\n",
+                    slew_ps / 1e3,
+                    max_ps / 1e3
                 );
             }
         }

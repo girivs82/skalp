@@ -1740,7 +1740,17 @@ skalp build counter.sk -t gates ... --pad-ring counter.pads \
   `<port>_PAD` on an input's pad and end with it on an output's, the
   pad's delay a step of its own. A pad with more to drive than its
   library allows (an input pad's net inside, an output's load outside)
-  is named in the report and by the build;
+  is named in the report and by the build, and so is a pad's pin
+  whose edge is slower than the pads' library allows: the edge that
+  reaches an output's pad from the core, and the edge at its bond pad
+  (IHP's 4 mA pad drives 5 pF with an edge of 4.7 ns, where its
+  library allows 3.5 ns);
+- a pad library may measure an edge between other points of the swing
+  than the cells' library does (IHP's pads from 10% to 90%, its cells
+  from 20% to 80%). Each library's tables are read with edges in its
+  own measure: an edge that passes from a cell to a pad or from a pad
+  to a cell is restated, as OpenSTA does it. The limits above are in
+  the pads' measure;
 - the pads are timed at every corner the cells are: with
   `--pad-library`, each `--corner NAME=...` needs its
   `--pad-corner NAME=<file>`, the pads' library at that corner, and the
@@ -1751,13 +1761,17 @@ skalp build counter.sk -t gates ... --pad-ring counter.pads \
   one pin on the core's side. A port on a pad the library does not
   time so (a two-way or tristate pad, an analog one) stops the build
   with the pad's name;
-- what is built for timing sees the pads only through the analysis:
-  a path that fails because of a pad's delay is among the failing
-  paths the cells are sized for. Load repair and the clock tree's
-  builder do not know the pads yet: they take a port as the source
-  the design declares, not as its pad. The finished design is
-  measured with the pads all the same, and a pad's net that is too
-  heavy for it is named.
+- what is built for timing works from the analysis, and so with the
+  pads: a path that fails because of a pad's delay is among the
+  failing paths the cells are sized for, and an input's net whose
+  edge is too slow as its pad drives it gets buffers from load repair:
+  with `--pad-library` the layout can differ from the one without. Two
+  things do not know the pads yet. The clock tree's builder takes a
+  clock's port as the source the design declares, not as its pad; the
+  finished tree is measured with the pad all the same. And nothing
+  repairs an input pad's net that is heavier than the pad's
+  `max_capacitance` while its edge is still within the target: it is
+  named, as above.
 
 What a pad ring does not do yet, each a step of its own on the way to
 a chip that can be made:

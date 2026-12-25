@@ -346,6 +346,10 @@ pub struct CellTables {
     /// arrivals are timed with the most, the earliest with the least
     #[serde(default)]
     pub pin_capacitance_range_ff: IndexMap<String, [(f64, f64); 2]>,
+    /// The slowest edge the library allows at an input pin that states
+    /// one of its own (`max_transition`), in picoseconds
+    #[serde(default)]
+    pub pin_max_transition_ps: IndexMap<String, f64>,
 }
 
 /// The pins of a physical library cell, for an entry read from a PDK

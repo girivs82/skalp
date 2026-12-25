@@ -830,6 +830,62 @@ fn pad_library(name: &str, in_ns: f64, out_ns: f64, out_ns_per_pf: f64, pin_pf: 
     )
 }
 
+/// A pad library that measures its transition times between `lower` and
+/// `upper` percent of the swing. Its output pad takes `per_ns` for
+/// every nanosecond of the edge that comes in, by that measure, and
+/// its bond pad's edge takes 4 ns, where the library allows 3.5 ns and
+/// the pad's pin inside a picosecond; its input pad adds nothing.
+fn pad_library_by_edge(name: &str, (lower, upper): (u32, u32), per_ns: f64) -> String {
+    let table = |kind: &str, at_0: f64, at_10: f64| {
+        format!(
+            "{kind} (\"del\") {{ index_1(\"0, 10\"); index_2(\"0, 10\"); \
+             values(\"{at_0}, {at_0}\", \"{at_10}, {at_10}\"); }}"
+        )
+    };
+    let arc = |from: &str, delay: f64, edge: f64| {
+        format!(
+            "timing () {{ related_pin : \"{from}\"; timing_sense : positive_unate; {} {} {} {} }}",
+            table("cell_rise", 0.0, delay),
+            table("cell_fall", 0.0, delay),
+            table("rise_transition", edge, edge),
+            table("fall_transition", edge, edge),
+        )
+    };
+    format!(
+        r#"library ("{name}") {{
+    delay_model : "table_lookup";
+    time_unit : "1ns";
+    capacitive_load_unit(1.0, "pf");
+    default_max_transition : 3.5;
+    slew_lower_threshold_pct_rise : {lower};
+    slew_upper_threshold_pct_rise : {upper};
+    slew_lower_threshold_pct_fall : {lower};
+    slew_upper_threshold_pct_fall : {upper};
+    lu_table_template ("del") {{
+        variable_1 : "input_net_transition";
+        variable_2 : "total_output_net_capacitance";
+        index_1("0, 10");
+        index_2("0, 10");
+    }}
+    cell ("demo_io__in") {{
+        pad_cell : true;
+        dont_use : true;
+        pin ("pad") {{ direction : "input"; is_pad : true; capacitance : 1.0; }}
+        pin ("p2c") {{ direction : "output"; function : "pad"; {into} }}
+    }}
+    cell ("demo_io__out") {{
+        pad_cell : true;
+        dont_use : true;
+        pin ("c2p") {{ direction : "input"; capacitance : 0.0; max_transition : 0.001; }}
+        pin ("pad") {{ direction : "output"; is_pad : true; function : "c2p"; {out} }}
+    }}
+    cell ("demo_io__vdd") {{ pad_cell : true; }}
+}}"#,
+        into = arc("pad", 0.0, 0.0),
+        out = arc("c2p", 10.0 * per_ns, 4.0),
+    )
+}
+
 // With the pads' own library a path begins at an input's bond pad and
 // ends at an output's: the input pad's delay comes before the port's
 // net, the output pad's pin loads the port's net, and its delay into
@@ -973,6 +1029,55 @@ fn with_the_pads_library_paths_run_from_bond_pad_to_bond_pad() {
         .filter(|end| end.path[0].pin.starts_with("a["))
         .count();
     assert_eq!(began_at_a_pad, from_ports);
+
+    // A pad library may measure an edge between other points of the
+    // swing than the cells' library (which says 20% to 80%). An edge
+    // that reaches an output's pad is then read in the pad's tables by
+    // the pads' measure: from 10% to 90% it takes 4/3 as long, and so
+    // does a pad's delay that grows with it. The limits the pads'
+    // library sets on the edges at a pad's pins are checked in that
+    // measure too.
+    let (as_cells, wider) = (
+        time(Some((&pad_library_by_edge("same", (20, 80), 0.5), 0.0))),
+        time(Some((&pad_library_by_edge("wider", (10, 90), 0.5), 0.0))),
+    );
+    let step = |report: &TimingReport, pin: &str| -> f64 {
+        let end = report
+            .setup
+            .ends
+            .iter()
+            .find(|end| end.pin == pin)
+            .expect("the output is an end");
+        end.path[end.path.len() - 1].arrival_ps - end.path[end.path.len() - 2].arrival_ps
+    };
+    let slow = |report: &TimingReport, pin: &str| -> (f64, f64) {
+        let pads = report.pads.as_ref().expect("the pads are timed");
+        let found: Vec<_> = pads.slow.iter().filter(|(name, ..)| name == pin).collect();
+        assert_eq!(found.len(), 1, "{pin}: {:?}", pads.slow);
+        (found[0].1, found[0].2)
+    };
+    for pin in &outputs {
+        let (same, more) = (step(&as_cells, pin), step(&wider, pin));
+        assert!(same > 1.0, "{pin}: {same}");
+        assert!(
+            (more - same * 4.0 / 3.0).abs() < 1e-6,
+            "{pin}: {same} {more}"
+        );
+        // The edge inside, slower than the pad's pin allows: half a
+        // nanosecond of delay for each of its nanoseconds
+        let (inside, most) = slow(&as_cells, pin);
+        assert!((inside * 0.5 - same).abs() < 1e-6 && most == 1.0, "{pin}");
+        let (inside, most) = slow(&wider, pin);
+        assert!((inside * 0.5 - more).abs() < 1e-6 && most == 1.0, "{pin}");
+        // The bond pad's edge is the table's own 4 ns in either measure
+        let bond = pin.replace("q[", "q_PAD[");
+        for report in [&as_cells, &wider] {
+            let (outside, most) = slow(report, &bond);
+            assert!((outside - 4000.0).abs() < 1e-6 && most == 3500.0, "{bond}");
+        }
+    }
+    // The pads timed before set no such limit and break none
+    assert_eq!(report.pads.as_ref().expect("timed").slow, []);
 
     // A corner timed without its pads' library is refused
     let other = built.library.clone();

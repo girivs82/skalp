@@ -288,23 +288,7 @@ pub fn import_liberty_keeping(
     tech.max_transition_ps = library
         .number("default_max_transition")
         .map(|limit| limit * units.to_ps);
-    // A transition is measured between these two points of the swing
-    let threshold = |which: &str| {
-        ["rise", "fall"]
-            .iter()
-            .find_map(|edge| library.number(&format!("slew_{which}_threshold_pct_{edge}")))
-            .map(|percent| percent / 100.0)
-    };
-    if let (Some(lower), Some(upper)) = (threshold("lower"), threshold("upper")) {
-        if 0.0 < lower && lower < upper && upper < 1.0 {
-            tech.slew_thresholds = Some((lower, upper));
-        }
-    }
-    if let Some(derate) = library.number("slew_derate_from_library") {
-        if 0.0 < derate && derate <= 1.0 {
-            tech.slew_derate = Some(derate);
-        }
-    }
+    measure_of(library, &mut tech);
     tech.reference_voltage = library.number("nom_voltage");
     tech.reference_temperature = library.number("nom_temperature");
     for entry in entries {
@@ -325,6 +309,28 @@ pub fn import_liberty_keeping(
         ));
     }
     Ok((tech, report))
+}
+
+/// How a library measures its transition times: between which two
+/// points of the swing, and stated as how much of that
+fn measure_of(library: &Group, tech: &mut TechLibrary) {
+    // A transition is measured between these two points of the swing
+    let threshold = |which: &str| {
+        ["rise", "fall"]
+            .iter()
+            .find_map(|edge| library.number(&format!("slew_{which}_threshold_pct_{edge}")))
+            .map(|percent| percent / 100.0)
+    };
+    if let (Some(lower), Some(upper)) = (threshold("lower"), threshold("upper")) {
+        if 0.0 < lower && lower < upper && upper < 1.0 {
+            tech.slew_thresholds = Some((lower, upper));
+        }
+    }
+    if let Some(derate) = library.number("slew_derate_from_library") {
+        if 0.0 < derate && derate <= 1.0 {
+            tech.slew_derate = Some(derate);
+        }
+    }
 }
 
 /// The pad cells of a pad library, for timing through them: every cell
@@ -353,6 +359,7 @@ pub fn import_pad_library(
     tech.max_transition_ps = library
         .number("default_max_transition")
         .map(|limit| limit * units.to_ps);
+    measure_of(library, &mut tech);
     for cell in library.groups_of("cell") {
         let name = cell.name();
         let has_pad = cell
@@ -1121,6 +1128,11 @@ impl View {
             let edge = |attribute: &str| input.number(attribute).unwrap_or(both) * units.to_ff;
             let (rise, fall) = (edge("rise_capacitance"), edge("fall_capacitance"));
             tables.pin_capacitance_ff.insert(name.clone(), (rise, fall));
+            if let Some(limit) = input.number("max_transition") {
+                tables
+                    .pin_max_transition_ps
+                    .insert(name.clone(), limit * units.to_ps);
+            }
             let range = |attribute: &str| -> Option<(f64, f64)> {
                 let ends: Vec<f64> = input
                     .complex(attribute)?

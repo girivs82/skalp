@@ -4121,6 +4121,14 @@ fn place_on_pdk(
                 max_ff / 1e3
             );
         }
+        for (pin, slew_ps, max_ps) in &pads.slow {
+            println!(
+                "⚠️  The edge at the pad's pin {pin} takes {:.3} ns, and the pads' library \
+                 allows {:.3} ns",
+                slew_ps / 1e3,
+                max_ps / 1e3
+            );
+        }
     }
     fs::write(output_dir.join("design_timing.csv"), timing.ends_csv())?;
     if timing.propagated {
