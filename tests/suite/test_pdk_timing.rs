@@ -2859,6 +2859,7 @@ fn each_kind_of_check_is_timed_with_the_library_named_for_it() {
         &TimingOptions {
             setup_library: Some(&slow),
             hold_libraries: &[&fast],
+            pads: None,
             ..plain
         },
     );
@@ -2928,6 +2929,7 @@ fn each_kind_of_check_is_timed_with_the_library_named_for_it() {
         &TimingOptions {
             setup_library: Some(&slow),
             hold_libraries: &[&slow],
+            pads: None,
             ..plain
         },
     );
@@ -2950,6 +2952,7 @@ fn each_kind_of_check_is_timed_with_the_library_named_for_it() {
         &run.library,
         &TimingOptions {
             hold_libraries: &[&fast],
+            pads: None,
             ..plain
         },
     );
@@ -2973,6 +2976,7 @@ fn each_kind_of_check_is_timed_with_the_library_named_for_it() {
         &TimingOptions {
             setup_library: Some(&slow),
             hold_libraries: &[&fast, &other, &fast],
+            pads: None,
             ..plain
         },
     );
@@ -3055,6 +3059,7 @@ fn each_kind_of_check_is_timed_with_the_library_named_for_it() {
         &run.library,
         &TimingOptions {
             hold_libraries: &[&without],
+            pads: None,
             ..plain
         },
     )

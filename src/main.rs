@@ -328,6 +328,24 @@ enum Commands {
         #[arg(long, value_name = "FILE")]
         pad_ring: Option<PathBuf>,
 
+        /// The pad cells' Liberty library (with --pad-ring), at the
+        /// corner of --library: timing then runs from bond pad to bond
+        /// pad. An input's stated delay and transition are its bond
+        /// pad's, its pad's delay comes before the port's net; an
+        /// output's pad loads its net and its delay comes after
+        #[arg(long, value_name = "FILE", requires = "pad_ring")]
+        pad_library: Option<PathBuf>,
+
+        /// The pad cells' library at a --corner, as NAME=PATH with that
+        /// corner's name. With --pad-library every --corner needs one
+        #[arg(long, value_name = "NAME=PATH", requires = "pad_library")]
+        pad_corner: Vec<String>,
+
+        /// What each output's bond pad drives outside the chip, in
+        /// picofarads (with --pad-library; default 0)
+        #[arg(long, value_name = "PICOFARADS", requires = "pad_library")]
+        pad_load: Option<f64>,
+
         /// The PDK's GDS file of its cells' layouts (with --lef); may be
         /// given more than once. With it and --gds-layer-map the routed
         /// design is written as `design_routed.gds`: the cells in use
@@ -1390,6 +1408,9 @@ fn main() -> Result<()> {
             clock_buffer,
             fill_cell,
             pad_ring,
+            pad_library,
+            pad_corner,
+            pad_load,
             cell_gds,
             gds_layer_map,
             finish_step,
@@ -1498,6 +1519,9 @@ fn main() -> Result<()> {
                     clock_buffers: clock_buffer,
                     fill_cells: fill_cell,
                     pad_ring,
+                    pad_library,
+                    pad_corners: pad_corner,
+                    pad_load_pf: pad_load.unwrap_or(0.0),
                     cell_gds,
                     gds_layer_map,
                     finish_steps: finish_step,
@@ -3051,6 +3075,12 @@ struct PlacementBuildOptions {
     fill_cells: Vec<String>,
     /// The description of the pad ring to set round the core
     pad_ring: Option<PathBuf>,
+    /// The pad cells' library at the corner of the build's own, at
+    /// other corners as `NAME=PATH`, and what an output's bond pad
+    /// drives, in picofarads
+    pad_library: Option<PathBuf>,
+    pad_corners: Vec<String>,
+    pad_load_pf: f64,
     /// The PDK's GDS files of its cells, and its stream-out layer map:
     /// with both the routed design is written as GDS
     cell_gds: Vec<PathBuf>,
@@ -3178,6 +3208,57 @@ fn place_on_pdk(
         .iter()
         .map(|name| corner_named("--hold-corner", name))
         .collect::<Result<Vec<_>>>()?;
+    // The pads' libraries, each with the cells' library of its corner
+    let read_pads = |path: &Path| -> Result<skalp_lir::TechLibrary> {
+        let (pads, report) = skalp_lir::liberty::import_pad_library_file(path)
+            .with_context(|| format!("Failed to read the pad library {path:?}"))?;
+        if report.imported.is_empty() {
+            anyhow::bail!("the pad library {path:?} has no pad cell this build can time");
+        }
+        Ok(pads)
+    };
+    let mut pad_libraries: Vec<(&skalp_lir::TechLibrary, skalp_lir::TechLibrary)> = Vec::new();
+    if let Some(path) = &placement.pad_library {
+        if !(placement.pad_load_pf >= 0.0 && placement.pad_load_pf.is_finite()) {
+            anyhow::bail!("--pad-load {}: a load is 0 or more", placement.pad_load_pf);
+        }
+        pad_libraries.push((library, read_pads(path)?));
+        for given in &placement.pad_corners {
+            let Some((name, path)) = given.split_once('=') else {
+                anyhow::bail!(
+                    "--pad-corner {given}: given as NAME=PATH, with the name of a --corner"
+                );
+            };
+            let cells = corner_named("--pad-corner", &name.to_string())?;
+            if pad_libraries
+                .iter()
+                .any(|(known, _)| std::ptr::eq(*known, cells))
+            {
+                anyhow::bail!("--pad-corner {name} is given twice");
+            }
+            pad_libraries.push((cells, read_pads(Path::new(path))?));
+        }
+        // A corner without its pads' library would time the cells at
+        // one corner and no pads at all
+        if let Some((name, _)) = corners.iter().find(|(_, cells)| {
+            !pad_libraries
+                .iter()
+                .any(|(known, _)| std::ptr::eq(*known, cells))
+        }) {
+            anyhow::bail!(
+                "--corner {name} has no --pad-corner {name}=PATH: with --pad-library the pads \
+                 are timed at every corner"
+            );
+        }
+    }
+    let pad_pairs: Vec<(&skalp_lir::TechLibrary, &skalp_lir::TechLibrary)> = pad_libraries
+        .iter()
+        .map(|(cells, pads)| (*cells, pads))
+        .collect();
+    let pad_timing = asic::timing::PadTiming {
+        libraries: &pad_pairs,
+        load_ff: placement.pad_load_pf * 1000.0,
+    };
     let timing_options = asic::TimingOptions {
         rules: rules.as_ref(),
         paths: 5,
@@ -3189,6 +3270,7 @@ fn place_on_pdk(
             .map(|name| corner_named("--setup-corner", name))
             .transpose()?,
         hold_libraries: &hold_libraries,
+        pads: placement.pad_library.as_ref().map(|_| &pad_timing),
     };
     let mut placed = asic::place_for_timing(
         netlist,
@@ -4023,6 +4105,31 @@ fn place_on_pdk(
     }
     let report_path = output_dir.join("design_timing.rpt");
     fs::write(&report_path, timing.text())?;
+    if let Some(pads) = &timing.pads {
+        println!(
+            "🔌 Pads timed: paths begin and end at the bond pads ({} inputs, {} outputs into \
+             {} pF each)",
+            pads.inputs,
+            pads.outputs,
+            pads.load_ff / 1e3
+        );
+        for (pin, load_ff, max_ff) in &pads.overloaded {
+            println!(
+                "⚠️  The pad that drives {pin} has {:.3} pF to drive, and its library allows \
+                 {:.3} pF",
+                load_ff / 1e3,
+                max_ff / 1e3
+            );
+        }
+        for (pin, slew_ps, max_ps) in &pads.slow {
+            println!(
+                "⚠️  The edge at the pad's pin {pin} takes {:.3} ns, and the pads' library \
+                 allows {:.3} ns",
+                slew_ps / 1e3,
+                max_ps / 1e3
+            );
+        }
+    }
     fs::write(output_dir.join("design_timing.csv"), timing.ends_csv())?;
     if timing.propagated {
         println!("⏱️  Timing after {after} (clocks through their trees):");

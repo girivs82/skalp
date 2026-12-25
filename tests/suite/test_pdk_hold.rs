@@ -897,6 +897,7 @@ fn early_data_is_delayed_for_the_corner_hold_is_checked_at() {
         paths: 3,
         propagated: false,
         hold_libraries: &[&fast],
+        pads: None,
         ..Default::default()
     };
     let placed = asic::repair_hold(
@@ -1044,6 +1045,7 @@ fn an_end_short_at_two_corners_is_counted_once() {
             paths: 3,
             propagated: false,
             hold_libraries: corners,
+            pads: None,
             ..Default::default()
         };
         asic::repair_hold(

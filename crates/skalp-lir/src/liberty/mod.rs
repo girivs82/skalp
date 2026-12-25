@@ -20,5 +20,6 @@ pub use ast::{parse_liberty, Group, LibertyParseError, Value};
 pub use expr::{BoolExpr, ExprError};
 pub use import::{
     import_liberty, import_liberty_file, import_liberty_file_keeping, import_liberty_file_with,
-    import_liberty_keeping, import_liberty_with, ImportReport, Kept, LibertyImportError,
+    import_liberty_keeping, import_liberty_with, import_pad_library, import_pad_library_file,
+    ImportReport, Kept, LibertyImportError,
 };

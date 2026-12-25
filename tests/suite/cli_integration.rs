@@ -2788,3 +2788,130 @@ fn test_build_finishes_the_chips_layout_with_the_pdks_steps() {
         "{said}"
     );
 }
+
+// A chip's paths begin and end at its bond pads. With the pads' own
+// library (`--pad-library`) the build times them so: an input's pad
+// before its net, an output's pad after it, into the load `--pad-load`
+// puts on its bond pad.
+#[test]
+fn test_build_times_a_chip_through_its_pads() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = temp_dir.path().join("counter.sk");
+    fs::write(&source, COUNTER).unwrap();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdk");
+    let pads = temp_dir.path().join("counter.pads");
+    fs::write(&pads, counter_ring("", "  u_c3   demo_io__out  count[3]\n")).unwrap();
+    let build = |out: &str, more: &[&str]| {
+        let out = temp_dir.path().join(out);
+        let output = Command::new(skalp_binary())
+            .arg("build")
+            .arg(&source)
+            .args(["-t", "gates", "--library-frequency", "50", "-o"])
+            .arg(&out)
+            .arg("--library")
+            .arg(fixtures.join("demo_sc.lib"))
+            .arg("--lef")
+            .arg(fixtures.join("demo_sc.lef"))
+            .arg("--lef")
+            .arg(fixtures.join("demo_top.lef"))
+            .arg("--lef")
+            .arg(fixtures.join("demo_io.lef"))
+            .args(["--utilization", "40"])
+            .args(["--tap-cell", "demo_sc__tap_1", "--tap-distance", "13"])
+            .arg("--pad-ring")
+            .arg(&pads)
+            .args(more)
+            .output()
+            .expect("Failed to execute command");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (output.status.success(), said, out)
+    };
+    // The worst setup slack the build prints, in nanoseconds
+    let setup = |said: &str| -> f64 {
+        let line = said
+            .lines()
+            .find(|line| line.trim_start().starts_with("Setup: worst slack "))
+            .unwrap_or_else(|| panic!("{said}"));
+        line.trim_start()["Setup: worst slack ".len()..]
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let library = fixtures.join("demo_io.lib");
+    let library = library.to_str().unwrap();
+
+    let (ok, plain, out) = build("plain", &[]);
+    assert!(ok, "{plain}");
+    assert!(!plain.contains("Pads timed"), "{plain}");
+    let report = fs::read_to_string(out.join("design_timing.rpt")).unwrap();
+    assert!(!report.contains("_PAD"), "{report}");
+
+    // Both of the counter's inputs (its clock is one) and its four
+    // outputs are on pads the library times
+    let (ok, timed, out) = build("timed", &["--pad-library", library]);
+    assert!(ok, "{timed}");
+    assert!(
+        timed.contains(
+            "Pads timed: paths begin and end at the bond pads (2 inputs, 4 outputs into 0 pF \
+             each)"
+        ),
+        "{timed}"
+    );
+    assert!(
+        timed.contains("No rule this router checks is broken"),
+        "{timed}"
+    );
+    let report = fs::read_to_string(out.join("design_timing.rpt")).unwrap();
+    assert!(
+        report.contains("Paths begin and end at the bond pads: 2 inputs"),
+        "{report}"
+    );
+    assert!(report.contains("count_PAD["), "{report}");
+    // An output pad takes more than a nanosecond: the worst path, to
+    // an output, has that much less to spare
+    assert!(setup(&timed) < setup(&plain) - 1.0, "{timed}\n{plain}");
+
+    // A load on the bond pads: 0.3 ns a picofarad in this library
+    let (ok, loaded, _) = build("loaded", &["--pad-library", library, "--pad-load", "5"]);
+    assert!(ok, "{loaded}");
+    assert!(loaded.contains("4 outputs into 5 pF each"), "{loaded}");
+    let slower = setup(&timed) - setup(&loaded);
+    assert!((slower - 1.5).abs() < 0.2, "{slower}");
+    // ... and more than the pad may drive is said
+    let (ok, heavy, _) = build("heavy", &["--pad-library", library, "--pad-load", "20"]);
+    assert!(ok, "{heavy}");
+    assert!(
+        heavy.contains("The pad that drives count_PAD[0] has 20.000 pF to drive, and its library allows 12.000 pF"),
+        "{heavy}"
+    );
+
+    // A corner needs its pads' library too
+    let corner = format!("slow={}", fixtures.join("demo_sc.lib").display());
+    let (ok, said, _) = build("corner", &["--pad-library", library, "--corner", &corner]);
+    assert!(!ok);
+    assert!(
+        said.contains("--corner slow has no --pad-corner slow=PATH"),
+        "{said}"
+    );
+    let pad_corner = format!("slow={library}");
+    let (ok, said, out) = build(
+        "corners",
+        &[
+            "--pad-library",
+            library,
+            "--corner",
+            &corner,
+            "--pad-corner",
+            &pad_corner,
+        ],
+    );
+    assert!(ok, "{said}");
+    let at_corner = fs::read_to_string(out.join("design_timing_slow.rpt")).unwrap();
+    assert!(at_corner.contains("count_PAD["), "{at_corner}");
+}
