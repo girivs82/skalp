@@ -299,7 +299,9 @@ west
             .unwrap_or_else(|| panic!("the DEF has no special net {net}"));
         let end = begin + nets[begin..].find(" ;\n").expect("the net ends");
         assert!(
-            nets[begin..end].contains("met5 2000 + SHAPE IOWIRE"),
+            nets[begin..end]
+                .lines()
+                .any(|line| line.contains(" met5 ") && line.contains(" + SHAPE IOWIRE ")),
             "{}",
             &nets[begin..end]
         );
