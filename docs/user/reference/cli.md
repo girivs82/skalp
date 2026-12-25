@@ -1770,14 +1770,19 @@ skalp build counter.sk -t gates ... --pad-ring counter.pads \
   that net may weigh (IHP's input pad: 0.24 pF). The wire from the
   pad to the core is on the pad whatever is done among the net's
   readers, so a net that is too heavy gets one buffer where that wire
-  enters the core, and everything else goes behind it; the buffer's
-  own net is then repaired like any other. Where the wire to the core
+  enters the core, and everything else goes behind it: the buffer
+  that reaches the readers soonest of those whose pin leaves the pad
+  within its limit, or the one with the lightest pin where the wire
+  leaves room for none. The buffer's own net is then repaired like
+  any other. Where the wire to the core
   alone is more than the pad may drive, no buffer in the core's rows
   helps and none is set: the pad is named as above. That is so on a
   chip whose pads force a ring far larger than its core (106 pads
   round a core 150 microns wide leave two millimetres of wire to the
   farthest pad); a core that fills its ring, or a stronger input pad,
-  is the remedy;
+  is the remedy. Repair weighs a net by its wire as placed: a net
+  within a few hundredths of the limit there can be just over it on
+  its routed wire, and is then named too;
 - the clock tree's builder does not know the pads yet: it takes a
   clock's port as the source the design declares, not as its pad. The
   finished tree is measured with the pad all the same.

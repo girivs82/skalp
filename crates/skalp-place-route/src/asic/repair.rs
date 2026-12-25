@@ -955,32 +955,95 @@ fn round_of(
         // what the pad drives: one buffer where that wire enters the
         // core takes all the rest off the pad. Its own net is repaired
         // like any other in the next round. Where that leaves the pad
-        // little lighter (the wire to the core is the load, or the
-        // net's one reader is there already) nothing is done.
+        // little lighter (the wire to the core is the load) nothing is
+        // done.
         if padded {
             let (x0, y0, x1, y1) = design.core();
             let at = (driver_at.0.clamp(x0, x1), driver_at.1.clamp(y0, y1));
             let behind = repairer.load(Some(at), &readers, &ports, &own);
-            let buffer = repairer.fastest(port_cell, behind).or(repairer
-                .buffers
-                .iter()
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(entry, _)| *entry));
-            let left = buffer.map(|buffer| {
-                let input_ff = buffer
+            let wire = repairer
+                .wires
+                .estimate(&[driver_at, at], Some(&own))
+                .capacitance_ff;
+            let input_ff = |buffer: &LibraryCell| {
+                buffer
                     .drive
                     .as_ref()
                     .and_then(|drive| drive.pin_capacitance_ff.get(buffer.inputs.first()?))
                     .copied()
-                    .unwrap_or(0.0);
-                input_ff
-                    + repairer
-                        .wires
-                        .estimate(&[driver_at, at], Some(&own))
-                        .capacitance_ff
-            });
-            match (buffer, left) {
-                (Some(buffer), Some(left)) if left < load * (1.0 - SMALLEST_PAD_GAIN) => {
+                    .unwrap_or(0.0)
+            };
+            // The buffers that drive what is behind them in time, or
+            // the strongest where none does
+            let mut able: Vec<&LibraryCell> = repairer
+                .buffers
+                .iter()
+                .filter(|(_, most)| *most >= behind)
+                .map(|(entry, _)| *entry)
+                .collect();
+            if able.is_empty() {
+                able.extend(
+                    repairer
+                        .buffers
+                        .iter()
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(entry, _)| *entry),
+                );
+            }
+            // Of those whose pin the pad drives within its limit at the
+            // end of that wire, the one through which the readers are
+            // reached soonest; where the wire leaves room for none, the
+            // one with the lightest pin. (Smallest first: the first of
+            // equals is the smallest.)
+            let per_ff = port_cell
+                .and_then(|pad| Some(delay_ps(pad, 1.0)? - delay_ps(pad, 0.0)?))
+                .unwrap_or(0.0);
+            let late = |buffer: &LibraryCell| {
+                per_ff * input_ff(buffer) + delay_ps(buffer, behind).unwrap_or(0.0)
+            };
+            let within: Vec<&LibraryCell> = able
+                .iter()
+                .copied()
+                .filter(|buffer| wire + input_ff(buffer) <= limit)
+                .collect();
+            let buffer = if within.is_empty() {
+                able.iter().copied().reduce(|least, buffer| {
+                    if input_ff(buffer) < input_ff(least) - 1e-9 {
+                        buffer
+                    } else {
+                        least
+                    }
+                })
+            } else {
+                within.iter().copied().reduce(|soonest, buffer| {
+                    if late(buffer) < late(soonest) - 1e-9 {
+                        buffer
+                    } else {
+                        soonest
+                    }
+                })
+            };
+            // A net whose one reader is a buffer has had its repair, or
+            // is as if it had: only a shorter wire to a buffer at the
+            // core's edge is a gain on it, not a lighter pin on one
+            // more buffer in the row
+            let lone_buffer = match &readers[..] {
+                [only] => entry_of(only.component).is_some_and(|entry| {
+                    entry.inputs.len() == 1
+                        && matches!(entry.function, CellFunction::Buf | CellFunction::ClkBuf)
+                }),
+                _ => false,
+            };
+            let gains = |buffer: &LibraryCell| {
+                let (left, now) = if lone_buffer {
+                    (wire, load - readers[0].capacitance_ff)
+                } else {
+                    (wire + input_ff(buffer), load)
+                };
+                left < now * (1.0 - SMALLEST_PAD_GAIN)
+            };
+            match buffer {
+                Some(buffer) if gains(buffer) => {
                     changes.push(Change::Buffer {
                         net: n,
                         cell: buffer.name.clone(),

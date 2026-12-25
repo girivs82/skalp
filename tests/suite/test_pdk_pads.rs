@@ -1296,4 +1296,22 @@ fn a_net_too_heavy_for_its_input_pad_gets_one_buffer_at_the_cores_edge() {
         after.netlist.cells.len(),
         before.netlist.cells.len() + buffered
     );
+
+    // Pads that may drive next to nothing: no net can be brought
+    // within the limit, and still a net gets one buffer at most, not
+    // one more in every round of repair
+    let none = pads_allowing(0.000001);
+    let (least, left) = build(&none, true);
+    let changed = inputs
+        .iter()
+        .filter(|net| readers(&least, net) != readers(&before, net))
+        .count();
+    assert!(changed >= 2, "{left:?}");
+    assert_eq!(
+        least.netlist.cells.len(),
+        before.netlist.cells.len() + changed
+    );
+    for net in inputs {
+        assert!(left.contains_key(net), "{net}: {left:?}");
+    }
 }
