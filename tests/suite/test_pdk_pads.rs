@@ -6,7 +6,7 @@
 //! the ring closed round the core, every port's net drawn to its pad's
 //! pin, and no wire nearer the pads' metal than the layer's rule.
 
-use super::test_pdk_clock_tree::{build_with, Built, LEF, LIBERTY, RULES};
+use super::test_pdk_clock_tree::{build_repaired, Built, LEF, LIBERTY, RULES};
 use super::test_pdk_detailed_route::{in_one_piece, metal_of};
 use super::test_pdk_gds::{cell_file, instances, map, read, NANOMETRES};
 use skalp_lir::liberty::{import_liberty_with, parse_liberty};
@@ -19,6 +19,7 @@ use skalp_place_route::asic::power::PowerOptions;
 use skalp_place_route::asic::route::{route, RouteOptions};
 use skalp_place_route::asic::wiring::{wire, Wired, WiringOptions};
 use skalp_place_route::asic::Lef;
+use skalp_place_route::asic::RepairOptions;
 
 type Box = (i64, i64, i64, i64);
 
@@ -97,6 +98,11 @@ fn chip() -> (Built, Wired) {
 
 /// `Sum` placed inside a ring with its clock tree, and its wires
 fn chip_in(pads: PadRingOptions) -> (Built, Wired) {
+    chip_repaired(pads, Default::default())
+}
+
+/// The same with load repair as the caller has it
+fn chip_repaired(pads: PadRingOptions, repair: RepairOptions) -> (Built, Wired) {
     let liberty = parse_liberty(LIBERTY).expect("the library parses");
     let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
     let library = import_liberty_with(&liberty, &clock_buffers, &clock_buffers, &[])
@@ -115,7 +121,7 @@ fn chip_in(pads: PadRingOptions) -> (Built, Wired) {
         "{}\n{TOP_RULES}",
         RULES.replace("LayerCount 4", "LayerCount 6")
     );
-    let built = build_with(library, lef(), &rules, SUM, None, floorplan);
+    let built = build_repaired(library, lef(), &rules, SUM, None, floorplan, repair);
     let design = &built.placed.design;
     let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
     let wired =
@@ -1105,4 +1111,207 @@ fn with_the_pads_library_paths_run_from_bond_pad_to_bond_pad() {
         error.to_string().contains("no pad library goes with"),
         "{error}"
     );
+}
+
+// Load repair takes an input's pad as what drives the port's net, with
+// the most the pads' library lets it drive. A net heavier than that
+// gets one buffer where the pad's wire enters the core, all its
+// readers behind it, and the pad is then within its limit; a net on
+// which such a buffer would take little off the pad (the wire to the
+// core is most of what the pad drives) is left as it is and named.
+// Pads that may drive anything change nothing.
+#[test]
+fn a_net_too_heavy_for_its_input_pad_gets_one_buffer_at_the_cores_edge() {
+    use skalp_lir::liberty::import_pad_library;
+    use skalp_lir::pdk_netlist::TimedDesign;
+    use skalp_place_route::asic::pads::pad_drivers;
+    use skalp_place_route::asic::timing::{analyze, PadTiming, TimingOptions};
+    use skalp_place_route::asic::NetPin;
+    let cells = {
+        let liberty = parse_liberty(LIBERTY).expect("the library parses");
+        let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
+        import_liberty_with(&liberty, &clock_buffers, &clock_buffers, &[])
+            .expect("the library imports")
+            .0
+    };
+    // An input pad that may drive `limit_pf`
+    let pads_allowing = |limit_pf: f64| {
+        let text = pad_library("limited", 0.1, 0.0, 0.0, 0.0).replace(
+            "function : \"pad\";",
+            &format!("function : \"pad\"; max_capacitance : {limit_pf};"),
+        );
+        import_pad_library(&parse_liberty(&text).expect("the pad library parses"))
+            .expect("the pad library imports")
+            .0
+    };
+    // The chip built with load repair knowing the pads or not, and
+    // what each input pad over its limit drives, in femtofarads
+    let build = |pads_library: &skalp_lir::TechLibrary, known: bool| {
+        let repair = RepairOptions {
+            pads: if known {
+                pad_drivers(&cells, pads_library)
+            } else {
+                Default::default()
+            },
+            ..Default::default()
+        };
+        let (built, _) = chip_repaired(pads(), repair);
+        let timed = TimedDesign::of(&built.netlist, &built.constraints)
+            .expect("the constraints settle")
+            .expect("the design has a clock");
+        let libraries = [(&built.library, pads_library)];
+        let timing = PadTiming {
+            libraries: &libraries,
+            load_ff: 0.0,
+        };
+        let report = analyze(
+            &built.netlist,
+            &built.library,
+            &built.placed.design,
+            &built.lef,
+            &timed,
+            &TimingOptions {
+                rules: Some(&built.rules),
+                propagated: true,
+                pads: Some(&timing),
+                ..Default::default()
+            },
+        )
+        .expect("the chip is timed");
+        let over: std::collections::BTreeMap<String, f64> = report
+            .pads
+            .expect("the pads are timed")
+            .overloaded
+            .into_iter()
+            .map(|(pin, load_ff, _)| (pin, load_ff))
+            .collect();
+        (built, over)
+    };
+    // The cell pins that read a net
+    let readers = |built: &Built, net: &str| -> Vec<(String, String)> {
+        let design = &built.placed.design;
+        let net = design
+            .nets
+            .iter()
+            .find(|n| n.name == net)
+            .expect("the net is in the design");
+        net.pins
+            .iter()
+            .filter_map(|pin| match pin {
+                NetPin::Cell { component, pin } => {
+                    Some((design.components[*component].cell.clone(), pin.clone()))
+                }
+                NetPin::Port(_) => None,
+            })
+            .collect()
+    };
+    let inputs = ["a[0]", "a[1]", "a[2]", "a[3]"];
+
+    // Pads that may drive anything: the chip is the one built without
+    // them
+    let any = pads_allowing(1000.0);
+    let (plain, over) = build(&any, false);
+    assert!(over.is_empty(), "{over:?}");
+    let (same, over) = build(&any, true);
+    assert!(over.is_empty(), "{over:?}");
+    assert_eq!(same.netlist.cells.len(), plain.netlist.cells.len());
+    for net in inputs {
+        assert_eq!(readers(&same, net), readers(&plain, net), "{net}");
+    }
+
+    // Pads that may drive 15 fF, less than any input's net weighs
+    let few = pads_allowing(0.015);
+    let (before, heavy) = build(&few, false);
+    for net in inputs {
+        assert!(heavy[net] > 15.0, "{net}: {heavy:?}");
+        assert_eq!(readers(&before, net), readers(&plain, net), "{net}");
+    }
+    let (after, left) = build(&few, true);
+    let mut buffered = 0;
+    for net in inputs {
+        let (was, now) = (readers(&before, net), readers(&after, net));
+        if now == was {
+            // Left alone: still too heavy, and said so
+            assert!(left[net] > 15.0, "{net}: {left:?}");
+            let unrepaired = &after.placed.repair.as_ref().expect("repaired").unrepaired;
+            assert!(unrepaired.iter().any(|name| name == net), "{net}");
+            continue;
+        }
+        // One buffer on the pad's net, with what the net's readers were
+        // behind it and nothing else
+        buffered += 1;
+        assert_eq!(now.len(), 1, "{net}: {now:?}");
+        assert!(now[0].0.starts_with("demo_sc__buf_"), "{net}: {now:?}");
+        let design = &after.placed.design;
+        let at = |name: &str| {
+            design
+                .nets
+                .iter()
+                .position(|n| n.name == name)
+                .expect("the net is in the design")
+        };
+        let buffer = design.nets[at(net)]
+            .pins
+            .iter()
+            .find_map(|pin| match pin {
+                NetPin::Cell { component, .. } => Some(*component),
+                NetPin::Port(_) => None,
+            })
+            .expect("the buffer reads the net");
+        let behind: Vec<(String, String)> = design
+            .nets
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| *n != at(net))
+            .filter(|(_, n)| {
+                n.pins.iter().any(
+                    |pin| matches!(pin, NetPin::Cell { component, .. } if *component == buffer),
+                )
+            })
+            .flat_map(|(_, n)| &n.pins)
+            .filter_map(|pin| match pin {
+                NetPin::Cell { component, pin } if *component != buffer => {
+                    Some((design.components[*component].cell.clone(), pin.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(behind, was, "{net}");
+        // The pad is within its limit, and lighter by a tenth at least
+        assert!(!left.contains_key(net), "{net}: {left:?}");
+        // The buffer stands in the core's column nearest the pads of
+        // the inputs, which are on the west
+        let (x0, _, x1, _) = design.core();
+        let buffer = &design.components[buffer];
+        assert!(
+            buffer.x - x0 < (x1 - x0) / 2,
+            "{net}: the buffer at {} in a core from {x0} to {x1}",
+            buffer.x
+        );
+    }
+    // Both happen on this chip: the two lighter nets are repaired, and
+    // on the two whose wire is most of the load nothing is added
+    assert_eq!(buffered, 2, "{left:?}");
+    assert_eq!(
+        after.netlist.cells.len(),
+        before.netlist.cells.len() + buffered
+    );
+
+    // Pads that may drive next to nothing: no net can be brought
+    // within the limit, and still a net gets one buffer at most, not
+    // one more in every round of repair
+    let none = pads_allowing(0.000001);
+    let (least, left) = build(&none, true);
+    let changed = inputs
+        .iter()
+        .filter(|net| readers(&least, net) != readers(&before, net))
+        .count();
+    assert!(changed >= 2, "{left:?}");
+    assert_eq!(
+        least.netlist.cells.len(),
+        before.netlist.cells.len() + changed
+    );
+    for net in inputs {
+        assert!(left.contains_key(net), "{net}: {left:?}");
+    }
 }

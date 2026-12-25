@@ -6,6 +6,8 @@
 use super::design::{Component, Design, Orient, Row, Status};
 use super::lef::{Lef, PinDirection, PinUse};
 use super::{AsicError, Result};
+use crate::collections::HashMap;
+use skalp_lir::tech_library::{LibraryCell, TechLibrary};
 
 /// A side of the chip
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -922,6 +924,28 @@ pub fn seat_ports(design: &mut Design, lef: &Lef, options: &PadRingOptions) -> R
         )));
     }
     Ok(())
+}
+
+/// The pad cells of a pads' library as drivers of the nets inside the
+/// chip, for load repair ([`RepairOptions::pads`](super::RepairOptions)),
+/// by cell name: each with how fast its output switches into a load
+/// said as the cells' library measures a transition time (the two may
+/// measure it between other points of the swing), and with the most
+/// the pads' library lets it drive
+pub fn pad_drivers(cells: &TechLibrary, pads: &TechLibrary) -> HashMap<String, LibraryCell> {
+    use super::wires::Swing;
+    let to_cells = Swing::of(pads).ramp(1.0) / Swing::of(cells).ramp(1.0);
+    pads.iter_cells()
+        .filter(|(_, entry)| entry.drive.is_some())
+        .map(|(name, entry)| {
+            let mut entry = entry.clone();
+            if let Some(drive) = entry.drive.as_mut() {
+                drive.slew_base_ps *= to_cells;
+                drive.slew_ps_per_ff *= to_cells;
+            }
+            (name.clone(), entry)
+        })
+        .collect()
 }
 
 #[cfg(test)]

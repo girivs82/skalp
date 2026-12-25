@@ -3180,11 +3180,12 @@ fn place_on_pdk(
             library.name
         );
     }
-    let repair = (placement.repair && has_limit).then(|| asic::RepairOptions {
+    let mut repair = (placement.repair && has_limit).then(|| asic::RepairOptions {
         max_slew_ps: placement.max_slew_ns.map(|ns| ns * 1000.0),
         rules: rules.clone(),
         driving_cell: placement.driving_cell.clone(),
         margin: placement.slew_margin_percent / 100.0,
+        ..Default::default()
     });
     let corner_named = |option: &str, name: &String| {
         corners
@@ -3250,6 +3251,11 @@ fn place_on_pdk(
                  are timed at every corner"
             );
         }
+    }
+    // With the pads timed, an input's net is repaired for what its pad
+    // drives
+    if let (Some(repair), Some((cells, pads))) = (repair.as_mut(), pad_libraries.first()) {
+        repair.pads = asic::pads::pad_drivers(cells, pads);
     }
     let pad_pairs: Vec<(&skalp_lir::TechLibrary, &skalp_lir::TechLibrary)> = pad_libraries
         .iter()
@@ -3318,6 +3324,7 @@ fn place_on_pdk(
                 rules: rules.clone(),
                 driving_cell: placement.driving_cell.clone(),
                 margin: placement.slew_margin_percent / 100.0,
+                ..Default::default()
             },
             placement.max_clock_slew_ns.map(|ns| ns * 1000.0),
             constraints,

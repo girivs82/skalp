@@ -119,6 +119,28 @@ pub(crate) fn build_with(
     clock_slew_ps: Option<f64>,
     floorplan: FloorplanOptions,
 ) -> Built {
+    build_repaired(
+        library,
+        lef,
+        rules,
+        source,
+        clock_slew_ps,
+        floorplan,
+        asic::RepairOptions::default(),
+    )
+}
+
+/// The same with load repair as the caller has it (the extraction
+/// rules are set here)
+pub(crate) fn build_repaired(
+    library: TechLibrary,
+    lef: Lef,
+    rules: &str,
+    source: &str,
+    clock_slew_ps: Option<f64>,
+    floorplan: FloorplanOptions,
+    repair: asic::RepairOptions,
+) -> Built {
     let rules = ExtractionRules::read_text(rules, "demo_sc.rules").expect("the rules read");
     let hir = parse_and_build_hir(source).expect("the design parses");
     let mir = MirCompiler::new()
@@ -138,7 +160,7 @@ pub(crate) fn build_with(
     };
     let repair = asic::RepairOptions {
         rules: Some(rules.clone()),
-        ..Default::default()
+        ..repair
     };
     let placed = asic::place_for_timing(
         &mut netlist,

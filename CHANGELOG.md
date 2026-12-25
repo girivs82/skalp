@@ -377,6 +377,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the result is printed and written as `design_timing_<name>.rpt` and
   `.csv`. Nothing is repaired for a corner yet; a library of other
   cells is refused.
+- **Load repair knows the input pads** — with `--pad-library`, an
+  input port's net is repaired for what its pad drives: the pad's own
+  transition tables and its `max_capacitance` (an input port was
+  taken as the library's strongest buffer, whatever pad it sat on). A
+  net too heavy for its pad gets one buffer where the pad's wire
+  enters the core, with all its readers behind it; where the wire to
+  the core alone is more than the pad may drive, the pad is named and
+  nothing is added
 - **Timing through the pads** — a chip's paths were timed from and to
   its pads' pins on the core's side, the pads themselves left out.
   `--pad-library <file>` gives the pad cells' Liberty library
