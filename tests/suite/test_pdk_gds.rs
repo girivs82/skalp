@@ -33,6 +33,14 @@ via2   VIA                69 44
 met3   NET,SPNET,PIN,VIA  70 20
 met3   PIN,LEFPIN         70 16
 NAME   met3/PIN           70 5
+via3   VIA                70 44
+met4   NET,SPNET,PIN,VIA  71 20
+met4   PIN,LEFPIN         71 16
+NAME   met4/PIN           71 5
+via4   VIA                71 44
+met5   NET,SPNET,PIN,VIA  72 20
+met5   PIN,LEFPIN         72 16
+NAME   met5/PIN           72 5
 DIEAREA ALL               235 4
 ";
 
@@ -44,6 +52,10 @@ fn cell_layer(layer: &str) -> Layer {
         "met1" => (68, 20),
         "met2" => (69, 20),
         "met3" => (70, 20),
+        // The two thick layers of demo_top.lef, which the pads have
+        // rails on
+        "met4" => (71, 20),
+        "met5" => (72, 20),
         other => panic!("the fixture's cells have pins on {other}"),
     }
 }

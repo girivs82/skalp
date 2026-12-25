@@ -1,0 +1,57 @@
+# Two thick layers above those of demo_sc.lef, for tests of a chip in a
+# pad ring: a technology whose pads carry the core's supply on rails
+# under the top layer (as IHP's sg13g2 does on TopMetal1 under
+# TopMetal2) needs layers the pads leave free to reach them from. Read
+# after demo_sc.lef. The geometry is made up.
+VERSION 5.7 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+
+LAYER via3
+  TYPE CUT ;
+  WIDTH 0.2 ;
+  SPACING 0.2 ;
+  ENCLOSURE BELOW 0.06 0.09 ;
+  ENCLOSURE ABOVE 0.1 0.1 ;
+  RESISTANCE 3.41 ;
+END via3
+
+LAYER met4
+  TYPE ROUTING ;
+  RESISTANCE RPERSQ 0.021 ;
+  CAPACITANCE CPERSQDIST 0.0000081 ;
+  EDGECAPACITANCE 0.0000339 ;
+  DIRECTION VERTICAL ;
+  PITCH 3.2 ;
+  OFFSET 1.6 ;
+  WIDTH 1.6 ;
+  SPACING 1.6 ;
+  AREA 4.0 ;
+END met4
+
+LAYER via4
+  TYPE CUT ;
+  WIDTH 0.9 ;
+  SPACING 1.0 ;
+  ENCLOSURE BELOW 0.4 0.4 ;
+  ENCLOSURE ABOVE 0.5 0.5 ;
+  RESISTANCE 0.38 ;
+END via4
+
+LAYER met5
+  TYPE ROUTING ;
+  RESISTANCE RPERSQ 0.0145 ;
+  CAPACITANCE CPERSQDIST 0.0000061 ;
+  EDGECAPACITANCE 0.0000289 ;
+  DIRECTION HORIZONTAL ;
+  PITCH 4.0 ;
+  OFFSET 2.0 ;
+  WIDTH 2.0 ;
+  SPACINGTABLE
+     PARALLELRUNLENGTH 0 50
+     WIDTH 0 2.0 2.0
+     WIDTH 5 2.0 5.0 ;
+  AREA 5.6 ;
+END met5
+
+END LIBRARY

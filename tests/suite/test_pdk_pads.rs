@@ -6,7 +6,7 @@
 //! the ring closed round the core, every port's net drawn to its pad's
 //! pin, and no wire nearer the pads' metal than the layer's rule.
 
-use super::test_pdk_clock_tree::{build_in, Built, LEF, LIBERTY};
+use super::test_pdk_clock_tree::{build_with, Built, LEF, LIBERTY, RULES};
 use super::test_pdk_detailed_route::{in_one_piece, metal_of};
 use super::test_pdk_gds::{cell_file, instances, map, read, NANOMETRES};
 use skalp_lir::liberty::{import_liberty_with, parse_liberty};
@@ -23,6 +23,9 @@ use skalp_place_route::asic::Lef;
 type Box = (i64, i64, i64, i64);
 
 const PADS: &str = include_str!("../fixtures/pdk/demo_io.lef");
+/// The two thick layers the pads' supply rails are reached from
+const TOP: &str = include_str!("../fixtures/pdk/demo_top.lef");
+const TOP_RULES: &str = include_str!("../fixtures/pdk/demo_top.rules");
 
 /// Four bits added up over the clock's edges
 const SUM: &str = r#"
@@ -45,6 +48,8 @@ impl Sum {
 fn lef() -> Lef {
     let mut lef = Lef::default();
     lef.read_text(LEF, "demo_sc.lef").expect("the cells read");
+    lef.read_text(TOP, "demo_top.lef")
+        .expect("the top layers read");
     lef.read_text(PADS, "demo_io.lef").expect("the pads read");
     lef.finish().expect("the LEF is complete")
 }
@@ -103,7 +108,13 @@ fn chip_in(pads: PadRingOptions) -> (Built, Wired) {
         pads: Some(pads),
         ..Default::default()
     };
-    let built = build_in(library, lef(), SUM, None, floorplan);
+    // The cells' extraction rules, with tables for the two layers
+    // more
+    let rules = format!(
+        "{}\n{TOP_RULES}",
+        RULES.replace("LayerCount 4", "LayerCount 6")
+    );
+    let built = build_with(library, lef(), &rules, SUM, None, floorplan);
     let design = &built.placed.design;
     let routed = route(design, &built.lef, &RouteOptions::default()).expect("the nets route");
     let wired =
