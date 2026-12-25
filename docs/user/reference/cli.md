@@ -1677,15 +1677,19 @@ skalp build counter.sk -t gates ... --pad-ring counter.pads \
   shell reads the line: quotes, `$VARIABLES` and `>` mean nothing in
   it, and what the script needs in its environment is set where the
   build is started;
-- the steps run in the order given, after `design_routed.gds` is
-  written. The first reads that file; each next one reads what the one
+- the steps run in the order given, last of all: after the timing
+  reports, the SPEF and the netlists are written. The first reads
+  `design_routed.gds`; each next one reads what the one
   before wrote (`design_chip_step1.gds`, ...); the last writes
   `design_chip.gds`, the layout to check and to send;
 - a step must name both `{in}` and `{out}`. One that cannot be
   started, ends with an error, or ends well without writing its
   layout stops the build, with the command as it was run and the last
-  lines it printed. `design_routed.gds` and the other outputs are
-  written by then;
+  lines it printed. Every other output of the build is written by
+  then, as it would be without the steps;
+- IHP's fill script is the slow and large part of such a build: on a
+  2800 um chip it ran 220 s and took 12.6 GB of memory, where the
+  build before it took 65 s and 2.2 GB;
 - **the program must be there.** Skalp reads and writes its layouts
   itself and needs no other tool for them; these steps are the one
   place where the build starts a program it does not bring. For the

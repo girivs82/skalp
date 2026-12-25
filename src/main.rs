@@ -2885,6 +2885,7 @@ fn build_design(
             // Generate Verilog from gate netlist
             // Whether the netlist written has its clock trees in it
             let mut clocks_through_trees = false;
+            let mut layout_written = None;
             let verilog = if is_liberty {
                 let describe = |problems: Vec<String>| {
                     anyhow::anyhow!(
@@ -2902,7 +2903,7 @@ fn build_design(
                 // Place the cells into rows. Repair of the loads changes
                 // the netlist, so this comes before anything is written.
                 if !placement.lef.is_empty() {
-                    clocks_through_trees = place_on_pdk(
+                    let placed = place_on_pdk(
                         &mut optimized_netlist,
                         &library,
                         &corners,
@@ -2910,6 +2911,8 @@ fn build_design(
                         &timing_constraints.clone().with_made_clocks(&made_clocks),
                         output_dir,
                     )?;
+                    clocks_through_trees = placed.clocks_through_trees;
+                    layout_written = placed.layout;
                 }
                 skalp_lir::pdk_netlist::write_structural_verilog(&optimized_netlist, &library)
                     .map_err(describe)?
@@ -2962,6 +2965,37 @@ fn build_design(
                 "   Cell types: {:?}",
                 stats.cell_types.keys().collect::<Vec<_>>()
             );
+
+            // The PDK's own steps on the layout come last: every other
+            // output of the build is written whatever becomes of them
+            if !placement.finish_steps.is_empty() {
+                match &layout_written {
+                    Some((gds, size)) => {
+                        let chip = output_dir.join("design_chip.gds");
+                        println!("🏁 Finishing the chip's layout {gds:?}");
+                        let steps = skalp_place_route::asic::finish::run_steps(
+                            &placement.finish_steps,
+                            gds,
+                            &chip,
+                            *size,
+                        )?;
+                        for (index, step) in steps.iter().enumerate() {
+                            println!(
+                                "   Step {} ({:.1} s): `{}` wrote {:?}",
+                                index + 1,
+                                step.seconds,
+                                step.command.join(" "),
+                                step.output
+                            );
+                        }
+                        println!("   The chip's layout written to {chip:?}");
+                    }
+                    None => eprintln!(
+                        "⚠️  No finishing step was run: the build wrote no layout for one to \
+                         read"
+                    ),
+                }
+            }
 
             verilog_path
         }
@@ -3041,6 +3075,15 @@ struct PlacementBuildOptions {
     power: Option<skalp_place_route::asic::PowerOptions>,
 }
 
+/// What placing a design on a PDK's cells left for the build to go on
+/// with
+struct PlacedOnPdk {
+    /// The clock trees are in the netlist
+    clocks_through_trees: bool,
+    /// The layout written as GDS, and the chip's size in microns
+    layout: Option<(PathBuf, (f64, f64))>,
+}
+
 /// Place a netlist that is on a PDK's cells into standard cell rows and
 /// write it as `design_placed.def`. Unless told not to, the netlist's
 /// loads are repaired on the way (drivers sized up, buffers added), which
@@ -3052,7 +3095,8 @@ fn place_on_pdk(
     placement: &PlacementBuildOptions,
     constraints: &skalp_lir::timing_constraints::TimingConstraints,
     output_dir: &Path,
-) -> Result<bool> {
+) -> Result<PlacedOnPdk> {
+    let mut layout_written = None;
     use skalp_place_route::asic;
 
     let mut lef = asic::Lef::read(&placement.lef)?;
@@ -3721,33 +3765,16 @@ fn place_on_pdk(
                         report.pins_left_out.join(", ")
                     ));
                 }
-                if !placement.finish_steps.is_empty() {
-                    let chip = output_dir.join("design_chip.gds");
-                    let per_um = design.dbu as f64;
-                    let size = (
+                // The PDK's finishing steps run on this layout once
+                // everything else of the build is written
+                let per_um = design.dbu as f64;
+                layout_written = Some((
+                    gds,
+                    (
                         (design.die.2 - design.die.0) as f64 / per_um,
                         (design.die.3 - design.die.1) as f64 / per_um,
-                    );
-                    let steps =
-                        asic::finish::run_steps(&placement.finish_steps, &gds, &chip, size)?;
-                    for (index, step) in steps.iter().enumerate() {
-                        layout.push(format!(
-                            "   Finishing step {} ({:.1} s): `{}` wrote {:?}",
-                            index + 1,
-                            step.seconds,
-                            step.command.join(" "),
-                            step.output
-                        ));
-                    }
-                    layout.push(format!(
-                        "   The chip's layout after its {} written to {chip:?}",
-                        if steps.len() == 1 {
-                            "finishing step".to_string()
-                        } else {
-                            format!("{} finishing steps", steps.len())
-                        }
-                    ));
-                }
+                    ),
+                ));
             }
             if let Some(report) = wiring_report {
                 fs::write(output_dir.join("design_wiring.rpt"), report)?;
@@ -3912,7 +3939,10 @@ fn place_on_pdk(
     }
 
     let Some(placed_timing) = placed.timing else {
-        return Ok(clock_trees.is_some());
+        return Ok(PlacedOnPdk {
+            clocks_through_trees: clock_trees.is_some(),
+            layout: layout_written,
+        });
     };
     // With routes the report is of the routed wires; the figures with
     // the wires as placement estimated them are given beside it
@@ -4119,7 +4149,10 @@ fn place_on_pdk(
             eprintln!("⚠️  The design does not meet its timing at corner {name}: see {path:?}");
         }
     }
-    Ok(clock_trees.is_some())
+    Ok(PlacedOnPdk {
+        clocks_through_trees: clock_trees.is_some(),
+        layout: layout_written,
+    })
 }
 
 fn print_placement(report: &skalp_place_route::asic::PlacementReport, path: &Path) {

@@ -2728,9 +2728,17 @@ fn test_build_finishes_the_chips_layout_with_the_pdks_steps() {
     let layout = fs::read(&routed).unwrap();
     assert_eq!(fs::read(&between).unwrap(), layout);
     assert_eq!(fs::read(&chip).unwrap(), [&layout[..], b"FILL"].concat());
-    assert!(stdout.contains("Finishing step 2 ("), "{stdout}");
+    // They come last, after everything else the build says and writes
+    let finishing = stdout
+        .find("Finishing the chip's layout")
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(stdout[finishing..].contains("   Step 2 ("), "{stdout}");
     assert!(
-        stdout.contains("The chip's layout after its 2 finishing steps written to"),
+        stdout[finishing..].contains("The chip's layout written to"),
+        "{stdout}"
+    );
+    assert!(
+        stdout[..finishing].contains("Gate netlist stats"),
         "{stdout}"
     );
 
@@ -2751,8 +2759,23 @@ fn test_build_finishes_the_chips_layout_with_the_pdks_steps() {
     );
     assert!(said.contains("finishing step 1 failed"), "{said}");
     assert!(said.contains("the deck is not there"), "{said}");
-    assert!(failing.join("design_routed.gds").is_file());
     assert!(!failing.join("design_chip.gds").exists());
+    // Every other output of the build is there, as without the step
+    for file in [
+        "design_routed.gds",
+        "design_routed.def",
+        "design_routed_powered.v",
+        "design_routed.spef",
+        "design_timing.rpt",
+        "design_wiring.rpt",
+        "design_gates.v",
+        "design_gates.json",
+        "design.sdc",
+    ] {
+        assert!(failing.join(file).is_file(), "no {file}");
+        assert!(out.join(file).is_file(), "the good build has no {file}");
+    }
+    assert!(said.contains("Wires written to"), "{said}");
     // A step that names neither layout is refused before anything is
     // built
     let unnamed = temp_dir.path().join("unnamed");
