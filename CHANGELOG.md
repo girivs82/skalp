@@ -385,7 +385,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the grid's top layer go out from the straps over the pads to the
   highest rail of their net the pads' blocked metal lets them reach,
   with vias down onto it. A net no wire of which reaches a rail stops
-  the build with the reason.
+  the build with the reason. The wires are wider than the straps
+  where the next strap's line leaves room (up to half the distance to
+  it), with as many cuts at both ends as then fit, and the joint at
+  the end of a strap below the top layer lies beyond the core where
+  the ring leaves room for it.
 - **A pad ring round the core** — a build on a PDK made a block, its
   ports pins on the core's edge; a chip of its own needs pad cells
   round the core, and placing them, their corners and fillers was

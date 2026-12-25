@@ -41,7 +41,8 @@
 //! Not done: sizing the straps by the current they carry (no power
 //! analysis feeds this yet), rings around the core, macros and their
 //! pins, and more than one supply. The wires to the pads are as wide as
-//! the straps, not sized by the pads' current.
+//! the room between the straps' lines gives, not sized by the pads'
+//! current.
 
 use super::design::{Component, Design};
 use super::lef::{Cut, Direction, Lef, PinUse};
@@ -763,7 +764,9 @@ fn on_the_chip(side: Side, (a0, d0, a1, d1): Box) -> Box {
 struct Outward {
     net: usize,
     side: Side,
-    across: (i64, i64),
+    /// The spans the wire may take across the way out (low, high), the
+    /// widest first: the first that gets to a rail is drawn
+    ways: Vec<(i64, i64)>,
     from: i64,
     /// The strap below that the wire out is to be joined to first, when
     /// it is not the strap's own layer that goes out
@@ -775,9 +778,13 @@ struct Outward {
 /// The pads, fillers and corners of a ring carry the core's supply
 /// round the chip on rails of their own, pins of every cell that meet
 /// side by side. From the grid's top layer a wire goes out to them
-/// wherever a strap points at the ring: the straps of the top layer
-/// are drawn on at both ends, and over each end of the straps below a
-/// piece of the top layer is laid along it and joined to it. A wire
+/// wherever a strap points at the ring: from both ends of the top
+/// layer's straps, and from each end of the straps below, where a
+/// piece of the top layer is laid along the strap and joined to it
+/// (beyond the strap's end, the strap drawn on under it, where the
+/// ring leaves that room; else over the strap's last stretch). A wire
+/// is as wide as the first of its spans that gets to a rail: the wide
+/// one where the next strap's line leaves room, else the strap's. A wire
 /// goes out as far as the ring's cells leave the top layer free, to the
 /// highest rail of its net it gets over: a rail on the top layer itself
 /// it runs into, one below it is joined to through vias, where the
@@ -825,140 +832,199 @@ fn join_ring(
                 .or_insert_with(|| metal.blocked(net, layer, clearance_of(layer)))
                 .clone()
         };
-        // How far out the top layer is free
-        let (a0, a1) = out.across;
-        let mut limit = seen_from(out.side, ring.die).3;
-        for shape in blocked_on(top_name) {
-            let (b0, near, b1, far) = seen_from(out.side, shape);
-            if b0 < a1 + top_clearance && b1 > a0 - top_clearance && far > out.from {
-                limit = limit.min(near - top_clearance);
+        for &(a0, a1) in &out.ways {
+            let mut drawn = false;
+            // How far out the top layer is free
+            let mut limit = seen_from(out.side, ring.die).3;
+            for shape in blocked_on(top_name) {
+                let (b0, near, b1, far) = seen_from(out.side, shape);
+                if b0 < a1 + top_clearance && b1 > a0 - top_clearance && far > out.from {
+                    limit = limit.min(near - top_clearance);
+                }
             }
-        }
-        // The rails of the net the wire gets over, the highest first
-        // and of those the nearest
-        let mut rails: Vec<(usize, i64, i64)> = Vec::new();
-        for layer in (0..=top).rev() {
-            let name = lef.layers[layer].name.as_str();
-            let own = metal.own(net, name);
-            let mut here: Vec<(usize, i64, i64)> = Vec::new();
-            for pin in &own {
-                let (b0, near, b1, far) = seen_from(out.side, *pin);
-                if b0 >= a1 || b1 <= a0 || near < out.from || near >= limit {
+            // The rails of the net the wire gets over, the highest first
+            // and of those the nearest
+            let mut rails: Vec<(usize, i64, i64)> = Vec::new();
+            for layer in (0..=top).rev() {
+                let name = lef.layers[layer].name.as_str();
+                let own = metal.own(net, name);
+                let mut here: Vec<(usize, i64, i64)> = Vec::new();
+                for pin in &own {
+                    let (b0, near, b1, far) = seen_from(out.side, *pin);
+                    if b0 >= a1 || b1 <= a0 || near < out.from || near >= limit {
+                        continue;
+                    }
+                    let rail = (layer, near, far);
+                    let whole = on_the_chip(out.side, (a0, near, a1, far));
+                    if !here.contains(&rail) && covered(whole, &own) {
+                        here.push(rail);
+                    }
+                }
+                here.sort_by_key(|rail| rail.1);
+                rails.extend(here);
+            }
+            for (layer, near, far) in rails {
+                let end = far.min(limit);
+                if end <= near {
                     continue;
                 }
-                let rail = (layer, near, far);
-                let whole = on_the_chip(out.side, (a0, near, a1, far));
-                if !here.contains(&rail) && covered(whole, &own) {
-                    here.push(rail);
-                }
-            }
-            here.sort_by_key(|rail| rail.1);
-            rails.extend(here);
-        }
-        for (layer, near, far) in rails {
-            let end = far.min(limit);
-            if end <= near {
-                continue;
-            }
-            let had = vias.vias.len();
-            // Other metal of the grid on the top layer is kept off
-            let clear_of_the_grid = |shape: Box| {
-                wires.iter().all(|other| {
-                    if other.net == net || other.layer != top_name {
-                        return true;
-                    }
-                    // By the layer's rule for the wider of the two and
-                    // the length they run side by side
-                    let narrow = |s: Box| (s.2 - s.0).min(s.3 - s.1);
-                    let beside = (shape.2.min(other.shape.2) - shape.0.max(other.shape.0))
-                        .max(shape.3.min(other.shape.3) - shape.1.max(other.shape.1));
-                    let rule = lef.layers[top].spacing.between(
-                        narrow(shape).max(narrow(other.shape)) as f64 / dbu,
-                        beside as f64 / dbu,
-                    );
-                    apart(shape, other.shape, (rule * dbu).round() as i64)
-                })
-            };
-            let mut laid: Vec<Join> = Vec::new();
-            let mut wire = on_the_chip(out.side, (a0, out.from, a1, end));
-            let mut fits = true;
-            if let Some((lower, below)) = out.over {
-                // A piece along the strap below, as long as it is wide,
-                // and the two joined under it
-                let (b0, _, b1, _) = seen_from(out.side, below);
-                let back = out.from - (a1 - a0);
-                wire = on_the_chip(out.side, (a0, back, a1, end));
-                let area = on_the_chip(out.side, (a0.max(b0), back, a1.min(b1), out.from));
-                let confined = if out.side.is_horizontal() {
-                    Confined::AcrossX
-                } else {
-                    Confined::AcrossY
+                let had = vias.vias.len();
+                // Other metal of the grid on the top layer is kept off
+                let clear_of_the_grid = |shape: Box| {
+                    wires.iter().all(|other| {
+                        if other.net == net || other.layer != top_name {
+                            return true;
+                        }
+                        // By the layer's rule for the wider of the two and
+                        // the length they run side by side
+                        let narrow = |s: Box| (s.2 - s.0).min(s.3 - s.1);
+                        let beside = (shape.2.min(other.shape.2) - shape.0.max(other.shape.0))
+                            .max(shape.3.min(other.shape.3) - shape.1.max(other.shape.1));
+                        let rule = lef.layers[top].spacing.between(
+                            narrow(shape).max(narrow(other.shape)) as f64 / dbu,
+                            beside as f64 / dbu,
+                        );
+                        apart(shape, other.shape, (rule * dbu).round() as i64)
+                    })
                 };
-                // The pad above may reach beyond the strap below where
-                // the wire is the wider of the two
-                let stack = vias
-                    .stack(lower, top, area, confined, confined)
-                    .or_else(|_| vias.stack(lower, top, area, confined, Confined::Free));
-                match stack {
-                    Ok((stack, at)) => {
-                        for &via in &stack {
-                            for (name, (a, b, c, d)) in &vias.vias[via].shapes {
+                let mut laid: Vec<Join> = Vec::new();
+                let mut wire = on_the_chip(out.side, (a0, out.from, a1, end));
+                let mut fits = true;
+                let mut drawn_on: Option<Box> = None;
+                if let Some((lower, below)) = out.over {
+                    // A piece along the strap below, as long as it is
+                    // wide, and the two joined under it: beyond the
+                    // strap's end, the strap drawn on under it, where
+                    // the ring leaves that room, and else over the
+                    // strap's last stretch
+                    let (b0, _, b1, _) = seen_from(out.side, below);
+                    let length = a1 - a0;
+                    let lower_name = lef.layers[lower].name.as_str();
+                    let confined = if out.side.is_horizontal() {
+                        Confined::AcrossX
+                    } else {
+                        Confined::AcrossY
+                    };
+                    let mut joint = None;
+                    for beyond in [true, false] {
+                        let (j0, j1) = if beyond {
+                            (out.from, out.from + length)
+                        } else {
+                            (out.from - length, out.from)
+                        };
+                        let piece = on_the_chip(out.side, (a0, j0, a1, end));
+                        let area = on_the_chip(out.side, (a0.max(b0), j0, a1.min(b1), j1));
+                        let more = on_the_chip(out.side, (b0, out.from, b1, j1));
+                        if beyond {
+                            let by = clearance_of(lower_name);
+                            let within = more.0 >= ring.inside.0
+                                && more.1 >= ring.inside.1
+                                && more.2 <= ring.inside.2
+                                && more.3 <= ring.inside.3;
+                            let free = blocked_on(lower_name)
+                                .iter()
+                                .all(|other| apart(more, *other, by));
+                            if !within || !free || j1 >= end {
+                                continue;
+                            }
+                        }
+                        if !clear_of_the_grid(piece) {
+                            continue;
+                        }
+                        // The pad above may reach beyond the strap below
+                        // where the wire is the wider of the two
+                        let had = vias.vias.len();
+                        let Ok((stack, at)) = vias
+                            .stack(lower, top, area, confined, confined)
+                            .or_else(|_| vias.stack(lower, top, area, confined, Confined::Free))
+                        else {
+                            continue;
+                        };
+                        let in_the_wire = stack.iter().all(|&via| {
+                            vias.vias[via].shapes.iter().all(|(name, (a, b, c, d))| {
                                 let shape = (at.0 + a, at.1 + b, at.0 + c, at.1 + d);
-                                if name == top_name {
-                                    let (s0, _, s1, _) = seen_from(out.side, shape);
-                                    fits = fits && s0 >= a0 && s1 <= a1 && clear_of_the_grid(shape);
+                                let (s0, _, s1, _) = seen_from(out.side, shape);
+                                name != top_name
+                                    || (s0 >= a0 && s1 <= a1 && clear_of_the_grid(shape))
+                            })
+                        });
+                        if !in_the_wire {
+                            vias.vias.truncate(had);
+                            continue;
+                        }
+                        joint = Some((piece, stack, at, beyond.then_some(more)));
+                        break;
+                    }
+                    match joint {
+                        Some((piece, stack, at, more)) => {
+                            wire = piece;
+                            drawn_on = more;
+                            laid.extend(stack.into_iter().map(|via| Join { net, via, at }));
+                        }
+                        None => fits = false,
+                    }
+                }
+                fits = fits && clear_of_the_grid(wire);
+                if fits && layer < top {
+                    // Down to the rail: the rail runs along the side, the
+                    // wire across it
+                    let area = on_the_chip(out.side, (a0, near, a1, end));
+                    let (along, across) = if out.side.is_horizontal() {
+                        (Confined::AcrossY, Confined::AcrossX)
+                    } else {
+                        (Confined::AcrossX, Confined::AcrossY)
+                    };
+                    match vias.stack(layer, top, area, along, across) {
+                        Ok((stack, at)) => {
+                            let rail_name = lef.layers[layer].name.as_str();
+                            let own = metal.own(net, rail_name);
+                            for &via in &stack {
+                                for (name, (a, b, c, d)) in &vias.vias[via].shapes {
+                                    let shape = (at.0 + a, at.1 + b, at.0 + c, at.1 + d);
+                                    let by = clearance_of(name);
+                                    let free = blocked_on(name)
+                                        .iter()
+                                        .all(|other| apart(shape, *other, by));
+                                    let on_the_rail = name != rail_name || covered(shape, &own);
+                                    fits = fits && free && on_the_rail;
                                 }
                             }
+                            laid.extend(stack.into_iter().map(|via| Join { net, via, at }));
                         }
-                        laid.extend(stack.into_iter().map(|via| Join { net, via, at }));
+                        Err(_) => fits = false,
                     }
-                    Err(_) => fits = false,
                 }
-            }
-            fits = fits && clear_of_the_grid(wire);
-            if fits && layer < top {
-                // Down to the rail: the rail runs along the side, the
-                // wire across it
-                let area = on_the_chip(out.side, (a0, near, a1, end));
-                let (along, across) = if out.side.is_horizontal() {
-                    (Confined::AcrossY, Confined::AcrossX)
-                } else {
-                    (Confined::AcrossX, Confined::AcrossY)
-                };
-                match vias.stack(layer, top, area, along, across) {
-                    Ok((stack, at)) => {
-                        let rail_name = lef.layers[layer].name.as_str();
-                        let own = metal.own(net, rail_name);
-                        for &via in &stack {
-                            for (name, (a, b, c, d)) in &vias.vias[via].shapes {
-                                let shape = (at.0 + a, at.1 + b, at.0 + c, at.1 + d);
-                                let by = clearance_of(name);
-                                let free = blocked_on(name)
-                                    .iter()
-                                    .all(|other| apart(shape, *other, by));
-                                let on_the_rail = name != rail_name || covered(shape, &own);
-                                fits = fits && free && on_the_rail;
-                            }
+                if !fits {
+                    vias.vias.truncate(had);
+                    continue;
+                }
+                wires.push(PowerWire {
+                    net,
+                    layer: top_name.to_string(),
+                    rail: false,
+                    drawn: TO_THE_PADS.to_string(),
+                    shape: wire,
+                });
+                if let (Some((lower, below)), Some(more)) = (out.over, drawn_on) {
+                    // The strap below is that much longer
+                    let (b0, _, b1, _) = seen_from(out.side, below);
+                    let (_, _, _, far) = seen_from(out.side, more);
+                    let lower_name = lef.layers[lower].name.as_str();
+                    for strap in wires.iter_mut().filter(|w| w.net == net && !w.rail) {
+                        let (s0, near, s1, had) = seen_from(out.side, strap.shape);
+                        if strap.layer == lower_name && (s0, s1) == (b0, b1) && had < far {
+                            strap.shape = on_the_chip(out.side, (s0, near, s1, far));
                         }
-                        laid.extend(stack.into_iter().map(|via| Join { net, via, at }));
                     }
-                    Err(_) => fits = false,
                 }
+                joins.extend(laid);
+                joined[net] += 1;
+                drawn = true;
+                break;
             }
-            if !fits {
-                vias.vias.truncate(had);
-                continue;
+            if drawn {
+                break;
             }
-            wires.push(PowerWire {
-                net,
-                layer: top_name.to_string(),
-                rail: false,
-                drawn: TO_THE_PADS.to_string(),
-                shape: wire,
-            });
-            joins.extend(laid);
-            joined[net] += 1;
-            break;
         }
     }
     joined
@@ -1226,6 +1292,24 @@ pub fn build(design: &Design, lef: &Lef, options: &PowerOptions) -> Result<Power
         .filter(|ring| ring.supplies.iter().any(|supply| supply.core))
     {
         let mut outward: Vec<Outward> = Vec::new();
+        // A wire out is as wide as leaves the layer half free between
+        // it and the next strap's, and the spacing the layer asks of
+        // its widest wires: thick metal for the long way to the pads,
+        // where the straps over the core are many and short
+        let top = upper.unwrap_or(lower);
+        let apart = (lef.layers[top].spacing.farthest() * dbu).round() as i64;
+        let columns_at: Vec<i64> = lower_straps.iter().map(|(_, s)| (s.0 + s.2) / 2).collect();
+        let rows_at: Vec<i64> = upper_straps.iter().map(|(_, s)| (s.1 + s.3) / 2).collect();
+        let narrow = lower_width.max(upper_width);
+        let wide = |lines: &[i64], at: i64| -> Option<(i64, i64)> {
+            let next = lines
+                .iter()
+                .map(|other| (other - at).abs())
+                .filter(|distance| *distance > 0)
+                .min()?;
+            let width = ((next / 2).min(next - apart) / (2 * grid)) * 2 * grid;
+            (width > narrow).then_some((at - width / 2, at + width / 2))
+        };
         match upper {
             Some(_) => {
                 for &(ground, (sx0, sy0, sx1, sy1)) in &upper_straps {
@@ -1233,7 +1317,10 @@ pub fn build(design: &Design, lef: &Lef, options: &PowerOptions) -> Result<Power
                         outward.push(Outward {
                             net: net_of(ground),
                             side,
-                            across: (sy0, sy1),
+                            ways: wide(&rows_at, (sy0 + sy1) / 2)
+                                .into_iter()
+                                .chain([(sy0, sy1)])
+                                .collect(),
                             from,
                             over: None,
                         });
@@ -1248,7 +1335,10 @@ pub fn build(design: &Design, lef: &Lef, options: &PowerOptions) -> Result<Power
                         outward.push(Outward {
                             net: net_of(ground),
                             side,
-                            across: (middle - width / 2, middle + width / 2),
+                            ways: wide(&columns_at, middle)
+                                .into_iter()
+                                .chain([(middle - width / 2, middle + width / 2)])
+                                .collect(),
                             from,
                             over: Some((lower, below)),
                         });
@@ -1261,7 +1351,10 @@ pub fn build(design: &Design, lef: &Lef, options: &PowerOptions) -> Result<Power
                         outward.push(Outward {
                             net: net_of(ground),
                             side,
-                            across: (sx0, sx1),
+                            ways: wide(&columns_at, (sx0 + sx1) / 2)
+                                .into_iter()
+                                .chain([(sx0, sx1)])
+                                .collect(),
                             from,
                             over: None,
                         });
@@ -1270,14 +1363,7 @@ pub fn build(design: &Design, lef: &Lef, options: &PowerOptions) -> Result<Power
             }
         }
         let joined = join_ring(
-            design,
-            ring,
-            lef,
-            upper.unwrap_or(lower),
-            &outward,
-            &mut vias,
-            &mut wires,
-            &mut joins,
+            design, ring, lef, top, &outward, &mut vias, &mut wires, &mut joins,
         );
         for supply in ring.supplies.iter().filter(|supply| supply.core) {
             if joined[net_of(supply.ground)] == 0 {
@@ -1895,10 +1981,10 @@ mod tests {
     fn in_a_pad_ring_the_grid_takes_its_supply_from_the_pads_rails() {
         let lef = chip_lef(true);
         let options = FloorplanOptions {
-            pads: Some(ring_of(6, true)),
+            pads: Some(ring_of(12, true)),
             ..with_grid()
         };
-        let design = floorplan(&mesh(6), &lef, &options).expect("the chip has a floorplan");
+        let design = floorplan(&mesh(12), &lef, &options).expect("the chip has a floorplan");
         let grid = design.power.as_ref().expect("a grid is laid");
         let ring = design.ring.as_ref().expect("a ring");
         let shapes = ring_shapes(&design, &lef);
@@ -1924,6 +2010,46 @@ mod tests {
                     .count(),
             ];
             assert!(sides.iter().all(|&count| count > 0), "{sides:?}");
+        }
+        // Each as wide as leaves met5 half free to the next strap's
+        // line, where that is more than the strap's own 2 um: thick
+        // metal for the way to the pads, and more cuts at its ends
+        let across = |s: Box| (s.2 - s.0).min(s.3 - s.1);
+        let line = |s: Box| {
+            if s.2 - s.0 > s.3 - s.1 {
+                (s.1 + s.3) / 2
+            } else {
+                (s.0 + s.2) / 2
+            }
+        };
+        let level = |s: Box| s.2 - s.0 > s.3 - s.1;
+        for wire in &out {
+            let next = out
+                .iter()
+                .filter(|other| level(other.shape) == level(wire.shape))
+                .map(|other| (line(other.shape) - line(wire.shape)).abs())
+                .filter(|distance| *distance > 0)
+                .min()
+                .expect("a wire of the other net beside it");
+            let width = across(wire.shape);
+            assert!(width > 2000 || next / 2 <= 2000, "{:?}", wire.shape);
+            assert!(
+                2 * width <= next,
+                "{:?} with the next {next} away",
+                wire.shape
+            );
+            // Wires of the two nets keep met5's spacing: 2 um, and 5 um
+            // where one is 5 um wide and they run 50 um side by side
+            for other in out.iter().filter(|other| other.net != wire.net) {
+                let (a, b) = (wire.shape, other.shape);
+                let gap = (a.0.max(b.0) - a.2.min(b.2)).max(a.1.max(b.1) - a.3.min(b.3));
+                let beside = (a.2.min(b.2) - a.0.max(b.0)).max(a.3.min(b.3) - a.1.max(b.1));
+                let wide = width.max(across(b)) >= 5000 && beside >= 50_000;
+                assert!(
+                    gap >= if wide { 5000 } else { 2000 },
+                    "{a:?} and {b:?} are {gap} apart"
+                );
+            }
         }
         // What is joined to what, by this test's own arithmetic: metal
         // of one layer that overlaps or meets along an edge, the shapes

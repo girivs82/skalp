@@ -1585,7 +1585,13 @@ skalp build counter.sk -t gates ... \
   top layer a wire goes out to them wherever a strap points at the
   ring: the top layer's straps are drawn on at both ends, and over
   each end of the straps below a piece of the top layer is laid and
-  joined to it. A wire runs as far as the ring's cells leave the top
+  joined to it (beyond the strap's end, the strap drawn on under
+  it, where the ring leaves that room). A wire is wider than the
+  straps where it can be, since its way to the pads is long and the
+  straps over the core are short: up to half the distance to the next
+  strap's line, less where the layer's spacing for wide metal asks
+  it, and the strap's own width where that gets to no rail. A wire
+  runs as far as the ring's cells leave the top
   layer free, to the highest rail of its net it gets over, and is
   joined to it there with as many cuts as fit (on IHP a TopMetal2
   wire over the pads' TopMetal1 rails; on a supply pad that has the
@@ -1610,10 +1616,10 @@ skalp build counter.sk -t gates ... \
 What a pad ring does not do yet, each a step of its own on the way to
 a chip that can be made:
 
-- the wires that take the supply to the core are as wide as the
-  grid's straps and as many as the straps that point at the ring.
-  Nothing sizes them, or the number of supply pads, by the current
-  the core draws;
+- the wires that take the supply to the core are as many as the
+  straps that point at the ring, and as wide as the room between
+  them gives. Nothing sizes them, the straps over the core or the
+  number of supply pads by the current the core draws;
 - **pads are not timed.** Timing starts and ends at the pads' core
   pins, with the constraints and the drive the ports were given. A
   pad's own delay (its Liberty file) is not read. `design.sdc`, the
