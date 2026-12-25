@@ -1772,8 +1772,8 @@ skalp build counter.sk -t gates ... --pad-ring counter.pads \
   readers, so a net that is too heavy gets one buffer where that wire
   enters the core, and everything else goes behind it: the buffer
   that reaches the readers soonest of those whose pin leaves the pad
-  within its limit, or the one with the lightest pin where the wire
-  leaves room for none. The buffer's own net is then repaired like
+  within its limit, or of them all where the wire leaves room for
+  none. The buffer's own net is then repaired like
   any other. Where the wire to the core
   alone is more than the pad may drive, no buffer in the core's rows
   helps and none is set: the pad is named as above. That is so on a

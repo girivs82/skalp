@@ -990,11 +990,13 @@ fn round_of(
                         .map(|(entry, _)| *entry),
                 );
             }
-            // Of those whose pin the pad drives within its limit at the
-            // end of that wire, the one through which the readers are
-            // reached soonest; where the wire leaves room for none, the
-            // one with the lightest pin. (Smallest first: the first of
-            // equals is the smallest.)
+            // The one through which the readers are reached soonest: of
+            // those whose pin the pad drives within its limit at the
+            // end of that wire, or of them all where the wire leaves
+            // room for none (the pad is over its limit then whatever
+            // stands there, and a light pin on a slow cell is no
+            // repair of that). Smallest first: the first of equals is
+            // the smallest.
             let per_ff = port_cell
                 .and_then(|pad| Some(delay_ps(pad, 1.0)? - delay_ps(pad, 0.0)?))
                 .unwrap_or(0.0);
@@ -1006,23 +1008,16 @@ fn round_of(
                 .copied()
                 .filter(|buffer| wire + input_ff(buffer) <= limit)
                 .collect();
-            let buffer = if within.is_empty() {
-                able.iter().copied().reduce(|least, buffer| {
-                    if input_ff(buffer) < input_ff(least) - 1e-9 {
-                        buffer
-                    } else {
-                        least
-                    }
-                })
-            } else {
-                within.iter().copied().reduce(|soonest, buffer| {
+            let buffer = if within.is_empty() { &able } else { &within }
+                .iter()
+                .copied()
+                .reduce(|soonest, buffer| {
                     if late(buffer) < late(soonest) - 1e-9 {
                         buffer
                     } else {
                         soonest
                     }
-                })
-            };
+                });
             // A net whose one reader is a buffer has had its repair, or
             // is as if it had: only a shorter wire to a buffer at the
             // core's edge is a gain on it, not a lighter pin on one
