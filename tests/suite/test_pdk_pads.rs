@@ -14,7 +14,7 @@ use skalp_place_route::asic::def::write_routed_def;
 use skalp_place_route::asic::floorplan::FloorplanOptions;
 use skalp_place_route::asic::gds::{write_gds, Cells};
 use skalp_place_route::asic::netlist::powered_verilog;
-use skalp_place_route::asic::pads::{bond_name, PadRingOptions, PadSpec};
+use skalp_place_route::asic::pads::{bond_name, BondSpec, PadRingOptions, PadSpec};
 use skalp_place_route::asic::power::PowerOptions;
 use skalp_place_route::asic::route::{route, RouteOptions};
 use skalp_place_route::asic::wiring::{wire, Wired, WiringOptions};
@@ -75,6 +75,7 @@ fn pads() -> PadRingOptions {
         edge_spacing_um: 140.0,
         core_power_pin: Some("vdd".into()),
         core_ground_pin: Some("vss".into()),
+        bond_pad: None,
         south: vec![
             pad("u_clk", "in", Some("clk".into())),
             pad("u_vdd", "vdd", None),
@@ -641,5 +642,139 @@ fn the_layout_has_the_rings_cells_and_the_chips_pins_on_the_bond_side() {
         assert!(at.0 >= lies.0 && at.0 <= lies.2 && at.1 >= lies.1 && at.1 <= lies.3);
         assert!(top.boxes.contains(&((70, 16), *lies)), "{outside}");
         assert!(!labels.contains(&port.name.as_str()), "{}", port.name);
+    }
+}
+
+#[test]
+fn a_chip_with_bond_pads_has_them_in_its_def_its_netlist_and_its_layout() {
+    // A bond pad of 70 um on every pad's bond edge, 5 um from the pad's
+    // side
+    let (built, wired) = chip_in(PadRingOptions {
+        bond_pad: Some(BondSpec {
+            cell: "demo_io__bond".into(),
+            x_um: 5.0,
+            y_um: -70.0,
+        }),
+        ..pads()
+    });
+    let (design, lef) = (&built.placed.design, &built.lef);
+    let ring = design.ring.as_ref().expect("the design has its ring");
+    // The chip is as large as without them, its nets routed as before
+    assert_eq!(design.die, (0, 0, 800_000, 960_000));
+    joined_to_its_pads(&built, &wired);
+    // Eleven pads, eleven bond pads, each wholly between its pad and
+    // the chip's edge
+    assert_eq!(ring.bonds.len(), 11);
+    for bond in &ring.bonds {
+        let (b, p) = (
+            ring.cells[bond.cell].covers(),
+            ring.cells[bond.pad].covers(),
+        );
+        assert!(b.0 >= 0 && b.1 >= 0 && b.2 <= 800_000 && b.3 <= 960_000);
+        let outside = b.2 <= p.0 || b.0 >= p.2 || b.3 <= p.1 || b.1 >= p.3;
+        assert!(outside, "{} lies over its pad", ring.cells[bond.cell].name);
+        assert_eq!((b.2 - b.0, b.3 - b.1), (70_000, 70_000));
+    }
+
+    // The DEF: the bond pads as cells, a port's on the net that leaves
+    // the chip, a supply pad's on its supply, and the chip's pin on the
+    // bond pad's metal
+    let def = write_routed_def(design, &wired);
+    let clk = ring
+        .cells
+        .iter()
+        .find(|c| c.name == "IO_BOND_u_clk")
+        .expect("the clock's pad has a bond pad");
+    let (x, y) = (clk.x + 35_000, clk.y + 35_000);
+    for line in [
+        format!(
+            "- IO_BOND_u_clk demo_io__bond + SOURCE DIST + FIXED ( {} {} ) N ;",
+            clk.x, clk.y
+        ),
+        "- clk_PAD ( PIN clk_PAD ) ( u_clk pad ) ( IO_BOND_u_clk pad ) + USE SIGNAL ;".to_string(),
+        "- q_PAD[2] ( PIN q_PAD[2] ) ( u_q_2 pad ) ( IO_BOND_u_q_2 pad ) + USE SIGNAL ;"
+            .to_string(),
+        format!(
+            "- clk_PAD + NET clk_PAD + DIRECTION INPUT + USE SIGNAL\n      + PORT\n        + LAYER \
+             met3 ( -35000 -35000 ) ( 35000 35000 )\n        + FIXED ( {x} {y} ) N ;"
+        ),
+    ] {
+        assert!(def.contains(&line), "the DEF lacks `{line}`");
+    }
+    let nets = &def[def.find("\nSPECIALNETS ").expect("special nets")..];
+    for (net, bond) in [("VPWR", "IO_BOND_u_vdd"), ("VGND", "IO_BOND_u_vss")] {
+        let begin = nets
+            .find(&format!("\n    - {net} "))
+            .unwrap_or_else(|| panic!("no special net {net}"));
+        let end = begin + nets[begin..].find(" + USE ").expect("the net's use");
+        assert!(
+            nets[begin..end].contains(&format!("( {bond} pad )")),
+            "{}",
+            &nets[begin..end]
+        );
+        // ... and no other bond pad
+        assert_eq!(nets[begin..end].matches("IO_BOND_").count(), 1);
+    }
+
+    // The netlist for LVS: every bond pad an instance on its pad's net
+    let text = powered_verilog(design, lef).expect("it is written");
+    for line in [
+        "demo_io__bond IO_BOND_u_clk (.pad(clk_PAD));",
+        "demo_io__bond IO_BOND_u_q_2 (.pad(q_PAD[2]));",
+        "demo_io__bond IO_BOND_u_vdd (.pad(VPWR));",
+        "demo_io__bond IO_BOND_u_vss (.pad(VGND));",
+    ] {
+        assert!(text.contains(line), "the netlist lacks `{line}`:\n{text}");
+    }
+    assert_eq!(text.matches("demo_io__bond ").count(), 11);
+
+    // The layout: the bond pad's cell, referenced once for each, and
+    // each port's label on its bond pad
+    let mut cells = Cells::default();
+    let cell_bytes = cell_file(lef, NANOMETRES, 1);
+    cells.read(&cell_bytes, "demo.gds").expect("the cells read");
+    let (bytes, _) = write_gds(design, &wired, lef, &map(), &cells).expect("it is written");
+    let file = read(&bytes);
+    let top = &file.structures[&design.name];
+    assert!(file.structures.contains_key("demo_io__bond"));
+    assert_eq!(
+        top.refs
+            .iter()
+            .filter(|(cell, ..)| *cell == "demo_io__bond")
+            .count(),
+        11
+    );
+    // The bond pad's layout is drawn round its centre: each is referred
+    // to by the middle of the place it stands on, and its metal, 35 um
+    // each way from there, covers that place whichever way it is turned
+    assert!(file.structures["demo_io__bond"]
+        .boxes
+        .contains(&((70, 20), (-35_000, -35_000, 35_000, 35_000))));
+    for bond in &ring.bonds {
+        let (x0, y0, x1, y1) = ring.cells[bond.cell].covers();
+        let middle = ((x0 + x1) / 2, (y0 + y1) / 2);
+        assert!(
+            top.refs
+                .iter()
+                .any(|(cell, _, _, at)| cell == "demo_io__bond" && *at == middle),
+            "{} is not referred to at its middle",
+            ring.cells[bond.cell].name
+        );
+    }
+    for seat in &ring.ports {
+        let outside = bond_name(&design.pins[seat.port].name);
+        let bond = ring
+            .bonds
+            .iter()
+            .find(|bond| bond.pad == seat.cell)
+            .expect("the port's pad has a bond pad");
+        let covers = ring.cells[bond.cell].covers();
+        let (_, at, _) = top
+            .texts
+            .iter()
+            .find(|(layer, _, text)| *text == outside && *layer == (70, 5))
+            .unwrap_or_else(|| panic!("{outside} is labelled on the third layer"));
+        assert!(at.0 >= covers.0 && at.0 <= covers.2 && at.1 >= covers.1 && at.1 <= covers.3);
+        assert!(top.boxes.contains(&((70, 16), covers)), "{outside}");
     }
 }

@@ -190,11 +190,23 @@ fn write(design: &Design, wired: Option<&Wired>) -> String {
         .flat_map(|ring| &ring.supplies)
         .filter(|supply| !supply.core || design.power.is_none())
         .collect();
+    let bonds: Vec<SupplyBond> = ring
+        .iter()
+        .flat_map(|ring| {
+            ring.bonds.iter().map(|bond| {
+                (
+                    bond.on.as_str(),
+                    ring.cells[bond.cell].name.as_str(),
+                    bond.pin.as_str(),
+                )
+            })
+        })
+        .collect();
     match &design.power {
-        Some(grid) => write_power(&mut out, grid, &own),
+        Some(grid) => write_power(&mut out, grid, &own, &bonds),
         None if !own.is_empty() => {
             let _ = writeln!(out, "SPECIALNETS {} ;", own.len());
-            write_ring_supplies(&mut out, &own);
+            write_ring_supplies(&mut out, &own, &bonds);
             let _ = writeln!(out, "END SPECIALNETS");
         }
         None => {}
@@ -210,9 +222,16 @@ fn write(design: &Design, wired: Option<&Wired>) -> String {
     for seat in ring.iter().flat_map(|ring| &ring.ports) {
         let name = super::pads::bond_name(&design.pins[seat.port].name);
         let pad = &ring.expect("a seat has its ring").cells[seat.cell];
+        let ring = ring.expect("a seat has its ring");
+        let bond = ring
+            .bonds
+            .iter()
+            .find(|bond| bond.pad == seat.cell)
+            .map(|bond| format!(" ( {} {} )", ring.cells[bond.cell].name, bond.pin))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "    - {name} ( PIN {name} ) ( {} {} ) + USE SIGNAL ;",
+            "    - {name} ( PIN {name} ) ( {} {} ){bond} + USE SIGNAL ;",
             pad.name, seat.bond_pin
         );
     }
@@ -283,25 +302,47 @@ fn write(design: &Design, wired: Option<&Wired>) -> String {
 
 /// The power grid's nets as special nets: the cells' pins on each, its
 /// rails and straps as paths along their middle, and its vias
-fn write_ring_supplies(out: &mut String, supplies: &[&super::pads::RingSupply]) {
+fn write_ring_supplies(
+    out: &mut String,
+    supplies: &[&super::pads::RingSupply],
+    bonds: &[SupplyBond],
+) {
     for supply in supplies {
+        let _ = write!(out, "    - {} ( * {} )", supply.net, supply.pin);
+        for (_, bond, pin) in bonds.iter().filter(|(on, _, _)| *on == supply.pin) {
+            let _ = write!(out, " ( {bond} {pin} )");
+        }
         let _ = writeln!(
             out,
-            "    - {} ( * {} ) + USE {} ;",
-            supply.net,
-            supply.pin,
+            " + USE {} ;",
             if supply.ground { "GROUND" } else { "POWER" }
         );
     }
 }
 
-fn write_power(out: &mut String, grid: &PowerGrid, ring: &[&super::pads::RingSupply]) {
+/// A bond pad on a supply pad: the pad's supply pin it lies on, the
+/// bond pad's name and its pin
+type SupplyBond<'d> = (&'d str, &'d str, &'d str);
+
+fn write_power(
+    out: &mut String,
+    grid: &PowerGrid,
+    ring: &[&super::pads::RingSupply],
+    bonds: &[SupplyBond],
+) {
     let _ = writeln!(out, "SPECIALNETS {} ;", grid.nets.len() + ring.len());
-    write_ring_supplies(out, ring);
+    write_ring_supplies(out, ring, bonds);
     for (index, net) in grid.nets.iter().enumerate() {
         let _ = write!(out, "    - {}", net.name);
         for pin in &net.pins {
             let _ = write!(out, " ( * {pin} )");
+        }
+        // Bond pads on the pads of this supply (a supply of the ring's
+        // own is written above)
+        for (_, bond, pin) in bonds.iter().filter(|(on, _, _)| {
+            net.pins.iter().any(|pin| pin == on) && !ring.iter().any(|own| own.pin == *on)
+        }) {
+            let _ = write!(out, " ( {bond} {pin} )");
         }
         let _ = write!(
             out,

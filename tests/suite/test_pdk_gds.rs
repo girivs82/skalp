@@ -17,7 +17,7 @@ type Box = (i64, i64, i64, i64);
 type Layer = (i16, i16);
 
 /// The fixture's layers as a PDK's stream-out map has them
-const MAP: &str = "\
+pub(super) const MAP: &str = "\
 li1    NET,SPNET,VIA      67 20
 li1    PIN,LEFPIN         67 16
 NAME   li1/PIN            67 5
@@ -131,8 +131,13 @@ pub(super) fn cell_file(
             .values()
             .flat_map(|pin| pin.shapes.iter())
             .map(|(layer, r)| {
+                // A cell's layout is drawn from its own point of origin
                 let nm = |um: f64| (um * 1000.0).round() as i64;
-                (cell_layer(layer), (nm(r.x0), nm(r.y0), nm(r.x1), nm(r.y1)))
+                let (x, y) = makro.origin;
+                (
+                    cell_layer(layer),
+                    (nm(r.x0 - x), nm(r.y0 - y), nm(r.x1 - x), nm(r.y1 - y)),
+                )
             })
             .collect();
         structure(&mut out, cell, &shapes, Some("demo_sc__mark"));

@@ -191,6 +191,64 @@ fn the_lef_reader_reads_polygons_and_skips_what_it_does_not_use() {
     assert_eq!(lef.dbu(0.2), 400);
 }
 
+// A cell's shapes are drawn from its point of origin, which `ORIGIN`
+// may put off the outline's corner (a bond pad drawn round its centre).
+// The pin and the blocked metal are kept from the corner, where every
+// other cell's are; an ORIGIN after the shapes counts as one before
+#[test]
+fn the_lef_reader_takes_a_cells_shapes_from_its_outlines_corner() {
+    let text = r#"
+        VERSION 5.8 ;
+        UNITS DATABASE MICRONS 1000 ; END UNITS
+        SITE core SYMMETRY Y ; CLASS CORE ; SIZE 0.2 BY 1.4 ; END core
+        LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.2 ; WIDTH 0.1 ; END M1
+        MACRO bond
+          CLASS COVER BUMP ;
+          ORIGIN 35 30 ;
+          SIZE 70 BY 60 ;
+          PIN pad
+            DIRECTION INOUT ;
+            PORT
+              LAYER M1 ;
+                RECT -35 -30 35 30 ;
+            END
+          END pad
+          OBS
+            LAYER M1 ;
+              RECT -10 -5 10 5 ;
+          END
+        END bond
+        MACRO late
+          CLASS COVER ;
+          SIZE 4 BY 2 ;
+          PIN a PORT LAYER M1 ; RECT 0 -1 1 0 ; END END a
+          ORIGIN 1 1 ;
+        END late
+        MACRO plain
+          SIZE 0.4 BY 1.4 ;
+          SITE core ;
+          PIN a PORT LAYER M1 ; RECT 0.1 0.1 0.2 0.2 ; END END a
+        END plain
+        END LIBRARY
+    "#;
+    let mut lef = Lef::default();
+    lef.read_text(text, "bond.lef").unwrap();
+    let lef = lef.finish().unwrap();
+    let corners = |r: &super::lef::Rect| (r.x0, r.y0, r.x1, r.y1);
+    let bond = &lef.macros["bond"];
+    assert_eq!(bond.origin, (35.0, 30.0));
+    assert_eq!(
+        corners(&bond.pins["pad"].shapes[0].1),
+        (0.0, 0.0, 70.0, 60.0)
+    );
+    assert_eq!(corners(&bond.obstructions[0].1), (25.0, 25.0, 45.0, 35.0));
+    let late = &lef.macros["late"];
+    assert_eq!(corners(&late.pins["a"].shapes[0].1), (1.0, 0.0, 2.0, 1.0));
+    let plain = &lef.macros["plain"];
+    assert_eq!(plain.origin, (0.0, 0.0));
+    assert_eq!(corners(&plain.pins["a"].shapes[0].1), (0.1, 0.1, 0.2, 0.2));
+}
+
 // gf180mcu's technology LEF writes its site's class in lower case
 #[test]
 fn the_lef_reader_takes_a_class_in_either_case() {

@@ -6,7 +6,9 @@
 # free there, as IHP's sg13g2 pads have them on TopMetal1 under
 # TopMetal2. met4 and met5 are demo_top.lef's. The corner takes the
 # rails round inside itself: its pins are their ends at its two inner
-# edges
+# edges. demo_io__bond is a bond pad to set on a pad's bond edge, drawn
+# round its centre as the one IHP's script makes (its ORIGIN says so): a
+# supply pad has its supply's pin there too, as IHP's have
 
 VERSION 5.8 ;
 BUSBITCHARS "[]" ;
@@ -423,6 +425,7 @@ MACRO demo_io__vdd
     USE POWER ;
     PORT
       LAYER met3 ;
+        RECT 5.000 0.000 75.000 3.000 ;
         RECT 0.000 160.000 80.000 178.000 ;
       LAYER met4 ;
         RECT 0.000 140.000 80.000 158.000 ;
@@ -478,6 +481,7 @@ MACRO demo_io__vss
     USE GROUND ;
     PORT
       LAYER met3 ;
+        RECT 5.000 0.000 75.000 3.000 ;
         RECT 0.000 140.000 80.000 158.000 ;
       LAYER met4 ;
         RECT 0.000 160.000 80.000 178.000 ;
@@ -500,5 +504,21 @@ MACRO demo_io__vss
       RECT 0.000 0.000 80.000 180.000 ;
   END
 END demo_io__vss
+
+MACRO demo_io__bond
+  CLASS COVER BUMP ;
+  ORIGIN 35.000 35.000 ;
+  FOREIGN demo_io__bond -35.000 -35.000 ;
+  SIZE 70.000 BY 70.000 ;
+  SYMMETRY X Y R90 ;
+  PIN pad
+    DIRECTION INOUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met3 ;
+        RECT -35.000 -35.000 35.000 35.000 ;
+    END
+  END pad
+END demo_io__bond
 
 END LIBRARY

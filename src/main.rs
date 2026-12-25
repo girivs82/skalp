@@ -343,6 +343,18 @@ enum Commands {
         #[arg(long, value_name = "FILE", requires = "cell_gds")]
         gds_layer_map: Option<PathBuf>,
 
+        /// A step of the PDK's own flow to run on `design_routed.gds`,
+        /// as a command line (with --cell-gds); may be given more than
+        /// once, and each step reads the layout the one before wrote.
+        /// The last writes `design_chip.gds`. In the command `{in}` is
+        /// the layout to read, `{out}` the one to write, `{width}` and
+        /// `{height}` the chip's size in microns. A chip's seal ring
+        /// and its density fill are drawn this way, by the PDK's
+        /// scripts for KLayout, which must be installed where the build
+        /// runs
+        #[arg(long, value_name = "COMMAND", requires = "cell_gds")]
+        finish_step: Vec<String>,
+
         /// Antenna diodes of the Liberty library (with --lef), by name;
         /// `*` matches any text, and the option may be given more than
         /// once. Where a gate still bears more of its net's metal than
@@ -1380,6 +1392,7 @@ fn main() -> Result<()> {
             pad_ring,
             cell_gds,
             gds_layer_map,
+            finish_step,
             diode_cell,
             hold_buffer,
             hold_margin,
@@ -1487,6 +1500,7 @@ fn main() -> Result<()> {
                     pad_ring,
                     cell_gds,
                     gds_layer_map,
+                    finish_steps: finish_step,
                     diode_cells: diode_cell,
                     max_clock_slew_ns: max_clock_slew,
                     hold_repair: !no_hold_repair,
@@ -3007,6 +3021,8 @@ struct PlacementBuildOptions {
     /// with both the routed design is written as GDS
     cell_gds: Vec<PathBuf>,
     gds_layer_map: Option<PathBuf>,
+    /// Steps of the PDK's own flow to run on the GDS, one on the other
+    finish_steps: Vec<String>,
     /// Cell-name patterns of the antenna diodes
     diode_cells: Vec<String>,
     /// The slowest transition a clock net may have, in nanoseconds
@@ -3067,6 +3083,11 @@ fn place_on_pdk(
         .as_deref()
         .map(asic::pads::PadRingOptions::read)
         .transpose()?;
+    // A finishing step the build could not run is refused now, not
+    // after the design is placed and routed
+    for step in &placement.finish_steps {
+        asic::finish::step_command(step, Path::new("in.gds"), Path::new("out.gds"), (1.0, 1.0))?;
+    }
     let options = asic::FloorplanOptions {
         utilization: placement.utilization_percent / 100.0,
         tap: placement.tap.clone(),
@@ -3698,6 +3719,33 @@ fn place_on_pdk(
                         "⚠️  The layer map has no GDS layer for the pins, or for their names, \
                          on {}: the layout has the wires there without them",
                         report.pins_left_out.join(", ")
+                    ));
+                }
+                if !placement.finish_steps.is_empty() {
+                    let chip = output_dir.join("design_chip.gds");
+                    let per_um = design.dbu as f64;
+                    let size = (
+                        (design.die.2 - design.die.0) as f64 / per_um,
+                        (design.die.3 - design.die.1) as f64 / per_um,
+                    );
+                    let steps =
+                        asic::finish::run_steps(&placement.finish_steps, &gds, &chip, size)?;
+                    for (index, step) in steps.iter().enumerate() {
+                        layout.push(format!(
+                            "   Finishing step {} ({:.1} s): `{}` wrote {:?}",
+                            index + 1,
+                            step.seconds,
+                            step.command.join(" "),
+                            step.output
+                        ));
+                    }
+                    layout.push(format!(
+                        "   The chip's layout after its {} written to {chip:?}",
+                        if steps.len() == 1 {
+                            "finishing step".to_string()
+                        } else {
+                            format!("{} finishing steps", steps.len())
+                        }
                     ));
                 }
             }

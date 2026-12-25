@@ -162,17 +162,8 @@ impl Counter {
     );
 }
 
-// A chip of its own has pads round its core. `--pad-ring` names them in
-// a file, side by side, each with the port it carries: the chip's edge
-// is then the ring's, every port's net is drawn to its pad, and the
-// chip's pins are the pads' bond sides.
-#[test]
-fn test_build_sets_a_pad_ring_round_the_core() {
-    let temp_dir = TempDir::new().unwrap();
-    let source = temp_dir.path().join("counter.sk");
-    fs::write(
-        &source,
-        r#"
+/// A counter of four bits, the chip of the pad ring tests
+const COUNTER: &str = r#"
 entity Counter {
     in clk: clock
     in rst: reset
@@ -190,20 +181,20 @@ impl Counter {
     }
     count = c
 }
-"#,
-    )
-    .unwrap();
-    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdk");
-    let ring = |west: &str| {
-        format!(
-            "# The counter's ring: two pads a side
+"#;
+
+/// The counter's pad ring as `--pad-ring` reads it: `more` is put among
+/// its first lines, `west` are the last pads of its west side
+fn counter_ring(more: &str, west: &str) -> String {
+    format!(
+        "# The counter's ring: two pads a side
 site          demo_io
 corner_site   demo_io_corner
 corner        demo_io__corner
 fillers       demo_io__fill_20 demo_io__fill_5 demo_io__fill_1
 edge_spacing  140     # to the chip's edge
 core_supply   vdd vss
-
+{more}
 south
   u_clk  demo_io__in   clk
   u_rst  demo_io__in   rst
@@ -216,8 +207,20 @@ north
 west
   u_c2   demo_io__out  count[2]
 {west}"
-        )
-    };
+    )
+}
+
+// A chip of its own has pads round its core. `--pad-ring` names them in
+// a file, side by side, each with the port it carries: the chip's edge
+// is then the ring's, every port's net is drawn to its pad, and the
+// chip's pins are the pads' bond sides.
+#[test]
+fn test_build_sets_a_pad_ring_round_the_core() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = temp_dir.path().join("counter.sk");
+    fs::write(&source, COUNTER).unwrap();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdk");
+    let ring = |west: &str| counter_ring("", west);
     let build = |out: &Path, pads: &str| {
         let file = temp_dir.path().join("counter.pads");
         fs::write(&file, pads).unwrap();
@@ -2590,4 +2593,175 @@ impl Counter {
     );
     assert!(!refused.join("design_placed.def").exists());
     assert!(!refused.join("design_routed.def").exists());
+}
+
+// A chip's layout is finished by its PDK's own flow: a seal ring round
+// it and fill in its free area, drawn by the PDK's scripts. The build
+// runs them as `--finish-step` gives them, each on the layout the one
+// before wrote. Here two small scripts stand for the PDK's: each
+// writes down what it was called with and passes the layout on.
+#[cfg(unix)]
+#[test]
+fn test_build_finishes_the_chips_layout_with_the_pdks_steps() {
+    use skalp_place_route::asic::Lef;
+    let temp_dir = TempDir::new().unwrap();
+    let source = temp_dir.path().join("counter.sk");
+    fs::write(&source, COUNTER).unwrap();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdk");
+    // A bond pad on every pad
+    let pads = temp_dir.path().join("counter.pads");
+    fs::write(
+        &pads,
+        counter_ring(
+            "bond_pad      demo_io__bond 5 -70\n",
+            "  u_c3   demo_io__out  count[3]\n",
+        ),
+    )
+    .unwrap();
+    // The cells' layouts and the layer map, as files of a PDK
+    let mut lef = Lef::default();
+    for file in ["demo_sc.lef", "demo_top.lef", "demo_io.lef"] {
+        lef.read_text(&fs::read_to_string(fixtures.join(file)).unwrap(), file)
+            .unwrap();
+    }
+    let lef = lef.finish().unwrap();
+    let cells = temp_dir.path().join("demo.gds");
+    fs::write(
+        &cells,
+        super::test_pdk_gds::cell_file(&lef, super::test_pdk_gds::NANOMETRES, 1),
+    )
+    .unwrap();
+    let map = temp_dir.path().join("demo.map");
+    fs::write(&map, super::test_pdk_gds::MAP).unwrap();
+    // The stand-ins: `seal` wants the chip's size, `fill` adds to the
+    // layout it reads
+    let called = temp_dir.path().join("called.txt");
+    let seal = temp_dir.path().join("seal.sh");
+    fs::write(
+        &seal,
+        "echo \"seal $1 $2 $3 $4\" >> \"$5\"\ncp \"$1\" \"$2\"\n",
+    )
+    .unwrap();
+    let fill = temp_dir.path().join("fill.sh");
+    fs::write(
+        &fill,
+        "echo \"fill $1 $2\" >> \"$3\"\ncat \"$1\" > \"$2\"\nprintf FILL >> \"$2\"\n",
+    )
+    .unwrap();
+    let build = |out: &Path, steps: &[String]| {
+        let mut command = Command::new(skalp_binary());
+        command
+            .arg("build")
+            .arg(&source)
+            .args(["-t", "gates", "--library-frequency", "50", "-o"])
+            .arg(out)
+            .arg("--library")
+            .arg(fixtures.join("demo_sc.lib"))
+            .arg("--lef")
+            .arg(fixtures.join("demo_sc.lef"))
+            .arg("--lef")
+            .arg(fixtures.join("demo_top.lef"))
+            .arg("--lef")
+            .arg(fixtures.join("demo_io.lef"))
+            .args(["--utilization", "40"])
+            .args(["--tap-cell", "demo_sc__tap_1", "--tap-distance", "13"])
+            .arg("--pad-ring")
+            .arg(&pads)
+            .arg("--cell-gds")
+            .arg(&cells)
+            .arg("--gds-layer-map")
+            .arg(&map);
+        for step in steps {
+            command.arg("--finish-step").arg(step);
+        }
+        command.output().expect("Failed to execute command")
+    };
+
+    let out = temp_dir.path().join("chip");
+    let output = build(
+        &out,
+        &[
+            format!(
+                "sh {} {{in}} {{out}} {{height}} {{width}} {}",
+                seal.display(),
+                called.display()
+            ),
+            format!("sh {} {{in}} {{out}} {}", fill.display(), called.display()),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("No rule this router checks is broken"),
+        "{stdout}"
+    );
+    // The chip is 800 um each way, a bond pad of 70 um between every
+    // pad and its edge
+    let def = fs::read_to_string(out.join("design_routed.def")).unwrap();
+    assert!(def.contains("DIEAREA ( 0 0 ) ( 800000 800000 ) ;"), "{def}");
+    for line in [
+        "- IO_BOND_u_clk demo_io__bond + SOURCE DIST + FIXED ( 325000 70000 ) N ;",
+        "- IO_BOND_u_c3 demo_io__bond + SOURCE DIST + FIXED ( 70000 405000 ) FW ;",
+        "- clk_PAD ( PIN clk_PAD ) ( u_clk pad ) ( IO_BOND_u_clk pad ) + USE SIGNAL ;",
+    ] {
+        assert!(def.contains(line), "the DEF lacks `{line}`");
+    }
+    // The steps ran in their order, the first on the build's layout
+    // with the chip's size, the second on what the first wrote
+    let routed = out.join("design_routed.gds");
+    let between = out.join("design_chip_step1.gds");
+    let chip = out.join("design_chip.gds");
+    assert_eq!(
+        fs::read_to_string(&called).unwrap(),
+        format!(
+            "seal {} {} 800 800\nfill {} {}\n",
+            routed.display(),
+            between.display(),
+            between.display(),
+            chip.display()
+        )
+    );
+    let layout = fs::read(&routed).unwrap();
+    assert_eq!(fs::read(&between).unwrap(), layout);
+    assert_eq!(fs::read(&chip).unwrap(), [&layout[..], b"FILL"].concat());
+    assert!(stdout.contains("Finishing step 2 ("), "{stdout}");
+    assert!(
+        stdout.contains("The chip's layout after its 2 finishing steps written to"),
+        "{stdout}"
+    );
+
+    // A step that fails stops the build with what the step said, and
+    // no layout of the chip is left
+    let failing = temp_dir.path().join("failing");
+    let fails = temp_dir.path().join("fails.sh");
+    fs::write(&fails, "echo the deck is not there\nexit 3\n").unwrap();
+    let output = build(
+        &failing,
+        &[format!("sh {} {{in}} {{out}}", fails.display())],
+    );
+    assert!(!output.status.success());
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(said.contains("finishing step 1 failed"), "{said}");
+    assert!(said.contains("the deck is not there"), "{said}");
+    assert!(failing.join("design_routed.gds").is_file());
+    assert!(!failing.join("design_chip.gds").exists());
+    // A step that names neither layout is refused before anything is
+    // built
+    let unnamed = temp_dir.path().join("unnamed");
+    let output = build(&unnamed, &["true".to_string()]);
+    assert!(!output.status.success());
+    assert!(!unnamed.join("design_placed.def").exists());
+    let said = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        said.contains("must name the layout it reads as {in}"),
+        "{said}"
+    );
 }

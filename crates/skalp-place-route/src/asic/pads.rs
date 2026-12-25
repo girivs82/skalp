@@ -127,6 +127,29 @@ pub fn sheet_round_pins(
 
 type Bounds = (i64, i64, i64, i64);
 
+/// The bond pad of a pad ring: the cell, and where its corner lies
+/// from a pad's as the pad is drawn (bond edge down), in microns
+#[derive(Debug, Clone, PartialEq)]
+pub struct BondSpec {
+    pub cell: String,
+    pub x_um: f64,
+    pub y_um: f64,
+}
+
+/// A bond pad on its pad
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bond {
+    /// The bond pad and its pad, in the ring's cells
+    pub cell: usize,
+    pub pad: usize,
+    /// The bond pad's pin
+    pub pin: String,
+    /// The pad's pin its metal lies on
+    pub on: String,
+    /// The bond pin's highest metal as it lies: layer and box
+    pub metal: (String, Bounds),
+}
+
 /// What the pad ring is to be like
 #[derive(Debug, Clone)]
 pub struct PadRingOptions {
@@ -147,6 +170,9 @@ pub struct PadRingOptions {
     /// its own, round the ring.
     pub core_power_pin: Option<String>,
     pub core_ground_pin: Option<String>,
+    /// The bond pad set on every pad, where the pad cells have none of
+    /// their own
+    pub bond_pad: Option<BondSpec>,
     /// The pads of each side in order: south and north from the left,
     /// east and west from the bottom
     pub south: Vec<PadSpec>,
@@ -173,6 +199,7 @@ impl PadRingOptions {
     /// fillers       sg13g2_Filler10000 sg13g2_Filler4000 sg13g2_Filler200
     /// edge_spacing  140              # microns, to the chip's edge
     /// core_supply   vdd vss          # the pads' pins for the core's supply
+    /// bond_pad      bondpad_70x70 5 -70   # a cell on every pad, from its corner
     ///
     /// south                          # from the left
     ///   u_clk   sg13g2_IOPadIn       clk
@@ -198,6 +225,7 @@ impl PadRingOptions {
             edge_spacing_um: 0.0,
             core_power_pin: None,
             core_ground_pin: None,
+            bond_pad: None,
             south: Vec::new(),
             east: Vec::new(),
             north: Vec::new(),
@@ -264,13 +292,23 @@ impl PadRingOptions {
                     options.core_power_pin = Some(power.to_string());
                     options.core_ground_pin = Some(ground.to_string());
                 }
+                ("bond_pad", [cell, x, y]) => match (x.parse::<f64>(), y.parse::<f64>()) {
+                    (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => {
+                        options.bond_pad = Some(BondSpec {
+                            cell: cell.to_string(),
+                            x_um: x,
+                            y_um: y,
+                        })
+                    }
+                    _ => return wrong(&format!("`{x} {y}` is not a place in microns")),
+                },
                 ("south", []) => side = Some(Side::South),
                 ("east", []) => side = Some(Side::East),
                 ("north", []) => side = Some(Side::North),
                 ("west", []) => side = Some(Side::West),
                 (
                     "site" | "corner_site" | "corner" | "fillers" | "edge_spacing" | "core_supply"
-                    | "south" | "east" | "north" | "west",
+                    | "bond_pad" | "south" | "east" | "north" | "west",
                     _,
                 ) => return wrong(&format!("`{first}` does not take what follows it")),
                 _ => return wrong(&format!("`{first}` is no word of a pad ring's description")),
@@ -341,6 +379,8 @@ pub struct Ring {
     pub ports: Vec<PadPort>,
     /// The supplies the ring's cells carry
     pub supplies: Vec<RingSupply>,
+    /// The bond pads, one on every pad (cells of the ring too)
+    pub bonds: Vec<Bond>,
 }
 
 /// The pad ring of a chip whose inside must be at least `inside` wide
@@ -554,6 +594,99 @@ pub fn ring(lef: &Lef, options: &PadRingOptions, inside: (i64, i64)) -> Result<R
             physical_only: true,
         });
     }
+    // A bond pad on every pad, turned as its pad is
+    let mut bonds: Vec<Bond> = Vec::new();
+    if let Some(spec) = &options.bond_pad {
+        let (width, height) = outline(&spec.cell, "bond pad")?;
+        let bond_cell = &lef.macros[&spec.cell];
+        let on_metal = |layer: &str| lef.layers.iter().position(|l| l.name == layer);
+        let mut with_metal = bond_cell.pins.values().filter(|pin| {
+            pin.shapes
+                .iter()
+                .any(|(layer, _)| on_metal(layer).is_some())
+        });
+        let (Some(bond_pin), None) = (with_metal.next(), with_metal.next()) else {
+            return Err(AsicError::Design(format!(
+                "bond pad `{}` must have one pin with metal on a routing layer",
+                spec.cell
+            )));
+        };
+        let (x, y) = (lef.dbu(spec.x_um), lef.dbu(spec.y_um));
+        for index in pads.iter().flatten().copied().collect::<Vec<_>>() {
+            let pad = cells[index].clone();
+            let covers = pad.placed((x, y, x + width, y + height));
+            if covers.0 < die.0 || covers.1 < die.1 || covers.2 > die.2 || covers.3 > die.3 {
+                return Err(AsicError::Design(format!(
+                    "the bond pad of `{}` would lie outside the chip: `edge_spacing` leaves no \
+                     room for it",
+                    pad.name
+                )));
+            }
+            let bond = Component {
+                name: format!("IO_BOND_{}", pad.name),
+                cell: spec.cell.clone(),
+                x: covers.0,
+                y: covers.1,
+                orient: pad.orient,
+                status: Status::Fixed,
+                width,
+                height,
+                physical_only: true,
+            };
+            let lies = |c: &Component, rect: &super::lef::Rect| {
+                c.placed((
+                    lef.dbu(rect.x0),
+                    lef.dbu(rect.y0),
+                    lef.dbu(rect.x1),
+                    lef.dbu(rect.y1),
+                ))
+            };
+            // The pad's pin the bond pad's metal lies on: metal of one
+            // layer that overlaps or meets along an edge
+            let meet = |a: Bounds, b: Bounds| {
+                let (w, h) = (a.2.min(b.2) - a.0.max(b.0), a.3.min(b.3) - a.1.max(b.1));
+                (w > 0 && h >= 0) || (w >= 0 && h > 0)
+            };
+            let mut on: Vec<&str> = Vec::new();
+            for pin in lef.macros[&pad.cell].pins.values() {
+                let meets = pin.shapes.iter().any(|(layer, rect)| {
+                    bond_pin.shapes.iter().any(|(bond_layer, bond_rect)| {
+                        layer == bond_layer && meet(lies(&pad, rect), lies(&bond, bond_rect))
+                    })
+                });
+                if meets {
+                    on.push(&pin.name);
+                }
+            }
+            let [on] = on[..] else {
+                return Err(AsicError::Design(format!(
+                    "the bond pad of `{}` must lie on one pin of `{}`: it lies on {}",
+                    pad.name,
+                    pad.cell,
+                    if on.is_empty() {
+                        "none".to_string()
+                    } else {
+                        on.join(", ")
+                    }
+                )));
+            };
+            let metal = bond_pin
+                .shapes
+                .iter()
+                .filter_map(|(layer, rect)| Some((on_metal(layer)?, layer, rect)))
+                .max_by_key(|(slot, _, _)| *slot)
+                .map(|(_, layer, rect)| (layer.clone(), lies(&bond, rect)))
+                .expect("the pin has metal on a routing layer");
+            bonds.push(Bond {
+                cell: cells.len(),
+                pad: index,
+                pin: bond_pin.name.clone(),
+                on: on.to_string(),
+                metal,
+            });
+            cells.push(bond);
+        }
+    }
     // The supplies: every power and ground pin the ring's cells have
     let mut supplies: Vec<RingSupply> = Vec::new();
     for c in &cells {
@@ -608,6 +741,7 @@ pub fn ring(lef: &Lef, options: &PadRingOptions, inside: (i64, i64)) -> Result<R
         pads,
         ports: Vec::new(),
         supplies,
+        bonds,
     })
 }
 
@@ -742,6 +876,18 @@ pub fn seat_ports(design: &mut Design, lef: &Lef, options: &PadRingOptions) -> R
                     )),
                 )
             });
+        // With a bond pad on the pad the port leaves the chip there
+        let bond = match ring.bonds.iter().find(|bond| bond.pad == index) {
+            Some(on_it) if on_it.on != bond_pin => {
+                return Err(AsicError::Design(format!(
+                    "the bond pad of `{}` lies on its pin `{}`, and its port leaves the chip on \
+                     `{bond_pin}`",
+                    c.name, on_it.on
+                )));
+            }
+            Some(on_it) => Some(on_it.metal.clone()),
+            None => bond,
+        };
         let (x, y) = ((lies.0 + lies.2) / 2, (lies.1 + lies.3) / 2);
         let pin = &mut design.pins[port];
         pin.layer = layer.clone();
@@ -860,6 +1006,7 @@ END LIBRARY
             edge_spacing_um: 140.0,
             core_power_pin: None,
             core_ground_pin: None,
+            bond_pad: None,
             south: side("s", counts[0]),
             east: side("e", counts[1]),
             north: side("n", counts[2]),
@@ -987,6 +1134,7 @@ END LIBRARY
             edge_spacing_um: 140.0,
             core_power_pin: Some("vdd".into()),
             core_ground_pin: Some("vss".into()),
+            bond_pad: None,
             south: vec![pad("u_vdd".into(), "vdd", None)],
             north: vec![pad("u_vss".into(), "vss", None)],
             west: (0..side)
@@ -1069,6 +1217,106 @@ END LIBRARY
         let first = &ring.cells[seat.cell];
         let low = ring.pads[3].iter().map(|&i| ring.cells[i].y).min();
         assert_eq!(Some(first.y), low);
+    }
+
+    #[test]
+    fn a_bond_pad_is_set_on_every_pad_and_carries_the_chips_pin() {
+        use super::super::def::write_def;
+        use super::super::floorplan::{floorplan, FloorplanOptions};
+        use super::super::tests::mesh;
+        let lef = chip_lef();
+        let with_bonds = |x_um: f64, y_um: f64| FloorplanOptions {
+            pads: Some(PadRingOptions {
+                bond_pad: Some(BondSpec {
+                    cell: "demo_io__bond".into(),
+                    x_um,
+                    y_um,
+                }),
+                ..mesh_pads(3)
+            }),
+            ..Default::default()
+        };
+        let design = floorplan(&mesh(3), &lef, &with_bonds(5.0, -70.0)).expect("a floorplan");
+        let ring = design.ring.as_ref().expect("the design has its ring");
+        // The chip is 720 by 880 um, its pads 140 um in from the edge:
+        // each has a bond pad of 70 um on its bond edge, 5 um from the
+        // pad's side, turned with it
+        assert_eq!(ring.bonds.len(), 8);
+        let lies = |pad: &str| {
+            let bond = ring
+                .cells
+                .iter()
+                .find(|c| c.name == format!("IO_BOND_{pad}"))
+                .unwrap_or_else(|| panic!("{pad} has no bond pad"));
+            (bond.covers(), bond.orient)
+        };
+        assert_eq!(
+            lies("u_vdd"),
+            ((325_000, 70_000, 395_000, 140_000), Orient::N)
+        );
+        assert_eq!(
+            lies("u_vss"),
+            ((325_000, 740_000, 395_000, 810_000), Orient::FS)
+        );
+        assert_eq!(
+            lies("u_in_0"),
+            ((70_000, 325_000, 140_000, 395_000), Orient::FW)
+        );
+        assert_eq!(
+            lies("u_in_2"),
+            ((70_000, 485_000, 140_000, 555_000), Orient::FW)
+        );
+        assert_eq!(
+            lies("u_out_1"),
+            ((580_000, 405_000, 650_000, 475_000), Orient::W)
+        );
+        // Each on the pin of its pad that its metal meets: a port's pad
+        // on the pin that leaves the chip, a supply pad on its supply
+        for bond in &ring.bonds {
+            let pad = &ring.cells[bond.pad];
+            let on = match pad.cell.as_str() {
+                "demo_io__vdd" => "vdd",
+                "demo_io__vss" => "vss",
+                _ => "pad",
+            };
+            assert_eq!(
+                (bond.pin.as_str(), bond.on.as_str()),
+                ("pad", on),
+                "{}",
+                pad.name
+            );
+        }
+        // The chip's pin of a port is the bond pad's metal
+        for seat in &ring.ports {
+            let bond = ring
+                .bonds
+                .iter()
+                .find(|bond| bond.pad == seat.cell)
+                .unwrap();
+            let (layer, metal) = seat.bond.clone().expect("the port leaves the chip");
+            assert_eq!(layer, "met3");
+            assert_eq!(metal, ring.cells[bond.cell].covers());
+        }
+        // The DEF has the bond pads as cells, on their pads' nets
+        let def = write_def(&design);
+        for line in [
+            "- IO_BOND_u_in_0 demo_io__bond + SOURCE DIST + FIXED ( 70000 325000 ) FW ;",
+            "- in_PAD[0] ( PIN in_PAD[0] ) ( u_in_0 pad ) ( IO_BOND_u_in_0 pad ) + USE SIGNAL ;",
+            "- VDD ( * vdd ) ( IO_BOND_u_vdd pad ) + USE POWER ;",
+            "- VSS ( * vss ) ( IO_BOND_u_vss pad ) + USE GROUND ;",
+        ] {
+            assert!(def.contains(line), "the DEF lacks `{line}`:\n{def}");
+        }
+
+        // A bond pad that would lie beyond the chip's edge, or on no
+        // pin of its pad, is refused
+        let message = |x_um: f64, y_um: f64| {
+            floorplan(&mesh(3), &lef, &with_bonds(x_um, y_um))
+                .expect_err("no such ring")
+                .to_string()
+        };
+        assert!(message(5.0, -150.0).contains("would lie outside the chip"));
+        assert!(message(5.0, -80.0).contains("must lie on one pin of `demo_io__"));
     }
 
     #[test]
@@ -1172,6 +1420,7 @@ corner        demo_io__corner
 fillers       demo_io__fill_20 demo_io__fill_5 demo_io__fill_1
 edge_spacing  140   # to the chip's edge
 core_supply   vdd vss
+bond_pad      demo_io__bond 5 -70
 
 south
   u_clk  demo_io__in   clk
@@ -1190,6 +1439,14 @@ west
         assert_eq!(read.edge_spacing_um, 140.0);
         assert_eq!(read.core_power_pin.as_deref(), Some("vdd"));
         assert_eq!(read.core_ground_pin.as_deref(), Some("vss"));
+        assert_eq!(
+            read.bond_pad,
+            Some(BondSpec {
+                cell: "demo_io__bond".into(),
+                x_um: 5.0,
+                y_um: -70.0
+            })
+        );
         let pad = |name: &str, cell: &str, port: Option<&str>, pin: Option<&str>| PadSpec {
             name: name.into(),
             cell: cell.into(),
