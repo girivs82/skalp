@@ -1572,11 +1572,12 @@ skalp build counter.sk -t gates ... \
 - placement, timing and routing then run as for a block, with each
   port where its pad's pin is. A pad's LEF blocks whole layers, and
   the vias between them, over its own pins up to the pad's edge: the
-  router takes that blocked metal to be the pin's own as far round
-  the pin as the layer keeps metal apart, draws a pin too thin for a
-  track on along its own line past the pad's edge and sets the via
-  there, and draws a pin that lies across its layer's tracks (on the
-  left and right sides) on sideways to the next track outside;
+  router lays a net's metal in the ring's cells nowhere but inside
+  the pin its port sits on, sets no via there, and keeps vias the
+  most the cut layer's rules ask from a pad's edge. A pin too thin
+  for a track is drawn on along its own line past the pad's edge to a
+  via there, and a pin that lies across its layer's tracks (on the
+  left and right sides) is drawn on to the next track outside;
 - the outputs carry the ring. `design_routed.def` has the pads,
   corners and fillers as fixed components, each port's net on its
   pad's core pin, and for each port a chip pin `<port>_PAD`
@@ -1598,7 +1599,14 @@ a chip that can be made:
   check for opens finds that;
 - **pads are not timed.** Timing starts and ends at the pads' core
   pins, with the constraints and the drive the ports were given. A
-  pad's own delay (its Liberty file) is not read;
+  pad's own delay (its Liberty file) is not read. `design.sdc`, the
+  SPEF files and the gate netlist describe the core as the block it
+  is inside the ring: they name the design's ports, not the pads'
+  pins or the `_PAD` pins;
+- the wires from the pads to the core are long. An output's last
+  gate may be too weak for its wire (the build says which nets are
+  slower than the transition limit), and gates on long input wires
+  may break the antenna rules: `--diode-cell` mends those;
 - **no bond pads, no seal ring, no density fill.** IHP makes those
   with KLayout scripts over the finished layout (`sealring.py`,
   `bondpad.py`, `filler.py` in the PDK);

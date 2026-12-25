@@ -86,6 +86,11 @@ fn pads() -> PadRingOptions {
 
 /// `Sum` placed inside its ring with its clock tree, and its wires
 fn chip() -> (Built, Wired) {
+    chip_in(pads())
+}
+
+/// `Sum` placed inside a ring with its clock tree, and its wires
+fn chip_in(pads: PadRingOptions) -> (Built, Wired) {
     let liberty = parse_liberty(LIBERTY).expect("the library parses");
     let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
     let library = import_liberty_with(&liberty, &clock_buffers, &clock_buffers, &[])
@@ -95,7 +100,7 @@ fn chip() -> (Built, Wired) {
         utilization: 0.5,
         tap: Some(("demo_sc__tap_1".to_string(), 13.0)),
         power: Some(PowerOptions::default()),
-        pads: Some(pads()),
+        pads: Some(pads),
         ..Default::default()
     };
     let built = build_in(library, lef(), SUM, None, floorplan);
@@ -152,23 +157,11 @@ fn ring_metal(built: &Built) -> Vec<(String, Box, Option<usize>, usize)> {
     metal
 }
 
-#[test]
-fn a_design_in_a_pad_ring_is_routed_to_its_pads() {
-    let (built, wired) = chip();
+/// What the tests ask of a chip's wires at its pads, measured on the
+/// wires as drawn
+fn joined_to_its_pads(built: &Built, wired: &Wired) {
     let design = &built.placed.design;
     let ring = design.ring.as_ref().expect("the design has its ring");
-
-    // The ring: four pads of 80 um west and east make the inside 320 um
-    // high; two south make it 160 um wide
-    assert_eq!(ring.inside, (320_000, 320_000, 480_000, 640_000));
-    assert_eq!(design.die, (0, 0, 800_000, 960_000));
-    assert_eq!(ring.ports.len(), 9);
-    // Every cell of the design lies inside the ring, clear of it
-    for c in &design.components {
-        let b = c.covers();
-        assert!(b.0 >= 320_000 && b.1 >= 320_000 && b.2 <= 480_000 && b.3 <= 640_000);
-    }
-
     // Every net is drawn, in one piece, onto every pin: a port's pin is
     // its pad's
     let unrouted: Vec<&str> = wired
@@ -178,7 +171,7 @@ fn a_design_in_a_pad_ring_is_routed_to_its_pads() {
         .collect();
     assert!(unrouted.is_empty(), "{unrouted:?}");
     assert!(wired.violations.is_empty(), "{:?}", wired.violations);
-    assert!(in_one_piece(&built, &wired) >= 9);
+    assert!(in_one_piece(built, wired) >= 9);
     for seat in &ring.ports {
         let pin = &design.pins[seat.port];
         let pad = &ring.cells[seat.cell];
@@ -198,14 +191,14 @@ fn a_design_in_a_pad_ring_is_routed_to_its_pads() {
     // layers over its own pins, as IHP's do: there the port's net may
     // lie in the blocked sheet only inside the pin itself, and near the
     // sheet only as the piece that leaves the pin.
-    let metal = ring_metal(&built);
+    let metal = ring_metal(built);
     let inside = |a: Box, b: Box| a.0 >= b.0 && a.1 >= b.1 && a.2 <= b.2 && a.3 <= b.3;
     let (mut measured, mut on_a_pin) = (0u64, 0u64);
     for (n, net) in design.nets.iter().enumerate() {
         if wired.nets[n].is_none() {
             continue;
         }
-        for (layer, a) in metal_of(&built, &wired, n).shapes {
+        for (layer, a) in metal_of(built, wired, n).shapes {
             let rule = built
                 .lef
                 .layers
@@ -275,6 +268,57 @@ fn a_design_in_a_pad_ring_is_routed_to_its_pads() {
         }
     }
     assert!(vias > 20);
+}
+
+/// The same design with its thin-pinned input pads at the bottom and
+/// its outputs at the top: there a pad's pin runs along its layer's
+/// tracks, and a track beside the pin lies in the pad's own metal. (On
+/// IHP's pads a wire on such a track, joined to the pin by a piece of
+/// metal inside the pad, left a notch beside the pin narrower than the
+/// layer's spacing.)
+#[test]
+fn pads_at_the_bottom_and_top_are_joined_inside_their_pins() {
+    let pad = |name: &str, cell: &str, port: Option<String>| PadSpec {
+        name: name.to_string(),
+        cell: format!("demo_io__{cell}"),
+        port,
+        pin: None,
+    };
+    let mut ring = pads();
+    ring.south = (0..4)
+        .map(|i| pad(&format!("u_a_{i}"), "in", Some(format!("a[{i}]"))))
+        .chain([pad("u_clk", "in", Some("clk".into()))])
+        .collect();
+    ring.north = (0..4)
+        .map(|i| pad(&format!("u_q_{i}"), "out", Some(format!("q[{i}]"))))
+        .collect();
+    ring.west = vec![pad("u_vdd", "vdd", None)];
+    ring.east = vec![pad("u_vss", "vss", None)];
+    let (built, wired) = chip_in(ring);
+    let design = &built.placed.design;
+    // Five pads of 80 um south make the inside 400 um wide
+    assert_eq!(design.die, (0, 0, 1_040_000, 720_000));
+    joined_to_its_pads(&built, &wired);
+}
+
+#[test]
+fn a_design_in_a_pad_ring_is_routed_to_its_pads() {
+    let (built, wired) = chip();
+    let design = &built.placed.design;
+    let ring = design.ring.as_ref().expect("the design has its ring");
+
+    // The ring: four pads of 80 um west and east make the inside 320 um
+    // high; two south make it 160 um wide
+    assert_eq!(ring.inside, (320_000, 320_000, 480_000, 640_000));
+    assert_eq!(design.die, (0, 0, 800_000, 960_000));
+    assert_eq!(ring.ports.len(), 9);
+    // Every cell of the design lies inside the ring, clear of it
+    for c in &design.components {
+        let b = c.covers();
+        assert!(b.0 >= 320_000 && b.1 >= 320_000 && b.2 <= 480_000 && b.3 <= 640_000);
+    }
+
+    joined_to_its_pads(&built, &wired);
 
     // The rows stand on the grid the tracks are laid from the chip's
     // corner, so the cells' pins lie on tracks as without a ring
