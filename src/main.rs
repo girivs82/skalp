@@ -3441,11 +3441,22 @@ fn place_on_pdk(
             }
         )
     };
-    if let Some(measured) = placed.measured.as_ref().filter(|m| m.slow > 0) {
+    // Input pads measured with more to drive than their library allows
+    let pads_too = |heavy: usize| match heavy {
+        0 => String::new(),
+        1 => " and 1 input pad drove more than its library allows".to_string(),
+        heavy => format!(" and {heavy} input pads drove more than their library allows"),
+    };
+    if let Some(measured) = placed
+        .measured
+        .as_ref()
+        .filter(|m| m.slow > 0 || m.heavy > 0)
+    {
         println!(
-            "   Measured on the placed design, {} nets were still slower than that: {} \
-             drivers sized up, {} copied, {} buffers added",
+            "   Measured on the placed design, {} nets were still slower than that{}: {} \
+             cells sized, {} copied, {} buffers added",
             measured.slow,
+            pads_too(measured.heavy),
             measured.resized,
             measured.copies,
             measured.buffers - measured.copies
@@ -3454,12 +3465,13 @@ fn place_on_pdk(
     if let Some(repair) = wires
         .as_ref()
         .and_then(|wires| wires.repair.as_ref())
-        .filter(|repair| repair.slow > 0)
+        .filter(|repair| repair.slow > 0 || repair.heavy > 0)
     {
         println!(
-            "   On their routed wires {} nets were slower than that: {} drivers sized up, {} \
+            "   On their routed wires {} nets were slower than that{}: {} cells sized, {} \
              copied, {} buffers added, and the design routed again {}",
             repair.slow,
+            pads_too(repair.heavy),
             repair.resized,
             repair.copies,
             repair.buffers - repair.copies,

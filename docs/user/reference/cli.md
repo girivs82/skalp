@@ -453,8 +453,8 @@ a port that declares an `input_transition` slower than the target is
 not counted for that edge.
 
 ```
-   Measured on the placed design, 1 nets were still slower than that: 1 drivers sized up, 0 copied, 0 buffers added
-   On their routed wires 2 nets were slower than that: 1 drivers sized up, 1 copied, 0 buffers added, and the design routed again once
+   Measured on the placed design, 1 nets were still slower than that: 1 cells sized, 0 copied, 0 buffers added
+   On their routed wires 2 nets were slower than that: 1 cells sized, 1 copied, 0 buffers added, and the design routed again once
 ```
 
 **What a wire weighs.** No wire exists when the loads are repaired, so a
@@ -1780,9 +1780,17 @@ skalp build counter.sk -t gates ... --pad-ring counter.pads \
   chip whose pads force a ring far larger than its core (106 pads
   round a core 150 microns wide leave two millimetres of wire to the
   farthest pad); a core that fills its ring, or a stronger input pad,
-  is the remedy. Repair weighs a net by its wire as placed: a net
-  within a few hundredths of the limit there can be just over it on
-  its routed wire, and is then named too;
+  is the remedy;
+- a pad's wire is weighed again once it is routed, and a long way
+  across the ring can then weigh far more than the wire as placed was
+  taken to (on the ALU chip a wire of 1.8 mm taken as 0.23 pF weighed
+  0.31 pF routed). The repairs on the placed design and on the routed
+  wires therefore take a pad's net by what the timing analysis
+  measured: a pad over its limit there gets its buffer then, and
+  where a buffer stands at the core's edge already and its pin is
+  what puts the pad over, a buffer of the same kind with a lighter
+  pin takes its place. The build says how many pads were found so
+  ("... and 3 input pads drove more than their library allows");
 - the clock tree's builder does not know the pads yet: it takes a
   clock's port as the source the design declares, not as its pad. The
   finished tree is measured with the pad all the same.

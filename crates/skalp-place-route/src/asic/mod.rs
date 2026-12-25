@@ -548,6 +548,23 @@ fn slow_among(
     slow
 }
 
+/// The nets of input pads that the analysis weighs heavier than the
+/// pads' library lets their pad drive: name and load in femtofarads,
+/// the heaviest first
+fn heavy_nets(design: &Design, timing: &TimingReport) -> Vec<(String, f64)> {
+    let mut heavy: Vec<(String, f64)> = design
+        .nets
+        .iter()
+        .zip(&timing.net_slew_ps)
+        .filter(|(net, _)| !net.is_clock)
+        .filter_map(|(net, slew)| Some((net, (*slew)?)))
+        .filter(|(_, slew)| slew.heavy())
+        .map(|(net, slew)| (net.name.clone(), slew.load_ff))
+        .collect();
+    heavy.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    heavy
+}
+
 /// One round of load repair against what `timing` measured on `design`
 /// (see [`repair::repair_round`]), with the changed netlist carried onto
 /// the placement. `None` when the round found nothing it could change,
@@ -707,10 +724,12 @@ pub fn repair_measured(
         max_slew_ps: slew_ps,
         repaired_to_ps: aim_ps,
         slow: slow_nets(&placed.design, &timing, aim_ps).len(),
+        heavy: heavy_nets(&placed.design, &timing).len(),
         ..Default::default()
     };
     while report.rounds < MAX_MEASURED_ROUNDS
-        && !slow_nets(&placed.design, &timing, aim_ps).is_empty()
+        && !(slow_nets(&placed.design, &timing, aim_ps).is_empty()
+            && heavy_nets(&placed.design, &timing).is_empty())
     {
         let round = match measured_round(
             netlist,
@@ -1254,13 +1273,15 @@ pub fn route_and_repair(
             (repair_options, slew_ps, laid.timing.as_ref())
         {
             let slow = slow_nets(&placed.design, now, aim_ps);
+            let heavy = heavy_nets(&placed.design, now);
             let so_far = report.get_or_insert_with(|| MeasuredRepair {
                 max_slew_ps: slew_ps,
                 repaired_to_ps: aim_ps,
                 slow: slow.len(),
+                heavy: heavy.len(),
                 ..Default::default()
             });
-            if !slow.is_empty() && so_far.rounds < MAX_MEASURED_ROUNDS {
+            if !(slow.is_empty() && heavy.is_empty()) && so_far.rounds < MAX_MEASURED_ROUNDS {
                 round = match measured_round(
                     netlist,
                     library,
