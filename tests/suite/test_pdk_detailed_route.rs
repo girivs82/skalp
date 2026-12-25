@@ -132,14 +132,14 @@ pub(super) fn placed(
 
 /// One net's metal: layer name and rectangle, and its vias as the
 /// rectangles each joins (lower metal, upper metal)
-struct Metal {
-    shapes: Vec<(String, Box)>,
+pub(super) struct Metal {
+    pub(super) shapes: Vec<(String, Box)>,
     joins: Vec<(usize, usize)>,
     /// Of a via's two pads (by their place in `shapes`): its cuts
     cuts: HashMap<usize, Vec<Box>>,
 }
 
-fn metal_of(built: &Built, wired: &Wired, net: usize) -> Metal {
+pub(super) fn metal_of(built: &Built, wired: &Wired, net: usize) -> Metal {
     let design = &built.placed.design;
     let lef = &built.lef;
     let wiring = wired.nets[net].as_ref().expect("the net has wires");
@@ -345,7 +345,7 @@ fn a_net_is_a_tree_of_wire_however_its_branches_meet() {
 
 /// Whether every net's wires are one piece of metal that is on every
 /// pin of the net, measured on the shapes themselves: how many nets
-fn in_one_piece(built: &Built, wired: &Wired) -> usize {
+pub(super) fn in_one_piece(built: &Built, wired: &Wired) -> usize {
     let design = &built.placed.design;
     assert!(wired.unrouted.is_empty(), "{:?}", wired.unrouted);
     let mut checked = 0;

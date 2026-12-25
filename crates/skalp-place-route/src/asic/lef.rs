@@ -268,6 +268,9 @@ pub struct Cut {
     pub width: f64,
     /// From one cut's edge to the next cut's
     pub spacing: f64,
+    /// The most any rule of the layer asks from one cut's edge to the
+    /// next's (IHP's sg13g2 asks more of a cut with three neighbours)
+    pub most_spacing: f64,
     /// How far the metal below reaches beyond a cut: on two opposite
     /// sides, and on the other two
     pub below: (f64, f64),
@@ -887,6 +890,7 @@ impl<'a> Parser<'a> {
         let mut routing = false;
         let mut cut = false;
         let mut spacing = None;
+        let mut most_spacing = 0.0f64;
         let (mut below, mut above) = (None, None);
         let mut cut_resistance = 0.0;
         let mut direction = None;
@@ -1018,6 +1022,7 @@ impl<'a> Parser<'a> {
                     let value = self.number()?;
                     // Only the plain rule: one with conditions after the
                     // number is for cases a plain array does not meet
+                    most_spacing = most_spacing.max(value);
                     if self.statement()?.is_empty() && spacing.is_none() {
                         spacing = Some(value);
                     }
@@ -1121,6 +1126,7 @@ impl<'a> Parser<'a> {
                     name: name.to_string(),
                     width,
                     spacing,
+                    most_spacing: most_spacing.max(spacing),
                     below: below.unwrap_or((0.0, 0.0)),
                     above: above.unwrap_or((0.0, 0.0)),
                     resistance_ohm: cut_resistance,

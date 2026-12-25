@@ -327,6 +327,7 @@ skalp build design.sk -t gates -o build/gates \
 | `--hold-margin <ns>` | How much later than its hold check asks the earliest data must come (default 0): delay is added to that, as room for what routing changes |
 | `--no-hold-repair` | Add no delay where data comes too early: hold violations are reported only |
 | `--no-global-route` | Do not route the nets over the routing grid: no congestion report, no `design.guide`, and timing stays that of the placement's estimated wires. See "Global routing" below |
+| `--pad-ring <file>` | A pad ring to set round the core: a file that names the pad cells' site, the corner and filler cells, the space to the chip's edge, and side by side each pad with the port it carries. The pad cells' LEF goes with `--lef`, their GDS with `--cell-gds`. See "A pad ring" below |
 | `--cell-gds <file>` | The PDK's GDS file of its cells' layouts (`CELL_GDS` or `GDS_FILES` in a LibreLane PDK configuration). Repeatable. With `--gds-layer-map` the routed design is written as `design_routed.gds`. See "The layout as GDS" below |
 | `--gds-layer-map <file>` | The PDK's stream-out layer map: the GDS layer for the wires, vias, pins and pin names on each LEF layer (`KLAYOUT_DEF_LAYER_MAP` in a LibreLane PDK configuration) |
 | `--no-detailed-route` | Do not draw the routed nets' wires on the tracks: no `design_routed.def`. See "Detailed routing" below |
@@ -1501,6 +1502,120 @@ this file also has what only the layout has:
 
 It is written whenever the design has a power grid (not with
 `--no-power-grid`).
+
+**A pad ring.** A design built as above is a block: its ports are pins
+on the edge of the core, for a larger layout to join. A chip of its own
+has a ring of pad cells round the core instead, each port on a pad, and
+the chip's edge is the ring's. `--pad-ring <file>` builds the design
+so. The file says what the ring is made of and which pad stands where:
+
+```
+# IHP SG13G2: the counter of examples/counter.sk
+site          sg13g2_ioSite        # the pads' site in the LEF
+corner_site   sg13g2_cornerSite
+corner        sg13g2_Corner
+fillers       sg13g2_Filler10000 sg13g2_Filler4000 sg13g2_Filler2000 sg13g2_Filler1000 sg13g2_Filler400 sg13g2_Filler200
+edge_spacing  140                  # microns from the ring to the chip's edge
+core_supply   vdd vss              # the pads' pins that carry the core's supply
+
+south                              # from the left
+  u_clk    sg13g2_IOPadIn      clk
+  u_rst    sg13g2_IOPadIn      rst
+  u_vdd    sg13g2_IOPadVdd
+east                               # from the bottom
+  u_c0     sg13g2_IOPadOut4mA  count[0]
+  u_iovdd  sg13g2_IOPadIOVdd
+north                              # from the left
+  u_c1     sg13g2_IOPadOut4mA  count[1]
+  u_vss    sg13g2_IOPadVss
+west                               # from the bottom
+  u_c2     sg13g2_IOPadOut4mA  count[2]
+  u_iovss  sg13g2_IOPadIOVss
+```
+
+A line that starts at the margin is a setting or opens a side; an
+indented line is a pad of the side last opened: its instance's name,
+its cell, and the port of the design it carries (a bit of a bus by its
+index). A pad with no port is a supply pad. `#` starts a comment. The
+pad cells' LEF is given with `--lef` like the standard cells', and
+their layouts with `--cell-gds`:
+
+```bash
+skalp build counter.sk -t gates ... \
+    --lef $PDK/libs.ref/sg13g2_io/lef/sg13g2_io.lef \
+    --cell-gds $PDK/libs.ref/sg13g2_io/gds/sg13g2_io.gds \
+    --pad-ring counter.pads
+```
+
+- the ring: a row of pad sites on each side, `edge_spacing` from the
+  chip's edge (IHP asks 140 um there for the seal ring), a corner cell
+  where two rows meet, the pads of a side spread evenly over it (the
+  free length cut into equal gaps of whole sites, what is over shared
+  between the two ends), and every gap filled with the filler cells,
+  the widest that fits first. The rows, the corners and the cells'
+  orientations are OpenROAD's (`place_pad`, `place_corners`,
+  `place_io_fill`), the spread is LibreLane's: pads face the core,
+  south `N`, north `FS`, east `W`, west `FW`. The supply rails that
+  run through the pads join by abutment, as the pad library means
+  them to;
+- the chip's size follows: each side is as long as the core with its
+  margin or as that side's pads need, whichever is more, and the core
+  stands in the middle, its rows on the same grid of sites and tracks
+  as without a ring;
+- which pin of a pad a port takes is read from the pad's LEF: an input
+  port takes the pad's one signal output (`p2c` on IHP), an output
+  port its one signal input (`c2p`), and the pad's pin of the other
+  kind is the one that leaves the chip (`pad`). A pad with more pins
+  that could be it (an in-out pad) needs the pin named as a fourth
+  word: `u_d sg13g2_IOPadInOut4mA d p2c`. Every port needs a pad, and
+  no port two;
+- placement, timing and routing then run as for a block, with each
+  port where its pad's pin is. A pad's LEF blocks whole layers, and
+  the vias between them, over its own pins up to the pad's edge: the
+  router lays a net's metal in the ring's cells nowhere but inside
+  the pin its port sits on, sets no via there, and keeps vias the
+  most the cut layer's rules ask from a pad's edge. A pin too thin
+  for a track is drawn on along its own line past the pad's edge to a
+  via there, and a pin that lies across its layer's tracks (on the
+  left and right sides) is drawn on to the next track outside;
+- the outputs carry the ring. `design_routed.def` has the pads,
+  corners and fillers as fixed components, each port's net on its
+  pad's core pin, and for each port a chip pin `<port>_PAD`
+  (`count_PAD[3]` for a bit of a bus) on the pad's bond side with a
+  net of that name to the pad. The design's own port names stay the
+  nets between pads and core, so the timing reports, the SPEF and the
+  gate netlist read as for the block. `design_routed_powered.v` has
+  the pad instances between the `_PAD` ports and the core, and the
+  ring's supplies as ports; `design_routed.gds` has the ring's cells
+  and the chip's pins on the pads' bond metal.
+
+What a pad ring does not do yet, each a step of its own on the way to
+a chip that can be made:
+
+- **the core's supply is not joined to the supply pads.** The power
+  grid spans the core; the pads named by `core_supply` carry the same
+  net names, so the netlist and the DEF say they are one net, but no
+  metal runs from the pads' rails to the grid's straps. A layout
+  check for opens finds that;
+- **pads are not timed.** Timing starts and ends at the pads' core
+  pins, with the constraints and the drive the ports were given. A
+  pad's own delay (its Liberty file) is not read. `design.sdc`, the
+  SPEF files and the gate netlist describe the core as the block it
+  is inside the ring: they name the design's ports, not the pads'
+  pins or the `_PAD` pins;
+- the wires from the pads to the core are long. An output's last
+  gate may be too weak for its wire (the build says which nets are
+  slower than the transition limit), and gates on long input wires
+  may break the antenna rules: `--diode-cell` mends those;
+- **no bond pads, no seal ring, no density fill.** IHP makes those
+  with KLayout scripts over the finished layout (`sealring.py`,
+  `bondpad.py`, `filler.py` in the PDK);
+- **no pad that both drives and reads** is wired as such: a port takes
+  one pin of its pad, and an enable pin is left open;
+- only IHP's pad library has the sites a ring is built on. sky130's
+  and gf180mcu's pad LEFs name sites no LEF of theirs defines;
+- a chip DEF is written, not read back: `--floorplan` takes no DEF
+  with a ring.
 
 **Detailed routing.** After global routing the wires themselves are
 drawn, and `design_routed.def` holds the placed design with them

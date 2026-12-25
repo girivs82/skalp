@@ -104,19 +104,45 @@ pub fn powered_verilog(design: &Design, lef: &Lef) -> Result<String> {
         ports.push(verilog_name(&net.name));
         let _ = writeln!(declarations, "  inout {};", verilog_name(&net.name));
     }
+    // In a pad ring the chip's ports are the pads' bond sides, under
+    // their names outside, and the ring's own supplies; the design's
+    // ports are nets between the pads and the core
+    let ring = design.ring.as_ref();
+    let own_supplies = || {
+        ring.into_iter()
+            .flat_map(|ring| &ring.supplies)
+            .filter(|supply| !grid.nets.iter().any(|net| net.name == supply.net))
+    };
+    for supply in own_supplies() {
+        ports.push(verilog_name(&supply.net));
+        let _ = writeln!(declarations, "  inout {};", verilog_name(&supply.net));
+    }
+    // How a port is written on the bond side of its pad
+    let outside = |name: &str| match bus_bit(name) {
+        Some((base, bit)) if is_bus(base) => format!("{base}_PAD[{bit}]"),
+        _ => verilog_name(&super::pads::bond_name(name)),
+    };
     for pin in &design.pins {
         let direction = if pin.is_input { "input" } else { "output" };
         match bus_bit(&pin.name) {
             Some((base, _)) if is_bus(base) => {
                 if !declared.contains(&base) {
                     declared.push(base);
-                    ports.push(base.to_string());
-                    let _ = writeln!(
-                        declarations,
-                        "  {direction} [{}:0] {base};",
-                        widths[base].len() - 1
-                    );
+                    let width = widths[base].len() - 1;
+                    if ring.is_some() {
+                        ports.push(format!("{base}_PAD"));
+                        let _ = writeln!(declarations, "  {direction} [{width}:0] {base}_PAD;");
+                        let _ = writeln!(declarations, "  wire [{width}:0] {base};");
+                    } else {
+                        ports.push(base.to_string());
+                        let _ = writeln!(declarations, "  {direction} [{width}:0] {base};");
+                    }
                 }
+            }
+            _ if ring.is_some() => {
+                ports.push(outside(&pin.name));
+                let _ = writeln!(declarations, "  {direction} {};", outside(&pin.name));
+                let _ = writeln!(declarations, "  wire {};", verilog_name(&pin.name));
             }
             _ => {
                 ports.push(verilog_name(&pin.name));
@@ -182,6 +208,52 @@ pub fn powered_verilog(design: &Design, lef: &Lef) -> Result<String> {
             "  {} {} ({});",
             verilog_name(&component.cell),
             written(&component.name),
+            pins.join(", ")
+        );
+    }
+    // The pad ring's cells: a pad with its port's net on the core's side
+    // and the chip's port on the bond side, every cell with the supplies
+    // the ring carries
+    for (index, c) in ring
+        .into_iter()
+        .flat_map(|ring| ring.cells.iter().enumerate())
+    {
+        let ring = ring.expect("a cell of the ring has its ring");
+        let Some(cell) = lef.macros.get(&c.cell) else {
+            return Err(AsicError::Design(format!(
+                "`{}` is a `{}`, a cell the LEF given does not have",
+                c.name, c.cell
+            )));
+        };
+        let seat = ring.ports.iter().find(|seat| seat.cell == index);
+        let mut pins: Vec<String> = Vec::new();
+        for pin in cell.pins.values() {
+            let net = match pin.pin_use {
+                PinUse::Power | PinUse::Ground => ring
+                    .supplies
+                    .iter()
+                    .find(|supply| supply.pin == pin.name)
+                    .map(|supply| verilog_name(&supply.net)),
+                _ => seat.and_then(|seat| {
+                    let port = &design.pins[seat.port];
+                    if pin.name == seat.core_pin {
+                        Some(reference(port.net))
+                    } else if pin.name == seat.bond_pin {
+                        Some(outside(&port.name))
+                    } else {
+                        None
+                    }
+                }),
+            };
+            if let Some(net) = net {
+                pins.push(format!(".{}({net})", verilog_name(&pin.name)));
+            }
+        }
+        let _ = writeln!(
+            out,
+            "  {} {} ({});",
+            verilog_name(&c.cell),
+            written(&c.name),
             pins.join(", ")
         );
     }

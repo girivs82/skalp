@@ -162,6 +162,171 @@ impl Counter {
     );
 }
 
+// A chip of its own has pads round its core. `--pad-ring` names them in
+// a file, side by side, each with the port it carries: the chip's edge
+// is then the ring's, every port's net is drawn to its pad, and the
+// chip's pins are the pads' bond sides.
+#[test]
+fn test_build_sets_a_pad_ring_round_the_core() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = temp_dir.path().join("counter.sk");
+    fs::write(
+        &source,
+        r#"
+entity Counter {
+    in clk: clock
+    in rst: reset
+    out count: bit[4]
+}
+
+impl Counter {
+    signal c: bit[4] = 0
+    on(clk.rise) {
+        if (rst) {
+            c = 0
+        } else {
+            c = c + 1
+        }
+    }
+    count = c
+}
+"#,
+    )
+    .unwrap();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdk");
+    let ring = |west: &str| {
+        format!(
+            "# The counter's ring: two pads a side
+site          demo_io
+corner_site   demo_io_corner
+corner        demo_io__corner
+fillers       demo_io__fill_20 demo_io__fill_5 demo_io__fill_1
+edge_spacing  140     # to the chip's edge
+core_supply   vdd vss
+
+south
+  u_clk  demo_io__in   clk
+  u_rst  demo_io__in   rst
+east
+  u_c0   demo_io__out  count[0]
+  u_c1   demo_io__out  count[1]
+north
+  u_vdd  demo_io__vdd
+  u_vss  demo_io__vss
+west
+  u_c2   demo_io__out  count[2]
+{west}"
+        )
+    };
+    let build = |out: &Path, pads: &str| {
+        let file = temp_dir.path().join("counter.pads");
+        fs::write(&file, pads).unwrap();
+        Command::new(skalp_binary())
+            .arg("build")
+            .arg(&source)
+            .args(["-t", "gates", "--library-frequency", "50", "-o"])
+            .arg(out)
+            .arg("--library")
+            .arg(fixtures.join("demo_sc.lib"))
+            .arg("--lef")
+            .arg(fixtures.join("demo_sc.lef"))
+            .arg("--lef")
+            .arg(fixtures.join("demo_io.lef"))
+            .args(["--utilization", "40"])
+            .args(["--tap-cell", "demo_sc__tap_1", "--tap-distance", "13"])
+            .arg("--pad-ring")
+            .arg(&file)
+            .output()
+            .expect("Failed to execute command")
+    };
+
+    let out = temp_dir.path().join("chip");
+    let output = build(&out, &ring("  u_c3   demo_io__out  count[3]\n"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!stdout.contains("could not be routed"), "{stdout}");
+    assert!(
+        stdout.contains("No rule this router checks is broken"),
+        "{stdout}"
+    );
+
+    // Two pads of 80 um fill each side of the inside, which begins
+    // 140 um (to the edge) and 180 um (a pad's depth) from the corner:
+    // the chip is 2 x 320 + 160 um each way
+    let def = fs::read_to_string(out.join("design_routed.def")).unwrap();
+    assert!(def.contains("DIEAREA ( 0 0 ) ( 800000 800000 ) ;"), "{def}");
+    for line in [
+        // Each side's pads face the core, as OpenROAD turns them
+        "- u_clk demo_io__in + FIXED ( 320000 140000 ) N ;",
+        "- u_rst demo_io__in + FIXED ( 400000 140000 ) N ;",
+        "- u_c0 demo_io__out + FIXED ( 480000 320000 ) W ;",
+        "- u_c1 demo_io__out + FIXED ( 480000 400000 ) W ;",
+        "- u_vdd demo_io__vdd + FIXED ( 320000 480000 ) FS ;",
+        "- u_vss demo_io__vss + FIXED ( 400000 480000 ) FS ;",
+        "- u_c2 demo_io__out + FIXED ( 140000 320000 ) FW ;",
+        "- u_c3 demo_io__out + FIXED ( 140000 400000 ) FW ;",
+        // A corner where two sides meet
+        "- IO_CORNER_SOUTH_WEST_INST demo_io__corner + SOURCE DIST + FIXED ( 140000 140000 ) N ;",
+        "- IO_CORNER_NORTH_EAST_INST demo_io__corner + SOURCE DIST + FIXED ( 480000 480000 ) S ;",
+        // The chip's pins are the pads' bond sides
+        "- clk_PAD + NET clk_PAD + DIRECTION INPUT + USE SIGNAL",
+        "- count_PAD[3] + NET count_PAD[3] + DIRECTION OUTPUT + USE SIGNAL",
+        "- clk_PAD ( PIN clk_PAD ) ( u_clk pad ) + USE SIGNAL ;",
+        "- count_PAD[3] ( PIN count_PAD[3] ) ( u_c3 pad ) + USE SIGNAL ;",
+    ] {
+        assert!(def.contains(line), "the DEF lacks `{line}`");
+    }
+    // Each port's net runs from its pad's pin on the core's side, and
+    // has wires
+    for (net, pad) in [
+        ("clk", "( u_clk p2c )"),
+        ("rst", "( u_rst p2c )"),
+        ("count[0]", "( u_c0 c2p )"),
+        ("count[3]", "( u_c3 c2p )"),
+    ] {
+        let begin = def
+            .find(&format!("\n    - {net} {pad}"))
+            .unwrap_or_else(|| panic!("the DEF has no net {net} on {pad}"));
+        let end = begin + def[begin..].find(" ;\n").expect("the net ends");
+        assert!(def[begin..end].contains("+ ROUTED"), "{}", &def[begin..end]);
+    }
+    // The netlist for LVS has the pads between the chip's ports and the
+    // core
+    let netlist = fs::read_to_string(out.join("design_routed_powered.v")).unwrap();
+    assert!(netlist.contains("demo_io__in u_clk ("), "{netlist}");
+    assert!(netlist.contains(".pad(clk_PAD)"), "{netlist}");
+    assert!(netlist.contains(".p2c(clk)"), "{netlist}");
+
+    // A port without a pad stops the build, and says which
+    let output = build(&temp_dir.path().join("short"), &ring(""));
+    assert!(!output.status.success());
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(said.contains("count[3]"), "{said}");
+    // A line the file's format has no place for is named with its number
+    let output = build(
+        &temp_dir.path().join("wrong"),
+        &ring("  u_c3   demo_io__out  count[3]\nedge 140\n"),
+    );
+    assert!(!output.status.success());
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        said.contains("counter.pads:21: `edge` is no word of a pad ring's description"),
+        "{said}"
+    );
+}
+
 /// A library whose every flip-flop has a reset pin (IHP's sg13g2), and a
 /// LEF that marks no pin as a clock: a register that is never reset is
 /// built from the reset flip-flop with a tie cell of its own holding the

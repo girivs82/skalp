@@ -1276,6 +1276,14 @@ struct Stub {
     cost: i64,
 }
 
+/// How many tracks of the layer above, beyond either end of a pin with
+/// no place of the grid on it, the pin may be drawn on to
+const BEYOND: usize = 3;
+
+/// Per net whose port sits on a pad: the metal of the pad's pin there,
+/// layer and box
+type PadPins = HashMap<u32, Vec<(usize, Box)>>;
+
 /// Where a search step came from
 const FROM_TREE: u32 = u32::MAX;
 const FROM_STUB: u32 = 1 << 31;
@@ -1322,6 +1330,14 @@ impl Effort {
 #[derive(Clone)]
 struct Router<'a> {
     design: &'a Design,
+    /// With a pad ring: what the ring leaves free inside, and per net
+    /// the metal of the pad pin its port sits on (layer and box).
+    /// Outside the first a net's metal lies only inside the second.
+    ring: Option<(Box, PadPins)>,
+    /// Per routing layer, how far its metal is kept from other metal at
+    /// the least: that near a ring cell a net's metal lies only in
+    /// line with its pad's pin
+    ring_room: Vec<i64>,
     lef: &'a Lef,
     options: WiringOptions,
     lowest: usize,
@@ -1382,15 +1398,12 @@ struct Router<'a> {
 /// A cell's shape as placed
 pub(super) fn placed(design: &Design, component: usize, rect: &Rect) -> Box {
     let c = &design.components[component];
-    let (mut a, mut b) = (design.to_dbu(rect.x0), design.to_dbu(rect.x1));
-    let (mut lo, mut hi) = (design.to_dbu(rect.y0), design.to_dbu(rect.y1));
-    if c.orient.is_mirrored() {
-        (a, b) = (c.width - b, c.width - a);
-    }
-    if c.orient.is_upside_down() {
-        (lo, hi) = (c.height - hi, c.height - lo);
-    }
-    (c.x + a, c.y + lo, c.x + b, c.y + hi)
+    c.placed((
+        design.to_dbu(rect.x0),
+        design.to_dbu(rect.y0),
+        design.to_dbu(rect.x1),
+        design.to_dbu(rect.y1),
+    ))
 }
 
 /// The largest rectangles that lie inside the metal `rects` cover
@@ -1754,6 +1767,83 @@ impl<'a> Router<'a> {
                 }
             }
         }
+        let mut pad_pins = PadPins::default();
+        // The pad ring's cells: metal to keep off, but for the pin a
+        // port sits on, which is its net's
+        if let Some(ring) = &design.ring {
+            for (index, c) in ring.cells.iter().enumerate() {
+                let Some(cell) = lef.macros.get(&c.cell) else {
+                    continue;
+                };
+                let lies = |rect: &Rect| {
+                    c.placed((dbu(rect.x0), dbu(rect.y0), dbu(rect.x1), dbu(rect.y1)))
+                };
+                // The metal of the pins ports sit on, by layer
+                let mut seated: Vec<(usize, Box, u32)> = Vec::new();
+                for pin in cell.pins.values() {
+                    let net = ring
+                        .ports
+                        .iter()
+                        .find(|seat| seat.cell == index && seat.core_pin == pin.name)
+                        .map_or(NONE, |seat| design.pins[seat.port].net as u32);
+                    for (layer, rect) in &pin.shapes {
+                        if let Some(&slot) = slot_of.get(layer.as_str()) {
+                            shapes.add(slot, lies(rect), net);
+                            if net != NONE {
+                                seated.push((slot, lies(rect), net));
+                                pad_pins.entry(net).or_default().push((slot, lies(rect)));
+                            }
+                        }
+                    }
+                }
+                // A sheet of blocked metal over such a pin is the pin's
+                // as far round it as the layer keeps metal apart
+                for (layer, rect) in &cell.obstructions {
+                    // Where the cell blocks the cuts between two layers
+                    // no via of those may stand
+                    // (a blocked sheet is as many cuts side by side as
+                    // any rule counts: it is kept the most such a rule
+                    // asks away)
+                    if let Some((lower, cut)) =
+                        lef.layers.iter().enumerate().find_map(|(lower, below)| {
+                            below
+                                .cut_above
+                                .as_ref()
+                                .filter(|cut| cut.name == *layer)
+                                .map(|cut| (lower, cut))
+                        })
+                    {
+                        let more = dbu(cut.most_spacing - cut.spacing).max(0);
+                        let (x0, y0, x1, y1) = lies(rect);
+                        shapes.add(
+                            layers + lower,
+                            (x0 - more, y0 - more, x1 + more, y1 + more),
+                            NONE,
+                        );
+                    }
+                    let Some(&slot) = slot_of.get(layer.as_str()) else {
+                        continue;
+                    };
+                    let clearance = dbu(lef.layers[slot].spacing.farthest());
+                    let mut rest = vec![lies(rect)];
+                    for &(_, pin, net) in seated.iter().filter(|(on, ..)| *on == slot) {
+                        let mut left = Vec::new();
+                        for piece in rest {
+                            let (keep, with_pin) =
+                                super::pads::sheet_round_pins(piece, &[pin], clearance);
+                            left.extend(keep);
+                            for own in with_pin {
+                                shapes.add(slot, own, net);
+                            }
+                        }
+                        rest = left;
+                    }
+                    for piece in rest {
+                        shapes.add(slot, piece, NONE);
+                    }
+                }
+            }
+        }
         for port in &design.pins {
             if let Some(&slot) = slot_of.get(port.layer.as_str()) {
                 let (a, b, c, d) = port.shape;
@@ -1766,8 +1856,16 @@ impl<'a> Router<'a> {
         }
 
         let places = base as usize;
+        let ring = design.ring.as_ref().map(|ring| (ring.inside, pad_pins));
+        let ring_room: Vec<i64> = lef
+            .layers
+            .iter()
+            .map(|layer| dbu(layer.spacing.least()))
+            .collect();
         Ok(Router {
             design,
+            ring,
+            ring_room,
             lef,
             options,
             lowest,
@@ -1843,6 +1941,43 @@ impl<'a> Router<'a> {
 
     /// What laying a shape costs a net: `None` when it may not be laid
     fn price(&self, slot: usize, rect: Box, net: u32, scratch: &mut Vec<u32>) -> Option<i64> {
+        // In a pad ring's cells a net has no metal but inside the pad
+        // pin its port sits on: what a pad's LEF blocks round its pins
+        // is the pad's own metal, whatever room is measured to it. And
+        // nearer the ring's cells than its layer keeps metal apart, a
+        // net's metal lies only in line with that pin: beside the pin
+        // the pad's metal reaches to the pad's edge.
+        if let Some((inside, pins)) = &self.ring {
+            let within = |a: Box, b: Box| a.0 >= b.0 && a.1 >= b.1 && a.2 <= b.2 && a.3 <= b.3;
+            let room = self.ring_room.get(slot).copied().unwrap_or(0);
+            let (x0, y0, x1, y1) = rect;
+            let near = (x0 - room, y0 - room, x1 + room, y1 + room);
+            if !within(near, *inside) {
+                // What of the shape, with that room on towards the ring,
+                // lies in the ring: all of it, unless it reaches in over
+                // one side of the inside only
+                let over = [
+                    near.0 < inside.0,
+                    near.1 < inside.1,
+                    near.2 > inside.2,
+                    near.3 > inside.3,
+                ];
+                let in_ring = match over {
+                    [true, false, false, false] => (near.0, y0, near.2.min(inside.0), y1),
+                    [false, true, false, false] => (x0, near.1, x1, near.3.min(inside.1)),
+                    [false, false, true, false] => (near.0.max(inside.2), y0, near.2, y1),
+                    [false, false, false, true] => (x0, near.1.max(inside.3), x1, near.3),
+                    _ => near,
+                };
+                let on_its_pin = pins.get(&net).is_some_and(|pins| {
+                    pins.iter()
+                        .any(|&(layer, pin)| layer == slot && within(in_ring, pin))
+                });
+                if !on_its_pin {
+                    return None;
+                }
+            }
+        }
         scratch.clear();
         self.shapes.probe(slot, rect, net, scratch).ok()?;
         // Too near a cut of its own, or other nets' wires when those
@@ -1924,6 +2059,16 @@ impl<'a> Router<'a> {
     /// found no way without
     fn access_with(&self, pin: &NetPin, reach: bool) -> Vec<Stub> {
         let mut shapes: Vec<(usize, Box)> = Vec::new();
+        // A port that sits on a pad's pin
+        let pad: Option<Box> = match (pin, &self.design.ring) {
+            (NetPin::Port(index), Some(ring)) => ring
+                .ports
+                .iter()
+                .find(|seat| seat.port == *index)
+                .map(|seat| ring.cells[seat.cell].covers()),
+            _ => None,
+        };
+        let on_a_pad = pad.is_some();
         match pin {
             NetPin::Port(index) => {
                 let port = &self.design.pins[*index];
@@ -1996,6 +2141,7 @@ impl<'a> Router<'a> {
         }
         // Which of a via's shapes has to lie inside the pin
         let inside = usize::from(beyond);
+        let pin_metal = shapes.clone();
         let mut stubs: Vec<Stub> = Vec::new();
         let within = |list: &[i64], lo: i64, hi: i64| {
             let first = list.partition_point(|v| *v < lo);
@@ -2019,7 +2165,14 @@ impl<'a> Router<'a> {
                 if stops.is_empty() {
                     stops = within(&grid.stops, a, b);
                 }
-                for t in tracks {
+                // On a pad a wire lies inside the pin with its whole
+                // width, or not in the pad at all: beside the pin is the
+                // pad's own metal
+                if on_a_pad {
+                    tracks = within(&grid.tracks, lo + grid.half, hi - grid.half);
+                }
+                let on_the_grid = !tracks.is_empty() && !stops.is_empty();
+                for t in tracks.clone() {
                     for s in stops.clone() {
                         stubs.push(Stub {
                             place: grid.place(t, s),
@@ -2028,6 +2181,217 @@ impl<'a> Router<'a> {
                             pad: None,
                             below: None,
                             cost: 0,
+                        });
+                    }
+                }
+                // A pad's pin lies under the pad's own blocked metal, up
+                // to the pad's edge. On a pad at the chip's left or right
+                // it lies across its layer's tracks, and a wire along
+                // any of them stays inside the pad: the pin is drawn on
+                // across the tracks to one of the next beyond either end,
+                // at a stop of the grid on it, or else at its middle
+                // with a piece of wire along that track to either stop
+                // beside
+                if on_a_pad {
+                    let middle = (a + b) / 2;
+                    let middle = (middle + self.grain / 2).div_euclid(self.grain) * self.grain;
+                    // (a wire at a stop must lie inside the pin with its
+                    // whole width: beside the pin is the pad's metal)
+                    let whole = within(&grid.stops, a + grid.half, b - grid.half);
+                    let at: Vec<(i64, Option<usize>)> = if whole.is_empty() {
+                        vec![(middle, None)]
+                    } else {
+                        whole.map(|s| (grid.stops[s], Some(s))).collect()
+                    };
+                    let before = grid.tracks.partition_point(|v| *v < lo);
+                    let after = grid.tracks.partition_point(|v| *v <= hi);
+                    let outside = (before.saturating_sub(BEYOND)..before)
+                        .chain(after..(after + BEYOND).min(grid.tracks.len()));
+                    for t in outside {
+                        let across = grid.tracks[t];
+                        let (from, to) = if across > hi {
+                            ((hi - grid.half).max(lo), across + grid.half)
+                        } else {
+                            (across - grid.half, (lo + grid.half).min(hi))
+                        };
+                        let join = |across: i64, along: i64| {
+                            if grid.horizontal {
+                                (along, across)
+                            } else {
+                                (across, along)
+                            }
+                        };
+                        for &(along, stop) in &at {
+                            let (low, high) =
+                                (join(from, along - grid.half), join(to, along + grid.half));
+                            let drawn = Some((layer, (low.0, low.1, high.0, high.1)));
+                            let reach = (to - from).abs();
+                            if let Some(s) = stop {
+                                stubs.push(Stub {
+                                    place: grid.place(t, s),
+                                    vias: Vec::new(),
+                                    wire: None,
+                                    pad: drawn,
+                                    below: None,
+                                    cost: reach,
+                                });
+                                continue;
+                            }
+                            let next = grid.stops.partition_point(|v| *v < along);
+                            for s in [
+                                next.checked_sub(1),
+                                (next < grid.stops.len()).then_some(next),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                stubs.push(Stub {
+                                    place: grid.place(t, s),
+                                    vias: Vec::new(),
+                                    wire: Some((
+                                        g,
+                                        join(across, along),
+                                        join(across, grid.stops[s]),
+                                    )),
+                                    pad: drawn,
+                                    below: None,
+                                    cost: reach + (grid.stops[s] - along).abs(),
+                                });
+                            }
+                        }
+                    }
+                }
+                // (a cell's pin is left with the ways it has: drawn on
+                // like this, a pin made of several pieces can be met
+                // corner to corner, narrower than its layer allows)
+                if on_the_grid || !on_a_pad {
+                    continue;
+                }
+                // A pad's pin with no place of the grid on it (it is a
+                // strip a quarter of a micron thin, wherever the tracks
+                // lie). A point of the strip's middle line, on the
+                // manufacturing grid
+                let snap = |v: i64, lo: i64, hi: i64| {
+                    let s = (v + self.grain / 2).div_euclid(self.grain) * self.grain;
+                    if s < lo {
+                        s + self.grain
+                    } else if s > hi {
+                        s - self.grain
+                    } else {
+                        s
+                    }
+                };
+                // Where a track of its own layer crosses it between two
+                // stops: a piece of wire along the track to either
+                for t in tracks {
+                    let across = grid.tracks[t];
+                    let along = snap((a + b) / 2, a, b);
+                    if along < a || along > b {
+                        continue;
+                    }
+                    let join = |across: i64, along: i64| {
+                        if grid.horizontal {
+                            (along, across)
+                        } else {
+                            (across, along)
+                        }
+                    };
+                    let next = grid.stops.partition_point(|v| *v < along);
+                    for s in [
+                        next.checked_sub(1),
+                        (next < grid.stops.len()).then_some(next),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        stubs.push(Stub {
+                            place: grid.place(t, s),
+                            vias: Vec::new(),
+                            wire: Some((g, join(across, along), join(across, grid.stops[s]))),
+                            pad: None,
+                            below: None,
+                            cost: (grid.stops[s] - along).abs(),
+                        });
+                    }
+                }
+                // Where a track of the layer above crosses it: a via
+                // on the strip's middle line there, and a piece of wire
+                // along that track to either stop beside it
+                let (Some(via), Some(upper)) =
+                    (self.up.get(g).copied().flatten(), self.grids.get(g + 1))
+                else {
+                    continue;
+                };
+                let (lo, a) = upper.split((rect.0, rect.1));
+                let (hi, b) = upper.split((rect.2, rect.3));
+                let along = snap((a + b) / 2, a, b);
+                if along < a || along > b {
+                    continue;
+                }
+                let join = |across: i64, along: i64| {
+                    if upper.horizontal {
+                        (along, across)
+                    } else {
+                        (across, along)
+                    }
+                };
+                for t in within(&upper.tracks, lo, hi) {
+                    let across = upper.tracks[t];
+                    let next = upper.stops.partition_point(|v| *v < along);
+                    for s in [
+                        next.checked_sub(1),
+                        (next < upper.stops.len()).then_some(next),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        stubs.push(Stub {
+                            place: upper.place(t, s),
+                            vias: vec![(via, join(across, along))],
+                            wire: Some((g + 1, join(across, along), join(across, upper.stops[s]))),
+                            pad: None,
+                            below: None,
+                            cost: self.via_cost + (upper.stops[s] - along).abs(),
+                        });
+                    }
+                }
+                // Where no via may stand on the strip (a pad blocks the
+                // layer above over its own pins, up to its edge): the
+                // strip drawn on along its own layer, off the tracks,
+                // to one of the next tracks of the layer above beyond
+                // either end, and the via there
+                let before = upper.tracks.partition_point(|v| *v < lo);
+                let after = upper.tracks.partition_point(|v| *v <= hi);
+                let outside = (before.saturating_sub(BEYOND)..before)
+                    .chain(after..(after + BEYOND).min(upper.tracks.len()));
+                for t in outside {
+                    let across = upper.tracks[t];
+                    // From inside the strip's end to the via's middle
+                    let (from, to) = if across > hi {
+                        ((hi - grid.half).max(lo), across)
+                    } else {
+                        (across, (lo + grid.half).min(hi))
+                    };
+                    let drawn = if upper.horizontal {
+                        (along - grid.half, from, along + grid.half, to)
+                    } else {
+                        (from, along - grid.half, to, along + grid.half)
+                    };
+                    let next = upper.stops.partition_point(|v| *v < along);
+                    for s in [
+                        next.checked_sub(1),
+                        (next < upper.stops.len()).then_some(next),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        stubs.push(Stub {
+                            place: upper.place(t, s),
+                            vias: vec![(via, join(across, along))],
+                            wire: Some((g + 1, join(across, along), join(across, upper.stops[s]))),
+                            pad: Some((layer, drawn)),
+                            below: None,
+                            cost: self.via_cost + (upper.stops[s] - along).abs() + (to - from),
                         });
                     }
                 }
@@ -2224,6 +2588,32 @@ impl<'a> Router<'a> {
                     }
                 }
             }
+        }
+        // On a pad no metal of a way lies in the pad but inside the pin
+        // itself: what the pad's LEF blocks there is the pad's own
+        // metal, whatever the room measured to it
+        if let Some(pad) = pad {
+            let layers = self.lef.layers.len();
+            stubs.retain(|stub| {
+                self.stub_shapes(stub).into_iter().all(|(slot, metal)| {
+                    let within = (
+                        metal.0.max(pad.0),
+                        metal.1.max(pad.1),
+                        metal.2.min(pad.2),
+                        metal.3.min(pad.3),
+                    );
+                    slot >= layers
+                        || within.0 >= within.2
+                        || within.1 >= within.3
+                        || pin_metal.iter().any(|&(layer, pin)| {
+                            layer == slot
+                                && within.0 >= pin.0
+                                && within.1 >= pin.1
+                                && within.2 <= pin.2
+                                && within.3 <= pin.3
+                        })
+                })
+            });
         }
         stubs
     }

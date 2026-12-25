@@ -317,6 +317,17 @@ enum Commands {
         #[arg(long, value_name = "CELL")]
         fill_cell: Vec<String>,
 
+        /// A pad ring to set round the core (with --lef, whose files
+        /// must describe the pad cells too): a file that names the pad
+        /// site, the corner and filler cells, the space to the chip's
+        /// edge, and side by side each pad with the port of the design
+        /// it carries (see `docs/user/cli.md`, "A pad ring"). The chip's
+        /// edge is then the ring's, every port's net is routed to its
+        /// pad, and the chip's pins are the pads' bond sides, named
+        /// `<port>_PAD`
+        #[arg(long, value_name = "FILE")]
+        pad_ring: Option<PathBuf>,
+
         /// The PDK's GDS file of its cells' layouts (with --lef); may be
         /// given more than once. With it and --gds-layer-map the routed
         /// design is written as `design_routed.gds`: the cells in use
@@ -1366,6 +1377,7 @@ fn main() -> Result<()> {
             no_timing_driven,
             clock_buffer,
             fill_cell,
+            pad_ring,
             cell_gds,
             gds_layer_map,
             diode_cell,
@@ -1472,6 +1484,7 @@ fn main() -> Result<()> {
                     clock_tree: !no_clock_tree,
                     clock_buffers: clock_buffer,
                     fill_cells: fill_cell,
+                    pad_ring,
                     cell_gds,
                     gds_layer_map,
                     diode_cells: diode_cell,
@@ -2988,6 +3001,8 @@ struct PlacementBuildOptions {
     clock_buffers: Vec<String>,
     /// Cell-name patterns of the cells that fill the rows' free sites
     fill_cells: Vec<String>,
+    /// The description of the pad ring to set round the core
+    pad_ring: Option<PathBuf>,
     /// The PDK's GDS files of its cells, and its stream-out layer map:
     /// with both the routed design is written as GDS
     cell_gds: Vec<PathBuf>,
@@ -3047,10 +3062,16 @@ fn place_on_pdk(
              to their neighbours, so loads and delays read low"
         );
     }
+    let pads = placement
+        .pad_ring
+        .as_deref()
+        .map(asic::pads::PadRingOptions::read)
+        .transpose()?;
     let options = asic::FloorplanOptions {
         utilization: placement.utilization_percent / 100.0,
         tap: placement.tap.clone(),
         power: placement.power,
+        pads,
         ..Default::default()
     };
     let path = output_dir.join("design_placed.def");

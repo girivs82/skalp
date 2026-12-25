@@ -3996,6 +3996,33 @@ pub(super) fn fixed_metal<'l>(design: &Design, lef: &'l Lef) -> Vec<Rail<'l>> {
     metal
 }
 
+/// The metal of the pad ring's cells, placed: every pin and obstruction
+/// of the pads, corners and fillers on the routing layers
+pub(super) fn ring_metal<'l>(design: &Design, lef: &'l Lef) -> Vec<Rail<'l>> {
+    let mut metal = Vec::new();
+    let Some(ring) = &design.ring else {
+        return metal;
+    };
+    for c in &ring.cells {
+        let Some(cell) = lef.macros.get(&c.cell) else {
+            continue;
+        };
+        for (layer, rect) in cell.metal() {
+            let Some(layer) = lef.layers.iter().find(|l| l.name == *layer) else {
+                continue;
+            };
+            let lies = c.placed((
+                design.to_dbu(rect.x0),
+                design.to_dbu(rect.y0),
+                design.to_dbu(rect.x1),
+                design.to_dbu(rect.y1),
+            ));
+            metal.push((layer.name.as_str(), lies));
+        }
+    }
+    metal
+}
+
 /// The wires of the power grid: the rows' rails and the straps and via
 /// pads over them
 pub(super) fn power_metal<'l>(design: &Design, lef: &'l Lef) -> Vec<Rail<'l>> {
@@ -4031,7 +4058,7 @@ fn grid_metal<'l>(design: &Design, lef: &'l Lef) -> Vec<(&'l str, Box, bool)> {
 /// The metal cells have of their own, placed: pins and obstructions (not
 /// the power pins that are pieces of the rows' rails)
 fn cell_metal<'l>(design: &Design, lef: &'l Lef) -> Vec<Rail<'l>> {
-    let mut metal = Vec::new();
+    let mut metal = ring_metal(design, lef);
     for c in &design.components {
         let Some(cell) = lef.macros.get(&c.cell) else {
             continue;
@@ -4055,15 +4082,13 @@ fn cell_metal<'l>(design: &Design, lef: &'l Lef) -> Vec<Rail<'l>> {
             rest.chain(power_rails).collect()
         };
         for (layer, rect) in shapes {
-            let (mut a, mut b) = (design.to_dbu(rect.x0), design.to_dbu(rect.x1));
-            let (mut lo, mut hi) = (design.to_dbu(rect.y0), design.to_dbu(rect.y1));
-            if c.orient.is_mirrored() {
-                (a, b) = (c.width - b, c.width - a);
-            }
-            if c.orient.is_upside_down() {
-                (lo, hi) = (c.height - hi, c.height - lo);
-            }
-            metal.push((layer.as_str(), (c.x + a, c.y + lo, c.x + b, c.y + hi)));
+            let lies = c.placed((
+                design.to_dbu(rect.x0),
+                design.to_dbu(rect.y0),
+                design.to_dbu(rect.x1),
+                design.to_dbu(rect.y1),
+            ));
+            metal.push((layer.as_str(), lies));
         }
     }
     metal

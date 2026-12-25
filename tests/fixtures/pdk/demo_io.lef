@@ -1,0 +1,423 @@
+# Made-up pad cells for tests of the pad ring, beside demo_sc.lef: an
+# input and an output pad, supply pads, a corner and fillers, 180 um
+# deep with the bond edge at y = 0 and the core's side at y = 180, and
+# the core supply's rails on met3 along that side
+
+VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+
+SITE demo_io
+  CLASS PAD ;
+  SYMMETRY R90 ;
+  SIZE 1.000 BY 180.000 ;
+END demo_io
+
+SITE demo_io_corner
+  CLASS PAD ;
+  SYMMETRY R90 ;
+  SIZE 180.000 BY 180.000 ;
+END demo_io_corner
+
+MACRO demo_io__corner
+  CLASS PAD SPACER ;
+  ORIGIN 0.000 0.000 ;
+  FOREIGN demo_io__corner 0.000 0.000 ;
+  SIZE 180.000 BY 180.000 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_io_corner ;
+  PIN vdd
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 160.000 180.000 178.000 ;
+    END
+  END vdd
+  PIN vss
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 140.000 180.000 158.000 ;
+    END
+  END vss
+  OBS
+    LAYER met1 ;
+      RECT 0.000 0.000 180.000 180.000 ;
+    LAYER met2 ;
+      RECT 0.000 0.000 180.000 180.000 ;
+    LAYER met3 ;
+      RECT 0.000 0.000 180.000 178.000 ;
+    LAYER via ;
+      RECT 0.000 0.000 180.000 180.000 ;
+    LAYER via2 ;
+      RECT 0.000 0.000 180.000 180.000 ;
+  END
+END demo_io__corner
+
+MACRO demo_io__fill_1
+  CLASS PAD SPACER ;
+  ORIGIN 0.000 0.000 ;
+  FOREIGN demo_io__fill_1 0.000 0.000 ;
+  SIZE 1.000 BY 180.000 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_io ;
+  PIN vdd
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 160.000 1.000 178.000 ;
+    END
+  END vdd
+  PIN vss
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 140.000 1.000 158.000 ;
+    END
+  END vss
+  OBS
+    LAYER met1 ;
+      RECT 0.000 0.000 1.000 180.000 ;
+    LAYER met2 ;
+      RECT 0.000 0.000 1.000 180.000 ;
+    LAYER met3 ;
+      RECT 0.000 0.000 1.000 178.000 ;
+    LAYER via ;
+      RECT 0.000 0.000 1.000 180.000 ;
+    LAYER via2 ;
+      RECT 0.000 0.000 1.000 180.000 ;
+  END
+END demo_io__fill_1
+
+MACRO demo_io__fill_5
+  CLASS PAD SPACER ;
+  ORIGIN 0.000 0.000 ;
+  FOREIGN demo_io__fill_5 0.000 0.000 ;
+  SIZE 5.000 BY 180.000 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_io ;
+  PIN vdd
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 160.000 5.000 178.000 ;
+    END
+  END vdd
+  PIN vss
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 140.000 5.000 158.000 ;
+    END
+  END vss
+  OBS
+    LAYER met1 ;
+      RECT 0.000 0.000 5.000 180.000 ;
+    LAYER met2 ;
+      RECT 0.000 0.000 5.000 180.000 ;
+    LAYER met3 ;
+      RECT 0.000 0.000 5.000 178.000 ;
+    LAYER via ;
+      RECT 0.000 0.000 5.000 180.000 ;
+    LAYER via2 ;
+      RECT 0.000 0.000 5.000 180.000 ;
+  END
+END demo_io__fill_5
+
+MACRO demo_io__fill_20
+  CLASS PAD SPACER ;
+  ORIGIN 0.000 0.000 ;
+  FOREIGN demo_io__fill_20 0.000 0.000 ;
+  SIZE 20.000 BY 180.000 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_io ;
+  PIN vdd
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 160.000 20.000 178.000 ;
+    END
+  END vdd
+  PIN vss
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 140.000 20.000 158.000 ;
+    END
+  END vss
+  OBS
+    LAYER met1 ;
+      RECT 0.000 0.000 20.000 180.000 ;
+    LAYER met2 ;
+      RECT 0.000 0.000 20.000 180.000 ;
+    LAYER met3 ;
+      RECT 0.000 0.000 20.000 178.000 ;
+    LAYER via ;
+      RECT 0.000 0.000 20.000 180.000 ;
+    LAYER via2 ;
+      RECT 0.000 0.000 20.000 180.000 ;
+  END
+END demo_io__fill_20
+
+MACRO demo_io__in
+  CLASS PAD INPUT ;
+  ORIGIN 0.000 0.000 ;
+  FOREIGN demo_io__in 0.000 0.000 ;
+  SIZE 80.000 BY 180.000 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_io ;
+  PIN pad
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met3 ;
+        RECT 5.000 0.000 75.000 3.000 ;
+    END
+  END pad
+  PIN p2c
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met2 ;
+        RECT 39.830 157.810 40.120 180.000 ;
+      LAYER met3 ;
+        RECT 39.725 179.710 40.225 180.000 ;
+    END
+  END p2c
+  PIN vdd
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 160.000 80.000 178.000 ;
+    END
+  END vdd
+  PIN vss
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 140.000 80.000 158.000 ;
+    END
+  END vss
+  OBS
+    LAYER met1 ;
+      RECT 0.000 0.000 80.000 180.000 ;
+    LAYER met2 ;
+      RECT 0.000 0.000 80.000 180.000 ;
+    LAYER met3 ;
+      RECT 0.000 0.000 80.000 178.000 ;
+    LAYER via ;
+      RECT 0.000 0.000 80.000 180.000 ;
+    LAYER via2 ;
+      RECT 0.000 0.000 80.000 180.000 ;
+  END
+END demo_io__in
+
+MACRO demo_io__out
+  CLASS PAD OUTPUT ;
+  ORIGIN 0.000 0.000 ;
+  FOREIGN demo_io__out 0.000 0.000 ;
+  SIZE 80.000 BY 180.000 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_io ;
+  PIN c2p
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met2 ;
+        RECT 38.145 167.000 41.855 180.000 ;
+      LAYER met3 ;
+        RECT 39.725 179.710 40.225 180.000 ;
+    END
+  END c2p
+  PIN pad
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met3 ;
+        RECT 5.000 0.000 75.000 3.000 ;
+    END
+  END pad
+  PIN vdd
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 160.000 80.000 178.000 ;
+    END
+  END vdd
+  PIN vss
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 140.000 80.000 158.000 ;
+    END
+  END vss
+  OBS
+    LAYER met1 ;
+      RECT 0.000 0.000 80.000 180.000 ;
+    LAYER met2 ;
+      RECT 0.000 0.000 80.000 180.000 ;
+    LAYER met3 ;
+      RECT 0.000 0.000 80.000 178.000 ;
+    LAYER via ;
+      RECT 0.000 0.000 80.000 180.000 ;
+    LAYER via2 ;
+      RECT 0.000 0.000 80.000 180.000 ;
+  END
+END demo_io__out
+
+MACRO demo_io__inout
+  CLASS PAD INOUT ;
+  ORIGIN 0.000 0.000 ;
+  FOREIGN demo_io__inout 0.000 0.000 ;
+  SIZE 80.000 BY 180.000 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_io ;
+  PIN c2p
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met2 ;
+        RECT 30.000 167.000 31.000 180.000 ;
+    END
+  END c2p
+  PIN c2p_en
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met2 ;
+        RECT 35.000 167.000 36.000 180.000 ;
+    END
+  END c2p_en
+  PIN p2c
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met2 ;
+        RECT 45.000 167.000 46.000 180.000 ;
+    END
+  END p2c
+  PIN pad
+    DIRECTION INOUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met3 ;
+        RECT 5.000 0.000 75.000 3.000 ;
+    END
+  END pad
+  PIN vdd
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 160.000 80.000 178.000 ;
+    END
+  END vdd
+  PIN vss
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 140.000 80.000 158.000 ;
+    END
+  END vss
+  OBS
+    LAYER met1 ;
+      RECT 0.000 0.000 80.000 180.000 ;
+    LAYER met2 ;
+      RECT 0.000 0.000 80.000 180.000 ;
+    LAYER met3 ;
+      RECT 0.000 0.000 80.000 178.000 ;
+    LAYER via ;
+      RECT 0.000 0.000 80.000 180.000 ;
+    LAYER via2 ;
+      RECT 0.000 0.000 80.000 180.000 ;
+  END
+END demo_io__inout
+
+MACRO demo_io__vdd
+  CLASS PAD POWER ;
+  ORIGIN 0.000 0.000 ;
+  FOREIGN demo_io__vdd 0.000 0.000 ;
+  SIZE 80.000 BY 180.000 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_io ;
+  PIN vdd
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 160.000 80.000 178.000 ;
+    END
+  END vdd
+  PIN vss
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 140.000 80.000 158.000 ;
+    END
+  END vss
+  OBS
+    LAYER met1 ;
+      RECT 0.000 0.000 80.000 180.000 ;
+    LAYER met2 ;
+      RECT 0.000 0.000 80.000 180.000 ;
+    LAYER met3 ;
+      RECT 0.000 0.000 80.000 178.000 ;
+    LAYER via ;
+      RECT 0.000 0.000 80.000 180.000 ;
+    LAYER via2 ;
+      RECT 0.000 0.000 80.000 180.000 ;
+  END
+END demo_io__vdd
+
+MACRO demo_io__vss
+  CLASS PAD POWER ;
+  ORIGIN 0.000 0.000 ;
+  FOREIGN demo_io__vss 0.000 0.000 ;
+  SIZE 80.000 BY 180.000 ;
+  SYMMETRY X Y R90 ;
+  SITE demo_io ;
+  PIN vdd
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 160.000 80.000 178.000 ;
+    END
+  END vdd
+  PIN vss
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met3 ;
+        RECT 0.000 140.000 80.000 158.000 ;
+    END
+  END vss
+  OBS
+    LAYER met1 ;
+      RECT 0.000 0.000 80.000 180.000 ;
+    LAYER met2 ;
+      RECT 0.000 0.000 80.000 180.000 ;
+    LAYER met3 ;
+      RECT 0.000 0.000 80.000 178.000 ;
+    LAYER via ;
+      RECT 0.000 0.000 80.000 180.000 ;
+    LAYER via2 ;
+      RECT 0.000 0.000 80.000 180.000 ;
+  END
+END demo_io__vss
+
+END LIBRARY

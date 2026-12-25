@@ -45,6 +45,7 @@ pub mod global;
 pub mod hold;
 pub mod lef;
 pub mod netlist;
+pub mod pads;
 pub mod power;
 pub mod repair;
 pub mod route;
@@ -434,6 +435,8 @@ fn carry_over(
         *pin = old.clone();
         pin.net = net;
     }
+    // The pad ring is the floorplan's, and the ports are where they were
+    next.ring = design.ring.clone();
     // The grid lies on the floorplan; cells that are new may bring
     // power pins of other names
     next.power = design.power.clone();
