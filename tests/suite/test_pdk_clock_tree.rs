@@ -89,6 +89,23 @@ pub(crate) fn build_on(
     source: &str,
     clock_slew_ps: Option<f64>,
 ) -> Built {
+    let floorplan = FloorplanOptions {
+        utilization: 0.5,
+        tap: Some(("demo_sc__tap_1".to_string(), 13.0)),
+        ..Default::default()
+    };
+    build_in(library, lef, source, clock_slew_ps, floorplan)
+}
+
+/// `source` placed in a floorplan on a library's cells, with its clock
+/// trees
+pub(crate) fn build_in(
+    library: TechLibrary,
+    lef: Lef,
+    source: &str,
+    clock_slew_ps: Option<f64>,
+    floorplan: FloorplanOptions,
+) -> Built {
     let rules = ExtractionRules::read_text(RULES, "demo_sc.rules").expect("the rules read");
     let hir = parse_and_build_hir(source).expect("the design parses");
     let mir = MirCompiler::new()
@@ -108,11 +125,6 @@ pub(crate) fn build_on(
     };
     let repair = asic::RepairOptions {
         rules: Some(rules.clone()),
-        ..Default::default()
-    };
-    let floorplan = FloorplanOptions {
-        utilization: 0.5,
-        tap: Some(("demo_sc__tap_1".to_string(), 13.0)),
         ..Default::default()
     };
     let placed = asic::place_for_timing(

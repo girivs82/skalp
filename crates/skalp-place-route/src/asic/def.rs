@@ -77,7 +77,36 @@ fn write(design: &Design, wired: Option<&Wired>) -> String {
         let _ = writeln!(out, "END VIAS");
     }
 
-    let _ = writeln!(out, "COMPONENTS {} ;", design.components.len());
+    let ring = design.ring.as_ref();
+    let seat_of = |port: usize| {
+        ring.and_then(|ring| ring.ports.iter().find(|seat| seat.port == port))
+            .map(|seat| (seat, &ring.expect("a seat has its ring").cells[seat.cell]))
+    };
+    let _ = writeln!(
+        out,
+        "COMPONENTS {} ;",
+        design.components.len() + ring.map_or(0, |ring| ring.cells.len())
+    );
+    // The pad ring first: its pads are cells of the chip, its corners
+    // and fillers are put in
+    if let Some(ring) = ring {
+        for (index, c) in ring.cells.iter().enumerate() {
+            let source = if ring.pads.iter().flatten().any(|pad| *pad == index) {
+                ""
+            } else {
+                " + SOURCE DIST"
+            };
+            let _ = writeln!(
+                out,
+                "    - {} {}{source} + FIXED ( {} {} ) {} ;",
+                c.name,
+                c.cell,
+                c.x,
+                c.y,
+                c.orient.name()
+            );
+        }
+    }
     for c in &design.components {
         let source = if c.physical_only {
             " + SOURCE DIST"
@@ -112,7 +141,30 @@ fn write(design: &Design, wired: Option<&Wired>) -> String {
             );
         }
     }
-    for pin in &design.pins {
+    for (index, pin) in design.pins.iter().enumerate() {
+        // A port on a pad leaves the chip on the pad's bond pin, under
+        // its name outside: the pin's highest metal
+        if let Some((seat, _)) = seat_of(index) {
+            let name = super::pads::bond_name(&pin.name);
+            let _ = write!(
+                out,
+                "    - {name} + NET {name} + DIRECTION {} + USE SIGNAL",
+                if pin.is_input { "INPUT" } else { "OUTPUT" }
+            );
+            if let Some((layer, lies)) = &seat.bond {
+                let (x, y) = ((lies.0 + lies.2) / 2, (lies.1 + lies.3) / 2);
+                let _ = write!(
+                    out,
+                    "\n      + PORT\n        + LAYER {layer} ( {} {} ) ( {} {} )\n        + FIXED ( {x} {y} ) N",
+                    lies.0 - x,
+                    lies.1 - y,
+                    lies.2 - x,
+                    lies.3 - y
+                );
+            }
+            let _ = writeln!(out, " ;");
+            continue;
+        }
         let _ = write!(
             out,
             "    - {} + NET {} + DIRECTION {} + USE SIGNAL",
@@ -132,15 +184,47 @@ fn write(design: &Design, wired: Option<&Wired>) -> String {
     }
     let _ = writeln!(out, "END PINS");
 
-    if let Some(grid) = &design.power {
-        write_power(&mut out, grid);
+    // The pads' own supplies, carried round the ring from cell to cell
+    let own: Vec<&super::pads::RingSupply> = ring
+        .iter()
+        .flat_map(|ring| &ring.supplies)
+        .filter(|supply| !supply.core || design.power.is_none())
+        .collect();
+    match &design.power {
+        Some(grid) => write_power(&mut out, grid, &own),
+        None if !own.is_empty() => {
+            let _ = writeln!(out, "SPECIALNETS {} ;", own.len());
+            write_ring_supplies(&mut out, &own);
+            let _ = writeln!(out, "END SPECIALNETS");
+        }
+        None => {}
     }
 
-    let _ = writeln!(out, "NETS {} ;", design.nets.len());
+    let _ = writeln!(
+        out,
+        "NETS {} ;",
+        design.nets.len() + ring.map_or(0, |ring| ring.ports.len())
+    );
+    // The nets between the pads and the bond side: each a pad's pin and
+    // the chip's pin on it, with no wire
+    for seat in ring.iter().flat_map(|ring| &ring.ports) {
+        let name = super::pads::bond_name(&design.pins[seat.port].name);
+        let pad = &ring.expect("a seat has its ring").cells[seat.cell];
+        let _ = writeln!(
+            out,
+            "    - {name} ( PIN {name} ) ( {} {} ) + USE SIGNAL ;",
+            pad.name, seat.bond_pin
+        );
+    }
     for (index, net) in design.nets.iter().enumerate() {
         let _ = write!(out, "    - {}", net.name);
         for pin in &net.pins {
             match pin {
+                // A port on a pad: the net is on the pad's pin
+                NetPin::Port(index) if seat_of(*index).is_some() => {
+                    let (seat, pad) = seat_of(*index).expect("the port has a seat");
+                    let _ = write!(out, " ( {} {} )", pad.name, seat.core_pin);
+                }
                 NetPin::Port(index) => {
                     let _ = write!(out, " ( PIN {} )", design.pins[*index].name);
                 }
@@ -199,8 +283,21 @@ fn write(design: &Design, wired: Option<&Wired>) -> String {
 
 /// The power grid's nets as special nets: the cells' pins on each, its
 /// rails and straps as paths along their middle, and its vias
-fn write_power(out: &mut String, grid: &PowerGrid) {
-    let _ = writeln!(out, "SPECIALNETS {} ;", grid.nets.len());
+fn write_ring_supplies(out: &mut String, supplies: &[&super::pads::RingSupply]) {
+    for supply in supplies {
+        let _ = writeln!(
+            out,
+            "    - {} ( * {} ) + USE {} ;",
+            supply.net,
+            supply.pin,
+            if supply.ground { "GROUND" } else { "POWER" }
+        );
+    }
+}
+
+fn write_power(out: &mut String, grid: &PowerGrid, ring: &[&super::pads::RingSupply]) {
+    let _ = writeln!(out, "SPECIALNETS {} ;", grid.nets.len() + ring.len());
+    write_ring_supplies(out, ring);
     for (index, net) in grid.nets.iter().enumerate() {
         let _ = write!(out, "    - {}", net.name);
         for pin in &net.pins {
@@ -395,6 +492,7 @@ pub fn read_def(text: &str, file: &str, lef: &Lef) -> Result<Design> {
         pins: Vec::new(),
         nets: Vec::new(),
         power: None,
+        ring: None,
     };
     // Pins name their nets before the nets are read
     let mut pin_nets: Vec<String> = Vec::new();

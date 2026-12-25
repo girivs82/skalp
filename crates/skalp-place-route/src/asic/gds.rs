@@ -380,7 +380,9 @@ pub fn write_gds(
     let mut copied: Vec<&str> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     let mut missing: Vec<&str> = Vec::new();
-    for component in &design.components {
+    // (the pad ring's cells are cells of the layout like any other)
+    let ring_cells = || design.ring.iter().flat_map(|ring| &ring.cells);
+    for component in design.components.iter().chain(ring_cells()) {
         let mut next = vec![component.cell.as_str()];
         while let Some(name) = next.pop() {
             if !seen.insert(name) {
@@ -431,7 +433,7 @@ pub fn write_gds(
     }
 
     // The components
-    for component in &design.components {
+    for component in design.components.iter().chain(ring_cells()) {
         // A cell's own point of origin lies at the lower left corner of
         // its outline as LEF draws it; turned, the outline's lower left
         // corner is where the component is placed
@@ -519,7 +521,23 @@ pub fn write_gds(
     }
 
     // The design's pins
-    for pin in design.pins.iter().filter(|pin| pin.placed) {
+    for (index, pin) in design.pins.iter().enumerate() {
+        // A port on a pad: the chip's pin is the pad's bond pin, under
+        // its name outside; the port's own metal is the pad's
+        let seat = design
+            .ring
+            .iter()
+            .flat_map(|ring| &ring.ports)
+            .find(|seat| seat.port == index);
+        if let Some(seat) = seat {
+            if let Some((layer, lies)) = &seat.bond {
+                top.pin(layer, *lies, &super::pads::bond_name(&pin.name));
+            }
+            continue;
+        }
+        if !pin.placed {
+            continue;
+        }
         let (x0, y0, x1, y1) = pin.shape;
         top.pin(
             &pin.layer,
@@ -575,7 +593,7 @@ pub fn write_gds(
         out,
         GdsReport {
             cells: copied.len(),
-            references: design.components.len(),
+            references: design.components.len() + ring_cells().count(),
             shapes: top.shapes,
             labels: top.labels,
             pins_left_out: top.pins_left_out,

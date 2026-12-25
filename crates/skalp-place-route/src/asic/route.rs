@@ -2122,6 +2122,7 @@ mod tests {
             pins: Vec::new(),
             nets: Vec::new(),
             power: None,
+            ring: None,
         };
         let y = (rows / 2) * side + 100;
         for net in 0..count {

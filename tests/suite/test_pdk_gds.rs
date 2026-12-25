@@ -42,6 +42,8 @@ fn cell_layer(layer: &str) -> Layer {
     match layer {
         "li1" => (67, 20),
         "met1" => (68, 20),
+        "met2" => (69, 20),
+        "met3" => (70, 20),
         other => panic!("the fixture's cells have pins on {other}"),
     }
 }
@@ -62,7 +64,7 @@ fn name(text: &str) -> Vec<u8> {
 
 /// 1e-3 and 1e-9 as GDS writes them: a user unit of a micron, a database
 /// unit of a nanometre
-const NANOMETRES: [u8; 16] = [
+pub(super) const NANOMETRES: [u8; 16] = [
     0x3e, 0x41, 0x89, 0x37, 0x4b, 0xc6, 0xa7, 0xf0, 0x39, 0x44, 0xb8, 0x2f, 0xa0, 0x9b, 0x5a, 0x54,
 ];
 /// 1e-3 and 5e-10: half nanometres
@@ -74,7 +76,11 @@ const HALF_NANOMETRES: [u8; 16] = [
 /// shapes, in `per_nm` database units a nanometre, and one more
 /// structure no design uses. Every cell refers to one structure they
 /// share, a mark at its origin.
-fn cell_file(lef: &skalp_place_route::asic::Lef, units: [u8; 16], per_nm: i64) -> Vec<u8> {
+pub(super) fn cell_file(
+    lef: &skalp_place_route::asic::Lef,
+    units: [u8; 16],
+    per_nm: i64,
+) -> Vec<u8> {
     let mut out = Vec::new();
     record(&mut out, 0x0002, &600i16.to_be_bytes());
     record(&mut out, 0x0102, &[0; 24]);
@@ -126,24 +132,24 @@ fn cell_file(lef: &skalp_place_route::asic::Lef, units: [u8; 16], per_nm: i64) -
 
 /// A GDS file as this test reads it
 #[derive(Default)]
-struct Read {
+pub(super) struct Read {
     units: Vec<u8>,
     /// Structures in the order they stand in the file
     order: Vec<String>,
-    structures: BTreeMap<String, Structure>,
+    pub(super) structures: BTreeMap<String, Structure>,
     /// The bytes of each structure, from its beginning to its end
     bytes: BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Default)]
-struct Structure {
-    boxes: Vec<(Layer, Box)>,
-    texts: Vec<(Layer, (i64, i64), String)>,
+pub(super) struct Structure {
+    pub(super) boxes: Vec<(Layer, Box)>,
+    pub(super) texts: Vec<(Layer, (i64, i64), String)>,
     /// Name, mirrored about the x axis first, turned by degrees, origin
-    refs: Vec<(String, bool, i64, (i64, i64))>,
+    pub(super) refs: Vec<(String, bool, i64, (i64, i64))>,
 }
 
-fn read(bytes: &[u8]) -> Read {
+pub(super) fn read(bytes: &[u8]) -> Read {
     let mut file = Read::default();
     let mut at = 0;
     let mut began = 0;
@@ -260,7 +266,7 @@ fn moved(by: (bool, i64, (i64, i64)), (x0, y0, x1, y1): Box) -> Box {
     (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
 }
 
-fn map() -> LayerMap {
+pub(super) fn map() -> LayerMap {
     LayerMap::read(MAP, "demo.map").expect("the map reads")
 }
 
@@ -715,11 +721,11 @@ fn a_cell_turned_any_of_the_eight_ways_is_laid_out_that_way() {
 }
 
 /// An instance: its name, its cell, and each pin with what it is on
-type Instance = (String, String, Vec<(String, String)>);
+pub(super) type Instance = (String, String, Vec<(String, String)>);
 
 /// The instances of a structural Verilog module as this test reads
 /// them: name, cell, and each pin with what it is on
-fn instances(text: &str) -> Vec<Instance> {
+pub(super) fn instances(text: &str) -> Vec<Instance> {
     text.lines()
         .filter_map(|line| {
             let line = line.trim().strip_suffix(");")?;

@@ -76,6 +76,27 @@ impl Orient {
         }
     }
 
+    /// Where a rectangle of a cell `width` by `height` as drawn lies,
+    /// from the lower left corner of the cell as placed in this
+    /// orientation (DEF's rule: the turned cell's lower left corner is
+    /// its placement point)
+    pub fn turned(
+        self,
+        (width, height): (i64, i64),
+        (x0, y0, x1, y1): (i64, i64, i64, i64),
+    ) -> (i64, i64, i64, i64) {
+        match self {
+            Orient::N => (x0, y0, x1, y1),
+            Orient::S => (width - x1, height - y1, width - x0, height - y0),
+            Orient::FN => (width - x1, y0, width - x0, y1),
+            Orient::FS => (x0, height - y1, x1, height - y0),
+            Orient::W => (height - y1, x0, height - y0, x1),
+            Orient::E => (y0, width - x1, y1, width - x0),
+            Orient::FW => (y0, x0, y1, x1),
+            Orient::FE => (height - y1, width - x1, height - y0, width - x0),
+        }
+    }
+
     /// A quarter turn, which a standard cell row never holds
     pub fn is_quarter_turn(self) -> bool {
         matches!(self, Orient::W | Orient::E | Orient::FW | Orient::FE)
@@ -106,6 +127,20 @@ pub struct Component {
     pub height: i64,
     /// Not in the netlist: put in by the floorplan (a well tap)
     pub physical_only: bool,
+}
+
+impl Component {
+    /// Where a rectangle of the cell as drawn (design units) lies on
+    /// the chip
+    pub fn placed(&self, rect: (i64, i64, i64, i64)) -> (i64, i64, i64, i64) {
+        let (a, b, c, d) = self.orient.turned((self.width, self.height), rect);
+        (self.x + a, self.y + b, self.x + c, self.y + d)
+    }
+
+    /// The box the cell covers on the chip
+    pub fn covers(&self) -> (i64, i64, i64, i64) {
+        self.placed((0, 0, self.width, self.height))
+    }
 }
 
 /// A row of placement sites
@@ -193,6 +228,9 @@ pub struct Design {
     pub nets: Vec<Net>,
     /// The power grid, once it is laid (or read from a DEF that has one)
     pub power: Option<super::power::PowerGrid>,
+    /// The pad ring round the core, when the design is a chip with
+    /// pads: its cells are no components of the design
+    pub ring: Option<super::pads::Ring>,
 }
 
 /// One end of a net as placement sees it: what it is on, and where on it
@@ -447,6 +485,7 @@ impl Design {
             pins,
             nets,
             power: None,
+            ring: None,
         })
     }
 

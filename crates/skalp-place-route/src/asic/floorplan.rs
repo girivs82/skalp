@@ -29,6 +29,10 @@ pub struct FloorplanOptions {
     /// The power grid to lay over the rows (see [`super::power`]). None
     /// is laid when not given.
     pub power: Option<PowerOptions>,
+    /// The pad ring to set round the core (see [`super::pads`]): the
+    /// chip's edge is then the ring's, and every port sits on its pad.
+    /// Without, the ports are pins on the edge of the core's margin.
+    pub pads: Option<super::pads::PadRingOptions>,
 }
 
 impl Default for FloorplanOptions {
@@ -39,6 +43,7 @@ impl Default for FloorplanOptions {
             core_margin_um: None,
             tap: None,
             power: None,
+            pads: None,
         }
     }
 }
@@ -237,12 +242,35 @@ pub fn floorplan(
         2 * margin_x + sites * site_w,
         2 * margin_y + rows * row_h,
     );
+    // With a pad ring the chip is the ring's, and the core with its
+    // margin sits in the middle of what the ring leaves free, on the
+    // manufacturing grid's multiples the sites are
+    let (mut shift_x, mut shift_y) = (0, 0);
+    if let Some(pads) = &options.pads {
+        // (a site and a row more than the core, to have that grid to
+        // set it on)
+        let ring = super::pads::ring(lef, pads, (design.die.2 + site_w, design.die.3 + row_h))?;
+        let (x0, y0, x1, y1) = ring.inside;
+        // The rows stand on multiples of the site and of the row's
+        // height from the chip's corner, as without a ring: the cells'
+        // pins lie on the tracks only there
+        let up = |v: i64, step: i64| (v + step - 1).div_euclid(step) * step;
+        shift_x = up(x0 + (x1 - x0 - design.die.2) / 2, site_w);
+        shift_y = up(y0 + (y1 - y0 - design.die.3) / 2, row_h);
+        if shift_x + design.die.2 > x1 || shift_y + design.die.3 > y1 {
+            return Err(AsicError::Design(
+                "the pad ring leaves the core no room on the rows' grid".into(),
+            ));
+        }
+        design.die = ring.die;
+        design.ring = Some(ring);
+    }
     design.rows = (0..rows)
         .map(|i| Row {
             name: format!("ROW_{i}"),
             site: site.name.clone(),
-            x: margin_x,
-            y: margin_y + i * row_h,
+            x: shift_x + margin_x,
+            y: shift_y + margin_y + i * row_h,
             orient: if i % 2 == 0 { Orient::N } else { Orient::FS },
             sites,
             step: site_w,
@@ -287,8 +315,22 @@ pub fn floorplan(
         }
     }
 
+    if let Some(pads) = &options.pads {
+        super::pads::seat_ports(&mut design, lef, pads)?;
+    }
     if let Some(power) = &options.power {
         design.power = Some(super::power::build(&design, lef, power)?);
+    }
+    // The pads' pins for the core's supply are on the grid's nets
+    if let (Some(ring), Some(grid)) = (design.ring.as_mut(), design.power.as_mut()) {
+        for supply in ring.supplies.iter_mut().filter(|s| s.core) {
+            if let Some(net) = grid.nets.iter_mut().find(|net| net.ground == supply.ground) {
+                supply.net = net.name.clone();
+                if !net.pins.contains(&supply.pin) {
+                    net.pins.push(supply.pin.clone());
+                }
+            }
+        }
     }
     Ok(design)
 }
@@ -296,6 +338,10 @@ pub fn floorplan(
 /// Place the pins in port order around the chip's edge: where they start
 /// before the cells say better
 pub fn spread_pins(design: &mut Design, lef: &Lef) -> Result<()> {
+    // Ports on pads stay on them
+    if design.ring.is_some() {
+        return Ok(());
+    }
     let (x0, y0, x1, y1) = design.die;
     let (w, h) = (x1 - x0, y1 - y0);
     let count = design.pins.len().max(1) as i64;
@@ -321,6 +367,10 @@ pub fn spread_pins(design: &mut Design, lef: &Lef) -> Result<()> {
 /// Move every pin to the edge point nearest the cells it connects, keeping
 /// each on a routing track of its own
 pub fn assign_pins(design: &mut Design, lef: &Lef) -> Result<()> {
+    // Ports on pads stay on them
+    if design.ring.is_some() {
+        return Ok(());
+    }
     let terminals = Terminals::of(design, lef);
     let wanted: Vec<(i64, i64)> = design
         .pins

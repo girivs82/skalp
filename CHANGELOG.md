@@ -377,6 +377,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the result is printed and written as `design_timing_<name>.rpt` and
   `.csv`. Nothing is repaired for a corner yet; a library of other
   cells is refused.
+- **A pad ring round the core** — a build on a PDK made a block, its
+  ports pins on the core's edge; a chip of its own needs pad cells
+  round the core, and placing them, their corners and fillers was
+  another tool's work. `--pad-ring <file>` builds the design inside a
+  ring: the file names the pads' site, the corner and filler cells,
+  the space to the chip's edge, and side by side each pad with the
+  port it carries. The pads of a side are spread evenly, every gap is
+  filled, the core stands in the middle, each port's net is routed to
+  its pad's pin, and the DEF, the GDS and the netlist for LVS carry
+  the ring with the chip's pins (`<port>_PAD`) on the pads' bond
+  side. Not yet: metal from the supply pads to the core's power grid,
+  timing through the pads, bond pads, the seal ring and density fill.
 - **A netlist with power for layout-versus-schematic checks** — the
   gate netlist has no power pins, no well taps and no fill cells, so
   an LVS tool given it and the layout found devices and nets the
