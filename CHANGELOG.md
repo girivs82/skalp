@@ -377,6 +377,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the result is printed and written as `design_timing_<name>.rpt` and
   `.csv`. Nothing is repaired for a corner yet; a library of other
   cells is refused.
+- **The wires of two pads keep apart** — side by side on neighbouring
+  tracks from the ring to the core, pads' wires bore more than twice
+  what they would alone, which put input pads over the load their
+  library allows and made outputs slow. The router now prices a
+  pad's wire within two tracks of another pad's, so they spread
+  where the space between ring and core has room. A chip's layout
+  with a pad ring changes; a block's does not
 - **Pads repaired by their routed wires' weight** — a pad's net was
   repaired by its wire as placed, which a long way across the ring
   can leave far lighter than the routed wire. The repairs on the

@@ -1582,6 +1582,16 @@ skalp build counter.sk -t gates ... \
   for a track is drawn on along its own line past the pad's edge to a
   via there, and a pin that lies across its layer's tracks (on the
   left and right sides) is drawn on to the next track outside;
+- the wires of two pads keep apart. The wires between ring and core
+  are the longest of a chip, and they leave the ring side by side: on
+  tracks next to each other for a millimetre or two, each bears more
+  than twice what it would alone (on IHP's Metal2 and Metal3 0.08 fF
+  a micron alone, up to 0.22 between two neighbours). To the router a
+  piece of a pad's wire within two tracks of another pad's wire on
+  the same layer therefore costs its length again, so the later of
+  two wires steps aside where there is room, which the space between
+  ring and core has, and runs beside the other only where it has no
+  other way;
 - the core's power grid takes its supply from the ring. The pads,
   fillers and corners carry the core's supply round the chip on rails
   of their own, the pins `core_supply` names (on IHP `vdd` and `vss`,
@@ -1776,15 +1786,10 @@ skalp build counter.sk -t gates ... --pad-ring counter.pads \
   none. The buffer's own net is then repaired like
   any other. Where the wire to the core
   alone is more than the pad may drive, no buffer in the core's rows
-  helps and none is set: the pad is named as above. That is so on a
-  chip whose pads force a ring far larger than its core (106 pads
-  round a core 150 microns wide leave two millimetres of wire to the
-  farthest pad); a core that fills its ring, or a stronger input pad,
-  is the remedy;
+  helps and none is set: the pad is named as above;
 - a pad's wire is weighed again once it is routed, and a long way
-  across the ring can then weigh far more than the wire as placed was
-  taken to (on the ALU chip a wire of 1.8 mm taken as 0.23 pF weighed
-  0.31 pF routed). The repairs on the placed design and on the routed
+  across the ring can then weigh other than the wire as placed was
+  taken to. The repairs on the placed design and on the routed
   wires therefore take a pad's net by what the timing analysis
   measured: a pad over its limit there gets its buffer then, and
   where a buffer stands at the core's edge already and its pin is
