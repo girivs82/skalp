@@ -385,9 +385,21 @@ pub struct NetSlew {
     /// The driver is an input port that declares how long its edge
     /// takes: nothing the port drives makes that edge faster or slower
     pub stated: bool,
+    /// What the net's driver has to drive, as the analysis weighs the
+    /// net's wire and pins, in femtofarads
+    pub load_ff: f64,
+    /// For the net of an input port on a pad the pads' library times:
+    /// the most that library lets the pad drive, in femtofarads
+    pub pad_most_ff: Option<f64>,
 }
 
 impl NetSlew {
+    /// Whether the net is its input pad's, and more than the pads'
+    /// library lets the pad drive
+    pub fn heavy(&self) -> bool {
+        self.pad_most_ff.is_some_and(|most| self.load_ff > most)
+    }
+
     /// Whether the net is slower than `limit_ps` by anything that what
     /// it drives could change. A declared edge is slow by declaration:
     /// the net of a port with one is over the limit only where its wire
@@ -2444,10 +2456,19 @@ impl<'a> Analysis<'a> {
                     }
                     On::Cell(_) => false,
                 };
+                let net = self.pins[driver].net;
+                let pad_most_ff = match self.pins[driver].on {
+                    On::Port(port) => self.port_pad.get(&port).and_then(|pad| pad.max_ff),
+                    On::Cell(_) => None,
+                };
                 slowest(driver).map(|slew| NetSlew {
                     driver_ps: slew,
                     slowest_ps: slew,
                     stated,
+                    load_ff: self.load[LATE][net][RISE]
+                        .total_ff
+                        .max(self.load[LATE][net][FALL].total_ff),
+                    pad_most_ff,
                 })
             })
             .collect();

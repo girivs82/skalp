@@ -1315,3 +1315,179 @@ fn a_net_too_heavy_for_its_input_pad_gets_one_buffer_at_the_cores_edge() {
         assert!(left.contains_key(net), "{net}: {left:?}");
     }
 }
+
+// After routing a pad's wire can weigh far more than it was taken to
+// as placed. Repair then goes by what the analysis measured: a pad's
+// net within its limit by the wire as placed and over it as measured
+// gets its buffer; and where a buffer stands at the core's edge
+// already and its pin is what puts the pad over, a buffer of the same
+// kind with a lighter pin takes its place.
+#[test]
+fn a_pad_measured_over_its_limit_is_repaired_by_that_measure() {
+    use skalp_lir::liberty::import_pad_library;
+    use skalp_lir::pdk_netlist::{physical_netlist, TimedDesign};
+    use skalp_place_route::asic::pads::pad_drivers;
+    use skalp_place_route::asic::repair::repair_round;
+    use skalp_place_route::asic::timing::{analyze, NetSlew, PadTiming, TimingOptions};
+    // The cells with a light pin on one buffer: 0.5 fF where every
+    // other buffer's weighs 2 fF
+    let cells_with_light = |buffer: &str| -> skalp_lir::TechLibrary {
+        let head = format!("cell (\"{buffer}\") {{");
+        let at = LIBERTY.find(&head).expect("the buffer is in the library");
+        let pin = "capacitance : 0.002;";
+        let within = LIBERTY[at..].find(pin).expect("the buffer has its pin") + at;
+        let text = format!(
+            "{}capacitance : 0.0005;{}",
+            &LIBERTY[..within],
+            &LIBERTY[within + pin.len()..]
+        );
+        let clock_buffers = vec!["demo_sc__buf_4".to_string(), "demo_sc__buf_8".to_string()];
+        import_liberty_with(
+            &parse_liberty(&text).expect("the library parses"),
+            &clock_buffers,
+            &clock_buffers,
+            &[],
+        )
+        .expect("the library imports")
+        .0
+    };
+    let pads_allowing = |limit_pf: f64| {
+        let text = pad_library("limited", 0.1, 0.0, 0.0, 0.0).replace(
+            "function : \"pad\";",
+            &format!("function : \"pad\"; max_capacitance : {limit_pf};"),
+        );
+        import_pad_library(&parse_liberty(&text).expect("the pad library parses"))
+            .expect("the pad library imports")
+            .0
+    };
+    // What the analysis measures on a chip, with the pads' library
+    let measure = |built: &Built, pads_library: &skalp_lir::TechLibrary| {
+        let timed = TimedDesign::of(&built.netlist, &built.constraints)
+            .expect("the constraints settle")
+            .expect("the design has a clock");
+        let libraries = [(&built.library, pads_library)];
+        let timing = PadTiming {
+            libraries: &libraries,
+            load_ff: 0.0,
+        };
+        analyze(
+            &built.netlist,
+            &built.library,
+            &built.placed.design,
+            &built.lef,
+            &timed,
+            &TimingOptions {
+                rules: Some(&built.rules),
+                propagated: true,
+                pads: Some(&timing),
+                ..Default::default()
+            },
+        )
+        .expect("the chip is timed")
+        .net_slew_ps
+    };
+    // One round of repair on a chip, by what was measured, with one
+    // net's measured load said to be another
+    let round = |built: &Built,
+                 cells: &skalp_lir::TechLibrary,
+                 pads_library: &skalp_lir::TechLibrary,
+                 said: Option<(&str, f64)>| {
+        let design = &built.placed.design;
+        let mut measured: Vec<Option<NetSlew>> = measure(built, pads_library);
+        if let Some((net, load_ff)) = said {
+            let n = design
+                .nets
+                .iter()
+                .position(|n| n.name == net)
+                .expect("the net is in the design");
+            measured[n].as_mut().expect("the net is measured").load_ff = load_ff;
+        }
+        let mut netlist = built.netlist.clone();
+        let view = physical_netlist(&netlist, cells).expect("the netlist can be placed");
+        let options = RepairOptions {
+            rules: Some(built.rules.clone()),
+            pads: pad_drivers(cells, pads_library),
+            ..Default::default()
+        };
+        let round = repair_round(
+            &mut netlist,
+            cells,
+            &view,
+            design,
+            &built.lef,
+            &options,
+            Some(&measured),
+        )
+        .expect("the round runs");
+        (round, netlist)
+    };
+    // The cells that read a net of the netlist
+    let reads = |netlist: &skalp_lir::GateNetlist, net: &str| -> Vec<String> {
+        let id = netlist
+            .nets
+            .iter()
+            .find(|n| n.name == net)
+            .expect("the net is in the netlist")
+            .id;
+        netlist
+            .cells
+            .iter()
+            .filter(|cell| cell.inputs.contains(&id))
+            .map(|cell| cell.cell_type.clone())
+            .collect()
+    };
+
+    // A chip built with no pad known to repair, and pads that may
+    // drive 20 fF: `a[2]` weighs less as placed, and nothing is done
+    // to it; measured at 30 fF it gets one buffer before all it drove
+    let roomy = pads_allowing(0.020);
+    let (plain, _) = chip();
+    let was = reads(&plain.netlist, "a[2]");
+    let (as_placed, netlist) = round(&plain, &plain.library, &roomy, None);
+    assert!(!as_placed.overloaded.iter().any(|net| net == "a[2]"));
+    assert_eq!(reads(&netlist, "a[2]"), was);
+    let (as_measured, netlist) = round(&plain, &plain.library, &roomy, Some(("a[2]", 30.0)));
+    assert!(as_measured.overloaded.iter().any(|net| net == "a[2]"));
+    assert_eq!(as_measured.buffers, as_placed.buffers + 1);
+    let now = reads(&netlist, "a[2]");
+    assert_eq!(now.len(), 1, "{now:?}");
+    assert!(now[0].starts_with("demo_sc__buf_"), "{now:?}");
+
+    // A chip built with pads that may drive 15 fF: `a[1]` has its
+    // buffer at the core's edge and its pad is within the limit.
+    // Measured 1 fF over it, the buffer's pin of 2 fF is what puts it
+    // over: with a pin of 0.5 fF on another buffer that drives the
+    // same in time, that one takes its place
+    let few = pads_allowing(0.015);
+    let (buffered, _) = chip_repaired(
+        pads(),
+        RepairOptions {
+            pads: pad_drivers(&plain.library, &few),
+            ..Default::default()
+        },
+    );
+    let stands = reads(&buffered.netlist, "a[1]");
+    assert_eq!(stands.len(), 1, "{stands:?}");
+    let lighter = if stands[0] == "demo_sc__buf_1" {
+        "demo_sc__buf_2"
+    } else {
+        "demo_sc__buf_1"
+    };
+    let cells = cells_with_light(lighter);
+    let (as_it_is, netlist) = round(&buffered, &cells, &few, None);
+    assert_eq!(as_it_is.resized, 0, "{as_it_is:?}");
+    assert_eq!(reads(&netlist, "a[1]"), stands);
+    let (over, netlist) = round(&buffered, &cells, &few, Some(("a[1]", 16.0)));
+    assert!(over.overloaded.iter().any(|net| net == "a[1]"));
+    assert_eq!(
+        (over.resized, over.buffers),
+        (1, as_it_is.buffers),
+        "{over:?}"
+    );
+    assert_eq!(reads(&netlist, "a[1]"), [lighter]);
+    // With every pin as heavy as the one that stands, nothing is to
+    // be gained and nothing is changed
+    let (same, netlist) = round(&buffered, &buffered.library, &few, Some(("a[1]", 16.0)));
+    assert_eq!(same.resized, 0, "{same:?}");
+    assert_eq!(reads(&netlist, "a[1]"), stands);
+}

@@ -377,6 +377,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the result is printed and written as `design_timing_<name>.rpt` and
   `.csv`. Nothing is repaired for a corner yet; a library of other
   cells is refused.
+- **Pads repaired by their routed wires' weight** — a pad's net was
+  repaired by its wire as placed, which a long way across the ring
+  can leave far lighter than the routed wire. The repairs on the
+  placed design and on the routed wires now take a pad's net by the
+  load timing analysis measured, and start for a pad over its limit
+  as they do for a slow net: the pad gets its buffer, or a buffer of
+  the same kind with a lighter pin where the pin is what puts it over
 - **Load repair knows the input pads** — with `--pad-library`, an
   input port's net is repaired for what its pad drives: the pad's own
   transition tables and its `max_capacitance` (an input port was

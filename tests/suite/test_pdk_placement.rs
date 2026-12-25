@@ -1601,6 +1601,8 @@ fn a_net_measured_slow_has_its_readers_parted_behind_buffers() {
                     driver_ps: if stated { slowest_ps } else { 0.0 },
                     slowest_ps,
                     stated,
+                    load_ff: 0.0,
+                    pad_most_ff: None,
                 })
             })
             .collect();

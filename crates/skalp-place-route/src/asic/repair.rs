@@ -115,6 +115,9 @@ pub struct MeasuredRepair {
     /// Nets measured slower than they are repaired to before anything
     /// was changed
     pub slow: usize,
+    /// Input pads whose nets were measured heavier than the pads'
+    /// library lets them drive before anything was changed
+    pub heavy: usize,
     /// Drivers replaced by a stronger cell
     pub resized: usize,
     /// Cells added: buffers behind a driver, and copies beside one
@@ -623,6 +626,21 @@ fn round_of(
         }
     }
 
+    // The net each cell drives, where nets were measured: a buffer
+    // behind a pad is chosen again for what its own net weighs
+    let mut drives: HashMap<usize, usize> = HashMap::default();
+    if measured.is_some() {
+        for (n, net) in design.nets.iter().enumerate() {
+            for pin in &net.pins {
+                if let super::NetPin::Cell { component, pin } = pin {
+                    if is_output(*component, pin) {
+                        drives.insert(*component, n);
+                    }
+                }
+            }
+        }
+    }
+
     for (n, net) in design.nets.iter().enumerate() {
         if net.is_clock {
             continue;
@@ -900,6 +918,20 @@ fn round_of(
         // its net is held to the line unless its wire alone is too much)
         let measure = measured.and_then(|measured| measured[n]);
         let slow = measure.is_some_and(|slew| slew.over(slew_ps));
+        // A pad's net is weighed as the analysis weighs it, where it
+        // has: on its routed wire, which a long way across the ring
+        // can make far heavier than the wire as placed is taken to be.
+        // What is estimated of the net here is then in proportion.
+        let estimated = load;
+        let load = match measure {
+            Some(slew) if padded && slew.load_ff > 0.0 => slew.load_ff,
+            _ => load,
+        };
+        let heavier = if estimated > 0.0 {
+            load / estimated
+        } else {
+            1.0
+        };
         let held_to = match measure {
             Some(slew) if slow || !slew.stated => slew_ps - (slew.slowest_ps - drive.slew_ps(load)),
             _ => slew_ps,
@@ -961,10 +993,11 @@ fn round_of(
             let (x0, y0, x1, y1) = design.core();
             let at = (driver_at.0.clamp(x0, x1), driver_at.1.clamp(y0, y1));
             let behind = repairer.load(Some(at), &readers, &ports, &own);
-            let wire = repairer
-                .wires
-                .estimate(&[driver_at, at], Some(&own))
-                .capacitance_ff;
+            let wire = heavier
+                * repairer
+                    .wires
+                    .estimate(&[driver_at, at], Some(&own))
+                    .capacitance_ff;
             let input_ff = |buffer: &LibraryCell| {
                 buffer
                     .drive
@@ -1042,6 +1075,49 @@ fn round_of(
                 };
                 left < now * (1.0 - SMALLEST_PAD_GAIN)
             };
+            // A buffer at the core's edge already, and its pin is what
+            // puts the pad over its limit: a buffer of the same kind
+            // with a lighter pin that still drives what is behind it
+            // in time, the soonest of those
+            if lone_buffer && !buffer.is_some_and(gains) {
+                let only = &readers[0];
+                let behind = measured
+                    .zip(drives.get(&only.component))
+                    .and_then(|(measured, net)| measured[*net])
+                    .map(|slew| slew.load_ff);
+                let lighter = entry_of(only.component)
+                    .zip(behind)
+                    .and_then(|(now, behind)| {
+                        let stays = load - only.capacitance_ff;
+                        same_kind(library, now)
+                            .filter(|other| repairer.placeable(other))
+                            .filter(|other| {
+                                repairer.limit(other).is_some_and(|most| most >= behind)
+                            })
+                            .filter(|other| stays + input_ff(other) <= limit)
+                            .min_by(|a, b| {
+                                let late = |c: &LibraryCell| {
+                                    per_ff * input_ff(c) + delay_ps(c, behind).unwrap_or(0.0)
+                                };
+                                let area = |c: &LibraryCell| c.area.unwrap_or(f64::MAX);
+                                late(a)
+                                    .total_cmp(&late(b))
+                                    .then(area(a).total_cmp(&area(b)))
+                                    .then(a.name.cmp(&b.name))
+                            })
+                    });
+                match lighter {
+                    Some(lighter) if load > limit => {
+                        changes.push(Change::Resize {
+                            component: only.component,
+                            to: lighter.name.clone(),
+                        });
+                        round.resized += 1;
+                    }
+                    _ => round.stuck.push(net.name.clone()),
+                }
+                continue;
+            }
             match buffer {
                 Some(buffer) if gains(buffer) => {
                     changes.push(Change::Buffer {
