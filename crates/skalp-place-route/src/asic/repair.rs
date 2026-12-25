@@ -78,6 +78,13 @@ pub struct RepairOptions {
     /// extraction measures a little differently: a net repaired to just
     /// within the limit here can be just over it there.
     pub margin: f64,
+    /// The pad cells that drive the nets of the input ports seated on
+    /// them, by cell name, as [`pad_drivers`](super::pads::pad_drivers)
+    /// reads them from the pads' library: such a port's net may load
+    /// its pad as much as the pads' library allows (its transition
+    /// tables and its `max_capacitance`) and no more. Without a pad's
+    /// cell a port is taken as `driving_cell` says.
+    pub pads: HashMap<String, LibraryCell>,
 }
 
 /// What repair did, over all its rounds
@@ -171,6 +178,12 @@ fn delay_ps(cell: &LibraryCell, load_ff: f64) -> Option<f64> {
         })
         .reduce(f64::max)
 }
+
+/// A buffer where a pad's wire enters the core is a repair of the pad's
+/// net only where it takes at least this share of the load off the pad:
+/// a buffer set beside the one reader the net has there already would
+/// be followed by another in every round
+const SMALLEST_PAD_GAIN: f64 = 0.1;
 
 /// The slew target for a library
 pub fn slew_target_ps(library: &TechLibrary, options: &RepairOptions) -> Result<f64> {
@@ -552,7 +565,25 @@ fn round_of(
         .iter()
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(entry, _)| *entry));
-    let port_drive = port_cell.and_then(|entry| entry.drive.as_ref());
+    // An input port on a pad the pads' library times is driven by its
+    // pad; any other by the stand-in
+    let port_entry = |port: usize| -> Option<&LibraryCell> {
+        design
+            .ring
+            .as_ref()
+            .and_then(|ring| {
+                let seat = ring.ports.iter().find(|seat| seat.port == port)?;
+                options.pads.get(&ring.cells[seat.cell].cell)
+            })
+            .or(port_cell)
+    };
+    let on_a_pad = |port: usize| {
+        design.ring.as_ref().is_some_and(|ring| {
+            ring.ports.iter().any(|seat| {
+                seat.port == port && options.pads.contains_key(&ring.cells[seat.cell].cell)
+            })
+        })
+    };
 
     let entry_of = |component: usize| -> Option<&LibraryCell> {
         library.get_cell(&netlist.cells.get(component)?.cell_type)
@@ -577,7 +608,7 @@ fn round_of(
                 match pin {
                     super::NetPin::Port(index) => {
                         if design.pins[*index].is_input {
-                            driven_by[n] = port_cell;
+                            driven_by[n] = port_entry(*index);
                         }
                     }
                     super::NetPin::Cell { component, pin } => {
@@ -599,6 +630,7 @@ fn round_of(
         // The driver (a cell's output or an input port), the cell pins that
         // read the net, and the output ports on it
         let mut driver: Option<(Option<usize>, (i64, i64))> = None;
+        let mut driving_port: Option<usize> = None;
         let mut readers: Vec<Reader> = Vec::new();
         let mut ports: Vec<(i64, i64)> = Vec::new();
         for (index, (terminal, pin)) in terminals.nets[n].iter().zip(&net.pins).enumerate() {
@@ -607,6 +639,7 @@ fn round_of(
                 super::NetPin::Port(index) => {
                     if design.pins[*index].is_input {
                         driver = Some((None, at));
+                        driving_port = Some(*index);
                     } else {
                         ports.push(at);
                     }
@@ -651,10 +684,13 @@ fn round_of(
         let own = repairer.wires.footprint(&all);
         let load = repairer.load(Some(driver_at), &readers, &ports, &own);
         let driver_entry = driver.and_then(entry_of);
+        let port_cell = driving_port.and_then(port_entry);
+        let padded = driving_port.is_some_and(on_a_pad);
         let drive = match driver {
-            Some(_) => driver_entry.and_then(|entry| entry.drive.as_ref()),
-            None => port_drive,
-        };
+            Some(_) => driver_entry,
+            None => port_cell,
+        }
+        .and_then(|entry| entry.drive.as_ref());
         let Some(drive) = drive else {
             continue;
         };
@@ -665,9 +701,11 @@ fn round_of(
                 continue;
             };
             // A port loads what drives it only where a cell is named
-            // for that: timing takes any other port's edge as given
+            // for that or the port is on a pad: timing takes any other
+            // port's edge as given
             let by = match driver {
                 Some(_) => driver_entry,
+                None if padded => port_cell,
                 None => options.driving_cell.as_ref().and(port_cell),
             };
             let Some(by) = by else {
@@ -910,6 +948,54 @@ fn round_of(
                 round.resized += 1;
                 continue;
             }
+        }
+
+        // A pad's net. The wire from the pad to the core is on the pad
+        // whatever is done among the readers, and it is often most of
+        // what the pad drives: one buffer where that wire enters the
+        // core takes all the rest off the pad. Its own net is repaired
+        // like any other in the next round. Where that leaves the pad
+        // little lighter (the wire to the core is the load, or the
+        // net's one reader is there already) nothing is done.
+        if padded {
+            let (x0, y0, x1, y1) = design.core();
+            let at = (driver_at.0.clamp(x0, x1), driver_at.1.clamp(y0, y1));
+            let behind = repairer.load(Some(at), &readers, &ports, &own);
+            let buffer = repairer.fastest(port_cell, behind).or(repairer
+                .buffers
+                .iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(entry, _)| *entry));
+            let left = buffer.map(|buffer| {
+                let input_ff = buffer
+                    .drive
+                    .as_ref()
+                    .and_then(|drive| drive.pin_capacitance_ff.get(buffer.inputs.first()?))
+                    .copied()
+                    .unwrap_or(0.0);
+                input_ff
+                    + repairer
+                        .wires
+                        .estimate(&[driver_at, at], Some(&own))
+                        .capacitance_ff
+            });
+            match (buffer, left) {
+                (Some(buffer), Some(left)) if left < load * (1.0 - SMALLEST_PAD_GAIN) => {
+                    changes.push(Change::Buffer {
+                        net: n,
+                        cell: buffer.name.clone(),
+                        at,
+                        readers: readers
+                            .iter()
+                            .map(|r| (r.component, r.pin.clone()))
+                            .collect(),
+                        copy_of: None,
+                    });
+                    round.buffers += 1;
+                }
+                _ => round.stuck.push(net.name.clone()),
+            }
+            continue;
         }
 
         // Buffers: groups of readers, each within what the strongest
