@@ -1334,6 +1334,10 @@ struct Router<'a> {
     /// the metal of the pad pin its port sits on (layer and box).
     /// Outside the first a net's metal lies only inside the second.
     ring: Option<(Box, PadPins)>,
+    /// Per routing layer, how far its metal is kept from other metal at
+    /// the least: that near a ring cell a net's metal lies only in
+    /// line with its pad's pin
+    ring_room: Vec<i64>,
     lef: &'a Lef,
     options: WiringOptions,
     lowest: usize,
@@ -1853,9 +1857,15 @@ impl<'a> Router<'a> {
 
         let places = base as usize;
         let ring = design.ring.as_ref().map(|ring| (ring.inside, pad_pins));
+        let ring_room: Vec<i64> = lef
+            .layers
+            .iter()
+            .map(|layer| dbu(layer.spacing.least()))
+            .collect();
         Ok(Router {
             design,
             ring,
+            ring_room,
             lef,
             options,
             lowest,
@@ -1933,20 +1943,31 @@ impl<'a> Router<'a> {
     fn price(&self, slot: usize, rect: Box, net: u32, scratch: &mut Vec<u32>) -> Option<i64> {
         // In a pad ring's cells a net has no metal but inside the pad
         // pin its port sits on: what a pad's LEF blocks round its pins
-        // is the pad's own metal, whatever room is measured to it
+        // is the pad's own metal, whatever room is measured to it. And
+        // nearer the ring's cells than its layer keeps metal apart, a
+        // net's metal lies only in line with that pin: beside the pin
+        // the pad's metal reaches to the pad's edge.
         if let Some((inside, pins)) = &self.ring {
             let within = |a: Box, b: Box| a.0 >= b.0 && a.1 >= b.1 && a.2 <= b.2 && a.3 <= b.3;
-            if !within(rect, *inside) {
-                // What of the shape lies in the ring: all of it, unless
-                // it reaches in over one side of the inside only
-                let (x0, y0, x1, y1) = rect;
-                let over = [x0 < inside.0, y0 < inside.1, x1 > inside.2, y1 > inside.3];
+            let room = self.ring_room.get(slot).copied().unwrap_or(0);
+            let (x0, y0, x1, y1) = rect;
+            let near = (x0 - room, y0 - room, x1 + room, y1 + room);
+            if !within(near, *inside) {
+                // What of the shape, with that room on towards the ring,
+                // lies in the ring: all of it, unless it reaches in over
+                // one side of the inside only
+                let over = [
+                    near.0 < inside.0,
+                    near.1 < inside.1,
+                    near.2 > inside.2,
+                    near.3 > inside.3,
+                ];
                 let in_ring = match over {
-                    [true, false, false, false] => (x0, y0, x1.min(inside.0), y1),
-                    [false, true, false, false] => (x0, y0, x1, y1.min(inside.1)),
-                    [false, false, true, false] => (x0.max(inside.2), y0, x1, y1),
-                    [false, false, false, true] => (x0, y0.max(inside.3), x1, y1),
-                    _ => rect,
+                    [true, false, false, false] => (near.0, y0, near.2.min(inside.0), y1),
+                    [false, true, false, false] => (x0, near.1, x1, near.3.min(inside.1)),
+                    [false, false, true, false] => (near.0.max(inside.2), y0, near.2, y1),
+                    [false, false, false, true] => (x0, near.1.max(inside.3), x1, near.3),
+                    _ => near,
                 };
                 let on_its_pin = pins.get(&net).is_some_and(|pins| {
                     pins.iter()

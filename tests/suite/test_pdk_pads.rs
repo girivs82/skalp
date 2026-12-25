@@ -226,10 +226,22 @@ fn joined_to_its_pads(built: &Built, wired: &Wired) {
                     .collect();
                 let within = (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3));
                 let in_the_sheet = within.0 < within.2 && within.1 < within.3;
+                // ... and be in line with it: what of the piece, with
+                // the layer's spacing round it, reaches into the sheet
+                // lies no farther from the pin than that spacing (a
+                // piece outside the pad that touches the pad's edge
+                // beside the pin is against the pad's own metal there)
+                let near = (
+                    (a.0 - rule).max(b.0),
+                    (a.1 - rule).max(b.1),
+                    (a.2 + rule).min(b.2),
+                    (a.3 + rule).min(b.3),
+                );
                 assert!(
                     pins.iter().any(|pin| {
                         let touches = a.0 <= pin.2 && pin.0 <= a.2 && a.1 <= pin.3 && pin.1 <= a.3;
-                        touches && (!in_the_sheet || inside(within, *pin))
+                        let round = (pin.0 - rule, pin.1 - rule, pin.2 + rule, pin.3 + rule);
+                        touches && (!in_the_sheet || inside(within, *pin)) && inside(near, round)
                     }),
                     "net {} on {layer} at {a:?} is {} from the ring's metal at {b:?}",
                     net.name,
