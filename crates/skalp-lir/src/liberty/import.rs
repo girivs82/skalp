@@ -327,6 +327,78 @@ pub fn import_liberty_keeping(
     Ok((tech, report))
 }
 
+/// The pad cells of a pad library, for timing through them: every cell
+/// with a pin that is a pad (`is_pad`) and one signal path, a buffer
+/// from the bond pad to the core or from the core to the bond pad. A
+/// pad library marks its cells `dont_use` (no logic is mapped onto a
+/// pad) and has no inverter or flip-flop: neither stops it here. Pads
+/// this cannot time (with a tristate or two-way pad pin) are in the
+/// report's `skipped`, as are the library's other cells.
+pub fn import_pad_library(
+    library: &Group,
+) -> Result<(TechLibrary, ImportReport), LibertyImportError> {
+    if library.kind != "library" {
+        return Err(LibertyImportError::Library(format!(
+            "the top-level group is `{}`, not `library`",
+            library.kind
+        )));
+    }
+    let units = Units::of(library)?;
+    let templates: IndexMap<&str, &Group> = library
+        .groups_of("lu_table_template")
+        .map(|t| (t.name(), t))
+        .collect();
+    let mut report = ImportReport::default();
+    let mut tech = TechLibrary::new(library.name());
+    tech.max_transition_ps = library
+        .number("default_max_transition")
+        .map(|limit| limit * units.to_ps);
+    for cell in library.groups_of("cell") {
+        let name = cell.name();
+        let has_pad = cell
+            .groups_of("pin")
+            .any(|pin| pin.simple("is_pad").is_some_and(|v| v != "false"));
+        if !has_pad {
+            report
+                .skipped
+                .push((name.to_string(), "has no pad pin".to_string()));
+            continue;
+        }
+        match recognise_as(cell, true) {
+            Ok(views) => {
+                let buffers: Vec<View> = views
+                    .into_iter()
+                    .filter(|view| view.function == CellFunction::Buf)
+                    .collect();
+                if buffers.is_empty() {
+                    report.skipped.push((
+                        name.to_string(),
+                        "is no buffer between its pad and the core".to_string(),
+                    ));
+                }
+                for view in buffers {
+                    let entry = view.into_library_cell(cell, &units, &templates);
+                    report
+                        .imported
+                        .push((entry.name.clone(), entry.function.clone()));
+                    tech.add_cell(entry);
+                }
+            }
+            Err(reason) => report.skipped.push((name.to_string(), reason)),
+        }
+    }
+    Ok((tech, report))
+}
+
+/// [`import_pad_library`] of a file
+pub fn import_pad_library_file(
+    path: &Path,
+) -> Result<(TechLibrary, ImportReport), LibertyImportError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| LibertyImportError::Io(format!("{}: {e}", path.display())))?;
+    import_pad_library(&parse_liberty(&text)?)
+}
+
 /// The library's time and capacitance units, as multipliers to the
 /// picoseconds and femtofarads a [`TechLibrary`] is in
 struct Units {
@@ -454,6 +526,13 @@ fn diode(cell: &Group) -> Result<View, String> {
 }
 
 fn recognise(cell: &Group) -> Result<Vec<View>, String> {
+    recognise_as(cell, false)
+}
+
+/// [`recognise`]; with `as_placed` a cell the library keeps logic from
+/// being mapped onto (`dont_use`) is read all the same: it is in the
+/// design because someone placed it there
+fn recognise_as(cell: &Group, as_placed: bool) -> Result<Vec<View>, String> {
     let name = cell.name();
     if cell.group("statetable").is_some() {
         return Err("described by a state table".to_string());
@@ -471,6 +550,9 @@ fn recognise(cell: &Group) -> Result<Vec<View>, String> {
         ("retention_cell", "a retention cell"),
         ("dont_use", "marked dont_use"),
     ] {
+        if as_placed && attribute == "dont_use" {
+            continue;
+        }
         if cell.simple(attribute).is_some_and(|v| v != "false") {
             return Err(what.to_string());
         }

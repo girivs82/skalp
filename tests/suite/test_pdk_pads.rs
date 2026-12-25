@@ -778,3 +778,226 @@ fn a_chip_with_bond_pads_has_them_in_its_def_its_netlist_and_its_layout() {
         assert!(top.boxes.contains(&((70, 16), covers)), "{outside}");
     }
 }
+
+/// A pad library for the fixture's two signal pads, its tables straight
+/// lines: an input pad's delay `in_ns` and an output pad's
+/// `out_ns + out_ns_per_pf x load`, both whatever the edge that comes
+/// in; edges leave as steps; the output pad's pin loads its net with
+/// `pin_pf`
+fn pad_library(name: &str, in_ns: f64, out_ns: f64, out_ns_per_pf: f64, pin_pf: f64) -> String {
+    let table = |kind: &str, at_0: f64, at_10: f64| {
+        format!(
+            "{kind} (\"del\") {{ index_1(\"0, 10\"); index_2(\"0, 10\"); \
+             values(\"{at_0}, {at_10}\", \"{at_0}, {at_10}\"); }}"
+        )
+    };
+    let arc = |from: &str, at_0: f64, at_10: f64| {
+        format!(
+            "timing () {{ related_pin : \"{from}\"; timing_sense : positive_unate; {} {} {} {} }}",
+            table("cell_rise", at_0, at_10),
+            table("cell_fall", at_0, at_10),
+            table("rise_transition", 0.0, 0.0),
+            table("fall_transition", 0.0, 0.0),
+        )
+    };
+    format!(
+        r#"library ("{name}") {{
+    delay_model : "table_lookup";
+    time_unit : "1ns";
+    capacitive_load_unit(1.0, "pf");
+    lu_table_template ("del") {{
+        variable_1 : "input_net_transition";
+        variable_2 : "total_output_net_capacitance";
+        index_1("0, 10");
+        index_2("0, 10");
+    }}
+    cell ("demo_io__in") {{
+        pad_cell : true;
+        dont_use : true;
+        pin ("pad") {{ direction : "input"; is_pad : true; capacitance : 1.0; }}
+        pin ("p2c") {{ direction : "output"; function : "pad"; {into} }}
+    }}
+    cell ("demo_io__out") {{
+        pad_cell : true;
+        dont_use : true;
+        pin ("c2p") {{ direction : "input"; capacitance : {pin_pf}; }}
+        pin ("pad") {{ direction : "output"; is_pad : true; function : "c2p"; {out} }}
+    }}
+    cell ("demo_io__vdd") {{ pad_cell : true; }}
+}}"#,
+        into = arc("pad", in_ns, in_ns),
+        out = arc("c2p", out_ns, out_ns + 10.0 * out_ns_per_pf),
+    )
+}
+
+// With the pads' own library a path begins at an input's bond pad and
+// ends at an output's: the input pad's delay comes before the port's
+// net, the output pad's pin loads the port's net, and its delay into
+// what the bond pad drives comes after. Pads that add nothing (no
+// delay, no load) time as the chip does without their library.
+#[test]
+fn with_the_pads_library_paths_run_from_bond_pad_to_bond_pad() {
+    use skalp_lir::liberty::import_pad_library;
+    use skalp_lir::pdk_netlist::TimedDesign;
+    use skalp_place_route::asic::timing::{analyze, PadTiming, TimingOptions, TimingReport};
+    let (built, _) = chip();
+    let design = &built.placed.design;
+    let timed = TimedDesign::of(&built.netlist, &built.constraints)
+        .expect("the constraints settle")
+        .expect("the design has a clock");
+    let time = |pads: Option<(&str, f64)>| -> TimingReport {
+        let library = pads.map(|(text, _)| {
+            let (library, report) =
+                import_pad_library(&parse_liberty(text).expect("the pad library parses"))
+                    .expect("the pad library imports");
+            // The two signal pads are read, the supply pad is none
+            let read: Vec<&str> = report.imported.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(read, ["demo_io__in", "demo_io__out"]);
+            library
+        });
+        let libraries: Vec<_> = library.iter().map(|pads| (&built.library, pads)).collect();
+        let timing = PadTiming {
+            libraries: &libraries,
+            load_ff: pads.map_or(0.0, |(_, load_ff)| load_ff),
+        };
+        analyze(
+            &built.netlist,
+            &built.library,
+            design,
+            &built.lef,
+            &timed,
+            &TimingOptions {
+                rules: Some(&built.rules),
+                paths: usize::MAX,
+                propagated: true,
+                pads: pads.map(|_| &timing),
+                ..Default::default()
+            },
+        )
+        .expect("the chip is timed")
+    };
+    // The latest arrival at each end, by its name
+    let ends = |report: &TimingReport| -> std::collections::BTreeMap<String, f64> {
+        report
+            .setup
+            .ends
+            .iter()
+            .map(|end| (end.pin.clone(), end.arrival_ps))
+            .collect()
+    };
+    let plain = ends(&time(None));
+    let outputs: Vec<&String> = plain.keys().filter(|pin| pin.starts_with("q[")).collect();
+    let inner: Vec<&String> = plain.keys().filter(|pin| !pin.starts_with("q[")).collect();
+    assert_eq!(outputs.len(), 4, "{plain:?}");
+    assert!(!inner.is_empty());
+
+    // Pads that add nothing
+    let nothing = pad_library("none", 0.0, 0.0, 0.0, 0.0);
+    assert_eq!(ends(&time(Some((&nothing, 0.0)))), plain);
+
+    // An output pad's delay comes after the port: 1.5 ns, and 0.2 ns a
+    // picofarad of what the bond pad drives
+    let out = pad_library("out", 0.0, 1.5, 0.2, 0.0);
+    let (unloaded, loaded) = (
+        ends(&time(Some((&out, 0.0)))),
+        ends(&time(Some((&out, 5000.0)))),
+    );
+    for pin in &outputs {
+        assert!(
+            (unloaded[*pin] - plain[*pin] - 1500.0).abs() < 1e-6,
+            "{pin}"
+        );
+        assert!((loaded[*pin] - plain[*pin] - 2500.0).abs() < 1e-6, "{pin}");
+    }
+    for pin in &inner {
+        assert_eq!(unloaded[*pin], plain[*pin], "{pin}");
+    }
+
+    // The pad's pin is a load on the port's net: the gate that drives
+    // it is slower, and nothing else is
+    let heavy = ends(&time(Some((
+        &pad_library("heavy", 0.0, 0.0, 0.0, 0.05),
+        0.0,
+    ))));
+    for pin in &outputs {
+        assert!(
+            heavy[*pin] > plain[*pin] + 1.0,
+            "{pin}: {} {}",
+            heavy[*pin],
+            plain[*pin]
+        );
+    }
+
+    // An input pad's delay comes before the port's net: the ends the
+    // inputs reach are later by it, and the clock, which comes through
+    // a pad of the same kind, reaches the flip-flops later by it too
+    let into = time(Some((&pad_library("in", 0.7, 0.0, 0.0, 0.0), 0.0)));
+    let before = time(None);
+    let latency = |report: &TimingReport| report.clocks[0].latency_ps.expect("propagated");
+    assert!((latency(&into).0 - latency(&before).0 - 700.0).abs() < 1e-6);
+    assert!((latency(&into).1 - latency(&before).1 - 700.0).abs() < 1e-6);
+    let into = ends(&into);
+    for pin in &outputs {
+        // Launched by a clock 0.7 ns later at its flip-flop
+        assert!((into[*pin] - plain[*pin] - 700.0).abs() < 1e-6, "{pin}");
+    }
+
+    // The paths say so: an output's ends at its bond pad, after the
+    // port, with the pad's delay between; an input's begins at its
+    // bond pad, the pad's delay before the port
+    let report = time(Some((&pad_library("both", 0.7, 1.5, 0.0, 0.0), 0.0)));
+    let mut began_at_a_pad = 0;
+    for end in &report.setup.ends {
+        let (first, last) = (&end.path[0], &end.path[end.path.len() - 1]);
+        if end.pin.starts_with("q[") {
+            let before = &end.path[end.path.len() - 2];
+            assert_eq!(last.pin, end.pin.replace("q[", "q_PAD["));
+            assert_eq!(last.cell, "demo_io__out");
+            assert_eq!(before.pin, end.pin);
+            assert!((last.arrival_ps - before.arrival_ps - 1500.0).abs() < 1e-6);
+            assert!((last.arrival_ps - end.arrival_ps).abs() < 1e-6);
+        }
+        assert!(!first.pin.starts_with("a["), "{} begins at a port", end.pin);
+        if first.pin.starts_with("a_PAD[") {
+            began_at_a_pad += 1;
+            let port = &end.path[1];
+            assert_eq!(port.pin, first.pin.replace("a_PAD[", "a["));
+            assert_eq!(first.cell, "demo_io__in");
+            assert!((port.arrival_ps - first.arrival_ps - 700.0).abs() < 1e-6);
+        }
+    }
+    let from_ports = time(None)
+        .setup
+        .ends
+        .iter()
+        .filter(|end| end.path[0].pin.starts_with("a["))
+        .count();
+    assert_eq!(began_at_a_pad, from_ports);
+
+    // A corner timed without its pads' library is refused
+    let other = built.library.clone();
+    let (pads, _) =
+        import_pad_library(&parse_liberty(&nothing).expect("it parses")).expect("it imports");
+    let libraries = [(&other, &pads)];
+    let timing = PadTiming {
+        libraries: &libraries,
+        load_ff: 0.0,
+    };
+    let error = analyze(
+        &built.netlist,
+        &built.library,
+        design,
+        &built.lef,
+        &timed,
+        &TimingOptions {
+            rules: Some(&built.rules),
+            pads: Some(&timing),
+            ..Default::default()
+        },
+    )
+    .expect_err("no pad library goes with this one");
+    assert!(
+        error.to_string().contains("no pad library goes with"),
+        "{error}"
+    );
+}

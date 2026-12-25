@@ -377,6 +377,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the result is printed and written as `design_timing_<name>.rpt` and
   `.csv`. Nothing is repaired for a corner yet; a library of other
   cells is refused.
+- **Timing through the pads** — a chip's paths were timed from and to
+  its pads' pins on the core's side, the pads themselves left out.
+  `--pad-library <file>` gives the pad cells' Liberty library
+  (`--pad-corner NAME=<file>` at each `--corner`), and timing runs
+  from bond pad to bond pad: an input's pad drives the port's net and
+  its delay comes first, a clock starts at its bond pad, an output's
+  pad loads its net and its delay into `--pad-load <pF>` comes last.
+  The reports' paths begin and end at `<port>_PAD`, and a pad with
+  more to drive than its library allows is named
 - **Bond pads, and the PDK's own finishing steps** — a chip with a pad
   ring had no bond pads, no seal ring and no density fill, and its
   layout could not go to a foundry's checks as it was. `bond_pad

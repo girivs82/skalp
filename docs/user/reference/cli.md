@@ -328,6 +328,9 @@ skalp build design.sk -t gates -o build/gates \
 | `--no-hold-repair` | Add no delay where data comes too early: hold violations are reported only |
 | `--no-global-route` | Do not route the nets over the routing grid: no congestion report, no `design.guide`, and timing stays that of the placement's estimated wires. See "Global routing" below |
 | `--pad-ring <file>` | A pad ring to set round the core: a file that names the pad cells' site, the corner and filler cells, the space to the chip's edge, and side by side each pad with the port it carries. The pad cells' LEF goes with `--lef`, their GDS with `--cell-gds`. See "A pad ring" below |
+| `--pad-library <file>` | The pad cells' Liberty library, at the corner of `--library` (with `--pad-ring`): timing then runs from bond pad to bond pad. See "Timing through the pads" below |
+| `--pad-corner <name>=<file>` | The pad cells' library at the `--corner` of that name. With `--pad-library` every `--corner` needs one. Repeatable |
+| `--pad-load <picofarads>` | What each output's bond pad drives outside the chip (default 0), with `--pad-library` |
 | `--cell-gds <file>` | The PDK's GDS file of its cells' layouts (`CELL_GDS` or `GDS_FILES` in a LibreLane PDK configuration). Repeatable. With `--gds-layer-map` the routed design is written as `design_routed.gds`. See "The layout as GDS" below |
 | `--gds-layer-map <file>` | The PDK's stream-out layer map: the GDS layer for the wires, vias, pins and pin names on each LEF layer (`KLAYOUT_DEF_LAYER_MAP` in a LibreLane PDK configuration) |
 | `--finish-step <command>` | A step of the PDK's own flow to run on `design_routed.gds`, as a command line; in it `{in}` is the layout to read, `{out}` the one to write, `{width}` and `{height}` the chip's size in microns. Repeatable: each step reads what the one before wrote, and the last writes `design_chip.gds`. Needs `--cell-gds`. A chip's seal ring and density fill are drawn this way by the PDK's KLayout scripts; the program a step names must be installed where the build runs. See "Finishing the chip" below |
@@ -1706,6 +1709,56 @@ Any program that reads a layout and writes one can be a step. Fill
 only goes where the foundry lets it: IHP's script fills inside a seal
 ring, so the seal ring is the step before.
 
+**Timing through the pads.** A pad is a slow gate: IHP's input pad
+takes a quarter of a nanosecond, its 4 mA output pad a nanosecond and a
+half into one picofarad and six into twelve. Without more, timing
+starts and ends at the pads' pins on the core's side. `--pad-library`
+gives the pad cells' own Liberty library, and the paths then run from
+bond pad to bond pad:
+
+```bash
+skalp build counter.sk -t gates ... --pad-ring counter.pads \
+    --pad-library $PDK/libs.ref/sg13g2_io/lib/sg13g2_io_typ_1p2V_3p3V_25C.lib \
+    --pad-load 5
+```
+
+- what a port declares (its delay against a clock, its edge) is then
+  said of its bond pad, as a board's designer would say it;
+- an input's pad comes before the port's net. The edge at the bond pad
+  is the one the port declares (a clean step where it declares none),
+  the pad drives the port's net as a gate does, and its delay into
+  that net is the first of the path. A clock that comes in through a
+  pad starts at its bond pad likewise: its tree's delay begins with
+  the pad's;
+- an output's pad comes after the port's net. Its pin is a load on
+  that net like any gate's, and its delay from the port's edge into
+  what the bond pad drives is the last of the path. `--pad-load` says
+  what that is, in picofarads, the same for every output; the default
+  is 0, and a pad library's tables begin well above that (IHP's at
+  1 pF), so give the load the chip will see;
+- `design_timing.rpt` says so at its head, and its paths begin with
+  `<port>_PAD` on an input's pad and end with it on an output's, the
+  pad's delay a step of its own. A pad with more to drive than its
+  library allows (an input pad's net inside, an output's load outside)
+  is named in the report and by the build;
+- the pads are timed at every corner the cells are: with
+  `--pad-library`, each `--corner NAME=...` needs its
+  `--pad-corner NAME=<file>`, the pads' library at that corner, and the
+  build stops without it;
+- a pad library marks its cells `dont_use`, since no logic is mapped
+  onto a pad; that is why it is given apart from `--library`. Of its
+  cells the pads with one way through them are timed: a pad pin and
+  one pin on the core's side. A port on a pad the library does not
+  time so (a two-way or tristate pad, an analog one) stops the build
+  with the pad's name;
+- what is built for timing sees the pads only through the analysis:
+  a path that fails because of a pad's delay is among the failing
+  paths the cells are sized for. Load repair and the clock tree's
+  builder do not know the pads yet: they take a port as the source
+  the design declares, not as its pad. The finished design is
+  measured with the pads all the same, and a pad's net that is too
+  heavy for it is named.
+
 What a pad ring does not do yet, each a step of its own on the way to
 a chip that can be made:
 
@@ -1713,12 +1766,12 @@ a chip that can be made:
   straps that point at the ring, and as wide as the room between
   them gives. Nothing sizes them, the straps over the core or the
   number of supply pads by the current the core draws;
-- **pads are not timed.** Timing starts and ends at the pads' core
-  pins, with the constraints and the drive the ports were given. A
-  pad's own delay (its Liberty file) is not read. `design.sdc`, the
-  SPEF files and the gate netlist describe the core as the block it
-  is inside the ring: they name the design's ports, not the pads'
-  pins or the `_PAD` pins;
+- without `--pad-library` the pads are not timed: timing starts and
+  ends at the pads' core pins. With it, see "Timing through the pads"
+  above. Either way `design.sdc`, the SPEF files and the gate netlist
+  describe the core as the block it is inside the ring: they name the
+  design's ports, not the pads' pins or the `_PAD` pins, and no set of
+  files for another timing tool describes the chip with its pads;
 - the wires from the pads to the core are long. An output's last
   gate may be too weak for its wire (the build says which nets are
   slower than the transition limit), and gates on long input wires

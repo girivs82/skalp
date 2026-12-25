@@ -1,0 +1,82 @@
+/* The timing of the made-up pads of demo_io.lef, written in the style
+ * of an open PDK's pad library (IHP's sg13g2_io): each pad a buffer
+ * between its bond pad and the core, marked as a pad cell that no logic
+ * is mapped onto. The delays are made up: an input pad takes 0.3 ns and
+ * more with what it drives inside; an output pad 1.2 ns and 0.3 ns for
+ * each picofarad its bond pad drives outside. The supply pads, the
+ * corner and the fillers have no timing. */
+library ("demo_io_tt") {
+    delay_model : "table_lookup";
+    time_unit : "1ns";
+    capacitive_load_unit(1.0, "pf");
+    nom_voltage : 1.8;
+    nom_temperature : 25.0;
+    default_max_transition : 3.5;
+    slew_lower_threshold_pct_rise : 20.0;
+    slew_upper_threshold_pct_rise : 80.0;
+    slew_lower_threshold_pct_fall : 20.0;
+    slew_upper_threshold_pct_fall : 80.0;
+    lu_table_template ("in_2_2") {
+        variable_1 : "input_net_transition";
+        variable_2 : "total_output_net_capacitance";
+        index_1("0.1, 2.0");
+        index_2("0.01, 0.2");
+    }
+    lu_table_template ("out_2_2") {
+        variable_1 : "input_net_transition";
+        variable_2 : "total_output_net_capacitance";
+        index_1("0.02, 2.0");
+        index_2("1, 10");
+    }
+    cell ("demo_io__in") {
+        area : 14400;
+        dont_touch : true;
+        dont_use : true;
+        pad_cell : true;
+        pin ("pad") {
+            direction : "input";
+            is_pad : true;
+            capacitance : 0.25;
+        }
+        pin ("p2c") {
+            direction : "output";
+            function : "pad";
+            max_capacitance : 0.2;
+            timing () {
+                related_pin : "pad";
+                timing_sense : positive_unate;
+                cell_rise ("in_2_2") { index_1("0.1, 2.0"); index_2("0.01, 0.2"); values("0.30, 0.50", "0.60, 0.80"); }
+                cell_fall ("in_2_2") { index_1("0.1, 2.0"); index_2("0.01, 0.2"); values("0.32, 0.52", "0.62, 0.82"); }
+                rise_transition ("in_2_2") { index_1("0.1, 2.0"); index_2("0.01, 0.2"); values("0.05, 0.40", "0.07, 0.42"); }
+                fall_transition ("in_2_2") { index_1("0.1, 2.0"); index_2("0.01, 0.2"); values("0.05, 0.38", "0.07, 0.40"); }
+            }
+        }
+    }
+    cell ("demo_io__out") {
+        area : 14400;
+        dont_touch : true;
+        dont_use : true;
+        pad_cell : true;
+        pin ("c2p") {
+            direction : "input";
+            capacitance : 0.04;
+        }
+        pin ("pad") {
+            direction : "output";
+            function : "c2p";
+            is_pad : true;
+            max_capacitance : 12;
+            timing () {
+                related_pin : "c2p";
+                timing_sense : positive_unate;
+                cell_rise ("out_2_2") { index_1("0.02, 2.0"); index_2("1, 10"); values("1.50, 4.20", "2.00, 4.70"); }
+                cell_fall ("out_2_2") { index_1("0.02, 2.0"); index_2("1, 10"); values("1.60, 4.30", "2.10, 4.80"); }
+                rise_transition ("out_2_2") { index_1("0.02, 2.0"); index_2("1, 10"); values("0.80, 6.00", "0.85, 6.05"); }
+                fall_transition ("out_2_2") { index_1("0.02, 2.0"); index_2("1, 10"); values("0.80, 6.00", "0.85, 6.05"); }
+            }
+        }
+    }
+    cell ("demo_io__vdd") { area : 14400; dont_use : true; pad_cell : true; }
+    cell ("demo_io__vss") { area : 14400; dont_use : true; pad_cell : true; }
+    cell ("demo_io__corner") { area : 32400; dont_use : true; pad_cell : true; }
+}
