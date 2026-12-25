@@ -330,6 +330,7 @@ skalp build design.sk -t gates -o build/gates \
 | `--pad-ring <file>` | A pad ring to set round the core: a file that names the pad cells' site, the corner and filler cells, the space to the chip's edge, and side by side each pad with the port it carries. The pad cells' LEF goes with `--lef`, their GDS with `--cell-gds`. See "A pad ring" below |
 | `--cell-gds <file>` | The PDK's GDS file of its cells' layouts (`CELL_GDS` or `GDS_FILES` in a LibreLane PDK configuration). Repeatable. With `--gds-layer-map` the routed design is written as `design_routed.gds`. See "The layout as GDS" below |
 | `--gds-layer-map <file>` | The PDK's stream-out layer map: the GDS layer for the wires, vias, pins and pin names on each LEF layer (`KLAYOUT_DEF_LAYER_MAP` in a LibreLane PDK configuration) |
+| `--finish-step <command>` | A step of the PDK's own flow to run on `design_routed.gds`, as a command line; in it `{in}` is the layout to read, `{out}` the one to write, `{width}` and `{height}` the chip's size in microns. Repeatable: each step reads what the one before wrote, and the last writes `design_chip.gds`. Needs `--cell-gds`. A chip's seal ring and density fill are drawn this way by the PDK's KLayout scripts; the program a step names must be installed where the build runs. See "Finishing the chip" below |
 | `--no-detailed-route` | Do not draw the routed nets' wires on the tracks: no `design_routed.def`. See "Detailed routing" below |
 | `--power-strap-pitch <microns>` | The most from one power strap to the next of the same net (default: ten row heights): as many straps as keep within it are spread evenly over the core. See "The power grid" below |
 | `--power-strap-width <microns>` | The least width of a power strap (default: what the layer and the vias need) |
@@ -1613,6 +1614,98 @@ skalp build counter.sk -t gates ... \
   ring's supplies as ports; `design_routed.gds` has the ring's cells
   and the chip's pins on the pads' bond metal.
 
+**Bond pads.** A pad cell ends in a strip of metal at the chip's edge;
+the wire of the package is bonded to a pad of metal with an opening in
+the passivation, a cell of its own that stands on that strip. One more
+line in the pad ring's file sets one on every pad:
+
+```
+bond_pad      bondpad_70x70 5 -70  # the cell, and where it stands on a pad
+```
+
+The two numbers are the bond pad's lower left corner in microns from
+the pad cell's own, in the pad as the LEF draws it (its bond side
+down); the bond pad is turned with its pad, so `5 -70` puts a pad of
+70 um below the middle of an 80 um pad on the south side and to the
+left of one on the west side. Its LEF goes with `--lef`, its layout
+with `--cell-gds`. The cell must have one pin, and that pin's metal
+must lie on (or meet) one pin of the pad on a layer they share: the
+bond pad is on that pin's net, a port's or, on a supply pad, the
+supply's. A bond pad that would reach past the chip's edge stops the
+build (`edge_spacing` must leave it room). Then:
+
+- `design_routed.def` has a component `IO_BOND_<pad>` for every pad,
+  fixed, in its pad's orientation, on the `_PAD` net or the supply's
+  net, and the chip's pin `<port>_PAD` is the bond pad's metal, not
+  the pad's strip;
+- `design_routed_powered.v` has the bond pads as instances, and
+  `design_routed.gds` their cell, placed once for each.
+
+IHP ships no bond pad cell but a script that draws one, and no LEF for
+it. Both are made once for a pad size:
+
+```bash
+klayout -n sg13g2 -zz -r $PDK/libs.tech/klayout/tech/scripts/bondpad.py \
+    -rd diameter=70.0 -rd shape=square -rd output=bondpad_70x70.gds
+```
+
+with a LEF beside it of one `MACRO bondpad_70x70`, `CLASS COVER`,
+70 x 70, and one pin `pad` on `TopMetal2` over the whole cell (the
+layout the script draws has its origin at its centre: the LEF's
+`ORIGIN` says so, or the layout is moved).
+
+**Finishing the chip.** Two things a foundry asks of every chip are
+not wires: a seal ring round it, and fill in the free area of every
+layer (diffusion and poly as well as metal) until each is as dense as
+its rules ask. Their shapes are the process's own, and an open PDK
+ships the scripts that draw them. The build does not draw them a
+second way. It runs the PDK's scripts on the layout it wrote, as
+`--finish-step` gives them:
+
+```bash
+export PDK_ROOT=... PDK=ihp-sg13g2 KLAYOUT_PATH=$PDK_ROOT/$PDK/libs.tech/klayout
+S=$PDK_ROOT/$PDK/libs.tech/klayout/tech/scripts
+skalp build counter.sk -t gates ... --pad-ring counter.pads \
+    --finish-step "klayout -zz -nc -n sg13g2 -r $S/sealring.py -rd width={height} -rd height={width} -rd input={in} -rd output={out}" \
+    --finish-step "klayout -zz -n sg13g2 -r $S/filler.py -rd output_file={out} {in}"
+```
+
+- a step is a command line. Its words are split at spaces, and then
+  `{in}` becomes the layout the step is to read, `{out}` the one it is
+  to write, `{width}` and `{height}` the chip's size in microns (IHP's
+  seal ring script calls the chip's height `width`, as above). No
+  shell reads the line: quotes, `$VARIABLES` and `>` mean nothing in
+  it, and what the script needs in its environment is set where the
+  build is started;
+- the steps run in the order given, last of all: after the timing
+  reports, the SPEF and the netlists are written. The first reads
+  `design_routed.gds`; each next one reads what the one
+  before wrote (`design_chip_step1.gds`, ...); the last writes
+  `design_chip.gds`, the layout to check and to send;
+- a step must name both `{in}` and `{out}`. One that cannot be
+  started, ends with an error, or ends well without writing its
+  layout stops the build, with the command as it was run and the last
+  lines it printed. Every other output of the build is written by
+  then, as it would be without the steps;
+- IHP's fill script is the slow and large part of such a build: on a
+  2800 um chip it ran 220 s and took 12.6 GB of memory, where the
+  build before it took 65 s and 2.2 GB;
+- **the program must be there.** Skalp reads and writes its layouts
+  itself and needs no other tool for them; these steps are the one
+  place where the build starts a program it does not bring. For the
+  PDKs' scripts that is KLayout, installed where the build runs, with
+  the PDK's own technology files (and on IHP the PCell library the
+  scripts load);
+- what the steps add is in the layout only. The DEF, the netlist and
+  the timing know nothing of the seal ring or the fill: fill is metal
+  that hangs on no net, a little more capacitance on the wires beside
+  it that no report of the build counts. Run the PDK's rule deck on
+  `design_chip.gds`; the densities are its to judge.
+
+Any program that reads a layout and writes one can be a step. Fill
+only goes where the foundry lets it: IHP's script fills inside a seal
+ring, so the seal ring is the step before.
+
 What a pad ring does not do yet, each a step of its own on the way to
 a chip that can be made:
 
@@ -1630,9 +1723,6 @@ a chip that can be made:
   gate may be too weak for its wire (the build says which nets are
   slower than the transition limit), and gates on long input wires
   may break the antenna rules: `--diode-cell` mends those;
-- **no bond pads, no seal ring, no density fill.** IHP makes those
-  with KLayout scripts over the finished layout (`sealring.py`,
-  `bondpad.py`, `filler.py` in the PDK);
 - **no pad that both drives and reads** is wired as such: a port takes
   one pin of its pad, and an enable pin is left open;
 - only IHP's pad library has the sites a ring is built on. sky130's

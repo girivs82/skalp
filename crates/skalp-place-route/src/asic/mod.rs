@@ -39,6 +39,7 @@ pub mod clock_tree;
 pub mod def;
 pub mod design;
 pub mod detail;
+pub mod finish;
 pub mod floorplan;
 pub mod gds;
 pub mod global;

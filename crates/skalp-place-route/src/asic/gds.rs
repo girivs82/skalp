@@ -26,7 +26,7 @@
 //! rectangles in the top structure, as Magic writes them (KLayout keeps
 //! a structure for each via and paths for the wires).
 
-use super::design::{Design, Orient};
+use super::design::{Component, Design, Orient};
 use super::lef::Lef;
 use super::wiring::Wired;
 use super::{AsicError, Result};
@@ -434,20 +434,14 @@ pub fn write_gds(
 
     // The components
     for component in design.components.iter().chain(ring_cells()) {
-        // A cell's own point of origin lies at the lower left corner of
-        // its outline as LEF draws it; turned, the outline's lower left
-        // corner is where the component is placed
-        let (w, h) = (component.width, component.height);
-        let (mirrored, angle, dx, dy) = match component.orient {
-            Orient::N => (false, 0, 0, 0),
-            Orient::S => (false, 180, w, h),
-            Orient::W => (false, 90, h, 0),
-            Orient::E => (false, 270, 0, w),
-            Orient::FN => (true, 180, w, 0),
-            Orient::FS => (true, 0, 0, h),
-            Orient::FW => (true, 90, 0, 0),
-            Orient::FE => (true, 270, h, w),
-        };
+        // A cell's layout is drawn round its own point of origin: the
+        // lower left corner of its outline as LEF draws it, or as far
+        // from it as the LEF's `ORIGIN` says
+        let origin = lef.macros.get(&component.cell).map_or((0, 0), |cell| {
+            let units = |um: f64| (um * design.dbu as f64).round() as i64;
+            (units(cell.origin.0), units(cell.origin.1))
+        });
+        let (mirrored, angle, at) = reference(component, origin);
         top.record(SREF, &[]);
         top.record(SNAME, &padded(&component.cell));
         if mirrored || angle != 0 {
@@ -456,7 +450,7 @@ pub fn write_gds(
         if angle != 0 {
             top.record(ANGLE, &to_real8(f64::from(angle)));
         }
-        top.points(&[(component.x + dx, component.y + dy)]);
+        top.points(&[at]);
         top.record(ENDEL, &[]);
     }
 
@@ -771,9 +765,94 @@ fn real8(bytes: &[u8]) -> f64 {
     }
 }
 
+/// How a placed cell is referred to: mirrored about its x axis or not,
+/// then turned by the angle (degrees, counterclockwise), then its point
+/// of origin put at the point given. `origin` is where that point lies
+/// in the cell from its outline's lower left corner.
+fn reference(component: &Component, origin: (i64, i64)) -> (bool, i32, (i64, i64)) {
+    let (mirrored, angle) = match component.orient {
+        Orient::N => (false, 0),
+        Orient::S => (false, 180),
+        Orient::W => (false, 90),
+        Orient::E => (false, 270),
+        Orient::FN => (true, 180),
+        Orient::FS => (true, 0),
+        Orient::FW => (true, 90),
+        Orient::FE => (true, 270),
+    };
+    // The point of origin goes where the cell's placement takes it
+    let (x, y, ..) = component.placed((origin.0, origin.1, origin.0, origin.1));
+    (mirrored, angle, (x, y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cell_drawn_round_a_point_off_its_corner_is_referred_to_by_that_point() {
+        // A cell 70 by 50 whose layout is drawn round a point 20 right
+        // of and 15 above its corner, with a mark in it. In every
+        // orientation the mark as GDS places it (mirror, turn, shift)
+        // lies where the placement puts that metal
+        let origin = (20, 15);
+        let mark = (30, 5, 64, 12);
+        for orient in [
+            Orient::N,
+            Orient::S,
+            Orient::W,
+            Orient::E,
+            Orient::FN,
+            Orient::FS,
+            Orient::FW,
+            Orient::FE,
+        ] {
+            let component = Component {
+                name: "u".into(),
+                cell: "cell".into(),
+                x: 1000,
+                y: 2000,
+                orient,
+                status: crate::asic::design::Status::Fixed,
+                width: 70,
+                height: 50,
+                physical_only: true,
+            };
+            let (mirrored, angle, at) = reference(&component, origin);
+            let drawn = |(x, y): (i64, i64)| {
+                // In the cell's layout the mark lies from the origin
+                let (x, y) = (x - origin.0, y - origin.1);
+                let y = if mirrored { -y } else { y };
+                let (x, y) = match angle {
+                    0 => (x, y),
+                    90 => (-y, x),
+                    180 => (-x, -y),
+                    _ => (y, -x),
+                };
+                (x + at.0, y + at.1)
+            };
+            let (a, b) = (drawn((mark.0, mark.1)), drawn((mark.2, mark.3)));
+            assert_eq!(
+                (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)),
+                component.placed(mark),
+                "{}",
+                orient.name()
+            );
+            // With the origin on the corner the point is the one the
+            // turned outline's corner asks
+            let (.., corner) = reference(&component, (0, 0));
+            let shift = match orient {
+                Orient::N | Orient::FW => (0, 0),
+                Orient::S => (70, 50),
+                Orient::W => (50, 0),
+                Orient::E => (0, 70),
+                Orient::FN => (70, 0),
+                Orient::FS => (0, 50),
+                Orient::FE => (50, 70),
+            };
+            assert_eq!(corner, (1000 + shift.0, 2000 + shift.1));
+        }
+    }
 
     #[test]
     fn numbers_are_written_as_gds_reads_them() {

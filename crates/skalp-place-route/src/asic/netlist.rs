@@ -227,6 +227,30 @@ pub fn powered_verilog(design: &Design, lef: &Lef) -> Result<String> {
         };
         let seat = ring.ports.iter().find(|seat| seat.cell == index);
         let mut pins: Vec<String> = Vec::new();
+        // A bond pad is on the net of the pad's pin it lies on
+        if let Some(bond) = ring.bonds.iter().find(|bond| bond.cell == index) {
+            let supply = ring.supplies.iter().find(|supply| supply.pin == bond.on);
+            let port = ring
+                .ports
+                .iter()
+                .find(|seat| seat.cell == bond.pad && seat.bond_pin == bond.on);
+            let net = match (supply, port) {
+                (Some(supply), _) => Some(verilog_name(&supply.net)),
+                (None, Some(seat)) => Some(outside(&design.pins[seat.port].name)),
+                (None, None) => None,
+            };
+            if let Some(net) = net {
+                pins.push(format!(".{}({net})", verilog_name(&bond.pin)));
+            }
+            let _ = writeln!(
+                out,
+                "  {} {} ({});",
+                verilog_name(&c.cell),
+                written(&c.name),
+                pins.join(", ")
+            );
+            continue;
+        }
         for pin in cell.pins.values() {
             let net = match pin.pin_use {
                 PinUse::Power | PinUse::Ground => ring

@@ -357,6 +357,11 @@ pub struct Macro {
     pub class: MacroClass,
     pub width: f64,
     pub height: f64,
+    /// Where the cell's own point of origin lies from the lower left
+    /// corner of its outline (`ORIGIN`): the point its layout is drawn
+    /// round. The shapes here are kept from the outline's corner,
+    /// whatever the origin
+    pub origin: (f64, f64),
     /// The site its rows are made of
     pub site: Option<String>,
     /// The cell's symmetries, as LEF names them (`X`, `Y`, `R90`)
@@ -1175,6 +1180,7 @@ impl<'a> Parser<'a> {
             class: MacroClass::Core,
             width: 0.0,
             height: 0.0,
+            origin: (0.0, 0.0),
             site: None,
             symmetry: Vec::new(),
             pins: IndexMap::new(),
@@ -1213,6 +1219,10 @@ impl<'a> Parser<'a> {
                     cell.height = self.number()?;
                     self.statement()?;
                 }
+                "ORIGIN" => {
+                    cell.origin = (self.number()?, self.number()?);
+                    self.statement()?;
+                }
                 "SITE" => cell.site = self.statement()?.first().map(|s| s.to_string()),
                 "SYMMETRY" => {
                     cell.symmetry = self.statement()?.iter().map(|s| s.to_string()).collect()
@@ -1232,6 +1242,26 @@ impl<'a> Parser<'a> {
         }
         if cell.width <= 0.0 || cell.height <= 0.0 {
             return self.error(format!("cell `{name}` has no size"));
+        }
+        // LEF draws a cell's shapes from its point of origin, and
+        // `ORIGIN` says how far that point lies from the outline's
+        // lower left corner, the point a placement gives. All who read
+        // the shapes take them from that corner
+        let (dx, dy) = cell.origin;
+        if dx != 0.0 || dy != 0.0 {
+            let shapes = cell
+                .pins
+                .values_mut()
+                .flat_map(|pin| pin.shapes.iter_mut())
+                .chain(cell.obstructions.iter_mut());
+            for (_, shape) in shapes {
+                *shape = Rect {
+                    x0: shape.x0 + dx,
+                    y0: shape.y0 + dy,
+                    x1: shape.x1 + dx,
+                    y1: shape.y1 + dy,
+                };
+            }
         }
         Ok(cell)
     }

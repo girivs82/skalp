@@ -377,6 +377,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the result is printed and written as `design_timing_<name>.rpt` and
   `.csv`. Nothing is repaired for a corner yet; a library of other
   cells is refused.
+- **Bond pads, and the PDK's own finishing steps** — a chip with a pad
+  ring had no bond pads, no seal ring and no density fill, and its
+  layout could not go to a foundry's checks as it was. `bond_pad
+  <cell> <x> <y>` in the pad ring's file sets a bond pad cell on every
+  pad, turned with it: a component `IO_BOND_<pad>` on the net of the
+  pad's pin its metal lies on (a port's `_PAD` net or a supply), the
+  chip's pin on its metal, in the DEF, the netlist for LVS and the
+  GDS. `--finish-step <command>` runs a step of the PDK's own flow on
+  `design_routed.gds`, each on what the one before wrote, the last
+  writing `design_chip.gds`: the seal ring and the density fill are
+  drawn by the PDK's KLayout scripts (IHP's `sealring.py` and
+  `filler.py`), not a second time by Skalp. KLayout must be installed
+  where such a build runs; a step that cannot start, fails or writes
+  nothing stops the build with what it printed
 - **Power from the pad ring to the core** — a chip's core had its
   power grid and its ring had supply pads, but no metal ran from the
   one to the other: the DEF and the netlist said one net, the layout

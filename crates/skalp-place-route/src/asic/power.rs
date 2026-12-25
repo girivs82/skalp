@@ -1940,6 +1940,7 @@ mod tests {
             edge_spacing_um: 140.0,
             core_power_pin: core_supply.then(|| "vdd".into()),
             core_ground_pin: core_supply.then(|| "vss".into()),
+            bond_pad: None,
             south: vec![pad("u_vdd".into(), "vdd", None)],
             north: vec![pad("u_vss".into(), "vss", None)],
             west,
