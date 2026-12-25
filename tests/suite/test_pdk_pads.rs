@@ -1491,3 +1491,83 @@ fn a_pad_measured_over_its_limit_is_repaired_by_that_measure() {
     assert_eq!(same.resized, 0, "{same:?}");
     assert_eq!(reads(&netlist, "a[1]"), stands);
 }
+
+/// How far the wires of different pads run beside each other with
+/// fewer than two tracks free between them: by layer, over every pair
+/// of pads' nets, the length two pieces along the layer's tracks share
+/// where the tracks they lie on are one or two apart
+fn side_by_side(built: &Built, wired: &Wired) -> i64 {
+    let design = &built.placed.design;
+    let ring = design.ring.as_ref().expect("the design has its ring");
+    let of_pads: Vec<usize> = ring
+        .ports
+        .iter()
+        .map(|seat| design.pins[seat.port].net)
+        .collect();
+    // Layer, whether along x, the track, and the reach along it
+    let mut pieces: Vec<(usize, usize, bool, i64, i64, i64)> = Vec::new();
+    for &net in &of_pads {
+        for s in &wired.nets[net].as_ref().expect("the net is drawn").segments {
+            let along_x = s.from.1 == s.to.1;
+            let (track, a, b) = if along_x {
+                (s.from.1, s.from.0, s.to.0)
+            } else {
+                (s.from.0, s.from.1, s.to.1)
+            };
+            pieces.push((net, s.layer, along_x, track, a.min(b), a.max(b)));
+        }
+    }
+    let step = |layer: usize, along_x: bool| {
+        let name = &built.lef.layers[layer].name;
+        design
+            .tracks
+            .iter()
+            .find(|tracks| &tracks.layer == name && tracks.at_x != along_x)
+            .map(|tracks| tracks.step)
+    };
+    let mut shared = 0;
+    for (i, a) in pieces.iter().enumerate() {
+        for b in &pieces[i + 1..] {
+            if a.0 == b.0 || a.1 != b.1 || a.2 != b.2 {
+                continue;
+            }
+            // Pieces across a layer's direction lie on no tracks of it
+            let Some(step) = step(a.1, a.2) else {
+                continue;
+            };
+            let apart = (a.3 - b.3).abs();
+            if apart == 0 || apart > 2 * step {
+                continue;
+            }
+            shared += (a.5.min(b.5) - a.4.max(b.4)).max(0);
+        }
+    }
+    shared
+}
+
+#[test]
+fn the_wires_of_two_pads_keep_two_tracks_between_them() {
+    // What the router lets through: a few microns where two wires pass
+    // on their ways to pins. Measured with the router's price for a
+    // pad's wire beside another pad's left out, the wires of this chip
+    // ran side by side for 90 um, and those of the chip below for
+    // 263 um; with it for 2.3 um and 3.4 um
+    let passing = 10_000;
+
+    // Four inputs on the west, four outputs on the east
+    let (built, wired) = chip();
+    joined_to_its_pads(&built, &wired);
+    let shared = side_by_side(&built, &wired);
+    assert!(shared < passing, "{shared}");
+
+    // The inputs on the south beside the clock's pad: six pads in a row
+    // of 480 um whose wires all turn towards a core far narrower, on
+    // the same few tracks above the ring unless they are kept apart
+    let mut gathered = pads();
+    let inputs = std::mem::take(&mut gathered.west);
+    gathered.south.splice(0..0, inputs);
+    let (built, wired) = chip_in(gathered);
+    joined_to_its_pads(&built, &wired);
+    let shared = side_by_side(&built, &wired);
+    assert!(shared < passing, "{shared}");
+}

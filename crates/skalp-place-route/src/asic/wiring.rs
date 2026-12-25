@@ -1993,6 +1993,56 @@ impl<'a> Router<'a> {
         )
     }
 
+    /// How many other pads' nets have metal on the two tracks to either
+    /// side of a piece of wire of a pad's net (none for any other net).
+    ///
+    /// The wires between a pad ring and its core are the longest of a
+    /// chip, and they leave the ring side by side: on tracks next to
+    /// each other for a millimetre or two, each bears more than twice
+    /// what it would alone (IHP's Metal2 and Metal3: 0.08 fF a micron
+    /// alone, up to 0.22 between two neighbours), which is what puts
+    /// an input pad over the load its library allows. With two tracks
+    /// free between them they weigh within a tenth of a wire alone,
+    /// and the space between ring and core has the room. So a piece
+    /// beside another pad's wire costs its length again for each: the
+    /// later of two nets steps aside where it can, and still runs
+    /// beside the other where it has no other way.
+    fn pads_beside(&self, g: usize, track: usize, rect: Box, net: u32) -> i64 {
+        let Some((_, pins)) = &self.ring else {
+            return 0;
+        };
+        if !pins.contains_key(&net) {
+            return 0;
+        }
+        let grid = &self.grids[g];
+        let tracks = &grid.tracks;
+        let low = tracks[track.saturating_sub(2)] - grid.half;
+        let high = tracks[(track + 2).min(tracks.len() - 1)] + grid.half;
+        let around = if grid.horizontal {
+            (rect.0, low, rect.2, high)
+        } else {
+            (low, rect.1, high, rect.3)
+        };
+        let mut others: Vec<u32> = Vec::new();
+        for key in self.shapes.bins_of(around) {
+            for &id in &self.shapes.bins[grid.layer][key] {
+                let other = &self.shapes.all[id as usize];
+                if id < self.shapes.permanent
+                    || other.net == net
+                    || others.contains(&other.net)
+                    || !pins.contains_key(&other.net)
+                {
+                    continue;
+                }
+                let (dx, dy) = gaps(around, other.rect);
+                if dx < 0 && dy < 0 {
+                    others.push(other.net);
+                }
+            }
+        }
+        others.len() as i64
+    }
+
     fn via_shapes(&self, via: usize, (x, y): (i64, i64)) -> [(usize, Box); 3] {
         let kind = &self.vias[via];
         let at = |i: usize| {
@@ -3096,7 +3146,8 @@ impl Router<'_> {
                 };
                 if let Some(price) = self.price(grid.layer, rect, net, &mut scratch) {
                     let length = (grid.stops[s2] - grid.stops[s]).abs();
-                    moves.push((grid.place(t, s2), length + price + fill));
+                    let beside = self.pads_beside(g, t, rect, net);
+                    moves.push((grid.place(t, s2), length * (1 + beside) + price + fill));
                 }
             }
             // Across to the next track, on the lowest layer: there the
