@@ -1021,7 +1021,10 @@ fn round_of(
             // A net whose one reader is a buffer has had its repair, or
             // is as if it had: only a shorter wire to a buffer at the
             // core's edge is a gain on it, not a lighter pin on one
-            // more buffer in the row
+            // more buffer in the row. Shorter by the way itself: two
+            // estimates of nearly the same wire differ by more than a
+            // buffer's pin weighs (one ends at the core's edge, the
+            // other among the cells' own wires).
             let lone_buffer = match &readers[..] {
                 [only] => entry_of(only.component).is_some_and(|entry| {
                     entry.inputs.len() == 1
@@ -1029,9 +1032,11 @@ fn round_of(
                 }),
                 _ => false,
             };
+            let way =
+                |to: (i64, i64)| ((to.0 - driver_at.0).abs() + (to.1 - driver_at.1).abs()) as f64;
             let gains = |buffer: &LibraryCell| {
                 let (left, now) = if lone_buffer {
-                    (wire, load - readers[0].capacitance_ff)
+                    (way(at), way(readers[0].at))
                 } else {
                     (wire + input_ff(buffer), load)
                 };
